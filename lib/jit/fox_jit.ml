@@ -118,6 +118,11 @@ let xla_subcomp
   Xla.Op.tuple ops ~builder, shapes
 ;;
 
+(* One CPU client serves every compilation. A client owns a thread pool sized to the
+   host's core count that is only released when the GC finalizes it, so creating one per
+   compilation accumulates threads (thousands on a many-core host) between collections. *)
+let xla_client = lazy (Xla.Client.cpu ())
+
 let xla_callable ?(print_hlo = false) (expr : Value.t Expr.t) =
   (* A fresh builder per compilation. An XLA builder records its first error and replays
      it from every subsequent [build], so a single process-global builder would let one
@@ -164,7 +169,7 @@ let xla_callable ?(print_hlo = false) (expr : Value.t Expr.t) =
     |> Expr.Var.Map.of_alist_exn
   in
   let out, out_shapes = xla_subcomp expr xla_params ~const_ops ~builder:xla_builder in
-  let xla_client = Xla.Client.cpu () in
+  let xla_client = Lazy.force xla_client in
   let xla_device = Xla.Client.addressable_devices xla_client |> List.hd_exn in
   let computation = Xla.Computation.build ~root:out in
   if print_hlo
