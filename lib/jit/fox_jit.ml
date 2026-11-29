@@ -14,7 +14,25 @@ let tensor_of_xla_literal literal ~shape =
 ;;
 
 let tensor_to_xla_literal tensor =
-  Tensor.Private.to_bigarray tensor |> Xla.Literal.of_bigarray
+  match Tensor.type_ tensor with
+  | T Float ->
+    Tensor.to_typed_exn Float tensor
+    |> Tensor.Private.to_bigarray
+    |> Xla.Literal.of_bigarray
+  | T Bool ->
+    (* [Xla.Literal.of_bigarray] makes a [char] bigarray a [U8] literal, but fox's bool
+       ops compile to [Pred]-typed XLA ops. Bools are stored as 0/1 bytes, which the
+       [U8 -> Pred] conversion maps to false/true. *)
+    Tensor.to_typed_exn Bool tensor
+    |> Tensor.Private.to_char_bigarray
+    |> Xla.Literal.of_bigarray
+    |> Xla.Literal.convert ~ty:Pred
+;;
+
+let xla_element_type (shape : Shape.t) : Xla.Element_type.t =
+  match shape.type_ with
+  | T Float -> F64
+  | T Bool -> Pred
 ;;
 
 let xla_subcomp
@@ -32,9 +50,9 @@ let xla_subcomp
     match atom with
     | Var var -> Map.find_exn env var
     | Value value ->
-      let tensor = Value.to_typed_tensor_exn Float value in
+      let tensor = Value.to_tensor_exn value in
       let op = tensor_to_xla_literal tensor |> Xla.Op.constant ~builder in
-      op, Tensor.Typed.shape tensor
+      op, Tensor.shape tensor
   in
   let env =
     List.fold equations ~init:env ~f:(fun env { var; op } ->
@@ -54,6 +72,7 @@ let xla_subcomp
               fun x ->
                 let one =
                   Tensor.Typed.ones ~dims:(Iarray.of_array (Xla.Op.dims x))
+                  |> Tensor.of_typed
                   |> tensor_to_xla_literal
                   |> Xla.Op.constant ~builder
                 in
@@ -118,22 +137,24 @@ let xla_subcomp
   Xla.Op.tuple ops ~builder, shapes
 ;;
 
+(* One CPU client serves every compilation. A client owns a thread pool sized to the
+   host's core count that is only released when the GC finalizes it, so creating one per
+   compilation accumulates threads (thousands on a many-core host) between collections. *)
+let xla_client = lazy (Xla.Client.cpu ())
+
 let xla_callable ?(print_hlo = false) (expr : Value.t Expr.t) =
   (* A fresh builder per compilation. An XLA builder records its first error and replays
      it from every subsequent [build], so a single process-global builder would let one
      failed compilation poison every later (even unrelated, valid) one. *)
   let xla_builder = Xla.Builder.create ~name:"xla_call" in
   let xla_params =
-    List.mapi expr.parameters ~f:(fun i { name; shape = { dims; type_ } as shape } ->
+    List.mapi expr.parameters ~f:(fun i { name; shape } ->
       (* TODO: right now we assume all parameters are single-element tensors. *)
       ( Xla.Op.parameter
           name
           ~id:i
-          ~ty:
-            (match type_ with
-             | T Float -> F64
-             | T Bool -> Pred)
-          ~dims:(Iarray.to_array dims)
+          ~ty:(xla_element_type shape)
+          ~dims:(Iarray.to_array (Shape.dims shape))
           ~builder:xla_builder
       , shape ))
   in
@@ -142,12 +163,6 @@ let xla_callable ?(print_hlo = false) (expr : Value.t Expr.t) =
      constant values of the same structure. Their shapes come from the const vars, so
      compilation depends only on the structure, not the values. *)
   let num_params = List.length expr.parameters in
-  (* CR: bool constants are unsupported here - the parameter type is hard-coded to [F64]
-     (and [jit] below feeds const values via [to_typed_tensor_exn Float], and
-     [tensor_to_xla_literal] only handles float bigarrays). A jitted program that closes
-     over a bool constant therefore raises (a bool const compared against a float-typed
-     param gives "compare with different element types: pred vs f64"). Eager handles such
-     programs fine. See [test_robustness.ml] "jit: bool constant unsupported". *)
   let const_ops =
     Map.to_alist expr.consts
     |> List.mapi ~f:(fun i (var, _value) ->
@@ -156,7 +171,7 @@ let xla_callable ?(print_hlo = false) (expr : Value.t Expr.t) =
         Xla.Op.parameter
           (Expr.Var.name var)
           ~id:(num_params + i)
-          ~ty:F64
+          ~ty:(xla_element_type shape)
           ~dims:(Iarray.to_array (Shape.dims shape))
           ~builder:xla_builder
       in
@@ -164,7 +179,7 @@ let xla_callable ?(print_hlo = false) (expr : Value.t Expr.t) =
     |> Expr.Var.Map.of_alist_exn
   in
   let out, out_shapes = xla_subcomp expr xla_params ~const_ops ~builder:xla_builder in
-  let xla_client = Xla.Client.cpu () in
+  let xla_client = Lazy.force xla_client in
   let xla_device = Xla.Client.addressable_devices xla_client |> List.hd_exn in
   let computation = Xla.Computation.build ~root:out in
   if print_hlo
@@ -220,7 +235,10 @@ let jit
     let input_tree = In.tree_of_t input in
     let input_tree_def = Value_tree.to_def input_tree in
     let flattened_input_tensors =
-      Value_tree.flatten input_tree |> List.map ~f:(Value.to_typed_tensor_exn Float)
+      (* [build_expr] stages every input as a float parameter, so inputs must be float. *)
+      Value_tree.flatten input_tree
+      |> List.map ~f:(fun value ->
+        Value.to_typed_tensor_exn Float value |> Tensor.of_typed)
     in
     let expr = build_expr (module In) (module Out) ~f ~in_tree_def:input_tree_def in
     let callable =
@@ -229,9 +247,7 @@ let jit
         (Expr.map expr ~f:(fun _ -> ()))
         ~default:(fun () -> xla_callable ?print_hlo expr |> Staged.unstage)
     in
-    let const_values =
-      Map.data expr.consts |> List.map ~f:(Value.to_typed_tensor_exn Float)
-    in
+    let const_values = Map.data expr.consts |> List.map ~f:Value.to_tensor_exn in
     let output =
       callable flattened_input_tensors const_values
       |> Nonempty_list.to_list

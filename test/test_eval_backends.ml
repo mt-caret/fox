@@ -341,10 +341,6 @@ let fun_generator ~op_nums =
   | _ -> failwith "fun_generator: expected 1 parameter"
 ;;
 
-(* XLA leaks a few threads per compiled executable; without a periodic [Gc.full_major ()]
-   to run finalizers, pthread_create eventually fails with EAGAIN. *)
-let gc_every = 50
-
 (* The eager and XLA backends accumulate reductions in different orders, so
    large-magnitude results (e.g. [sum (exp x)]) legitimately differ by a few ULPs.
    [Tensor.allclose] uses [Float.robustly_compare], an *absolute* 1e-7 tolerance, which
@@ -370,7 +366,6 @@ let agree a b =
 
 let%expect_test "eval expr vs xla" =
   Core_unix.putenv ~key:"TF_CPP_MIN_LOG_LEVEL" ~data:"2";
-  let trial = ref 0 in
   (* Multi-op programs (not just single ops) exercise compositions across both backends. *)
   List.iter [ 1; 2; 3; 4 ] ~f:(fun op_nums ->
     Quickcheck.test
@@ -383,8 +378,6 @@ let%expect_test "eval expr vs xla" =
           ; expr : string = Expr.to_string_hum expr ~value_to_string:Value.to_string
           }])
       ~f:(fun (tensor, expr) ->
-        incr trial;
-        if !trial % gc_every = 0 then Gc.full_major ();
         let f value = eval_expr' expr value in
         let value = Value.of_tensor tensor in
         let eval_result = eval ~f:(fun () -> f value) in
@@ -514,7 +507,6 @@ let%expect_test "grad+jit vs grad+eval" =
 
 let%expect_test "eval grad expr vs xla" =
   Core_unix.putenv ~key:"TF_CPP_MIN_LOG_LEVEL" ~data:"2";
-  let trial = ref 0 in
   List.iter [ 1; 2; 3; 4 ] ~f:(fun op_nums ->
     Quickcheck.test
       (fun_generator ~op_nums)
@@ -526,8 +518,6 @@ let%expect_test "eval grad expr vs xla" =
           ; expr : string = Expr.to_string_hum expr ~value_to_string:Value.to_string
           }])
       ~f:(fun (tensor, expr) ->
-        incr trial;
-        if !trial % gc_every = 0 then Gc.full_major ();
         let f value =
           grad'
             ~f:(fun value ->

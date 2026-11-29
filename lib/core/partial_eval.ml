@@ -78,11 +78,11 @@ end
 
 let partially_apply_expr_flat
   (inputs : Partial_value.t list)
-  ~(f : Value.t list -> Value.t list * Value_tree.Def.t)
-  : Partial_value.t list * Value.t Expr.t
+  ~(f : Value.t list -> Value.t list * Value.t list * Value_tree.Def.t)
+  : Value.t list * Value.t Expr.t
   =
   let partial = Tracer.create () in
-  let outputs, out_tree_def =
+  let known_outputs, traced_outputs, out_tree_def =
     Tracer.handle partial ~f:(fun () ->
       List.map inputs ~f:(fun input ->
         Value.create
@@ -91,22 +91,33 @@ let partially_apply_expr_flat
           ~shape:(Partial_value.shape input))
       |> f)
   in
-  let outputs = List.map outputs ~f:Tracer.lift in
-  let only_unknowns =
-    List.filter_map ~f:(function
-      | Partial_value.Known _ -> None
-      | Unknown var -> Some var)
+  let known_outputs =
+    List.map known_outputs ~f:(fun output ->
+      match Tracer.lift output with
+      | Known value -> value
+      | Unknown _ as output ->
+        raise_s
+          [%message
+            "partially_apply_expr_flat: known output depends on an unknown input"
+              (output : Partial_value.t)
+              (inputs : Partial_value.t list)])
   in
-  ( outputs
+  let return_vals =
+    List.map traced_outputs ~f:(fun output : Value.t Expr.Atom.t ->
+      match Tracer.lift output with
+      | Known value -> Value value
+      | Unknown var -> Var var)
+  in
+  ( known_outputs
   , match
       Expr.create
-        ~parameters:(only_unknowns inputs)
+        ~parameters:
+          (List.filter_map inputs ~f:(function
+            | Partial_value.Known _ -> None
+            | Unknown var -> Some var))
         ~consts:Expr.Var.Map.empty
         ~equations:(Tracer.equations partial)
-        ~return_vals:
-          (only_unknowns outputs
-           |> List.map ~f:(fun var -> Expr.Atom.Var var)
-           |> Nonempty_list.of_list_exn)
+        ~return_vals:(Nonempty_list.of_list_exn return_vals)
         ~out_tree_def
     with
     | exception exn ->
