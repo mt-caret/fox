@@ -23,29 +23,39 @@ syntax and the modal Jane Street libraries, and builds against a local opam
 switch on `ocaml-variants.5.4.0+ox` with a committed lockfile
 (`fox.opam.locked`). It depends on a pinned
 [`xla`](https://github.com/mt-caret/ocaml-xla), which binds a prebuilt XLA
-extension blob.
+extension blob, and on Jane Street's [`torch`](https://github.com/janestreet/torch)
+for the PyTorch backend (`lib/torch`), which binds a prebuilt libtorch.
 
 ### One-time setup
 
-Download the XLA extension (elixir-nx/xla v0.4.4) and point `XLA_EXTENSION_DIR`
-at it. The C++ stubs need its headers at build time; the runtime `rpath` is
-baked in, so no `LD_LIBRARY_PATH` is needed once built:
+Download the XLA extension (elixir-nx/xla v0.4.4) and libtorch (2.7.1, CPU),
+and point `XLA_EXTENSION_DIR` and `LIBTORCH` at them. The C++ stubs need their
+headers at build time; the runtime `rpath` is baked in, so no `LD_LIBRARY_PATH`
+is needed once built:
 
 ```bash
 wget https://github.com/elixir-nx/xla/releases/download/v0.4.4/xla_extension-x86_64-linux-gnu-cpu.tar.gz
 tar -xzf xla_extension-x86_64-linux-gnu-cpu.tar.gz   # -> ./xla_extension
 export XLA_EXTENSION_DIR=$PWD/xla_extension
+
+wget "https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip" -O libtorch.zip
+unzip -q libtorch.zip   # -> ./libtorch
+export LIBTORCH=$PWD/libtorch
 ```
 
-(On platforms other than linux x86_64, download the matching archive instead.)
+(On platforms other than linux x86_64, download the matching archives instead.)
 
 Create the switch from the lockfile:
 
 ```bash
 opam switch create . 5.4.0+ox \
-  --repos ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default \
+  --repos fox-overlay=$PWD/opam-overlay,ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default \
   --locked
 ```
+
+`opam-overlay/` comes first so that its `torch`, patched to build against a
+CPU-only libtorch, takes precedence over the OxCaml repository's (see
+[`lib/torch/README.md`](lib/torch/README.md)).
 
 The OxCaml repository is pinned to a commit because the lockfile pins
 `oxcaml {= "latest"}`, a version name that the repository repoints at each new
@@ -67,7 +77,7 @@ recreating the switch without `--locked`), refresh `fox.opam.locked`.
 OxCaml repository does not yet provide for 5.4.0+ox:
 
 ```bash
-XLA_EXTENSION_DIR=$PWD/xla_extension opam install . --deps-only --with-test
+XLA_EXTENSION_DIR=$PWD/xla_extension LIBTORCH=$PWD/libtorch opam install . --deps-only --with-test
 opam install ocamlformat
 opam lock .
 ```

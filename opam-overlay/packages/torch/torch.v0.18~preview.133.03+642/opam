@@ -1,0 +1,62 @@
+# Jane Street's ocaml-torch (the only torch that builds under the OxCaml compiler), patched
+# to build CPU-only against libtorch 2.7.x without a CUDA toolkit. This overlay is identical
+# to the `ox` opam-repository's torch package except for `patches:` (see files/torch-cpu.patch
+# and lib/torch/README.md for the rationale). Provide a libtorch 2.7.x at
+# $OPAM_SWITCH_PREFIX/lib/libtorch (or via the LIBTORCH env var) before installing.
+opam-version: "2.0"
+maintainer: "Jane Street developers"
+authors: ["Jane Street Group, LLC"]
+homepage: "https://github.com/janestreet/torch"
+bug-reports: "https://github.com/janestreet/torch/issues"
+dev-repo: "git+https://github.com/janestreet/torch.git"
+doc: "https://ocaml.janestreet.com/ocaml-core/latest/doc/torch/index.html"
+license: "MIT"
+x-maintenance-intent: ["(latest)"]
+build: [
+  ["dune" "build" "-p" name "-j" jobs]
+]
+depends: [
+  "ocaml"               {>= "5.1.0"}
+  "base"                {= "v0.18~preview.133.03+642"}
+  "core"                {= "v0.18~preview.133.03+642"}
+  "core_unix"           {= "v0.18~preview.133.03+642"}
+  "ox"                  {= "v0.18~preview.133.03+642"}
+  "ppx_bench"           {= "v0.18~preview.133.03+642"}
+  "ppx_c_bindings"      {= "v0.18~preview.133.03+642"}
+  "ppx_expect"          {= "v0.18~preview.133.03+642"}
+  "ppx_inline_test"     {= "v0.18~preview.133.03+642"}
+  "ppx_jane"            {= "v0.18~preview.133.03+642"}
+  "ppx_let"             {= "v0.18~preview.133.03+642"}
+  "ppx_module_timer"    {= "v0.18~preview.133.03+642"}
+  "ppx_string"          {= "v0.18~preview.133.03+642"}
+  "stdio"               {= "v0.18~preview.133.03+642"}
+  "vec"                 {= "v0.18~preview.133.03+642"}
+  "ctypes"              {>= "0.18.0"}
+  "ctypes-foreign"      {>= "0.18.0"}
+  "dune"                {>= "3.17.0"}
+  "dune-configurator"
+  "ocaml-compiler-libs" {>= "v0.11.0"}
+]
+depopts: ["libtorch"]
+available: arch != "x86_32"
+conflicts: [
+  # Patched for the libtorch 2.7.x ABI / headers (upstream targets 2.3.x).
+  "libtorch" {< "2.7.0" | >= "2.8.0"}
+  "oxcaml-compiler" {< "5.4.0-ox9"}
+]
+synopsis: "Torch bindings for OCaml (CPU-only patch for libtorch 2.7.x under OxCaml)"
+description: """
+The ocaml-torch project provides some OCaml bindings for the Torch library.
+This brings to OCaml NumPy-like tensor computations with GPU acceleration and
+tape-based automatic differentiation.
+"""
+patches: ["torch-cpu.patch"]
+extra-files: [
+  ["torch-cpu.patch" "sha256=739d4e18cc143b486079822db3c93343d1848bed82f667d52d8d9cca4d6cce35"]
+]
+url {
+  src:
+    "https://github.com/janestreet/torch/archive/c0b30bf6e060282c5f0d7aafefe91c3bf857857c.tar.gz"
+  checksum:
+    "sha256=808bd636f2e827e64f9b58afbb19e0e7955d91e4715fc55fbbe18908d1416918"
+}
