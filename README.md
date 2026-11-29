@@ -20,7 +20,7 @@ many features.
 
 Fox targets [OxCaml](https://oxcaml.org/): it uses OxCaml's effect-handler
 syntax and the modal Jane Street libraries, and builds against a local opam
-switch on `ocaml-variants.5.2.0+ox` with a committed lockfile
+switch on `ocaml-variants.5.4.0+ox` with a committed lockfile
 (`fox.opam.locked`). It depends on a pinned
 [`xla`](https://github.com/mt-caret/ocaml-xla), which binds a prebuilt XLA
 extension blob.
@@ -42,10 +42,15 @@ export XLA_EXTENSION_DIR=$PWD/xla_extension
 Create the switch from the lockfile:
 
 ```bash
-opam switch create . 5.2.0+ox \
-  --repos ox=git+https://github.com/oxcaml/opam-repository.git,default \
+opam switch create . 5.4.0+ox \
+  --repos ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default \
   --locked
 ```
+
+The OxCaml repository is pinned to a commit because the lockfile pins
+`oxcaml {= "latest"}`, a version name that the repository repoints at each new
+compiler release; against a newer commit the lockfile stops resolving. Keep
+this commit in sync with `.github/workflows/build.yml`.
 
 ### Build and test
 
@@ -55,10 +60,15 @@ XLA_EXTENSION_DIR=$PWD/xla_extension dune build @default @runtest
 
 ### Regenerating the lockfile
 
-After changing dependencies, refresh `fox.opam.locked`:
+After changing dependencies (or bumping the pinned OxCaml repository commit and
+recreating the switch without `--locked`), refresh `fox.opam.locked`.
+`ocamlformat` is installed explicitly so it lands in the lockfile for CI's
+`@fmt` check; `--with-dev-setup` would also pull in `odoc` and `utop`, which the
+OxCaml repository does not yet provide for 5.4.0+ox:
 
 ```bash
 XLA_EXTENSION_DIR=$PWD/xla_extension opam install . --deps-only --with-test
+opam install ocamlformat
 opam lock .
 ```
 

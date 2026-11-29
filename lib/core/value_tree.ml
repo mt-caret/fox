@@ -68,7 +68,9 @@ let rec unflatten' values ~(def : Def.t) ~sexp_of_value : _ General.t =
     let remaining_values, children =
       Map.to_alist children ~key_order:`Increasing
       |> List.fold_map ~init:values ~f:(fun values (name, def) ->
-        let child_values, remaining_values = List.split_n values (General.length def) in
+        let #(child_values, remaining_values) =
+          List.split_n values (General.length def)
+        in
         let child = unflatten' child_values ~def ~sexp_of_value in
         remaining_values, (name, child))
     in
