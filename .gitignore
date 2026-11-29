@@ -3,3 +3,4 @@ _opam
 *.install
 xla_extension
 /mnist
+libtorch

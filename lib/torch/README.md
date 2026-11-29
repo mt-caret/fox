@@ -42,18 +42,7 @@ The patch is captured reproducibly, not as an ad-hoc local pin:
 - [`../../fox.opam.locked`](../../fox.opam.locked) pins every dependency (including `torch`)
   to exact versions.
 
-To reproduce in a fresh switch (the overlay must out-rank `ox` so its patched `torch` wins
-for the shared version; the `ox` commit is the one pinned in the repo-root `README.md`),
-then supply libtorch as in (1):
-
-```bash
-opam switch create . 5.4.0+ox --no-install \
-  --repos fox-overlay=./opam-overlay,ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default
-# unpack libtorch 2.7.1+cpu into $(opam var prefix)/lib/libtorch (or export LIBTORCH), then:
-XLA_EXTENSION_DIR=/path/to/xla_extension opam install . --deps-only --locked
-```
-
-Or, in an existing OxCaml switch: `opam repo add fox-overlay ./opam-overlay --rank 1` then
-`opam install . --deps-only --locked`.
-
-See the repo-root `PLAN.md` "Notes / decisions / blockers" for the full rationale.
+The overlay must out-rank the OxCaml repository so its patched `torch` wins for the shared
+version. The repo-root [`README.md`](../../README.md) covers setting up a fresh switch; in
+an existing OxCaml switch, run `opam repo add fox-overlay ./opam-overlay --rank 1
+--this-switch` and then `opam install . --deps-only --locked`.
