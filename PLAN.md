@@ -144,3 +144,15 @@ The switch is `ocaml-variants.5.2.0+ox` (OxCaml). `dune build` uses this worktre
   0.23.x. Reproduce with the overlay out-ranking `ox` plus `opam install . --locked`; see
   `lib/torch/README.md`. (Build verified by re-deriving the patched torch from upstream + the
   committed patch and running the full test suite green.)
+
+### Rebased onto OxCaml 5.4.0+ox
+- The branch now sits on the 5.4.0+ox upgrade (Jane Street `v0.18~preview.133.03+642`, ox
+  repo pinned to `b55228f9`). The overlay moved to `torch.v0.18~preview.133.03+642`
+  (upstream `c0b30bf6`), whose non-refcounted generated ATen bindings are byte-identical to
+  the previous version's, so libtorch 2.7.1+cpu still matches. `torch-cpu.patch` was
+  regenerated against the new source (same changes; applies without offsets or fuzz).
+- This torch accepts `ctypes >= 0.18`, so the `ctypes` 0.24 -> 0.23 downgrade is gone; the
+  lockfile only gains torch's own closure (`torch`, `vec`, `ox`, `ppx_c_bindings`, ...).
+- No backend source changes were needed. Built in the main checkout's per-directory switch
+  (`/home/ubuntu/dev/fox/_opam`, libtorch at `_opam/lib/libtorch`, overlay registered for
+  that switch only): `dune build @default`, `dune runtest --force`, `dune build @fmt` green.

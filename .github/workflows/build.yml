@@ -78,7 +78,7 @@ jobs:
           restore-keys: |
             opam-
 
-      # opam-overlay/ provides torch.v0.18~preview.130.91+190 patched for CPU libtorch 2.7.x
+      # opam-overlay/ provides torch.v0.18~preview.133.03+642 patched for CPU libtorch 2.7.x
       # (CUDA pieces stubbed; see lib/torch/README.md). It must out-rank the `oxcaml` repo so
       # its patched torch wins for that shared version. Re-added each run to be cache-robust.
       - name: Register torch CPU overlay

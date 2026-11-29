@@ -17,31 +17,32 @@ build: [
 ]
 depends: [
   "ocaml"               {>= "5.1.0"}
-  "base"                {= "v0.18~preview.130.91+190"}
-  "core"                {= "v0.18~preview.130.91+190"}
-  "core_unix"           {= "v0.18~preview.130.91+190"}
-  "ppx_bench"           {= "v0.18~preview.130.91+190"}
-  "ppx_c_bindings"      {= "v0.18~preview.130.91+190"}
-  "ppx_expect"          {= "v0.18~preview.130.91+190"}
-  "ppx_inline_test"     {= "v0.18~preview.130.91+190"}
-  "ppx_jane"            {= "v0.18~preview.130.91+190"}
-  "ppx_let"             {= "v0.18~preview.130.91+190"}
-  "ppx_module_timer"    {= "v0.18~preview.130.91+190"}
-  "ppx_string"          {= "v0.18~preview.130.91+190"}
-  "stdio"               {= "v0.18~preview.130.91+190"}
-  "vec"                 {= "v0.18~preview.130.91+190"}
-  "ctypes"              {>= "0.23.0"}
-  "ctypes-foreign"      {>= "0.23.0"}
+  "base"                {= "v0.18~preview.133.03+642"}
+  "core"                {= "v0.18~preview.133.03+642"}
+  "core_unix"           {= "v0.18~preview.133.03+642"}
+  "ox"                  {= "v0.18~preview.133.03+642"}
+  "ppx_bench"           {= "v0.18~preview.133.03+642"}
+  "ppx_c_bindings"      {= "v0.18~preview.133.03+642"}
+  "ppx_expect"          {= "v0.18~preview.133.03+642"}
+  "ppx_inline_test"     {= "v0.18~preview.133.03+642"}
+  "ppx_jane"            {= "v0.18~preview.133.03+642"}
+  "ppx_let"             {= "v0.18~preview.133.03+642"}
+  "ppx_module_timer"    {= "v0.18~preview.133.03+642"}
+  "ppx_string"          {= "v0.18~preview.133.03+642"}
+  "stdio"               {= "v0.18~preview.133.03+642"}
+  "vec"                 {= "v0.18~preview.133.03+642"}
+  "ctypes"              {>= "0.18.0"}
+  "ctypes-foreign"      {>= "0.18.0"}
   "dune"                {>= "3.17.0"}
   "dune-configurator"
-  "ocaml-compiler-libs" {>= "v0.17.0"}
+  "ocaml-compiler-libs" {>= "v0.11.0"}
 ]
 depopts: ["libtorch"]
-available: arch != "arm32" & arch != "x86_32"
+available: arch != "x86_32"
 conflicts: [
   # Patched for the libtorch 2.7.x ABI / headers (upstream targets 2.3.x).
   "libtorch" {< "2.7.0" | >= "2.8.0"}
-  "oxcaml-compiler" {< "5.2.0minus31"}
+  "oxcaml-compiler" {< "5.4.0-ox9"}
 ]
 synopsis: "Torch bindings for OCaml (CPU-only patch for libtorch 2.7.x under OxCaml)"
 description: """
@@ -51,11 +52,11 @@ tape-based automatic differentiation.
 """
 patches: ["torch-cpu.patch"]
 extra-files: [
-  ["torch-cpu.patch" "sha256=bf78929f1575dffb4a6abb1beeb7b44eb3c668aa67966d482235c8f53e2b13ef"]
+  ["torch-cpu.patch" "sha256=739d4e18cc143b486079822db3c93343d1848bed82f667d52d8d9cca4d6cce35"]
 ]
 url {
   src:
-    "https://github.com/janestreet/torch/archive/27f9f3af1ac3fc4331db742c3b4633cf0d5fdaad.tar.gz"
+    "https://github.com/janestreet/torch/archive/c0b30bf6e060282c5f0d7aafefe91c3bf857857c.tar.gz"
   checksum:
-    "sha256=bcab21c3b2b7dabf6ae2077fa352275a11b9ee2ad34dbe0dc61e46ded5bde2fd"
+    "sha256=808bd636f2e827e64f9b58afbb19e0e7955d91e4715fc55fbbe18908d1416918"
 }
