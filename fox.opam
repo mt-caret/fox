@@ -10,7 +10,6 @@ bug-reports: "https://github.com/mt-caret/fox/issues"
 depends: [
   "dune" {>= "3.20"}
   "core"
-  "core_kernel"
   "core_unix"
   "base_quickcheck"
   "expect_test_helpers_core"

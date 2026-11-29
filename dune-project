@@ -19,7 +19,6 @@
  (allow_empty)
  (depends
   core
-  core_kernel
   core_unix
   base_quickcheck
   expect_test_helpers_core

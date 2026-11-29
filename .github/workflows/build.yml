@@ -36,11 +36,13 @@ jobs:
       - name: Set-up OxCaml
         uses: ocaml/setup-ocaml@v3
         with:
-          ocaml-compiler: ocaml-variants.5.2.0+ox
+          ocaml-compiler: ocaml-variants.5.4.0+ox
           dune-cache: true
           opam-pin: false
+          # Pinned because fox.opam.locked pins `oxcaml {= "latest"}`, which the OxCaml
+          # repository repoints at each compiler release. Keep in sync with README.md.
           opam-repositories: |
-            oxcaml: "git+https://github.com/oxcaml/opam-repository.git"
+            oxcaml: "git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529"
             default: "git+https://github.com/ocaml/opam-repository.git"
 
       # xla's C++ stubs need the XLA extension headers at *opam install* time (not just at

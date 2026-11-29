@@ -190,7 +190,7 @@ let linearize
   in
   let outputs, expr =
     partially_apply_expr_flat inputs ~f:(fun inputs ->
-      let primals, tangents = List.split_n inputs primals_length in
+      let #(primals, tangents) = List.split_n inputs primals_length in
       let out_primal, out_tangent =
         jvp
           (module In)
@@ -365,7 +365,7 @@ let vjp
   in
   let outputs, expr =
     partially_apply_expr_flat inputs ~f:(fun inputs ->
-      let primals, tangents = List.split_n inputs primals_length in
+      let #(primals, tangents) = List.split_n inputs primals_length in
       let out_primal, out_tangent =
         jvp
           (module In)
