@@ -78,37 +78,28 @@ let%expect_test "jit: bool constant unsupported (documented limitation)" =
     |}]
 ;;
 
-let%expect_test "grad of an output independent of the input (documented limitation)" =
-  (* Forward mode yields a zero tangent, so the gradient should be zero; reverse mode
-     instead raises because the traced tangent program has no input-dependent outputs.
-     Tracked by the CR note in handler.ml. *)
-  let jvp_tangent =
+let%expect_test "gradients of outputs independent of the input are zero" =
+  let x = Value.of_float 3. in
+  print_s [%sexp (eval ~f:(fun () -> grad' ~f:(fun _ -> Value.of_float 5.) ~x) : Value.t)];
+  [%expect {| (Tensor 0 Float) |}];
+  (* A tuple output with a constant component: the constant's cotangent contributes
+     nothing to the gradient, and its tangent is zero. *)
+  let module Out = Treeable.Tuple2 (Value) (Value) in
+  let f x = Value.O.(x * x), Value.of_float 5. in
+  let vjp_result =
     eval ~f:(fun () ->
-      jvp'
-        ~f:(fun _x -> Value.of_float 5.)
-        ~primal:(Value.of_float 3.)
-        ~tangent:(Value.of_float 1.)
-      |> snd)
-    |> Value.to_tensor_exn
+      let _, f_vjp = vjp (module Value) (module Out) ~f ~primals:x in
+      f_vjp (Value.of_float 1., Value.of_float 1.))
   in
-  print_s [%message "jvp tangent (correct: 0)" (jvp_tangent : Tensor.t)];
-  let grad_result =
-    Or_error.try_with (fun () ->
-      eval ~f:(fun () -> grad' ~f:(fun _x -> Value.of_float 5.) ~x:(Value.of_float 3.))
-      |> Value.to_tensor_exn)
+  let linearize_result =
+    eval ~f:(fun () ->
+      let _, f_lin = linearize (module Value) (module Out) ~f ~primals:x in
+      f_lin (Value.of_float 1.))
   in
-  print_s
-    [%message
-      "grad result (currently raises; should be 0)" (grad_result : Tensor.t Or_error.t)];
+  print_s [%message (vjp_result : Value.t) (linearize_result : Value.t * Value.t)];
   [%expect
     {|
-    ("jvp tangent (correct: 0)" (jvp_tangent 0))
-    ("grad result (currently raises; should be 0)"
-     (grad_result
-      (Error
-       ("Failed to create expr" (exn "Nonempty_list.of_list_exn: empty list")
-        (inputs
-         ((Known (Tensor 3 Float))
-          (Unknown ((name a_0) (shape ((dims ()) (type_ Float)))))))))))
+    ((vjp_result (Tensor 6 Float))
+     (linearize_result ((Tensor 6 Float) (Tensor 0 Float))))
     |}]
 ;;
