@@ -188,7 +188,7 @@ let linearize
          Partial_value.Unknown
            { name = [%string "a_%{i#Int}"]; shape = Partial_value.shape primal }))
   in
-  let outputs, expr =
+  let primal_outputs, expr =
     partially_apply_expr_flat inputs ~f:(fun inputs ->
       let #(primals, tangents) = List.split_n inputs primals_length in
       let out_primal, out_tangent =
@@ -203,23 +203,12 @@ let linearize
       let out_tree_def = Value_tree.to_def out_primal_tree in
       let out_tangent_tree = Out.tree_of_t out_tangent in
       [%test_eq: Value_tree.Def.t] out_tree_def (Value_tree.to_def out_tangent_tree);
-      ( List.append
-          (Value_tree.flatten out_primal_tree)
-          (Value_tree.flatten out_tangent_tree)
+      ( Value_tree.flatten out_primal_tree
+      , Value_tree.flatten out_tangent_tree
       , out_tree_def ))
   in
-  let outputs = List.take outputs (List.length outputs / 2) in
   let output =
-    List.filter_map outputs ~f:(function
-      | Partial_value.Known value -> Some value
-      | Unknown _ ->
-        raise_s
-          [%message
-            "unexpected unknown primal"
-              (outputs : Partial_value.t list)
-              ~expr:(Expr.to_string_hum expr ~value_to_string:Value.to_string)])
-    |> Value_tree.unflatten ~def:expr.out_tree_def
-    |> Out.t_of_tree
+    Value_tree.unflatten primal_outputs ~def:expr.out_tree_def |> Out.t_of_tree
   in
   let f_lin (tangents : in_) =
     In.tree_of_t tangents
@@ -250,9 +239,9 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
     |> List.fold ~init:Expr.Var.Map.empty ~f:(fun ct_env (return_val, cotangent) ->
       match return_val with
       | Value _ ->
-        (* TODO: do we actually want to just ignore constnats? *)
-        raise_s
-          [%message "unexpected const return value" (return_val : Value.t Expr.Atom.t)]
+        (* A constant output does not depend on the inputs, so its cotangent contributes
+           nothing to their gradients. *)
+        ct_env
       | Var var -> accum_gradient ~ct_env var cotangent)
   in
   let ct_env =
@@ -355,16 +344,6 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
   List.map args ~f:(read_gradient ~ct_env)
 ;;
 
-(* CR: [vjp] (hence [grad]) raises when an output does not depend on the input. The traced
-   tangent program keeps only the unknown (input-dependent) outputs as [return_vals], so:
-   (a) if *every* output is constant, [return_vals] is empty and [Expr]'s [Nonempty_list]
-       constructor raises ("empty list"); and (b) for a tuple/multi output with a constant
-       component, [f_vjp] zips all cotangents against the shorter [return_vals] and raises
-       a length mismatch. Forward mode ([jvp]/[derivative]) already yields a zero tangent
-       here, so the correct result is a zero gradient (cf. JAX). A proper fix needs the
-       cotangents routed to only the unknown outputs (and the all-constant case
-       short-circuited to zeros), which the [Nonempty_list] return type makes invasive.
-       See [test_robustness.ml] "grad of an output independent of the input". *)
 let vjp
   (type in_ out)
   (module In : Treeable_intf.S with type t = in_)
@@ -386,7 +365,7 @@ let vjp
   let inputs =
     List.append primals (List.map tangent_vars ~f:(fun var -> Partial_value.Unknown var))
   in
-  let outputs, expr =
+  let primal_outputs, expr =
     partially_apply_expr_flat inputs ~f:(fun inputs ->
       let #(primals, tangents) = List.split_n inputs primals_length in
       let out_primal, out_tangent =
@@ -401,23 +380,12 @@ let vjp
       let out_tree_def = Value_tree.to_def out_primal_tree in
       let out_tangent_tree = Out.tree_of_t out_tangent in
       [%test_eq: Value_tree.Def.t] out_tree_def (Value_tree.to_def out_tangent_tree);
-      ( List.append
-          (Value_tree.flatten out_primal_tree)
-          (Value_tree.flatten out_tangent_tree)
+      ( Value_tree.flatten out_primal_tree
+      , Value_tree.flatten out_tangent_tree
       , out_tree_def ))
   in
-  let outputs = List.take outputs (List.length outputs / 2) in
   let output =
-    List.filter_map outputs ~f:(function
-      | Partial_value.Known value -> Some value
-      | Unknown _ ->
-        raise_s
-          [%message
-            "unexpected unknown primal"
-              (outputs : Partial_value.t list)
-              ~expr:(Expr.to_string_hum expr ~value_to_string:Value.to_string)])
-    |> Value_tree.unflatten ~def:expr.out_tree_def
-    |> Out.t_of_tree
+    Value_tree.unflatten primal_outputs ~def:expr.out_tree_def |> Out.t_of_tree
   in
   let f_vjp (cotangents : out) =
     match
