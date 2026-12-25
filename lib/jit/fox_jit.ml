@@ -153,28 +153,21 @@ let xla_callable ?client ?(print_hlo = false) (expr : Value.t Expr.t) =
     Option.value_or_thunk client ~default:(fun () -> Lazy.force default_client)
   in
   let executable = Openxla.Executable.compile client computation in
-  let out_shapes = Nonempty_list.of_list_exn out_shapes in
-  let num_outputs = Nonempty_list.length out_shapes in
+  let out_shapes = Iarray.of_list out_shapes in
   Staged.stage (fun inputs const_values ->
-    Openxla.Buffer.with_scope (fun scope ->
-      (* Keep cleanup on the exception path, and release large buffers after last use. *)
-      let upload tensors = exclave_
-        (List.map [@alloc stack]) tensors ~f:(buffer_of_tensor scope client)
-      in
-      let arguments =
-        (List.append [@alloc stack]) (upload inputs) (upload const_values)
-        |> Iarray.Local.of_list
-      in
-      let outputs = Openxla.Executable.run_in scope executable arguments in
-      for i = 0 to Iarray.length arguments - 1 do
-        Openxla.Buffer.release arguments.:(i)
-      done;
-      assert (Iarray.length outputs = num_outputs);
-      Nonempty_list.mapi out_shapes ~f:(fun i shape ->
-        let result = tensor_of_buffer outputs.:(i) ~shape in
-        Openxla.Buffer.release outputs.:(i);
-        result)
-      [@nontail]))
+    let outputs =
+      Openxla.Executable.run_map
+        executable
+        ~inputs:(fun scope -> exclave_
+          let upload tensors = exclave_
+            (List.map [@alloc stack]) tensors ~f:(buffer_of_tensor scope client)
+          in
+          (List.append [@alloc stack]) (upload inputs) (upload const_values)
+          |> Iarray.Local.of_list)
+        ~f:(fun i buffer -> tensor_of_buffer buffer ~shape:out_shapes.:(i))
+    in
+    assert (Iarray.length outputs = Iarray.length out_shapes);
+    Nonempty_list.of_iarray outputs |> Option.value_exn)
 ;;
 
 module Structure = struct
