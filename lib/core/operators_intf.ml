@@ -3,6 +3,10 @@ open! Core
 module type S = sig
   type t
 
+  (** A scalar in the floating-point precision of the given tensor. Binary arithmetic,
+      comparisons, and matrix multiplication require matching precisions. *)
+  val scalar_like : t -> float -> t
+
   val neg : t -> t
   val sin : t -> t
   val cos : t -> t

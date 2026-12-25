@@ -26,12 +26,19 @@ module Typed : sig
 
   val create : 'a Type.t -> dims:int iarray -> 'a -> 'a t
   val init : 'a Type.t -> dims:int iarray -> f:(int iarray -> 'a) -> 'a t
+
+  (** These constructors use [Float]. For example, use [create Float32 ~dims 0.] for a
+      float32 tensor of zeros. *)
   val zeros : dims:int iarray -> float t
+
   val ones : dims:int iarray -> float t
   val arange : int -> float t
   val map : 'b Type.t -> 'a t -> f:('a -> 'b) -> 'b t
   val mapi : 'b Type.t -> 'a t -> f:(int iarray -> 'a -> 'b) -> 'b t
+
+  (** When both inputs are floating-point tensors, their precision must match. *)
   val map2 : 'c Type.t -> 'a t -> 'b t -> f:('a -> 'b -> 'c) -> 'c t
+
   val iter : 'a t -> f:('a -> unit) -> unit
   val iteri : 'a t -> f:(int iarray -> 'a -> unit) -> unit
   val allclose : ?equal_nan:bool -> 'a t -> 'a t -> bool
@@ -55,6 +62,9 @@ val of_list : 'a Type.t -> 'a list -> t
 val of_list2_exn : 'a Type.t -> 'a list list -> t
 val of_lit : 'a Type.t -> 'a -> t
 val zeros : dims:int iarray -> t
+
+(** Compare tensors of the same shape and element type. Float32 comparisons have absolute
+    tolerance [1e-6] and relative tolerance [1e-5]. *)
 val allclose : ?equal_nan:bool -> t -> t -> bool
 
 (** A rank-one int64 tensor for indexing. *)
@@ -66,7 +76,8 @@ val check_indices_exn : t -> size:int -> unit
 include Operators_intf.S with type t := t
 
 val normal
-  :  ?mean:float
+  :  ?type_:float Type.t
+  -> ?mean:float
   -> ?std:float
   -> dims:int iarray
   -> rng:Splittable_random.t
@@ -92,6 +103,10 @@ module Private : sig
     :  float Typed.t
     -> (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Genarray.t
 
+  val to_float32_bigarray
+    :  float Typed.t
+    -> (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
   val to_char_bigarray
     :  bool Typed.t
     -> (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
@@ -102,6 +117,10 @@ module Private : sig
 
   val of_float_bigarray
     :  (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Genarray.t
+    -> float Typed.t
+
+  val of_float32_bigarray
+    :  (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
     -> float Typed.t
 
   val of_char_bigarray

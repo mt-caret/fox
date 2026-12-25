@@ -2,6 +2,7 @@ open! Core
 
 type _ t =
   | Float : float t
+  | Float32 : float t
   | Bool : bool t
   | Int64 : int64 t
 
@@ -10,24 +11,28 @@ let rank (type a) (t : a t) =
   | Float -> 0
   | Bool -> 1
   | Int64 -> 2
+  | Float32 -> 3
 ;;
 
 let sexp_of_t (type a) _sexp_of_a (t : a t) =
-  [%sexp_of: [ `Float | `Bool | `Int64 ]]
+  [%sexp_of: [ `Float | `Float32 | `Bool | `Int64 ]]
     (match t with
      | Float -> `Float
+     | Float32 -> `Float32
      | Bool -> `Bool
      | Int64 -> `Int64)
 ;;
 
 let bool = Type_equal.Id.create ~name:"Bool" [%sexp_of: bool]
 let float = Type_equal.Id.create ~name:"Float" [%sexp_of: float]
+let float32 = Type_equal.Id.create ~name:"Float32" [%sexp_of: float]
 let int64 = Type_equal.Id.create ~name:"Int64" [%sexp_of: int64]
 
 let type_equal_id (type a) (t : a t) : a Type_equal.Id.t =
   match t with
   | Bool -> bool
   | Float -> float
+  | Float32 -> float32
   | Int64 -> int64
 ;;
 
@@ -42,11 +47,18 @@ module Packed = struct
   let sexp_of_t (T t) = [%sexp_of: _ typed] t
 
   let t_of_sexp sexp =
-    match [%of_sexp: [ `Float | `Bool | `Int64 ]] sexp with
+    match [%of_sexp: [ `Float | `Float32 | `Bool | `Int64 ]] sexp with
     | `Float -> T Float
+    | `Float32 -> T Float32
     | `Bool -> T Bool
     | `Int64 -> T Int64
   ;;
 
-  let all = [ T Bool; T Float; T Int64 ]
+  let all = [ T Bool; T Float; T Int64; T Float32 ]
+
+  let float_exn : t -> float typed = function
+    | T Float -> Float
+    | T Float32 -> Float32
+    | T Bool | T Int64 -> invalid_arg "Expected a floating-point tensor"
+  ;;
 end

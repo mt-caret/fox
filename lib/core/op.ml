@@ -277,7 +277,7 @@ let replace_dims dims ~dim ~length ~with_ =
 
 let check_indices ~indices ~size =
   match Shape.type_ indices with
-  | T Float | T Bool ->
+  | T Float | T Float32 | T Bool ->
     Or_error.error_s [%message "expected Int64 indices" (indices : Shape.t)]
   | T Int64 ->
     if size = 0 && not (Iarray.mem (Shape.dims indices) 0 ~equal:Int.equal)
@@ -302,7 +302,7 @@ let inverse_permutation_exn axes =
 
 let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   let require_float = function
-    | Type.Packed.T Type.Float -> Ok ()
+    | Type.Packed.T Type.Float | T Float32 -> Ok ()
     | (T Bool | T Int64) as type_ ->
       let name = Variants.to_name t in
       let dtype = [%sexp_of: Type.Packed.t] type_ |> Sexp.to_string in
@@ -322,8 +322,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
       else Or_error.error_s [%message "infer_dims: dims mismatch" ~op:(t : Shape.t t)]
     and () =
       match binary_op, type1, type2 with
-      | (Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), T Float, T Float ->
-        Ok ()
+      | _, T Float, T Float | _, T Float32, T Float32 -> Ok ()
       | Eq, T Bool, T Bool -> Ok ()
       | _, _, _ ->
         Or_error.error_s
@@ -332,14 +331,14 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     { Shape.dims = dims1
     ; type_ =
         (match binary_op with
-         | Add | Sub | Mul | Div | Maximum | Minimum -> T Float
+         | Add | Sub | Mul | Div | Maximum | Minimum -> type1
          | Eq | Gt | Lt -> T Bool)
     }
   | Select { mask; on_true; on_false } ->
     let%bind.Or_error () =
       match Shape.type_ mask with
       | T Bool -> Ok ()
-      | T Float | T Int64 ->
+      | T Float | T Float32 | T Int64 ->
         Or_error.error_s
           [%message "infer_shape: Select: expected a boolean mask" ~op:(t : Shape.t t)]
     in
@@ -354,7 +353,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   | Matmul ({ dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 }) ->
     let%bind.Or_error () =
       match type1, type2 with
-      | T Float, T Float -> Ok ()
+      | T Float, T Float | T Float32, T Float32 -> Ok ()
       | _, _ ->
         Or_error.error_s
           [%message "infer_shape: Matmul: type mismatch" ~op:(t : Shape.t t)]
@@ -364,7 +363,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
       |> Result.map_error ~f:(fun message ->
         Error.create_s [%message message ~op:(t : Shape.t t)])
     in
-    { Shape.dims = shape.output; type_ = T Float }
+    { Shape.dims = shape.output; type_ = type1 }
   | Transpose { dims; type_ } ->
     let rank = Iarray.length dims in
     if rank < 2
@@ -423,7 +422,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
         then Iarray.mapi dims ~f:(fun index dim -> if Set.mem axes index then 1 else dim)
         else Iarray.filteri dims ~f:(fun index _dim -> not (Set.mem axes index))
     in
-    { Shape.dims; type_ = T Float }
+    { Shape.dims; type_ }
   | Broadcast { value = { dims = from_dims; type_ }; dims = to_dims } ->
     let%bind.Or_error () =
       if Iarray.for_all to_dims ~f:Int.is_positive
@@ -532,7 +531,7 @@ module Make_operators (M : sig
     type 'a op := 'a t
     type t [@@deriving sexp_of]
 
-    val of_float : float -> t
+    val of_float : type_:float Type.t -> float -> t
     val eval : t op -> t
     val shape : t -> Shape.t
   end) : Operators_intf.S with type t := M.t = struct
@@ -614,12 +613,22 @@ module Make_operators (M : sig
     let ( < ) = lt
   end
 
-  let scale value float = O.(value * broadcast (M.of_float float) ~dims:(dims value))
+  let scalar_like value x =
+    let type_ = Type.Packed.float_exn (M.shape value).type_ in
+    M.of_float ~type_ x
+  ;;
+
+  let scale value float =
+    O.(value * broadcast (scalar_like value float) ~dims:(dims value))
+  ;;
+
   let length value = Iarray.fold (dims value) ~init:1 ~f:( * )
 
   let mean ?dims:over_dims ?keep_dims value =
     let sum = sum ?dims:over_dims ?keep_dims value in
-    let reduction_factor = length value / length sum |> Int.to_float |> M.of_float in
+    let reduction_factor =
+      length value / length sum |> Int.to_float |> scalar_like value
+    in
     O.(sum / broadcast reduction_factor ~dims:(dims sum))
   ;;
 
@@ -634,7 +643,7 @@ module Make_operators (M : sig
     let reduction_factor =
       (if correction then reduction_factor - 1 else reduction_factor)
       |> Int.to_float
-      |> M.of_float
+      |> scalar_like value
     in
     O.(sum / broadcast reduction_factor ~dims:(dims sum))
   ;;

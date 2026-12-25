@@ -16,25 +16,26 @@ type t = { id : Id.t }
 
 let create () = { id = Id.create () }
 
+let zero_tangent ({ dims; type_ } : Shape.t) =
+  Tensor.Typed.create (Type.Packed.float_exn type_) ~dims 0. |> Value.of_typed_tensor
+;;
+
 let dual_number t ~primal ~tangent : Dual_number.t =
   Option.iter tangent ~f:(fun tangent ->
     match Value.type_ primal with
-    | T Float -> [%test_eq: Shape.t] (Value.shape primal) (Value.shape tangent)
+    | T Float | T Float32 ->
+      [%test_eq: Shape.t] (Value.shape primal) (Value.shape tangent)
     | T Bool | T Int64 -> invalid_arg "Fox.jvp: only float inputs have tangents");
   { primal; tangent; id = t.id }
 ;;
 
-let lift
-  t
-  (T { value = _; type_id = _; shape = { dims; type_ }; id = _ } as value : Value.t)
-  : Dual_number.t
-  =
-  let zeros () = Value.of_typed_tensor (Tensor.Typed.create Float ~dims 0.) in
+let lift t value : Dual_number.t =
   match Value.coerce value ~type_id:Dual_number.type_id with
   | Some x when Id.equal t.id x.id -> x
   | Some _ | None ->
-    (match type_ with
-     | T Float -> dual_number t ~primal:value ~tangent:(Some (zeros ()))
+    (match Value.type_ value with
+     | T Float | T Float32 ->
+       dual_number t ~primal:value ~tangent:(Some (zero_tangent (Value.shape value)))
      | T Bool | T Int64 -> dual_number t ~primal:value ~tangent:None)
 ;;
 
@@ -43,15 +44,13 @@ let lift
 let masked_tangent a b ~f =
   Option.map2 a b ~f:(fun da db ->
     let dims = Value.dims da in
-    if Iarray.mem dims 0 ~equal:Int.equal
-    then Value.of_tensor (Tensor.zeros ~dims)
-    else f da db)
+    if Iarray.mem dims 0 ~equal:Int.equal then zero_tangent (Value.shape da) else f da db)
 ;;
 
 let extremum_tangent ~input ~primal ~dims ~keep_dims tangent =
   let input_dims = Value.dims input in
   if Iarray.mem input_dims 0 ~equal:Int.equal
-  then Value.of_tensor (Tensor.zeros ~dims:(Value.dims primal))
+  then zero_tangent (Value.shape primal)
   else (
     let kept =
       match keep_dims with
@@ -65,7 +64,7 @@ let extremum_tangent ~input ~primal ~dims ~keep_dims tangent =
     (* Count ties over all reduced axes together. Sequential per-axis averages would give
        unequal weights when slices have different numbers of ties. *)
     let mask = Value.eq input (Value.broadcast kept ~dims:input_dims) in
-    let fill x = Value.broadcast (Value.of_float x) ~dims:input_dims in
+    let fill x = Value.broadcast (Value.scalar_like input x) ~dims:input_dims in
     let zero = fill 0. in
     let selected on_true = Value.select ~mask ~on_true ~on_false:zero in
     (* Divide before summing so large finite tied tangents need not overflow. *)
@@ -127,7 +126,8 @@ let handle t ~f =
             (Option.map a.tangent ~f:(fun tangent ->
                Value.O.(
                  Value.sigmoid a.primal
-                 * ((Value.of_float 1. |> Value.broadcast ~dims:(Value.dims a.primal))
+                 * ((Value.scalar_like a.primal 1.
+                     |> Value.broadcast ~dims:(Value.dims a.primal))
                     - Value.sigmoid a.primal)
                  * tangent)))
       | Binary (Add, a, b) ->

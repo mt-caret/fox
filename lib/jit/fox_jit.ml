@@ -7,6 +7,10 @@ let tensor_of_buffer (buffer @ local) ~shape =
     Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.float64
     |> Tensor.Private.of_float_bigarray
     |> Tensor.of_typed
+  | T Float32 ->
+    Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.float32
+    |> Tensor.Private.of_float32_bigarray
+    |> Tensor.of_typed
   | T Bool ->
     Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.char
     |> Tensor.Private.of_char_bigarray
@@ -21,6 +25,8 @@ let buffer_of_tensor (scope @ local) client (Tensor.T tensor) = exclave_
   match Tensor.Typed.type_ tensor with
   | Float ->
     Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_bigarray tensor)
+  | Float32 ->
+    Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_float32_bigarray tensor)
   | Bool ->
     Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_char_bigarray tensor)
   | Int64 ->
@@ -30,6 +36,7 @@ let buffer_of_tensor (scope @ local) client (Tensor.T tensor) = exclave_
 let constant builder (Tensor.T tensor) =
   match Tensor.Typed.type_ tensor with
   | Float -> Openxla.Op.constant builder (Tensor.Private.to_bigarray tensor)
+  | Float32 -> Openxla.Op.constant builder (Tensor.Private.to_float32_bigarray tensor)
   | Bool -> Openxla.Op.constant builder (Tensor.Private.to_char_bigarray tensor)
   | Int64 -> Openxla.Op.constant builder (Tensor.Private.to_int64_bigarray tensor)
 ;;
@@ -38,6 +45,7 @@ let parameter builder ~index ~name shape =
   let element_type : Openxla.Element_type.t =
     match Shape.type_ shape with
     | T Float -> F64
+    | T Float32 -> F32
     | T Bool -> Pred
     | T Int64 -> S64
   in
@@ -190,10 +198,15 @@ let xla_subcomp
   (* OpenXLA's fast CPU min/max can discard a NaN in either operand. Preserve the NaN on
      each affected element or reduction slice, as the other backends do. *)
   let not_nan x = Openxla.Op.eq x x in
+  let scalar var x =
+    match Type.Packed.float_exn (Expr.Var.shape var).type_ with
+    | Float -> Openxla.Op.scalar_f64 builder x
+    | Float32 -> Openxla.Op.scalar_f32 builder x
+  in
   let propagate_nan var ~valid result =
     let nan =
       Openxla.Op.broadcast_in_dim_iarray
-        (Openxla.Op.scalar_f64 builder Float.nan)
+        (scalar var Float.nan)
         ~dims:(Expr.Var.dims var)
         ~axes:[::]
     in
@@ -299,10 +312,7 @@ let xla_subcomp
           in
           let updates = Openxla.Op.reshape_iarray updates (Iarray.set dims dim length) in
           let zeros =
-            Openxla.Op.broadcast_in_dim_iarray
-              (Openxla.Op.scalar_f64 builder 0.)
-              ~dims
-              ~axes:[::]
+            Openxla.Op.broadcast_in_dim_iarray (scalar var 0.) ~dims ~axes:[::]
           in
           Openxla.Op.index_add zeros ~axis:dim ~indices:clamped ~updates
       in

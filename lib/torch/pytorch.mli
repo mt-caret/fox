@@ -2,9 +2,9 @@
     programs on [Torch.Tensor.t]s, primarily so results can be differential-tested against
     the eager [Tensor] backend.
 
-    Fox floats map to Torch [Double] tensors and integers to [Int64]. Booleans are stored
-    as 0/1 bytes and map to Torch [Uint8]. Torch comparisons produce [Bool] tensors, which
-    convert back to Fox booleans. *)
+    Fox [Float] and [Float32] map to Torch [Double] and [Float] respectively. Integers map
+    to [Int64]. Booleans are stored as 0/1 bytes and map to Torch [Uint8]. Torch
+    comparisons produce [Bool] tensors, which convert back to Fox booleans. *)
 
 open! Core
 open! Fox_core

@@ -76,7 +76,9 @@ let jvp' ~f ~primal ~tangent =
 ;;
 
 let derivative ~f ~x =
-  let (_primal : Value.t), tangent = jvp' ~f ~primal:x ~tangent:(Value.of_float 1.) in
+  let (_primal : Value.t), tangent =
+    jvp' ~f ~primal:x ~tangent:(Value.scalar_like x 1.)
+  in
   tangent
 ;;
 
@@ -282,10 +284,8 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
       | Some existing -> Value.O.(existing + value))
   in
   let read_gradient ~ct_env var =
-    (* TODO: some sort of type inference / add a new variant for "zero"? *)
     Map.find ct_env var
-    |> Option.value_or_thunk ~default:(fun () ->
-      Tensor.Typed.zeros ~dims:(Expr.Var.dims var) |> Value.of_typed_tensor)
+    |> Option.value_or_thunk ~default:(fun () -> Jvp.zero_tangent (Expr.Var.shape var))
   in
   let ct_env =
     List.zip_exn (Nonempty_list.to_list expr.return_vals) cotangents
@@ -322,7 +322,9 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
         | Select { mask = Value mask; on_true; on_false } ->
           (* The mask depends only on the primals. Each branch receives its selected
              entries of the cotangent, even if both branches refer to the same var. *)
-          let zero = Value.of_float 0. |> Value.broadcast ~dims:(Value.dims cotangent) in
+          let zero =
+            Value.scalar_like cotangent 0. |> Value.broadcast ~dims:(Value.dims cotangent)
+          in
           let ct_env =
             match on_true with
             | Value _ -> ct_env
@@ -372,7 +374,9 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
         | Slice { value = Var var; dim; start; stop } ->
           let dims = Expr.Var.dims var in
           let pad size =
-            Value.broadcast (Value.of_float 0.) ~dims:(Iarray.set dims dim size)
+            Value.broadcast
+              (Value.scalar_like cotangent 0.)
+              ~dims:(Iarray.set dims dim size)
           in
           if Iarray.mem (Value.dims cotangent) 0 ~equal:Int.equal
           then ct_env
@@ -507,7 +511,7 @@ let grad_and_value
   ~x
   =
   let y, f_vjp = vjp (module In) (module Value) ~f ~primals:x in
-  y, f_vjp (Value.of_float 1.)
+  y, f_vjp (Value.scalar_like y 1.)
 ;;
 
 let grad_and_value' ~f ~x = grad_and_value (module Value) ~f ~x

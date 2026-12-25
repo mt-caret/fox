@@ -17,7 +17,7 @@ val shape : t -> Shape.t
 val coerce : t -> type_id:'a Type_equal.Id.t -> 'a option
 val coerce_exn : t -> type_id:'a Type_equal.Id.t -> 'a
 
-(** Describes a single float input. For a different element type use
+(** Describes a single float64 input. For a different element type use
     [Value_tree.Def.leaf_of_shape]. *)
 val tree_def : dims:int iarray -> Value_tree.Def.t
 
@@ -29,8 +29,13 @@ val indices : int iarray -> t
 
 val to_typed_tensor_exn : 'a Type.t -> t -> 'a Tensor.Typed.t
 val to_tensor_exn : t -> Tensor.t
-val of_float : float -> t
+
+(** A floating-point scalar, defaulting to [Float] (float64). *)
+val of_float : ?type_:float Type.t -> float -> t
+
+(** Read a [Float] or [Float32] scalar as an OCaml float. *)
 val to_float_exn : t -> float
+
 val to_string : t -> string
 
 include Treeable.S with type t := t

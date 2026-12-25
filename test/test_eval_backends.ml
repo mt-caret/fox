@@ -38,20 +38,26 @@ end
 module Tensor = struct
   include Tensor
 
-  let quickcheck_generator_with_dims ~dims =
+  let quickcheck_generator_with_dims ~(type_ : float Type.t) ~dims =
     let open Generator.Let_syntax in
     let total_elements = Iarray.fold dims ~init:1 ~f:( * ) in
+    let limit =
+      match type_ with
+      | Float -> 100.
+      (* Keep exponentials well within the float32 range. *)
+      | Float32 -> 2.
+    in
     let%map values =
-      List.init total_elements ~f:(fun _ -> Generator.float_inclusive (-100.) 100.)
+      List.init total_elements ~f:(fun _ -> Generator.float_inclusive (-.limit) limit)
       |> Generator.all
     in
-    Tensor.of_list Float values |> Tensor.reshape ~dims
+    Tensor.of_list type_ values |> Tensor.reshape ~dims
   ;;
 
   let quickcheck_generator =
     let open Generator.Let_syntax in
     let%bind dims = Dims.quickcheck_generator in
-    quickcheck_generator_with_dims ~dims
+    quickcheck_generator_with_dims ~type_:Float ~dims
   ;;
 
   let quickcheck_shrinker =
@@ -65,13 +71,18 @@ module Tensor = struct
         else Sequence.empty
       in
       let smaller_tensors =
-        match Tensor.Typed.type_ tensor with
-        | Float ->
+        let shrink tensor =
           Sequence.unfold ~init:tensor ~f:(fun tensor ->
-            let tensor' = Tensor.Typed.map Float tensor ~f:(fun x -> x /. 2.) in
+            let tensor' =
+              Tensor.Typed.map (Tensor.Typed.type_ tensor) tensor ~f:(fun x -> x /. 2.)
+            in
             if Tensor.Typed.allclose ~equal_nan:true tensor tensor'
             then None
             else Some (T tensor', tensor'))
+        in
+        match Tensor.Typed.type_ tensor with
+        | Float -> shrink tensor
+        | Float32 -> shrink tensor
         | Bool | Int64 -> Sequence.empty
       in
       Sequence.interleave (Sequence.of_list [ sliced_tensors; smaller_tensors ]))
@@ -84,6 +95,7 @@ module Tensor = struct
         hash_state
         := match Tensor.Typed.type_ tensor with
            | Float -> Float.hash_fold_t !hash_state value
+           | Float32 -> Float.hash_fold_t !hash_state value
            | Int64 -> Int64.hash_fold_t !hash_state value
            | Bool -> Bool.hash_fold_t !hash_state value);
       !hash_state)
@@ -276,8 +288,9 @@ let op_generator ~values_by_shape =
       and on_true = choose values
       and on_false =
         match Shape.type_ shape, values with
-        | T Float, [ _ ] ->
-          let%map tensor = Tensor.quickcheck_generator_with_dims ~dims in
+        | (T Float | T Float32), [ _ ] ->
+          let type_ = Type.Packed.float_exn shape.type_ in
+          let%map tensor = Tensor.quickcheck_generator_with_dims ~type_ ~dims in
           Expr.Atom.Value (Value.of_tensor tensor)
         | _ -> choose values
       in
@@ -338,7 +351,7 @@ let op_generator ~values_by_shape =
       let%bind shape, values = choose (Map.to_alist values_by_shape) in
       (match Shape.type_ shape with
        | T Bool | T Int64 -> return None
-       | T Float ->
+       | T Float | T Float32 ->
          let dims = Shape.dims shape in
          let rank = Iarray.length dims in
          let%bind length = Generator.int_inclusive 0 (Int.min rank 2)
@@ -363,16 +376,14 @@ let op_generator ~values_by_shape =
          Some (Fox_core.Op.map op ~f:(fun () -> value))))
 ;;
 
-let expr_generator ~op_nums =
+let expr_generator ~type_ ~op_nums =
   let open Generator.Let_syntax in
   let%bind dims = Dims.quickcheck_generator in
-  let arg : Expr.Var.t = { name = "arg"; shape = { dims; type_ = T Float } } in
+  let arg : Expr.Var.t = { name = "arg"; shape = { dims; type_ = T type_ } } in
   let%map _values_by_shape, equations =
     List.range 0 op_nums
     |> List.fold
-         ~init:
-           (return
-              (Shape.Map.singleton { dims; type_ = T Float } [ Expr.Atom.Var arg ], []))
+         ~init:(return (Shape.Map.singleton arg.shape [ Expr.Atom.Var arg ], []))
          ~f:(fun accum i ->
            let%bind values_by_shape, equations = accum in
            let%map op = op_generator ~values_by_shape in
@@ -395,7 +406,9 @@ let expr_generator ~op_nums =
 let%expect_test "expr_generator" =
   let random = Splittable_random.of_int 0 in
   for i = 1 to 5 do
-    let expr = Generator.generate (expr_generator ~op_nums:i) ~size:6 ~random in
+    let expr =
+      Generator.generate (expr_generator ~type_:Float ~op_nums:i) ~size:6 ~random
+    in
     Expr.to_string_hum expr ~value_to_string:(fun value ->
       [%sexp (Value.shape value : Shape.t)] |> Sexp.to_string)
     |> print_endline;
@@ -436,12 +449,14 @@ let%expect_test "expr_generator" =
     |}]
 ;;
 
-let fun_generator ~op_nums =
+let fun_generator ~type_ ~op_nums =
   let open Generator.Let_syntax in
-  let%bind expr = expr_generator ~op_nums in
+  let%bind expr = expr_generator ~type_ ~op_nums in
   match Expr.parameters expr with
   | [ var ] ->
-    let%map tensor = Tensor.quickcheck_generator_with_dims ~dims:(Expr.Var.dims var) in
+    let%map tensor =
+      Tensor.quickcheck_generator_with_dims ~type_ ~dims:(Expr.Var.dims var)
+    in
     tensor, expr
   | _ -> failwith "fun_generator: expected 1 parameter"
 ;;
@@ -454,6 +469,7 @@ let tensors_close ?(atol = 1e-8) a b =
   &&
   match Tensor.type_ a, Tensor.type_ b with
   | T Bool, T Bool | T Int64, T Int64 -> Tensor.allclose a b
+  | T Float32, T Float32 -> Tensor.allclose ~equal_nan:true a b
   | T Float, T Float ->
     let flat t = Tensor.reshape t ~dims:[: Tensor.length t :] in
     let a = flat a
@@ -481,9 +497,9 @@ let compare_backends ?(atol = 1e-8) input ~f =
 
 let check_backends input ~f = compare_backends input ~f |> [%sexp_of: Tensor.t] |> print_s
 
-let test_programs ~gradients =
+let test_programs ~type_ ~trials ~gradients =
   List.iter [ 1; 2; 3; 4 ] ~f:(fun op_nums ->
-    let programs = fun_generator ~op_nums in
+    let programs = fun_generator ~type_ ~op_nums in
     let programs =
       match gradients with
       | false -> programs
@@ -492,12 +508,12 @@ let test_programs ~gradients =
           match
             Expr.return_vals expr |> Nonempty_list.hd |> Expr.Atom.shape |> Shape.type_
           with
-          | T Float -> true
+          | T Float | T Float32 -> true
           | T Bool | T Int64 -> false)
     in
     Quickcheck.test
       programs
-      ~trials:100
+      ~trials
       ~sexp_of:(fun (tensor, expr) ->
         [%sexp
           { op_nums : int
@@ -515,16 +531,18 @@ let test_programs ~gradients =
 ;;
 
 let%test_unit "random expressions across eager, JIT and Torch" =
-  test_programs ~gradients:false
+  test_programs ~type_:Float ~trials:100 ~gradients:false;
+  test_programs ~type_:Float32 ~trials:30 ~gradients:false
 ;;
 
 let%test_unit "random gradients across eager, JIT and Torch" =
-  test_programs ~gradients:true
+  test_programs ~type_:Float ~trials:100 ~gradients:true;
+  test_programs ~type_:Float32 ~trials:30 ~gradients:true
 ;;
 
 let%expect_test "eval expr vs torch" =
   Quickcheck.test
-    (fun_generator ~op_nums:1)
+    (fun_generator ~type_:Float ~op_nums:1)
     ~trials:300
     ~sexp_of:(fun (tensor, expr) ->
       [%sexp
@@ -912,7 +930,7 @@ let%expect_test "matmul and both gradients across eager, XLA and Torch" =
           ; [: p; q; rows; cols :]
           ]
       in
-      Tensor.quickcheck_generator_with_dims ~dims
+      Tensor.quickcheck_generator_with_dims ~type_:Float ~dims
     in
     let%map lhs = operand m k
     and rhs = operand k n in

@@ -31,14 +31,20 @@ let to_tensor_exn t =
     (coerce_exn t ~type_id:(Type.type_equal_id type_ |> Tensor.Typed.type_equal_id))
 ;;
 
-let of_float x = of_typed_tensor (Tensor.Typed.of_lit Float x)
-let to_float_exn t : float = to_typed_tensor_exn Float t |> Tensor.Typed.item
+let of_float ?(type_ : float Type.t = Float) x =
+  of_typed_tensor (Tensor.Typed.of_lit type_ x)
+;;
+
+let to_float_exn t =
+  to_typed_tensor_exn (Type.Packed.float_exn (type_ t)) t |> Tensor.Typed.item
+;;
+
 let to_string t = [%sexp_of: t] t |> Sexp.to_string
 
 include Op.Make_operators (struct
     type nonrec t = t [@@deriving sexp_of]
 
-    let of_float float = of_typed_tensor (Tensor.Typed.of_lit Float float)
+    let of_float ~type_ x = of_float ~type_ x
     let eval op = Effect.perform (Fox_effect.Op op)
     let shape = shape
   end)

@@ -22,6 +22,7 @@ end
 type t
 
 val create : unit -> t
+val zero_tangent : Shape.t -> Value.t
 val dual_number : t -> primal:Value.t -> tangent:Value.t option -> Dual_number.t
 
 (** Views an arbitrary [Value.t] as a [Dual_number]: a value already tagged by this tracer

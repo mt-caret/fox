@@ -3,6 +3,7 @@ open! Core
 module Typed = struct
   type ('physical_type, 'physical_layout, 'logical_type) mapping =
     | Float : (float, Bigarray.float64_elt, float) mapping
+    | Float32 : (float, Bigarray.float32_elt, float) mapping
     | Bool : (char, Bigarray.int8_unsigned_elt, bool) mapping
     | Int64 : (int64, Bigarray.int64_elt, int64) mapping
 
@@ -21,6 +22,7 @@ module Typed = struct
   let type_ (type a) (T { bigarray = _; mapping } : a t) : a Type.t =
     match mapping with
     | Float -> Float
+    | Float32 -> Float32
     | Bool -> Bool
     | Int64 -> Int64
   ;;
@@ -46,28 +48,26 @@ module Typed = struct
     | true -> '\001'
   ;;
 
-  let item (type a) (T { bigarray; mapping } as t : a t) : a =
-    match Iarray.length (dims t) with
-    | 0 ->
-      (match mapping with
-       | Float -> Bigarray.Genarray.get bigarray [||]
-       | Int64 -> Bigarray.Genarray.get bigarray [||]
-       | Bool -> Bigarray.Genarray.get bigarray [||] |> char_to_bool)
-    | _ -> raise_s [%message "Tensor.item: dims > 0" ~dims:(dims t : int iarray)]
-  ;;
-
   let get (type a) (T { bigarray; mapping } : a t) index : a =
     let index = Iarray.to_array index in
     match mapping with
     | Float -> Bigarray.Genarray.get bigarray index
+    | Float32 -> Bigarray.Genarray.get bigarray index
     | Int64 -> Bigarray.Genarray.get bigarray index
     | Bool -> Bigarray.Genarray.get bigarray index |> char_to_bool
+  ;;
+
+  let item t =
+    match num_dims t with
+    | 0 -> get t [::]
+    | _ -> raise_s [%message "Tensor.item: dims > 0" ~dims:(dims t : int iarray)]
   ;;
 
   let set (type a) (T { bigarray; mapping } : a t) index (value : a) =
     let index = Iarray.to_array index in
     match mapping with
     | Float -> Bigarray.Genarray.set bigarray index value
+    | Float32 -> Bigarray.Genarray.set bigarray index value
     | Int64 -> Bigarray.Genarray.set bigarray index value
     | Bool -> Bigarray.Genarray.set bigarray index (char_of_bool value)
   ;;
@@ -75,6 +75,7 @@ module Typed = struct
   let fill (type a) (T { bigarray; mapping } : a t) (value : a) =
     match mapping with
     | Float -> Bigarray.Genarray.fill bigarray value
+    | Float32 -> Bigarray.Genarray.fill bigarray value
     | Int64 -> Bigarray.Genarray.fill bigarray value
     | Bool -> Bigarray.Genarray.fill bigarray (char_of_bool value)
   ;;
@@ -89,6 +90,7 @@ module Typed = struct
   let sexp_of_a (type a) (t : a t) : a -> Sexp.t =
     match type_ t with
     | Float -> [%sexp_of: float]
+    | Float32 -> [%sexp_of: float]
     | Bool -> [%sexp_of: bool]
     | Int64 -> [%sexp_of: int64]
   ;;
@@ -127,6 +129,11 @@ module Typed = struct
         { bigarray = Bigarray.Genarray.create Bigarray.float64 Bigarray.c_layout dims
         ; mapping = Float
         }
+    | Float32 ->
+      T
+        { bigarray = Bigarray.Genarray.create Bigarray.float32 Bigarray.c_layout dims
+        ; mapping = Float32
+        }
     | Int64 ->
       T
         { bigarray = Bigarray.Genarray.create Bigarray.int64 Bigarray.c_layout dims
@@ -148,6 +155,13 @@ module Typed = struct
             Bigarray.Genarray.init Bigarray.float64 Bigarray.c_layout dims (fun index ->
               f (Iarray.of_array index))
         ; mapping = Float
+        }
+    | Float32 ->
+      T
+        { bigarray =
+            Bigarray.Genarray.init Bigarray.float32 Bigarray.c_layout dims (fun index ->
+              f (Iarray.of_array index))
+        ; mapping = Float32
         }
     | Int64 ->
       T
@@ -270,14 +284,18 @@ module Typed = struct
   let mapi type_ t ~f = init type_ ~dims:(dims t) ~f:(fun index -> f index (get t index))
   let map type_ t ~f = mapi type_ t ~f:(fun _index value -> f value)
 
-  let map2 (type a) (type_ : a Type.t) t1 t2 ~f =
+  let map2 out_type t1 t2 ~f =
+    (match Type.Packed.T (type_ t1), Type.Packed.T (type_ t2) with
+     | T Float, T Float32 | T Float32, T Float ->
+       invalid_arg "Tensor.map2: precision mismatch"
+     | _ -> ());
     let dims1 = dims t1 in
     let dims2 = dims t2 in
     if not ([%compare.equal: int iarray] dims1 dims2)
     then
       raise_s
         [%message "Tensor.map2: dims mismatch" (dims1 : int iarray) (dims2 : int iarray)];
-    init type_ ~dims:dims1 ~f:(fun index -> f (get t1 index) (get t2 index))
+    init out_type ~dims:dims1 ~f:(fun index -> f (get t1 index) (get t2 index))
   ;;
 
   let iteri t ~f =
@@ -293,7 +311,7 @@ module Typed = struct
   let iter t ~f = iteri t ~f:(fun _index value -> f value)
 
   let allclose (type a) ?(equal_nan = false) (t1 : a t) (t2 : a t) =
-    [%equal: int iarray] (dims t1) (dims t2)
+    Shape.equal (shape t1) (shape t2)
     &&
     let is_equal = ref true in
     iteri t1 ~f:(fun index value1 ->
@@ -307,17 +325,32 @@ module Typed = struct
             | true, true -> equal_nan
             | true, false | false, true -> false
             | false, false -> Float.robustly_compare value1 value2 = 0)
+         | Float32 ->
+           Float.(value1 = value2)
+           || (equal_nan && Float.is_nan value1 && Float.is_nan value2)
+           || (Float.is_finite value1
+               && Float.is_finite value2
+               && Float.(
+                    abs (value1 - value2) <= 1e-6 + (1e-5 * max (abs value1) (abs value2)))
+              )
          | Bool -> Bool.equal value1 value2
          | Int64 -> Int64.equal value1 value2);
     !is_equal
   ;;
 
-  let matmul
-    (T { bigarray = a; mapping = Float } as lhs : float t)
-    (T { bigarray = b; mapping = Float } as rhs : float t)
-    =
+  (* Bigarray rounds scalar results on storage. In a reduction the accumulator also needs
+     to round between steps, before being written to the result. *)
+  let round (type_ : float Type.t) =
+    match type_ with
+    | Float -> Fn.id
+    | Float32 -> fun x -> Int32.bits_of_float x |> Int32.float_of_bits
+  ;;
+
+  let matmul_arrays type_ a b =
+    let dims a = Iarray.of_array (Bigarray.Genarray.dims a) in
+    let round = round type_ in
     let%tydi { lhs; rhs; matrix_output; output } =
-      Matmul_shape.create_exn ~lhs:(dims lhs) ~rhs:(dims rhs)
+      Matmul_shape.create_exn ~lhs:(dims a) ~rhs:(dims b)
     in
     let batch_rank = Iarray.length matrix_output - 2 in
     (* Flatten the batch axes into a view, projecting each output index back onto each
@@ -336,17 +369,27 @@ module Typed = struct
     let a, left_index = view a lhs
     and b, right_index = view b rhs in
     let k = Iarray.last_exn lhs in
-    init Float ~dims:matrix_output ~f:(fun index ->
+    init type_ ~dims:matrix_output ~f:(fun index ->
       let ai = left_index index
       and bi = right_index index in
       let i = index.:(batch_rank)
       and j = index.:(batch_rank + 1) in
       let acc = ref 0. in
       for l = 0 to k - 1 do
-        acc := !acc +. (a.{ai, i, l} *. b.{bi, l, j})
+        acc := round (!acc +. round (a.{ai, i, l} *. b.{bi, l, j}))
       done;
       !acc)
     |> reshape ~dims:output
+  ;;
+
+  let matmul
+    (T { bigarray = a; mapping = lhs } : float t)
+    (T { bigarray = b; mapping = rhs } : float t)
+    =
+    match lhs, rhs with
+    | Float, Float -> matmul_arrays Float a b
+    | Float32, Float32 -> matmul_arrays Float32 a b
+    | Float, Float32 | Float32, Float -> invalid_arg "Tensor.matmul: type mismatch"
   ;;
 
   let permute t ~axes =
@@ -357,9 +400,11 @@ module Typed = struct
   ;;
 
   let reduce_single_axis t ~axis ~keep_dim ~kind =
+    let type_ = type_ t in
+    let round = round type_ in
     let identity, combine =
       match kind with
-      | `Sum -> 0., ( +. )
+      | `Sum -> 0., fun x y -> round (x +. y)
       | `Max -> Float.neg_infinity, Float.max
       | `Min -> Float.infinity, Float.min
     in
@@ -372,7 +417,7 @@ module Typed = struct
     let result_dims =
       Array.concat [ dims_left; (if keep_dim then [| 1 |] else [||]); dims_right ]
     in
-    init Float ~dims:(Iarray.of_array result_dims) ~f:(fun index ->
+    init type_ ~dims:(Iarray.of_array result_dims) ~f:(fun index ->
       (* [Iarray.to_array] returns a fresh array we can mutate as scratch for [get]. *)
       let index = Iarray.to_array index in
       let index =
@@ -417,11 +462,13 @@ let sexp_of_t (T t) =
 let of_typed (type a) (t : a Typed.t) = T t
 
 let to_typed_exn (type a) (type_ : a Type.t) (T t) : a Typed.t =
-  match type_, Typed.type_ t with
-  | Bool, Bool -> t
-  | Float, Float -> t
-  | Int64, Int64 -> t
-  | _, _ ->
+  match
+    Type_equal.Id.same_witness
+      (Type.type_equal_id type_)
+      (Type.type_equal_id (Typed.type_ t))
+  with
+  | Some T -> t
+  | None ->
     raise_s [%message "to_typed: type mismatch" (type_ : _ Type.t) (t : _ Typed.t)]
 ;;
 
@@ -430,24 +477,9 @@ let type_ (T t) : Type.Packed.t = T (Typed.type_ t)
 let shape (T t) = Typed.shape t
 let num_dims (T t) = Typed.num_dims t
 let length (T t) = Typed.length t
-
-let item_exn (type a) (type_ : a Type.t) (T t) : a =
-  match type_, Typed.type_ t with
-  | Bool, Bool -> Typed.item t
-  | Float, Float -> Typed.item t
-  | Int64, Int64 -> Typed.item t
-  | _, _ ->
-    raise_s [%message "item_exn: type mismatch" (type_ : _ Type.t) (t : _ Typed.t)]
-;;
-
-let get_exn (type a) (type_ : a Type.t) (T t) index : a =
-  match type_, Typed.type_ t with
-  | Bool, Bool -> Typed.get t index
-  | Float, Float -> Typed.get t index
-  | Int64, Int64 -> Typed.get t index
-  | _, _ -> raise_s [%message "get_exn: type mismatch" (type_ : _ Type.t) (t : _ Typed.t)]
-;;
-
+let item_exn type_ t = Typed.item (to_typed_exn type_ t)
+let get_exn type_ t index = Typed.get (to_typed_exn type_ t) index
+let float_tensor_exn t = to_typed_exn (Type.Packed.float_exn (type_ t)) t
 let left_slice (T t) ~indices = T (Typed.left_slice t ~indices)
 let sub_left (T t) ~pos ~len = T (Typed.sub_left t ~pos ~len)
 let init (type a) (type_ : a Type.t) ~dims ~f = T (Typed.init type_ ~dims ~f)
@@ -461,11 +493,13 @@ let of_lit type_ lit = T (Typed.of_lit type_ lit)
 let zeros ~dims = T (Typed.zeros ~dims)
 
 let allclose ?equal_nan (T t1) (T t2) =
-  match Typed.type_ t1, Typed.type_ t2 with
-  | Bool, Bool -> Typed.allclose ?equal_nan t1 t2
-  | Float, Float -> Typed.allclose ?equal_nan t1 t2
-  | Int64, Int64 -> Typed.allclose ?equal_nan t1 t2
-  | _, _ -> false
+  match
+    Type_equal.Id.same_witness
+      (Type.type_equal_id (Typed.type_ t1))
+      (Type.type_equal_id (Typed.type_ t2))
+  with
+  | Some T -> Typed.allclose ?equal_nan t1 t2
+  | None -> false
 ;;
 
 let indices values =
@@ -504,7 +538,7 @@ let select_slices t ~dim ~size ~index =
 
 let eval_unchecked (op : t Op.t) =
   let reduce value ~kind ~dims ~keep_dims =
-    let t = to_typed_exn Float value in
+    let t = float_tensor_exn value in
     let rank = Typed.num_dims t in
     (* Reducing in descending order preserves the remaining axis indices. *)
     let axes =
@@ -520,47 +554,39 @@ let eval_unchecked (op : t Op.t) =
          Typed.reduce_single_axis t ~axis ~keep_dim:keep_dims ~kind))
   in
   match op with
-  | Unary (kind, T t) ->
-    (match Typed.type_ t with
-     | Bool | Int64 -> raise_s [%message "eval_op: expected float tensor" (op : t Op.t)]
-     | Float ->
-       let f =
-         match kind with
-         | Neg -> Float.neg
-         | Sin -> Float.sin
-         | Cos -> Float.cos
-         | Sqrt -> Float.sqrt
-         | Exp -> Float.exp
-         | Log -> Float.log
-         | Sigmoid ->
-           fun x ->
-             if Float.is_non_negative x
-             then 1. /. (1. +. Float.exp (-.x))
-             else Float.exp x /. (1. +. Float.exp x)
-       in
-       T (Typed.map Float t ~f))
-  | Binary (kind, T t1, T t2) ->
-    (match Typed.type_ t1, Typed.type_ t2 with
-     | Bool, Bool ->
-       (match kind with
-        | Add | Sub | Mul | Div | Maximum | Minimum | Gt | Lt ->
-          raise_s [%message "eval_op: bool tensors not supported" (op : t Op.t)]
-        | Eq -> T (Typed.map2 Bool t1 t2 ~f:Bool.equal))
-     | Float, Float ->
-       (match kind with
-        | Add -> T (Typed.map2 Float t1 t2 ~f:( +. ))
-        | Sub -> T (Typed.map2 Float t1 t2 ~f:( -. ))
-        | Mul -> T (Typed.map2 Float t1 t2 ~f:( *. ))
-        | Div -> T (Typed.map2 Float t1 t2 ~f:( /. ))
-        | Maximum -> T (Typed.map2 Float t1 t2 ~f:Float.max)
-        | Minimum -> T (Typed.map2 Float t1 t2 ~f:Float.min)
-        | Eq -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( = ))
-        | Gt -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( > ))
-        | Lt -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( < )))
-     | Int64, _ | _, Int64 ->
-       raise_s [%message "eval_op: integer arithmetic not supported" (op : t Op.t)]
-     | Bool, Float | Float, Bool ->
-       raise_s [%message "eval_op: mixed types not supported" (op : t Op.t)])
+  | Unary (kind, value) ->
+    let t = float_tensor_exn value in
+    let f =
+      match kind with
+      | Neg -> Float.neg
+      | Sin -> Float.sin
+      | Cos -> Float.cos
+      | Sqrt -> Float.sqrt
+      | Exp -> Float.exp
+      | Log -> Float.log
+      | Sigmoid ->
+        fun x ->
+          if Float.is_non_negative x
+          then 1. /. (1. +. Float.exp (-.x))
+          else Float.exp x /. (1. +. Float.exp x)
+    in
+    T (Typed.map (Typed.type_ t) t ~f)
+  | Binary (Eq, a, b) when Type.Packed.equal (type_ a) (T Bool) ->
+    T (Typed.map2 Bool (to_typed_exn Bool a) (to_typed_exn Bool b) ~f:Bool.equal)
+  | Binary (kind, a, b) ->
+    let t1 = float_tensor_exn a in
+    let type_ = Typed.type_ t1 in
+    let t2 = to_typed_exn type_ b in
+    (match kind with
+     | Add -> T (Typed.map2 type_ t1 t2 ~f:( +. ))
+     | Sub -> T (Typed.map2 type_ t1 t2 ~f:( -. ))
+     | Mul -> T (Typed.map2 type_ t1 t2 ~f:( *. ))
+     | Div -> T (Typed.map2 type_ t1 t2 ~f:( /. ))
+     | Maximum -> T (Typed.map2 type_ t1 t2 ~f:Float.max)
+     | Minimum -> T (Typed.map2 type_ t1 t2 ~f:Float.min)
+     | Eq -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( = ))
+     | Gt -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( > ))
+     | Lt -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( < )))
   | Select { mask; on_true = T on_true; on_false } ->
     let mask = to_typed_exn Bool mask in
     let type_ = Typed.type_ on_true in
@@ -570,7 +596,7 @@ let eval_unchecked (op : t Op.t) =
      | _ ->
        init type_ ~dims:(Typed.dims on_true) ~f:(fun index ->
          Typed.get (if Typed.get mask index then on_true else on_false) index))
-  | Matmul (a, b) -> T (Typed.matmul (to_typed_exn Float a) (to_typed_exn Float b))
+  | Matmul (a, b) -> T (Typed.matmul (float_tensor_exn a) (float_tensor_exn b))
   | Transpose (T t) ->
     T (Typed.permute t ~axes:(Op.transpose_axes ~rank:(Typed.num_dims t)))
   | Permute { value = T t; axes } -> T (Typed.permute t ~axes)
@@ -616,11 +642,10 @@ let eval_unchecked (op : t Op.t) =
   | Scatter_add { value; dim; indices; size } ->
     let out = Op.map op ~f:shape |> Op.infer_shape_exn in
     let index = clamped_indices indices ~size in
-    let result = Typed.zeros ~dims:out.dims in
+    let value = float_tensor_exn value in
+    let result = Typed.create (Typed.type_ value) ~dims:out.dims 0. in
     let updates =
-      Typed.reshape
-        (to_typed_exn Float value)
-        ~dims:(Iarray.set out.dims dim (Iarray.length index))
+      Typed.reshape value ~dims:(Iarray.set out.dims dim (Iarray.length index))
     in
     Typed.iteri updates ~f:(fun position x ->
       let dest = Iarray.update position dim ~f:(Iarray.get index) in
@@ -637,7 +662,7 @@ include Op.Make_operators (struct
       eval_unchecked op
     ;;
 
-    let of_float float = T (Typed.of_lit Float float)
+    let of_float ~type_ float = of_lit type_ float
     let shape t : Shape.t = { dims = dims t; type_ = type_ t }
   end)
 
@@ -702,7 +727,7 @@ let%expect_test "broadcast" =
 ;;
 
 (* Box-Muller transform *)
-let normal ?(mean = 0.) ?(std = 1.) ~dims ~rng () =
+let normal ?(type_ : float Type.t = Float) ?(mean = 0.) ?(std = 1.) ~dims ~rng () =
   let rec rejection_sample_unit_normal rng =
     let x1 = Splittable_random.float rng ~lo:(-1.) ~hi:1. in
     let x2 = Splittable_random.float rng ~lo:(-1.) ~hi:1. in
@@ -714,7 +739,7 @@ let normal ?(mean = 0.) ?(std = 1.) ~dims ~rng () =
       (f *. x1) +. mean, (f *. x2) +. mean
   in
   let next = ref None in
-  init Float ~dims ~f:(fun _index ->
+  init type_ ~dims ~f:(fun _index ->
     match !next with
     | Some value ->
       next := None;
@@ -757,10 +782,20 @@ module For_testing = struct
 end
 
 module Private = struct
-  let to_bigarray (T { bigarray; mapping = Float } : float Typed.t)
+  let to_bigarray (T { bigarray; mapping } : float Typed.t)
     : (float, Bigarray.float64_elt, _) Bigarray.Genarray.t
     =
-    bigarray
+    match mapping with
+    | Float -> bigarray
+    | Float32 -> invalid_arg "Tensor.to_bigarray: expected Float"
+  ;;
+
+  let to_float32_bigarray (T { bigarray; mapping } : float Typed.t)
+    : (float, Bigarray.float32_elt, _) Bigarray.Genarray.t
+    =
+    match mapping with
+    | Float32 -> bigarray
+    | Float -> invalid_arg "Tensor.to_float32_bigarray: expected Float32"
   ;;
 
   let to_char_bigarray (T { bigarray; mapping = Bool } : bool Typed.t)
@@ -772,5 +807,6 @@ module Private = struct
   let to_int64_bigarray = Typed.to_int64_bigarray
   let of_int64_bigarray bigarray = Typed.T { bigarray; mapping = Int64 }
   let of_float_bigarray bigarray = Typed.T { bigarray; mapping = Float }
+  let of_float32_bigarray bigarray = Typed.T { bigarray; mapping = Float32 }
   let of_char_bigarray bigarray = Typed.T { bigarray; mapping = Bool }
 end

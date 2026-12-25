@@ -14,7 +14,9 @@ let check_attention client x =
     let q = Value.reshape x ~dims:[: 2; 3; 1 :] in
     let kv = Value.gather q ~dim:1 ~indices:(Value.indices [: 0; 1; 0 :]) in
     let scores = Value.matmul q (Value.permute kv ~axes:[: 0; 2; 1 :]) in
-    let offset = Value.broadcast (Value.of_float 1000.) ~dims:(Value.dims scores) in
+    let offset =
+      Value.broadcast (Value.scalar_like scores 1000.) ~dims:(Value.dims scores)
+    in
     let weights = Value.softmax ~dim:2 (Value.add scores offset) in
     let context = Value.matmul weights kv in
     let first = Value.slice context ~dim:1 ~start:0 ~stop:1 in
@@ -28,7 +30,8 @@ let check_attention client x =
   in
   let result, gradient = run x in
   assert (Float.is_finite (Value.to_float_exn result));
-  Tensor.Typed.iter (Value.to_typed_tensor_exn Float gradient) ~f:(fun x ->
+  let type_ = Type.Packed.float_exn (Value.type_ x) in
+  Tensor.Typed.iter (Value.to_typed_tensor_exn type_ gradient) ~f:(fun x ->
     assert (Float.is_finite x));
   check result ~expected:(Value.to_tensor_exn reference);
   check gradient ~expected:(Value.to_tensor_exn reference_grad)
@@ -71,9 +74,11 @@ let () =
            y, Value.O.(y > Value.neg y))
          ())
   in
-  let x =
-    Tensor.of_list2_exn Float [ [ 1.; 2.; 3. ]; [ 2.; 0.; -1. ] ] |> Value.of_tensor
+  let x type_ =
+    Tensor.of_list2_exn type_ [ [ 1.; 2.; 3. ]; [ 2.; 0.; -1. ] ] |> Value.of_tensor
   in
+  check_attention client (x Float32);
+  let x = x Float in
   let w =
     Tensor.of_list2_exn Float [ [ 1.; -1. ]; [ 0.; 2. ]; [ -1.; 1. ] ] |> Value.of_tensor
   in

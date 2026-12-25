@@ -2,7 +2,6 @@ open! Core
 open! Fox_core
 module Kind = Torch_core.Kind
 
-let double = Kind.(T Double)
 let uint8 = Kind.(T Uint8)
 
 let of_tensor (tensor : Tensor.t) : Torch.Tensor.t =
@@ -10,6 +9,10 @@ let of_tensor (tensor : Tensor.t) : Torch.Tensor.t =
   | T Float ->
     Tensor.to_typed_exn Float tensor
     |> Tensor.Private.to_bigarray
+    |> Torch.Tensor.of_bigarray
+  | T Float32 ->
+    Tensor.to_typed_exn Float32 tensor
+    |> Tensor.Private.to_float32_bigarray
     |> Torch.Tensor.of_bigarray
   | T Int64 ->
     Tensor.to_typed_exn Int64 tensor
@@ -22,11 +25,6 @@ let of_tensor (tensor : Tensor.t) : Torch.Tensor.t =
 ;;
 
 let to_tensor (t : Torch.Tensor.t) : Tensor.t =
-  let of_double_tensor t =
-    Torch.Tensor.to_bigarray t ~kind:Bigarray.float64
-    |> Tensor.Private.of_float_bigarray
-    |> Tensor.of_typed
-  in
   let of_uint8_tensor t =
     Torch.Tensor.to_bigarray t ~kind:Bigarray.char
     |> Tensor.Private.of_char_bigarray
@@ -38,8 +36,14 @@ let to_tensor (t : Torch.Tensor.t) : Tensor.t =
     Torch.Tensor.to_bigarray t ~kind:Bigarray.int64
     |> Tensor.Private.of_int64_bigarray
     |> Tensor.of_typed
-  | T Double -> of_double_tensor t
-  | T Float -> of_double_tensor (Torch.Tensor.to_type t ~type_:double)
+  | T Double ->
+    Torch.Tensor.to_bigarray t ~kind:Bigarray.float64
+    |> Tensor.Private.of_float_bigarray
+    |> Tensor.of_typed
+  | T Float ->
+    Torch.Tensor.to_bigarray t ~kind:Bigarray.float32
+    |> Tensor.Private.of_float32_bigarray
+    |> Tensor.of_typed
   | T Uint8 -> of_uint8_tensor t
   | T Bool -> of_uint8_tensor (Torch.Tensor.to_type t ~type_:uint8)
   | T _ ->
@@ -53,14 +57,21 @@ module Eval = struct
   type t = Torch.Tensor.t
 
   let sexp_of_t t = [%sexp_of: int list] (Torch.Tensor.shape t)
-  let of_float f = Torch.Tensor.of_double0 f
+
+  let of_float ~(type_ : float Type.t) f =
+    match type_ with
+    | Float -> Torch.Tensor.of_double0 f
+    | Float32 -> Torch.Tensor.of_float0 f
+  ;;
+
   let dims t = Torch.Tensor.shape t |> Iarray.of_list
 
   let shape (t : t) : Shape.t =
     let dims = dims t in
     let open Kind in
     match Torch.Tensor.kind t with
-    | T Double | T Float -> { dims; type_ = T Float }
+    | T Double -> { dims; type_ = T Float }
+    | T Float -> { dims; type_ = T Float32 }
     | T Int64 -> { dims; type_ = T Int64 }
     | T Bool | T Uint8 -> { dims; type_ = T Bool }
     | T _ ->
@@ -87,7 +98,8 @@ module Eval = struct
        the eager and OpenXLA reductions. *)
     let empty_reduction identity =
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
-      Tt.broadcast_to (Tt.of_double0 identity) ~size:(Iarray.to_list out.dims)
+      let scalar = of_float ~type_:(Type.Packed.float_exn out.type_) identity in
+      Tt.broadcast_to scalar ~size:(Iarray.to_list out.dims)
     in
     match op with
     | Unary (kind, a) ->
@@ -117,7 +129,7 @@ module Eval = struct
     | Permute { value; axes } -> Tt.permute value ~dims:(Iarray.to_list axes)
     | Sum { value; dims; keep_dims } ->
       let dim = reduction_axes value dims in
-      Tt.sum_dim_intlist value ~dim:(Some dim) ~keepdim:keep_dims ~dtype:double
+      Tt.sum_dim_intlist value ~dim:(Some dim) ~keepdim:keep_dims ~dtype:(Tt.kind value)
     | Max { value; dims; keep_dims } ->
       if List.mem (Tt.shape value) 0 ~equal:Int.equal
       then empty_reduction Float.neg_infinity
@@ -140,7 +152,7 @@ module Eval = struct
       let index = clamped_indices indices ~size in
       let update_dims = Iarray.set out.dims dim (List.hd_exn (Tt.shape index)) in
       Tt.index_add
-        (Tt.zeros ~kind:double (Iarray.to_list out.dims))
+        (Tt.zeros ~kind:(Tt.kind value) (Iarray.to_list out.dims))
         ~dim
         ~index
         ~source:(Tt.reshape value ~shape:(Iarray.to_list update_dims))
