@@ -283,12 +283,15 @@ let train ~client initial =
       let loss = dataset_loss (!model, eval_batch) in
       print_s [%message "test dataset loss" (loss : Value.t)]
     in
-    for i = 0 to (Dataset.length train / batch_size) - 1 do
+    let n = Dataset.length train in
+    for i = 0 to ((n + batch_size - 1) / batch_size) - 1 do
       if i mod 100 = 0 then print_dataset_loss ();
+      let pos = i * batch_size in
+      let len = Int.min batch_size (n - pos) in
       let batch =
         batch_values
-          ~images:(Tensor.sub_left train.x ~pos:(i * batch_size) ~len:batch_size)
-          ~labels:(Tensor.sub_left train.y ~pos:(i * batch_size) ~len:batch_size)
+          ~images:(Tensor.sub_left train.x ~pos ~len)
+          ~labels:(Tensor.sub_left train.y ~pos ~len)
       in
       let loss, mean_squared_gradient = step batch in
       print_s [%message (loss : float) (mean_squared_gradient : float)]
