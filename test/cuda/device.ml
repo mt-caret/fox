@@ -136,7 +136,49 @@ let donation client =
       "128 CUDA weight updates" (baseline : int64 option) (transfers : Transfers.t)]
 ;;
 
+let train_embeddings client =
+  let transfers = Transfers.create () in
+  let f (table, indices) =
+    let loss, gradient =
+      grad_and_value' ~x:table ~f:(fun table ->
+        Value.gather table ~dim:0 ~indices |> Value.sum)
+    in
+    loss, Value.sub table (Value.scale gradient 0.25)
+  in
+  let step =
+    Staged.unstage
+      (Fox_jit.jit
+         (module Value.Tuple2)
+         (module Value.Tuple2)
+         ~client
+         ~transfers
+         ~donate:(fun (table, _) -> [ table ])
+         ~f
+         ())
+  in
+  let table =
+    Tensor.of_list2_exn Float32 [ [ 1. ]; [ 2. ]; [ 3. ] ]
+    |> Value.of_tensor
+    |> Fox_jit.device_put ~client ~transfers
+  in
+  let batch rows = Tensor.of_list2_exn Int64 rows |> Value.of_tensor in
+  let l1, next = step (table, batch [ [ 0L; 2L ]; [ 2L; 1L ] ]) in
+  let l2, final = step (next, batch [ [ 1L; 1L ]; [ 1L; 0L ] ]) in
+  check_donated table;
+  check_donated next;
+  [%test_eq: int] (Transfers.downloads transfers) 0;
+  [%test_eq: int] (Transfers.donations transfers) 2;
+  [%test_eq: float] (Value.to_float_exn l1) 9.;
+  [%test_eq: float] (Value.to_float_exn l2) 6.;
+  assert (
+    Tensor.allclose
+      (Value.to_tensor_exn final)
+      (Tensor.of_list2_exn Float32 [ [ 0.5 ]; [ 1. ]; [ 2.5 ] ]));
+  List.iter [ l1; l2; final ] ~f:Fox_jit.release
+;;
+
 let run client =
+  train_embeddings client;
   donation client;
   invalid_indices client;
   let before = bytes client in
