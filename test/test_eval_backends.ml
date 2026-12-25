@@ -433,35 +433,57 @@ let fun_generator ~op_nums =
   | _ -> failwith "fun_generator: expected 1 parameter"
 ;;
 
-(* The eager and XLA backends accumulate reductions in different orders, so
-   large-magnitude results (e.g. [sum (exp x)]) legitimately differ by a few ULPs.
-   [Tensor.allclose] uses [Float.robustly_compare], an *absolute* 1e-7 tolerance, which
-   those differences blow past once values are large. Compare with a relative tolerance
-   instead. [Tensor.allclose] still handles bool tensors, nan (via [equal_nan]), and
-   matching infinities. *)
-let agree a b =
-  Tensor.allclose ~equal_nan:true a b
-  ||
+(* Reductions and transcendental functions can differ by a few ULPs across backends.
+   Require the same infinities and NaN positions, then compare finite results with both
+   absolute and relative tolerances. *)
+let tensors_close ?(atol = 1e-8) a b =
+  [%equal: int iarray] (Tensor.dims a) (Tensor.dims b)
+  &&
   match Tensor.type_ a, Tensor.type_ b with
-  | T Float, T Float when [%equal: int iarray] (Tensor.dims a) (Tensor.dims b) ->
+  | T Bool, T Bool -> Tensor.allclose a b
+  | T Float, T Float ->
     let flat t = Tensor.reshape t ~dims:[: Tensor.length t :] in
     let a = flat a
     and b = flat b in
-    List.for_all
-      (List.init (Tensor.length a) ~f:Fn.id)
-      ~f:(fun i ->
-        let x = Tensor.get_exn Float a [: i :] in
-        let y = Tensor.get_exn Float b [: i :] in
-        Float.( <= ) (Float.abs (x -. y)) (1e-6 +. (1e-5 *. Float.abs y)))
+    List.range 0 (Tensor.length a)
+    |> List.for_all ~f:(fun i ->
+      let x = Tensor.get_exn Float a [: i :] in
+      let y = Tensor.get_exn Float b [: i :] in
+      Float.(x = y)
+      || (Float.is_nan x && Float.is_nan y)
+      || (Float.is_finite x
+          && Float.is_finite y
+          && Float.(abs (x - y) <= atol + (1e-5 * max (abs x) (abs y)))))
   | _, _ -> false
 ;;
 
-let%expect_test "eval expr vs xla" =
-  Core_unix.putenv ~key:"TF_CPP_MIN_LOG_LEVEL" ~data:"2";
-  (* Multi-op programs (not just single ops) exercise compositions across both backends. *)
+let compare_backends ?(atol = 1e-8) input ~f =
+  let eager = eval ~f:(fun () -> f input) |> Value.to_tensor_exn in
+  let jit = Staged.unstage (Fox_jit.jit' ~f ()) input |> Value.to_tensor_exn in
+  let torch = Fox_torch.Pytorch.handle ~f:(fun () -> f input) |> Value.to_tensor_exn in
+  if not (tensors_close ~atol eager jit && tensors_close ~atol eager torch)
+  then raise_s [%message (eager : Tensor.t) (jit : Tensor.t) (torch : Tensor.t)];
+  eager
+;;
+
+let check_backends input ~f = compare_backends input ~f |> [%sexp_of: Tensor.t] |> print_s
+
+let test_programs ~gradients =
   List.iter [ 1; 2; 3; 4 ] ~f:(fun op_nums ->
+    let programs = fun_generator ~op_nums in
+    let programs =
+      match gradients with
+      | false -> programs
+      | true ->
+        Generator.filter programs ~f:(fun (_, expr) ->
+          match
+            Expr.return_vals expr |> Nonempty_list.hd |> Expr.Atom.shape |> Shape.type_
+          with
+          | T Float -> true
+          | T Bool -> false)
+    in
     Quickcheck.test
-      (fun_generator ~op_nums)
+      programs
       ~trials:100
       ~sexp_of:(fun (tensor, expr) ->
         [%sexp
@@ -471,36 +493,20 @@ let%expect_test "eval expr vs xla" =
           }])
       ~f:(fun (tensor, expr) ->
         let f value = eval_expr' expr value in
-        let value = Value.of_tensor tensor in
-        let eval_result = eval ~f:(fun () -> f value) in
-        let xla_result = Staged.unstage (Fox_jit.jit' ~f ()) value in
-        assert (agree (Value.to_tensor_exn eval_result) (Value.to_tensor_exn xla_result))))
+        let f =
+          match gradients with
+          | false -> f
+          | true -> fun x -> grad' ~x ~f:(fun x -> f x |> Value.sum)
+        in
+        ignore (compare_backends ~atol:1e-6 (Value.of_tensor tensor) ~f : Tensor.t)))
 ;;
 
-(* torch's transcendental ops (exp/sin/...) and its reductions differ from OCaml's libm
-   and sequential reductions by a few ULPs. The eager backend's [Tensor.allclose] uses
-   [Float.robustly_compare], whose tolerance is absolute (~1e-7), so at large magnitudes
-   it demands near-bit-exactness and rejects those ULP-level differences. Compare with a
-   relative tolerance instead (NaNs and infinities still must match exactly). *)
-let tensors_close a b =
-  [%equal: int iarray] (Tensor.dims a) (Tensor.dims b)
-  &&
-  match Tensor.type_ a, Tensor.type_ b with
-  | T Bool, T Bool -> Tensor.allclose a b
-  | T Float, T Float ->
-    let n = Tensor.length a in
-    let a = Tensor.reshape a ~dims:[: n :] in
-    let b = Tensor.reshape b ~dims:[: n :] in
-    List.range 0 n
-    |> List.for_all ~f:(fun i ->
-      let x = Tensor.get_exn Float a [: i :] in
-      let y = Tensor.get_exn Float b [: i :] in
-      Float.equal x y
-      || (Float.is_nan x && Float.is_nan y)
-      || Float.( <= )
-           (Float.abs (x -. y))
-           (1e-8 +. (1e-5 *. Float.max (Float.abs x) (Float.abs y))))
-  | _, _ -> false
+let%test_unit "random expressions across eager, JIT and Torch" =
+  test_programs ~gradients:false
+;;
+
+let%test_unit "random gradients across eager, JIT and Torch" =
+  test_programs ~gradients:true
 ;;
 
 let%expect_test "eval expr vs torch" =
@@ -564,15 +570,6 @@ let%expect_test "torch backend matches eager on fixed matmul/transpose/sum" =
   [%expect {| ((3) (7)) |}];
   run (fun v -> Value.mean v ~keep_dims:false);
   [%expect {| 2.5 |}]
-;;
-
-let check_backends input ~f =
-  let eager = eval ~f:(fun () -> f input) |> Value.to_tensor_exn in
-  let jit = Staged.unstage (Fox_jit.jit' ~f ()) input |> Value.to_tensor_exn in
-  let torch = Fox_torch.Pytorch.handle ~f:(fun () -> f input) |> Value.to_tensor_exn in
-  if not (tensors_close eager jit && tensors_close eager torch)
-  then raise_s [%message (eager : Tensor.t) (jit : Tensor.t) (torch : Tensor.t)];
-  print_s [%sexp (eager : Tensor.t)]
 ;;
 
 let%expect_test "softmax shifts each slice by its own maximum" =
@@ -682,14 +679,7 @@ let%expect_test "extrema propagate NaNs only within the affected slice" =
 let%expect_test "indexing and its linearization agree across eager, Torch and XLA" =
   let matrix rows = Value.of_tensor (Tensor.of_list2_exn Float rows) in
   let x = matrix [ [ 1.; 2.; 3. ]; [ 4.; 5.; 6. ] ] in
-  let run f =
-    let eager = eval ~f:(fun () -> f x) |> Value.to_tensor_exn in
-    let torch = Fox_torch.Pytorch.handle ~f:(fun () -> f x) |> Value.to_tensor_exn in
-    let jit = Staged.unstage (Fox_jit.jit' ~f ()) x |> Value.to_tensor_exn in
-    assert (tensors_close eager torch);
-    assert (tensors_close eager jit);
-    print_s [%sexp (eager : Tensor.t)]
-  in
+  let run f = check_backends x ~f in
   let f x =
     Value.concat
       [ Value.slice x ~dim:1 ~start:1 ~stop:2
@@ -776,39 +766,6 @@ let%expect_test "grad+jit vs grad+eval" =
     |}]
 ;;
 
-let%expect_test "eval grad expr vs xla" =
-  Core_unix.putenv ~key:"TF_CPP_MIN_LOG_LEVEL" ~data:"2";
-  List.iter [ 1; 2; 3; 4 ] ~f:(fun op_nums ->
-    Quickcheck.test
-      (fun_generator ~op_nums)
-      ~trials:100
-      ~sexp_of:(fun (tensor, expr) ->
-        [%sexp
-          { op_nums : int
-          ; tensor : Tensor.t
-          ; expr : string = Expr.to_string_hum expr ~value_to_string:Value.to_string
-          }])
-      ~f:(fun (tensor, expr) ->
-        let f value =
-          grad'
-            ~f:(fun value ->
-              let expr_result = eval_expr' expr value in
-              let expr_result_shape = Value.shape expr_result in
-              match Shape.type_ expr_result_shape with
-              | T Float -> Value.sum expr_result
-              | T Bool ->
-                (* TODO: somehow prevent return type from being a boolean? *)
-                (* We can't really differentiate bool tensors, so we just sum the input
-                   instead. *)
-                Value.sum value)
-            ~x:value
-        in
-        let value = Value.of_tensor tensor in
-        let eval_result = eval ~f:(fun () -> f value) in
-        let xla_result = Staged.unstage (Fox_jit.jit' ~f ()) value in
-        assert (agree (Value.to_tensor_exn eval_result) (Value.to_tensor_exn xla_result))))
-;;
-
 let%expect_test "permutations and their inverses across backends" =
   let x =
     Tensor.Typed.arange 12
@@ -816,13 +773,7 @@ let%expect_test "permutations and their inverses across backends" =
     |> Tensor.reshape ~dims:[: 2; 2; 3 :]
     |> Value.of_tensor
   in
-  let check f =
-    let eager = eval ~f:(fun () -> f x) |> Value.to_tensor_exn in
-    let torch = Fox_torch.Pytorch.handle ~f:(fun () -> f x) |> Value.to_tensor_exn in
-    let jit = Staged.unstage (Fox_jit.jit' ~f ()) x |> Value.to_tensor_exn in
-    assert (tensors_close eager torch && tensors_close eager jit);
-    print_s [%sexp (eager : Tensor.t)]
-  in
+  let check f = check_backends x ~f in
   let permute = Value.permute ~axes:[: 1; 2; 0 :] in
   check permute;
   check Value.transpose;
