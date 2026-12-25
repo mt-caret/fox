@@ -161,7 +161,7 @@ let rec requirements statics e =
 
 type argument =
   { label : string option
-  ; name : string
+  ; name : string option
   ; pat : pattern
   ; ty : core_type
   }
@@ -171,18 +171,36 @@ let argument param =
   | Pparam_val (Optional _, _, _) ->
     error ~loc:param.pparam_loc "optional arguments are not supported"
   | Pparam_val
-      ( label
-      , None
-      , ({ ppat_desc = Ppat_constraint ({ ppat_desc = Ppat_var name; _ }, Some ty, [])
-         ; _
-         } as pat) ) ->
+      (label, None, ({ ppat_desc = Ppat_constraint (inner, Some ty, []); _ } as pat)) ->
     let label =
       match label with
       | Labelled label -> Some label
       | _ -> None
     in
-    { label; name = name.txt; pat; ty }
-  | _ -> error ~loc:param.pparam_loc "expected (name : type) or ~(name : type)"
+    let name =
+      match label, inner.ppat_desc with
+      | Some label, _ -> Some label
+      | None, (Ppat_var name | Ppat_alias (_, name)) -> Some name.txt
+      | None, _ -> None
+    in
+    { label; name; pat; ty }
+  | _ ->
+    error ~loc:param.pparam_loc "expected (pattern : type) or ~label:(pattern : type)"
+;;
+
+(* Static dimensions refer to the variables bound by the pattern, independently of the
+   argument's label or the name used in diagnostics. *)
+let static_names =
+  object
+    inherit [string list] Ast_traverse.fold as super
+    method! attributes _ names = names
+
+    method! pattern pat names =
+      let names = super#pattern pat names in
+      match pat.ppat_desc with
+      | Ppat_var name | Ppat_alias (_, name) -> name.txt :: names
+      | _ -> names
+  end
 ;;
 
 let arg_label = function
@@ -235,16 +253,18 @@ let rec expand_function ~loc ~name ~requires expr =
     | _ -> error ~loc "annotate the arguments and return type of the Fox function"
   in
   let fixed, dynamic = split_static (List.map argument params) in
-  let statics = List.map (fun arg -> arg.name) fixed in
+  let statics =
+    List.fold_left (fun acc arg -> static_names#pattern arg.pat acc) [] fixed
+  in
   let labels = List.map (fun arg -> arg.label) dynamic in
   let input =
     product
       ~loc
       labels
-      (List.map
-         (fun arg ->
+      (List.mapi
+         (fun i arg ->
            let loc = arg.ty.ptyp_loc in
-           let name = Option.value arg.label ~default:arg.name in
+           let name = Option.value arg.name ~default:("arg" ^ string_of_int (i + 1)) in
            [%expr Fox.Spec.named [%e estring ~loc name] [%e spec statics arg.ty]])
          dynamic)
   in

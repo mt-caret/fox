@@ -108,10 +108,9 @@ module Model = struct
     Value.add y (Value.broadcast b ~dims:(Value.dims y))
   ;;
 
-  let%fox run (model : t) ~(x : (Value.t[@shape [ batch; 784 ]]))
+  let%fox run ({ h1; b1; h2; b2; h3; b3 } : t) ~(x : (Value.t[@shape [ batch; 784 ]]))
     : (Value.t[@shape [ batch; 10 ]])
     =
-    let { h1; b1; h2; b2; h3; b3 } = model in
     let hidden1 : (Value.t[@shape [ batch; 128 ]]) =
       (linear [@fox]) ~h:h1 ~b:b1 x |> Value.sigmoid
     in

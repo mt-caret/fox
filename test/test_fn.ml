@@ -74,11 +74,40 @@ end = struct
   [@@deriving fox]
 end
 
-let%fox predict (model : Model.t) (x : (Value.t[@shape [ batch; features ]]))
+let%fox predict ({ w; bias } : Model.t) (x : (Value.t[@shape [ batch; features ]]))
   : (Value.t[@shape [ batch ]])
   =
-  let y = Value.matmul x model.w in
-  Value.add y (Value.broadcast model.bias ~dims:(Value.dims y))
+  let y = Value.matmul x w in
+  Value.add y (Value.broadcast bias ~dims:(Value.dims y))
+;;
+
+let%test_unit "destructured records keep their input contracts and gradient structure" =
+  let objective =
+    fun%fox ~model:({ w; bias } : Model.t) (x : (Value.t[@shape [ features ]])) : Value.t ->
+    Value.add (Value.sum (Value.mul w x)) bias
+  in
+  let model : Model.t = { w = vector [ 2.; 3. ]; bias = Value.of_float 1. } in
+  let x = vector [ 4.; 5. ] in
+  let with_model = Fox.jit (Fox.grad objective) ~model in
+  let ~model:dm, dx = with_model x in
+  expect_value dm.w x;
+  expect_value dm.bias (Value.of_float 1.);
+  expect_value dx model.w;
+  let bad = { model with bias = x } in
+  expect_error
+    (fun () -> Fox.jit objective ~model:bad x)
+    [ "path model.bias"; "rank mismatch" ];
+  expect_error
+    (fun () -> Fox.jit predict bad (matrix [ [ 1.; 2. ] ]))
+    [ "path arg1.bias"; "rank mismatch" ]
+;;
+
+let%test_unit "a whole-pattern alias names even the fields omitted by the pattern" =
+  let%fox total ({ w; _ } as params : Model.t) : Value.t =
+    Value.add (Value.sum w) params.bias
+  in
+  let bad : Model.t = { w = vector [ 2.; 3. ]; bias = vector [ 1. ] } in
+  expect_error (fun () -> Fox.Fn.call total bad) [ "path params.bias"; "rank mismatch" ]
 ;;
 
 let%fox loss
@@ -186,8 +215,7 @@ let%test_unit "optional shapes and scalar results for gradients" =
   expect_error (fun () -> Fox.jit (Fox.grad multiply) v v) [ "float scalar" ]
 ;;
 
-let%fox affine (x : Value.t) (params : Value.t * Value.t) : Value.t =
-  let scale, bias = params in
+let%fox affine (x : Value.t) ((scale, bias) : Value.t * Value.t) : Value.t =
   Value.O.((x * scale) + bias)
 ;;
 
@@ -357,6 +385,21 @@ let%test_unit "intermediate dimensions use the static parameter despite shadowin
   expect_error (fun () -> run ~x) [ "blocks"; "path h"; "shape mismatch" ]
 ;;
 
+let%test_unit "static tuple patterns bind all dimensions used in the shape contract" =
+  let%fox reshape
+    ~dims:((rows, cols) : (int * int[@static]))
+    (x : (Value.t[@shape [ rows * cols ]]))
+    : (Value.t[@shape [ rows; cols ]])
+    =
+    Value.reshape x ~dims:[: rows; cols :]
+  in
+  let run = Fox.jit (reshape ~dims:(2, 3)) in
+  expect_value
+    (run (vector [ 1.; 2.; 3.; 4.; 5.; 6. ]))
+    (matrix [ [ 1.; 2.; 3. ]; [ 4.; 5.; 6. ] ]);
+  expect_error (fun () -> run (vector [ 1.; 2. ])) [ "path x"; "shape mismatch" ]
+;;
+
 module Named = struct
   let%fox affine ~(scale : Value.t) (x : Value.t) ~bias:(b : Value.t) : Value.t =
     Value.O.((scale * x) + b)
@@ -390,8 +433,9 @@ let%test_unit "labels survive currying, aliases, reordered calls, JIT and gradie
 ;;
 
 let%test_unit "labelled tuples round trip as a single argument and as a result" =
-  let%fox swap (pair : left:Value.t * right:Value.t) : right:Value.t * left:Value.t =
-    let ~left, ~right = pair in
+  let%fox swap ((~left, ~right) : left:Value.t * right:Value.t)
+    : right:Value.t * left:Value.t
+    =
     ~right, ~left
   in
   let left, right = Value.of_float 1., Value.of_float 2. in

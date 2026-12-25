@@ -110,12 +110,12 @@ module Model = struct
 end
 
 let%fox predict
-  (model : Model.t)
+  ({ w; bias } : Model.t)
   (x : Value.t [@shape [batch; features]])
   : (Value.t [@shape [batch]])
   =
-  let y = Value.matmul x model.w in
-  Value.add y (Value.broadcast model.bias ~dims:(Value.dims y))
+  let y = Value.matmul x w in
+  Value.add y (Value.broadcast bias ~dims:(Value.dims y))
 ;;
 
 let%fox loss
@@ -173,6 +173,15 @@ module paths, aliases, and expressions such as `(chunk 4 [@fox])` after
 supplying static parameters. The resulting OCaml function supports partial
 application and reordering of labelled arguments. Fox checks the contract
 when all dynamic arguments have been supplied.
+
+You can destructure a record or tuple directly in a `let%fox` or `fun%fox`
+parameter. In `predict`, `({ w; bias } : Model.t)` takes one model. The
+gradient of `loss` with respect to that model still has type `Model.t`.
+Fox checks the entire input, including fields omitted by the pattern.
+Diagnostics use the argument label, then
+the variable or `as` alias, then the dynamic argument position. For example,
+`predict` reports `arg1.bias`, while `~model:({ w; bias } : Model.t)` would
+report `model.bias`.
 
 `Fox.jit f` preserves the argument order, labels, and currying of the
 `let%fox` declaration. Use `Fox.jit_uncurried f` to pass the inputs together
@@ -283,6 +292,7 @@ run before XLA compilation or execution. The existing XLA path accepts
 float inputs and retraces on every call to observe changing captures.
 
 Use leading `[@static]` parameters to construct a specialized function.
+Each integer bound by a static pattern can appear in shape expressions.
 For example, `Fox.jit (chunk 4)` accepts a vector whose length is divisible
 by four.
 
