@@ -14,21 +14,67 @@ module Fn = struct
 
   type check_shape = Value.t Spec.t -> Value.t -> Value.t
 
-  type (_, _) with_call =
+  (* OCaml labels are part of the arrow type. The PPX instantiates one polymorphic packing
+     function at the result types of the original function, its gradient, and its
+     value/gradient pair. Each of these also supports an extra direction or cotangent
+     argument. *)
+  type ('a, 'b, 'call, 'jvp, 'vjp) calls =
+    { curry : ('a -> 'b) -> 'call
+    ; jvp : ('a -> tangents:'a -> 'b * 'b) -> 'jvp
+    ; vjp : ('a -> cotangents:'b -> 'b * 'a) -> 'vjp
+    }
+
+  type (_, _, _, _) descriptor =
     | Fn :
         { name : string
         ; input : 'a Spec.t
         ; output : 'b Spec.t
         ; requires : (Dim.t * Dim.t) list
         ; body : check_shape:check_shape -> 'a -> 'b
-        ; curry : ('a -> 'b) -> 'call
+        ; calls : 'calls
+        ; grad : 'grad
+        ; grad_and_value : 'both
         }
-        -> ('a -> 'b, 'call) with_call
+        -> ('a -> 'b, 'calls, 'grad, 'both) descriptor
 
-  type 'f t = ('f, 'f) with_call
+  type ('a, 'b, 'call) packed =
+    ('a, 'b, 'call, 'a -> tangents:'a -> 'b * 'b, 'a -> cotangents:'b -> 'b * 'a) calls
 
-  let create_with_call ?(requires = []) ~name ~input ~output ~curry body =
-    Fn { name; input; output; requires; body; curry }
+  type ('f, 'call) with_call =
+    ( 'f
+      , ('a, 'b, 'call) packed
+      , ('a, 'a, 'a -> 'a) packed
+      , ('a, Value.t * 'a, 'a -> Value.t * 'a) packed )
+      descriptor
+    constraint 'f = 'a -> 'b
+
+  type 'f t = ('f, 'f) with_call constraint 'f = 'a -> 'b
+
+  let tupled_calls = { curry = Core.Fn.id; jvp = Core.Fn.id; vjp = Core.Fn.id }
+
+  let create_with_calls
+    ?(requires = [])
+    ~name
+    ~input
+    ~output
+    ~calls
+    ~grad
+    ~grad_and_value
+    body
+    =
+    Fn { name; input; output; requires; body; calls; grad; grad_and_value }
+  ;;
+
+  let create_with_call ?requires ~name ~input ~output ~curry body =
+    create_with_calls
+      ?requires
+      ~name
+      ~input
+      ~output
+      ~calls:{ tupled_calls with curry }
+      ~grad:tupled_calls
+      ~grad_and_value:tupled_calls
+      body
   ;;
 
   let create ?requires ~name ~input ~output body =
@@ -41,14 +87,15 @@ module Fn = struct
       (fun ~check_shape:_ -> body)
   ;;
 
-  let tupled (type a b) (Fn fn : (a -> b, _) with_call) : (a -> b) t =
-    Fn { fn with curry = Core.Fn.id }
+  let tupled (type a b) (Fn fn : (a -> b, _, _, _) descriptor) : (a -> b) t =
+    Fn
+      { fn with calls = tupled_calls; grad = tupled_calls; grad_and_value = tupled_calls }
   ;;
 
-  let input (type a b) (Fn fn : (a -> b, _) with_call) = fn.input
-  let output (type a b) (Fn fn : (a -> b, _) with_call) = fn.output
+  let input (type a b) (Fn fn : (a -> b, _, _, _) descriptor) = fn.input
+  let output (type a b) (Fn fn : (a -> b, _, _, _) descriptor) = fn.output
 
-  let signature (type f) (Fn fn : (f, _) with_call) =
+  let signature (type f) (Fn fn : (f, _, _, _) descriptor) =
     { name = fn.name
     ; input = Spec.schema fn.input
     ; output = Spec.schema fn.output
@@ -56,7 +103,7 @@ module Fn = struct
     }
   ;;
 
-  let call (type a b) (Fn fn : (a -> b, _) with_call) x =
+  let call (type a b) (Fn fn : (a -> b, _, _, _) descriptor) x =
     let check f =
       try f () with
       | exn -> Exn.reraise exn ("Fox function " ^ fn.name)
@@ -87,14 +134,17 @@ module Fn = struct
     result
   ;;
 
-  let curried (type a b c) (Fn fn as t : (a -> b, c) with_call) = fn.curry (call t)
+  let curried (type a b c) (Fn fn as t : (a -> b, (a, b, c, _, _) calls, _, _) descriptor)
+    =
+    fn.calls.curry (call t)
+  ;;
 
-  let trace (type a b) (Fn fn as t : (a -> b, _) with_call) ~in_tree_def =
+  let trace (type a b) (Fn fn as t : (a -> b, _, _, _) descriptor) ~in_tree_def =
     build_expr (Spec.treeable fn.input) (Spec.treeable fn.output) ~f:(call t) ~in_tree_def
   ;;
 end
 
-let jit_uncurried (type a b) ?print_hlo (Fn.Fn fn as t : (a -> b, _) Fn.with_call) =
+let jit_uncurried (type a b) ?print_hlo (Fn.Fn fn as t : (a -> b, _, _, _) Fn.descriptor) =
   Fox_jit.jit
     (Spec.treeable fn.input)
     (Spec.treeable fn.output)
@@ -104,55 +154,67 @@ let jit_uncurried (type a b) ?print_hlo (Fn.Fn fn as t : (a -> b, _) Fn.with_cal
   |> Staged.unstage
 ;;
 
-let jit (type a b c) ?print_hlo (Fn.Fn fn as t : (a -> b, c) Fn.with_call) =
-  fn.curry (jit_uncurried ?print_hlo t)
+let jit
+  (type a b c)
+  ?print_hlo
+  (Fn.Fn fn as t : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
+  =
+  fn.calls.curry (jit_uncurried ?print_hlo t)
 ;;
 
-let jvp (type a b) (Fn.Fn fn as t : (a -> b, _) Fn.with_call) =
-  Fn.create
+let jvp (type a b) (Fn.Fn fn as t : (a -> b, _, _, _) Fn.descriptor) =
+  Fn.create_with_call
+    ~curry:(fun call ->
+      fn.calls.Fn.jvp (fun primals ~tangents -> call (primals, tangents)))
     ~name:("jvp " ^ fn.name)
     ~input:(Spec.pair fn.input fn.input)
     ~output:(Spec.pair fn.output fn.output)
     ~requires:fn.requires
-    (fun (primals, tangents) ->
-       Fox_core.jvp
-         (Spec.treeable fn.input)
-         (Spec.treeable fn.output)
-         ~f:(Fn.call t)
-         ~primals
-         ~tangents)
+    (fun ~check_shape:_ (primals, tangents) ->
+      Fox_core.jvp
+        (Spec.treeable fn.input)
+        (Spec.treeable fn.output)
+        ~f:(Fn.call t)
+        ~primals
+        ~tangents)
 ;;
 
-let vjp (type a b) (Fn.Fn fn as t : (a -> b, _) Fn.with_call) =
-  Fn.create
+let vjp (type a b) (Fn.Fn fn as t : (a -> b, _, _, _) Fn.descriptor) =
+  Fn.create_with_call
+    ~curry:(fun call ->
+      fn.calls.Fn.vjp (fun primals ~cotangents -> call (primals, cotangents)))
     ~name:("vjp " ^ fn.name)
     ~input:(Spec.pair fn.input fn.output)
     ~output:(Spec.pair fn.output fn.input)
     ~requires:fn.requires
-    (fun (primals, cotangents) ->
-       let y, pullback =
-         Fox_core.vjp
-           (Spec.treeable fn.input)
-           (Spec.treeable fn.output)
-           ~f:(Fn.call t)
-           ~primals
-       in
-       y, pullback cotangents)
+    (fun ~check_shape:_ (primals, cotangents) ->
+      let y, pullback =
+        Fox_core.vjp
+          (Spec.treeable fn.input)
+          (Spec.treeable fn.output)
+          ~f:(Fn.call t)
+          ~primals
+      in
+      y, pullback cotangents)
 ;;
 
 let differentiate
   (type a)
   ~name
-  (Fn.Fn fn as t : (a -> Value.t, _) Fn.with_call)
+  (Fn.Fn fn as t : (a -> Value.t, _, _, _) Fn.descriptor)
+  ~calls
   ~output
   ~result
   =
-  Fn.create
+  Fn.create_with_calls
+    ~calls:(calls fn.grad fn.grad_and_value)
+    ~grad:fn.grad
+    ~grad_and_value:fn.grad_and_value
     ~name:(name ^ " " ^ fn.name)
     ~input:fn.input
     ~output:(output fn.input)
     ~requires:fn.requires
-    (fun x ->
+    (fun ~check_shape:_ x ->
       let value, gradient =
         Fox_core.grad_and_value (Spec.treeable fn.input) ~x ~f:(fun x ->
           let y = Fn.call t x in
@@ -167,10 +229,18 @@ let differentiate
 
 let grad_and_value t =
   differentiate
+    ~calls:(fun _ both -> both)
     ~name:"grad_and_value"
     t
     ~output:(Spec.pair Spec.scalar)
     ~result:(fun y dy -> y, dy)
 ;;
 
-let grad t = differentiate ~name:"grad" t ~output:Core.Fn.id ~result:(fun _ dy -> dy)
+let grad t =
+  differentiate
+    ~calls:(fun grad _ -> grad)
+    ~name:"grad"
+    t
+    ~output:Core.Fn.id
+    ~result:(fun _ dy -> dy)
+;;

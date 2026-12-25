@@ -193,14 +193,28 @@ let run_tuple = Fox.jit_uncurried affine
 
 `shifted ~scale x` and `run_tuple (~scale, x, ~bias:(Value.of_float 1.))`
 give the same result. Tuples use declaration order and retain the labels of
-named arguments. A single argument passes through directly. Gradients use
-the same tuple structure, so `Fox.jit (Fox.grad affine) (~scale, x, ~bias)`
-returns a tuple with labels `scale` and `bias` on its first and last fields.
+named arguments. A single argument passes through directly. Use
+`Fox.Fn.tupled f` where a signature requires `'f Fox.Fn.t` or to explicitly
+group all the arguments before transforming a function.
 
-The inferred type `('tupled, 'curried) Fox.Fn.with_call` records both calling
-conventions. Use `Fox.Fn.tupled f` where a signature requires the original
-`'f Fox.Fn.t`. Manually created functions and the results of AD transforms
-use their tupled calling convention for both forms.
+`Fox.grad` and `Fox.grad_and_value` preserve the original arguments, including
+labels and partial application. The gradient itself has the input structure.
+
+| Curried call | Result |
+| --- | --- |
+| `Fox.jit (Fox.grad loss) model x y` | `(dmodel, dx, dy)` |
+| `Fox.jit (Fox.grad affine) ~scale x ~bias` | `(~scale:ds, dx, ~bias:db)` |
+| `Fox.jit (Fox.grad_and_value affine) ~scale x ~bias` | `(value, (~scale:ds, dx, ~bias:db))` |
+
+The same calls work under a Fox handler, e.g. `(Fox.grad loss [@fox]) model x y`.
+For a directional derivative, pass the direction as one extra labelled argument.
+`Fox.jit (Fox.jvp affine) ~scale x ~bias ~tangents` takes a tangent tuple
+`(~scale:ds, dx, ~bias:db)`. For `Fox.vjp`, pass `~cotangents` matching the
+output instead. This also works for `Fox.jvp (Fox.grad affine)`.
+
+`Fox.jit_uncurried (Fox.jvp affine)` takes `((~scale, x, ~bias), tangents)`.
+If you apply another JVP or VJP to a JVP or VJP, pass that whole pair as
+the first argument, followed by the new direction.
 
 ### Choosing which inputs to differentiate
 

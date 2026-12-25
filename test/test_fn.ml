@@ -28,11 +28,13 @@ let%test_unit "function transformations retain the dictionaries and shape contra
   let y, g = Fox.jit (Fox.grad_and_value f) x in
   expect_value y (Value.of_float 13.);
   expect_value g dx;
-  let _, tangent = Fox.jit (Fox.jvp f) (x, vector [ 1.; 1. ]) in
+  let _, tangent = Fox.jit (Fox.jvp f) x ~tangents:(vector [ 1.; 1. ]) in
   expect_value tangent (Value.of_float 10.);
-  let _, cotangent = Fox.jit (Fox.vjp f) (x, Value.of_float 2.) in
+  let _, cotangent = Fox.jit (Fox.vjp f) x ~cotangents:(Value.of_float 2.) in
   expect_value cotangent (vector [ 8.; 12. ]);
-  expect_error (fun () -> Fox.jit (Fox.jvp f) (x, vector [ 1. ])) [ "Fox shape mismatch" ];
+  expect_error
+    (fun () -> Fox.jit (Fox.jvp f) x ~tangents:(vector [ 1. ]))
+    [ "Fox shape mismatch" ];
   let trace = Fox.Fn.trace f ~in_tree_def:(Value.tree_def ~dims:[: 7 :]) in
   [%test_eq: int iarray list] (Value_tree.Def.flatten trace.out_tree_def) [ [::] ]
 ;;
@@ -128,11 +130,16 @@ let%test_unit "the gradient has the full input structure and shape contract" =
   let model : Model.t = { w = vector [ 2.; 3. ]; bias = Value.of_float 1. } in
   let x = matrix [ [ 1.; 0. ]; [ 0.; 1. ] ] in
   let y = vector [ 2.; 2. ] in
-  let dm, dx, dy = Fox.jit grad (model, x, y) in
+  let dm, dx, dy = Fox.jit (Fox.grad loss) model x y in
   expect_value dm.w (vector [ 2.; 4. ]);
   expect_value dm.bias (Value.of_float 6.);
   expect_value dx (matrix [ [ 4.; 6. ]; [ 8.; 12. ] ]);
-  expect_value dy (vector [ -2.; -4. ])
+  expect_value dy (vector [ -2.; -4. ]);
+  let dm', dx', dy' = Fox.jit_uncurried grad (model, x, y) in
+  expect_value dm'.w dm.w;
+  expect_value dm'.bias dm.bias;
+  expect_value dx' dx;
+  expect_value dy' dy
 ;;
 
 let%fox flatten (x : (Value.t[@shape [ h; w ]])) : (Value.t[@shape [ h * w ]]) =
@@ -176,7 +183,7 @@ let%test_unit "optional shapes and scalar results for gradients" =
   let%fox fixed_x (v : Value.t) : Value.t = Fox.Fn.call multiply (x, v) in
   expect_value (eval ~f:(fun () -> Fox.Fn.call (Fox.grad fixed_x) y)) x;
   let v = vector [ 1.; 2. ] in
-  expect_error (fun () -> Fox.jit (Fox.grad multiply) (v, v)) [ "float scalar" ]
+  expect_error (fun () -> Fox.jit (Fox.grad multiply) v v) [ "float scalar" ]
 ;;
 
 let%fox affine (x : Value.t) (params : Value.t * Value.t) : Value.t =
@@ -190,7 +197,7 @@ let%test_unit "a local objective can differentiate two inputs and capture a thir
     let%fox objective (x : Value.t) (bias : Value.t) : Value.t =
       (affine [@fox]) x (scale, bias)
     in
-    Fox.Fn.call (Fox.grad objective) (x, bias)
+    (Fox.grad objective [@fox]) x bias
   in
   let run = Fox.jit gradients in
   List.iter [ 3.; 5. ] ~f:(fun scale ->
@@ -225,11 +232,11 @@ let%test_unit "a nested Fox function can capture an outer differentiation input"
   let run = Fox.jit (Fox.grad dot) in
   let weights = vector [ 2.; 3. ] in
   let x = vector [ 4.; 5. ] in
-  let dw, dx = run (weights, x) in
+  let dw, dx = run weights x in
   expect_value dw x;
   expect_value dx weights;
   expect_error
-    (fun () -> run (weights, vector [ 1. ]))
+    (fun () -> run weights (vector [ 1. ]))
     [ "dot"; "path x"; "shape mismatch" ]
 ;;
 
@@ -376,7 +383,7 @@ let%test_unit "labels survive currying, aliases, reordered calls, JIT and gradie
     Fox.Fn.tupled fn
   in
   expect_value (eval ~f:(fun () -> Fox.Fn.call tupled args)) expected;
-  let ~scale:ds, dx, ~bias:db = Fox.jit (Fox.grad fn) args in
+  let ~scale:ds, dx, ~bias:db = Fox.jit (Fox.grad fn) ~scale x ~bias in
   expect_value ds x;
   expect_value dx scale;
   expect_value db (Value.of_float 1.)
@@ -414,4 +421,46 @@ let%test_unit "positional partial application delays the contract check until th
   let with_x = (dot [@fox]) (vector [ 2.; 3. ]) in
   expect_value (eval ~f:(fun () -> with_x (vector [ 1.; 2. ]))) (Value.of_float 8.);
   expect_error (fun () -> with_x (vector [ 1. ])) [ "dot"; "path y"; "shape mismatch" ]
+;;
+
+let%test_unit "labelled AD calls preserve partial application and packed seeds" =
+  let scale, x, bias = Value.of_float 2., Value.of_float 3., Value.of_float 4. in
+  let seed = Value.of_float 2. in
+  let tangents = ~scale:seed, seed, ~bias:seed in
+  let run = Fox.jit (Fox.grad_and_value Named.affine) in
+  let partial = run ~bias in
+  let y, (~scale:ds, dx, ~bias:db) = partial x ~scale in
+  expect_value y (Value.of_float 10.);
+  expect_value ds x;
+  expect_value dx scale;
+  expect_value db (Value.of_float 1.);
+  let ~scale:ds', dx', ~bias:db' =
+    eval ~f:(fun () -> (Fox.grad Named.affine [@fox]) ~bias x ~scale)
+  in
+  expect_value ds' ds;
+  expect_value dx' dx;
+  expect_value db' db;
+  let push = Fox.jit (Fox.jvp Named.affine) in
+  let primal, tangent = push ~bias x ~scale ~tangents in
+  expect_value primal y;
+  expect_value tangent (Value.of_float 12.);
+  let pull = Fox.jit (Fox.vjp Named.affine) in
+  let primal, (~scale:ds, dx, ~bias:db) = pull ~scale x ~bias ~cotangents:seed in
+  expect_value primal y;
+  expect_value ds (Value.of_float 6.);
+  expect_value dx (Value.of_float 4.);
+  expect_value db seed;
+  let packed = Fox.jit_uncurried (Fox.jvp Named.affine) in
+  let _, tangent' = packed ((~scale, x, ~bias), tangents) in
+  expect_value tangent' tangent
+;;
+
+let%test_unit "differentiate a labelled gradient with a direction" =
+  let scale, x, bias = Value.of_float 2., Value.of_float 3., Value.of_float 4. in
+  let tangents = ~scale, x, ~bias in
+  let push = Fox.jit (Fox.jvp (Fox.grad Named.affine)) in
+  let _, (~scale:ds, dx, ~bias:db) = push ~scale x ~bias ~tangents in
+  expect_value ds x;
+  expect_value dx scale;
+  expect_value db (Value.of_float 0.)
 ;;

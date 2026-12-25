@@ -261,14 +261,25 @@ let rec expand_binding binding =
       (pvar ~loc check)
       (pexp_fun ~loc Nolabel None pat (pexp_constraint ~loc body result))
   in
+  let adapter = gen_symbol ~prefix:"curry" () in
+  let calls = gen_symbol ~prefix:"calls" () in
   let create =
     [%expr
-      Fox.Fn.create_with_call
+      let [%p pvar ~loc adapter] = [%e curry ~loc labels] in
+      let [%p pvar ~loc calls] =
+        { Fox.Fn.curry = [%e evar ~loc adapter]
+        ; jvp = [%e evar ~loc adapter]
+        ; vjp = [%e evar ~loc adapter]
+        }
+      in
+      Fox.Fn.create_with_calls
         ~name:[%e estring ~loc name]
         ~requires:[%e elist ~loc requires]
         ~input:[%e input]
         ~output:[%e output]
-        ~curry:[%e curry ~loc labels]
+        ~calls:[%e evar ~loc calls]
+        ~grad:[%e evar ~loc calls]
+        ~grad_and_value:[%e evar ~loc calls]
         [%e fn]]
   in
   let create =
