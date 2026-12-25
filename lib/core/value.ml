@@ -49,13 +49,26 @@ let to_tensor_exn t =
       (coerce_exn t ~type_id:(Type.type_equal_id type_ |> Tensor.Typed.type_equal_id))
 ;;
 
-let to_typed_tensor_exn type_ t = to_tensor_exn t |> Tensor.to_typed_exn type_
+let to_typed_tensor_exn expected t =
+  let actual = type_ t in
+  if not (Type.Packed.equal actual (T expected))
+  then
+    raise_s
+      [%message
+        "Value.to_typed_tensor_exn: type mismatch"
+          (expected : _ Type.t)
+          (actual : Type.Packed.t)];
+  to_tensor_exn t |> Tensor.to_typed_exn expected
+;;
 
 let of_float ?(type_ : float Type.t = Float) x =
   of_typed_tensor (Tensor.Typed.of_lit type_ x)
 ;;
 
 let to_float_exn t =
+  if not (Iarray.is_empty (dims t))
+  then
+    raise_s [%message "Value.to_float_exn: expected a scalar" ~dims:(dims t : int iarray)];
   to_typed_tensor_exn (Type.Packed.float_exn (type_ t)) t |> Tensor.Typed.item
 ;;
 

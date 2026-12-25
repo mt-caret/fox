@@ -70,6 +70,15 @@ let%test_unit "mixed inputs, retained owners, captured weights and eager reads" 
   Fox_jit.release y
 ;;
 
+let%test_unit "type and shape errors need no download" =
+  let transfers = Transfers.create () in
+  let x = Fox_jit.device_put ~transfers (vector [ 1.; 2. ]) in
+  assert (Exn.does_raise (fun () -> Value.to_typed_tensor_exn Float32 x));
+  assert (Exn.does_raise (fun () -> Value.to_float_exn x));
+  [%test_eq: int] (Transfers.downloads transfers) 0;
+  Fox_jit.release x
+;;
+
 let%test_unit "invalid calls preserve donors before execution" =
   let other = Openxla.Client.cpu () in
   let x = Fox_jit.device_put (vector [ 1.; 2. ]) in
