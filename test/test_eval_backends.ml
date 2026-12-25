@@ -587,6 +587,18 @@ let%expect_test "softmax shifts each slice by its own maximum" =
   [%expect {| ((0 0) (0.5 -0.5)) |}]
 ;;
 
+let%expect_test "softmax of empty batches and empty reduction axes" =
+  let x = Value.of_tensor (Tensor.of_list2_exn Float [ [ 1.; 2. ]; [ 3.; 4. ] ]) in
+  let empty_batch x = Value.slice x ~dim:0 ~start:1 ~stop:1 |> Value.softmax ~dim:1 in
+  let empty_rows x = Value.gather x ~dim:1 ~indices:[::] |> Value.softmax ~dim:1 in
+  check_backends x ~f:empty_batch;
+  [%expect {| ((dims (0 2))) |}];
+  check_backends x ~f:empty_rows;
+  [%expect {| ((dims (2 0))) |}];
+  check_backends x ~f:(fun x -> grad' ~x ~f:(fun x -> Value.sum (empty_batch x)));
+  [%expect {| ((0 0) (0 0)) |}]
+;;
+
 let%expect_test "select masks, branches and cotangents" =
   let x = Value.of_tensor (Tensor.of_list Float [ 1.; -2.; 3. ]) in
   let positive x = Value.gt x (Value.neg x) in

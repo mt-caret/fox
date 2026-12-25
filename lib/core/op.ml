@@ -584,13 +584,19 @@ module Make_operators (M : sig
   ;;
 
   let softmax ~dim value =
-    let max_value =
-      max value ~dims:(`Just [ dim ]) ~keep_dims:true |> broadcast ~dims:(dims value)
-    in
-    let exp_value = exp O.(value - max_value) in
-    let sum_exp_value =
-      sum exp_value ~dims:(`Just [ dim ]) ~keep_dims:true |> broadcast ~dims:(dims value)
-    in
-    O.(exp_value / sum_exp_value)
+    let shape = M.shape value in
+    let dims = `Just (Nonempty_list.singleton dim) in
+    match Iarray.mem shape.dims 0 ~equal:Int.equal with
+    | true ->
+      (* Check the axis and element type without materializing a reduction or broadcasting
+         into an empty dimension. *)
+      ignore (infer_shape_exn (Max { value = shape; dims; keep_dims = true }) : Shape.t);
+      value
+    | false ->
+      let expand x = broadcast x ~dims:shape.dims in
+      let peak = max value ~dims ~keep_dims:true |> expand in
+      let weights = exp O.(value - peak) in
+      let total = sum weights ~dims ~keep_dims:true |> expand in
+      O.(weights / total)
   ;;
 end
