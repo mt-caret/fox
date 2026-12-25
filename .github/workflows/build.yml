@@ -126,18 +126,17 @@ jobs:
           rm -f libtorch.zip
           echo "LIBTORCH=$PWD/libtorch" >> "$GITHUB_ENV"
 
-      # The compiled dependencies live in the local _opam switch, not ~/.opam; caching only
-      # ~/.opam would leave every run recompiling the whole tree. Both paths are cached,
-      # keyed on the lockfile, and refreshed automatically in the post-job step.
+      # Cache the compiled switch alongside opam's metadata. Keep the restore prefix
+      # separate from legacy opam-* switches that still pin the old xla.dev package.
       - name: Cache opam switch
         uses: actions/cache@v5
         with:
           path: |
             ~/.opam
             _opam
-          key: opam-${{ hashFiles('fox.opam.locked', 'opam-overlay/**') }}
+          key: fox-opam-openxla-${{ hashFiles('fox.opam.locked', 'opam-overlay/**') }}
           restore-keys: |
-            opam-
+            fox-opam-openxla-
 
       # The overlay provides the OpenXLA bindings and torch patched for CPU libtorch 2.7.x
       # (CUDA pieces stubbed; see lib/torch/README.md). It must out-rank the `oxcaml` repo so
