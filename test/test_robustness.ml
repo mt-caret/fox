@@ -47,22 +47,15 @@ let%expect_test "jit: a failed compilation does not poison later compilations" =
       ~return_vals:[ Var y ]
       ~out_tree_def:(Value.tree_def ~dims:[::])
   in
-  print_s
-    [%message
-      "ill-typed compilation"
-        ~r:
-          (Or_error.try_with (fun () ->
-             Fox_jit.xla_callable ill_typed |> (ignore : _ Staged.t -> unit))
-           : unit Or_error.t)];
+  (match Fox_jit.xla_callable ill_typed with
+   | exception Openxla.Error message ->
+     assert (String.is_substring message ~substring:"different element types")
+   | _ -> failwith "OpenXLA accepted a float plus a predicate");
   print_s
     [%message
       "unrelated valid jit still works"
         ~r:(jit (fun x -> Value.O.(x * x)) (vec [ 1.; -2.; 3. ]) : Tensor.t Or_error.t)];
-  [%expect
-    {|
-    ("ill-typed compilation"
-     (r
-      (Error "Binary op add with different element types: f64[] and pred[].: ")))
+  [%expect {|
     ("unrelated valid jit still works" (r (Ok (1 4 9))))
     |}]
 ;;
@@ -86,6 +79,83 @@ let%expect_test "jit: bool constants" =
     ((eager (true false true)) (jit (Ok (true false true))))
     ((eager (true true true)) (jit (Ok (true true true))))
     |}]
+;;
+
+let%expect_test "jit: mixed outputs and a changing boolean constant" =
+  let mask bits = Value.of_tensor (Tensor.of_list Bool bits) in
+  let current = ref (mask [ true; false ]) in
+  let run =
+    Fox_jit.jit
+      (module Value)
+      (module Treeable.Tuple2 (Value) (Value))
+      ~client:(Openxla.Client.cpu ())
+      ~f:(fun x -> Value.neg x, !current)
+      ()
+    |> Staged.unstage
+  in
+  let check () =
+    let values, flags = run (vec [ 1.; -2. ]) in
+    print_s
+      [%sexp
+        ((Value.to_tensor_exn values, Value.to_tensor_exn flags) : Tensor.t * Tensor.t)]
+  in
+  check ();
+  current := mask [ false; true ];
+  check ();
+  [%expect {|
+    ((-1 2) (true false))
+    ((-1 2) (false true))
+    |}]
+;;
+
+let%test_unit "jit donation follows single-use elementwise paths in output order" =
+  let module Pair = Treeable.Tuple2 (Value) (Value) in
+  let x = mat [ [ 1.; 2. ]; [ 3.; 4. ] ] in
+  let in_tree_def = Pair.tree_of_t (x, x) |> Value_tree.to_def in
+  let aliases f =
+    build_expr (module Pair) (module Pair) ~in_tree_def ~f
+    |> Fox_jit.donation_aliases
+    |> List.map ~f:(fun { parameter; output } -> parameter, output)
+  in
+  [%test_eq: (int * int) list]
+    (aliases (fun (x, y) -> Value.neg y, Value.O.(x * x)))
+    [ 1, 0; 0, 1 ];
+  (* [x] is shared. The second output can reuse [y]. *)
+  [%test_eq: (int * int) list]
+    (aliases (fun (x, y) -> Value.neg x, Value.O.(x + y)))
+    [ 1, 1 ];
+  (* Square matrices have matching dimensions even across a transpose or dot. *)
+  [%test_eq: (int * int) list]
+    (aliases (fun (x, y) -> Value.transpose x, Value.matmul y y))
+    [];
+  [%test_eq: (int * int) list]
+    (aliases (fun (x, y) -> Value.O.(x > x), Value.reshape y ~dims:[: 4 :]))
+    []
+;;
+
+let%test_unit "jit donation preserves host arguments, constants and earlier results" =
+  let bias = vec [ 3.; 5. ] in
+  let x = vec [ 1.; -2. ] in
+  let run =
+    Fox_jit.jit
+      (module Value)
+      (module Treeable.Tuple2 (Value) (Value))
+      ~f:(fun x -> Value.neg bias, Value.O.(x * x))
+      ()
+    |> Staged.unstage
+  in
+  let first = run x in
+  let second = run (vec [ 2.; -3. ]) in
+  let third = run x in
+  let check value expected =
+    assert (Tensor.allclose (Value.to_tensor_exn value) (Tensor.of_list Float expected))
+  in
+  check x [ 1.; -2. ];
+  check bias [ 3.; 5. ];
+  List.iter [ first; second; third ] ~f:(fun (neg_bias, _) -> check neg_bias [ -3.; -5. ]);
+  check (snd first) [ 1.; 4. ];
+  check (snd second) [ 4.; 9. ];
+  check (snd third) [ 1.; 4. ]
 ;;
 
 let%expect_test "gradients of outputs independent of the input are zero" =

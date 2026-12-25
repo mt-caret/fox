@@ -25,15 +25,9 @@
   ppx_jane
   ppx_typed_fields
   splittable_random
-  xla
+  openxla
   torch
   (ocamlformat :with-dev-setup)
   (odoc
    (or :with-doc :with-dev-setup))
   (utop :with-dev-setup)))
-
-(pin
- (package
-  (name xla))
- (url
-  "git+https://github.com/mt-caret/ocaml-xla.git#6dffd132a9e1b13b3b8c17f1abae110c40ea6f3c"))

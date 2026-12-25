@@ -16,7 +16,7 @@ depends: [
   "ppx_jane"
   "ppx_typed_fields"
   "splittable_random"
-  "xla"
+  "openxla"
   "torch"
   "ocamlformat" {with-dev-setup}
   "odoc" {with-doc | with-dev-setup}
@@ -37,7 +37,4 @@ build: [
   ]
 ]
 dev-repo: "git+https://github.com/mt-caret/fox.git"
-pin-depends: [
-  ["xla.dev" "git+https://github.com/mt-caret/ocaml-xla.git#6dffd132a9e1b13b3b8c17f1abae110c40ea6f3c"]
-]
 x-maintenance-intent: ["(latest)"]

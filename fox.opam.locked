@@ -24,7 +24,6 @@ depends: [
   "basement" {= "v0.18~preview.133.03+642"}
   "bin_prot" {= "v0.18~preview.133.03+642"}
   "camlp-streams" {= "5.0.1"}
-  "camlzip" {= "1.14"}
   "capitalization" {= "v0.18~preview.133.03+642"}
   "capsule" {= "v0.18~preview.133.03+642"}
   "capsule0" {= "v0.18~preview.133.03+642"}
@@ -34,7 +33,6 @@ depends: [
   "conf-pkg-config" {= "5"}
   "conf-rsync" {= "1"}
   "conf-which" {= "1"}
-  "conf-zlib" {= "1"}
   "core" {= "v0.18~preview.133.03+642"}
   "core_kernel" {= "v0.18~preview.133.03+642"}
   "core_unix" {= "v0.18~preview.133.03+642"}
@@ -79,6 +77,7 @@ depends: [
   "ocamlformat-lib" {= "0.29.0+ox"}
   "ocp-indent" {= "1.10.0"}
   "odoc-parser" {= "3.2.2"}
+  "openxla" {= "dev+git.2cc5d74"}
   "ox" {= "v0.18~preview.133.03+642"}
   "oxcaml" {= "latest"}
   "oxcaml-alcotest" {= "guard"}
@@ -245,7 +244,6 @@ depends: [
   "uutf" {= "1.0.4+ox"}
   "variantslib" {= "v0.18~preview.133.03+642"}
   "vec" {= "v0.18~preview.133.03+642"}
-  "xla" {= "dev"}
   "yojson" {= "2.2.2+ox"}
 ]
 build: [
@@ -263,8 +261,4 @@ build: [
   ]
 ]
 dev-repo: "git+https://github.com/mt-caret/fox.git"
-pin-depends: [
-  "xla.dev"
-  "git+https://github.com/mt-caret/ocaml-xla.git#6dffd132a9e1b13b3b8c17f1abae110c40ea6f3c"
-]
 x-maintenance-intent: ["(latest)"]

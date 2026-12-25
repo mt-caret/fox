@@ -18,57 +18,68 @@ many features.
 
 ## Building
 
-Fox targets [OxCaml](https://oxcaml.org/): it uses OxCaml's effect-handler
-syntax and the modal Jane Street libraries, and builds against a local opam
-switch on `ocaml-variants.5.4.0+ox` with a committed lockfile
-(`fox.opam.locked`). It depends on a pinned
-[`xla`](https://github.com/mt-caret/ocaml-xla), which binds a prebuilt XLA
-extension blob, and on Jane Street's [`torch`](https://github.com/janestreet/torch)
-for the PyTorch backend (`lib/torch`), which binds a prebuilt libtorch.
+Fox uses [OxCaml](https://oxcaml.org/) 5.4.0+ox on Linux x86-64. Its JIT uses
+[ocaml-openxla](https://github.com/mt-caret/ocaml-openxla). The
+[opam overlay](opam-overlay) supplies the pinned OCaml bindings and a
+[Torch package](lib/torch/README.md) patched for CPU libtorch 2.7.1.
 
 ### One-time setup
 
-Download the XLA extension (elixir-nx/xla v0.4.4) and libtorch (2.7.1, CPU),
-and point `XLA_EXTENSION_DIR` and `LIBTORCH` at them. The C++ stubs need their
-headers at build time; the runtime `rpath` is baked in, so no `LD_LIBRARY_PATH`
-is needed once built:
+Install libtorch before creating the local switch. Torch needs its headers
+at build time and records the library path for later use.
 
 ```bash
-wget https://github.com/elixir-nx/xla/releases/download/v0.4.4/xla_extension-x86_64-linux-gnu-cpu.tar.gz
-tar -xzf xla_extension-x86_64-linux-gnu-cpu.tar.gz   # -> ./xla_extension
-export XLA_EXTENSION_DIR=$PWD/xla_extension
-
 wget "https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip" -O libtorch.zip
 unzip -q libtorch.zip   # -> ./libtorch
 export LIBTORCH=$PWD/libtorch
-```
 
-(On platforms other than linux x86_64, download the matching archives instead.)
-
-Create the switch from the lockfile:
-
-```bash
 opam switch create . 5.4.0+ox \
   --repos fox-overlay=$PWD/opam-overlay,ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default \
-  --locked
+  --deps-only --locked
 ```
 
-`opam-overlay/` comes first so that its `torch`, patched to build against a
-CPU-only libtorch, takes precedence over the OxCaml repository's (see
-[`lib/torch/README.md`](lib/torch/README.md)).
+In an existing Fox switch, run `opam update fox-overlay` followed by
+`opam install . --deps-only --with-test --locked`.
 
-The OxCaml repository is pinned to a commit because the lockfile pins
-`oxcaml {= "latest"}`, a version name that the repository repoints at each new
-compiler release; against a newer commit the lockfile stops resolving. Keep
-this commit in sync with `.github/workflows/build.yml`.
+Build the CPU runtime once per OpenXLA revision. This step uses Git, Python
+3.9+, curl and Bazel to build from the same source pin as the bindings.
+It downloads the pinned Bazel tool and build dependencies and needs tens of
+GB of temporary disk space. Adjust the job count for your machine.
+
+```bash
+tools/build-openxla --jobs 4
+```
+
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/2cc5d741b7afab83ef30c91ac981af167df35c0b)
+with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
+`libopenxla.so`. The loader checks that the adapter ABI matches the bindings.
 
 ### Build and test
 
 ```bash
-XLA_EXTENSION_DIR=$PWD/xla_extension dune build @default @runtest
+export OPENXLA_LIBRARY="${OPENXLA_LIBRARY:-$PWD/_openxla/libopenxla.so}"
+opam exec -- dune build @default @runtest @fmt
 ```
 
+### Optional CUDA execution
+
+`Fox_jit.jit` and `Fox_jit.jit'` default to a shared CPU client. Pass
+`~client:(Openxla.Client.gpu ())` to compile and run on an NVIDIA GPU.
+JIT inputs are floats. Constants and results can also be boolean.
+Each invocation releases its temporary device buffers as the results are
+copied back to the host. For compatible elementwise updates, the JIT lets
+OpenXLA reuse a temporary input allocation for the result. Host tensors
+remain usable. Compiled executables stay cached across calls.
+
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/2cc5d741b7afab83ef30c91ac981af167df35c0b/docs/building.md#cuda)
+at the pinned revision. With the toolkit on the runtime search paths,
+set `OPENXLA_GPU_PLUGIN` to the resulting `pjrt_c_api_gpu_plugin.so` and run
+`opam exec -- dune build @runtest-gpu --force`.
+
 ### Regenerating the lockfile
+
+Keep the OxCaml repository revision in sync with `.github/workflows/build.yml`.
+The lockfile pins `oxcaml {= "latest"}`, which changes with each compiler release.
 
 After changing dependencies (or bumping the pinned OxCaml repository commit and
 recreating the switch without `--locked`), refresh `fox.opam.locked`.
@@ -77,7 +88,7 @@ recreating the switch without `--locked`), refresh `fox.opam.locked`.
 OxCaml repository does not yet provide for 5.4.0+ox:
 
 ```bash
-XLA_EXTENSION_DIR=$PWD/xla_extension LIBTORCH=$PWD/libtorch opam install . --deps-only --with-test
+LIBTORCH=$PWD/libtorch opam install . --deps-only --with-test
 opam install ocamlformat
 opam lock .
 ```

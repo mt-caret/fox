@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Build Fox's pinned CPU backend online without staging a Bazel vendor bundle."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def checkout(work):
+    packages = list((ROOT / "opam-overlay/packages/openxla").glob("*/opam"))
+    if len(packages) != 1:
+        raise SystemExit("Expected one OpenXLA package in opam-overlay")
+    pin = re.search(r'src:\s*"https://codeload\.github\.com/mt-caret/ocaml-openxla/tar\.gz/([0-9a-f]{40})"',
+                    packages[0].read_text())
+    if not pin:
+        raise SystemExit(f"Missing OpenXLA commit in {packages[0]}")
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=work, check=True)
+
+    git("init", "--quiet")
+    git("fetch", "--depth=1", "--no-tags", "https://github.com/mt-caret/ocaml-openxla.git", pin[1])
+    git("checkout", "--quiet", "--detach", pin[1])
+    git("submodule", "update", "--init", "--depth=1", "vendor/openxla")
+
+
+def build(work, jobs):
+    checkout(work)
+    sys.path.insert(0, str(work / "tools"))
+    import common
+    from prepare import prepare_bazel
+
+    common.require_platform()
+    config = common.manifest(cuda=False)
+    bazel = work / "bazel"
+    prepare_bazel(bazel, config["pins"])
+    bazel.chmod(0o755)
+    common.overlay_adapter(common.OPENXLA)
+
+    # The checkout and Bazel state are disposable. Avoid keeping extra copies
+    # of downloaded archives and extracted repositories on small CI runners.
+    flags = config["flags"]
+    if jobs is not None:
+        flags = [f for f in flags if not f.startswith("--jobs=")] + [f"--jobs={jobs}"]
+    cache = os.environ.get("OPENXLA_BAZEL_CACHE")
+    if cache:
+        path = Path(cache).expanduser().resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        flags.append(f"--disk_cache={path}")
+    common.run([str(bazel), "--batch", "--nosystem_rc", "--nohome_rc",
+                f"--output_user_root={work}/bazel-state", "build",
+                "--repository_cache=", "--repo_contents_cache=", *flags, config["target"]],
+               cwd=common.OPENXLA, env=common.environment(work))
+
+    package, name = config["target"].removeprefix("//").split(":")
+    output = ROOT / "_openxla" / name
+    output.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as stage:
+        staged = Path(stage) / name
+        shutil.copy2(common.OPENXLA / "bazel-bin" / package / name, staged)
+        staged.replace(output)
+    print(f"Built {output}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-j", "--jobs", type=int, help="Override the pinned Bazel job count")
+    args = parser.parse_args()
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be positive")
+    with tempfile.TemporaryDirectory(prefix="fox-openxla-") as tmp:
+        build(Path(tmp).resolve(), args.jobs)
+
+
+if __name__ == "__main__":
+    main()
