@@ -131,7 +131,7 @@ let learning_rate = 1.
 
 module Input = Treeable.Tuple2 (Model) (Value.Tuple2)
 
-let objective_and_grad = loss |> Fox.grad_and_value ~wrt:First
+let objective_and_grad = loss |> Fox.grad_and_value ~wrt:[%wrt? model, _, _]
 
 let loss_and_grad (model, (x, y)) = Fox.Fn.call objective_and_grad (model, x, y)
 

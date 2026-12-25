@@ -3,6 +3,20 @@ open! Fox_core
 module Dim = Dim
 module Spec = Spec
 
+(** Select the inputs to differentiate. For example, [%wrt? (model, _, _)] selects the
+    model while keeping the other two arguments as runtime inputs. [get] extracts the
+    selected values, [set] replaces them, and [spec] selects their matching dictionaries
+    and shape contracts. *)
+module Wrt : sig
+  type ('a, 'p) t =
+    { get : 'a -> 'p
+    ; set : 'a -> 'p -> 'a
+    ; spec : 'a Spec.t -> 'p Spec.t
+    }
+
+  val all : ('a, 'a) t
+end
+
 module Fn : sig
   type 'f t
 
@@ -42,8 +56,8 @@ val jvp : ('a -> 'b) Fn.t -> ('a * 'a -> 'b * 'b) Fn.t
 val vjp : ('a -> 'b) Fn.t -> ('a * 'b -> 'b * 'a) Fn.t
 
 val grad_and_value
-  :  wrt:('a, 'p) Spec.wrt
+  :  wrt:('a, 'p) Wrt.t
   -> ('a -> Value.t) Fn.t
   -> ('a -> Value.t * 'p) Fn.t
 
-val grad : wrt:('a, 'p) Spec.wrt -> ('a -> Value.t) Fn.t -> ('a -> 'p) Fn.t
+val grad : wrt:('a, 'p) Wrt.t -> ('a -> Value.t) Fn.t -> ('a -> 'p) Fn.t

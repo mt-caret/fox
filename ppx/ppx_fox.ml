@@ -58,6 +58,77 @@ let product ~loc = function
   | _ -> error ~loc "use one to three arguments, or group arguments in a record"
 ;;
 
+(* [get] matches the user's pattern. [set] matches its complement to retain the other
+   arguments, then rebuilds the input with the selected values. Project the corresponding
+   specs in the same traversal. *)
+type projection =
+  { retained : pattern
+  ; rebuild : expression
+  ; selected : (pattern * expression * expression) option
+  }
+
+let rec project pat input =
+  let loc = pat.ppat_loc in
+  match pat.ppat_desc with
+  | Ppat_var { txt; _ } ->
+    let x = evar ~loc txt in
+    { retained = ppat_any ~loc; rebuild = x; selected = Some (pat, x, input) }
+  | Ppat_any ->
+    let name = gen_symbol ~prefix:"held" () in
+    { retained = pvar ~loc name; rebuild = evar ~loc name; selected = None }
+  | Ppat_tuple (fields, Closed) ->
+    let split =
+      match fields with
+      | [ _; _ ] -> [%expr Fox.Spec.unpair [%e input]]
+      | [ _; _; _ ] -> [%expr Fox.Spec.untriple [%e input]]
+      | _ -> error ~loc "%%wrt supports pairs and triples"
+    in
+    let bindings, parts =
+      List.split
+        (List.map
+           (function
+             | None, p ->
+               let name = gen_symbol ~prefix:"spec" () in
+               let part = project p (evar ~loc name) in
+               let binding =
+                 if Option.is_some part.selected then pvar ~loc name else ppat_any ~loc
+               in
+               binding, part
+             | Some _, p -> error ~loc:p.ppat_loc "%%wrt expects unlabelled tuples")
+           fields)
+    in
+    let selected =
+      match List.filter_map (fun part -> part.selected) parts with
+      | [] -> None
+      | kept ->
+        let pat = ppat_tuple ~loc (List.map (fun (p, _, _) -> p) kept) in
+        let value = pexp_tuple ~loc (List.map (fun (_, v, _) -> v) kept) in
+        let spec = product ~loc (List.map (fun (_, _, s) -> s) kept) in
+        let spec =
+          [%expr
+            let [%p ppat_tuple ~loc bindings] = [%e split] in
+            [%e spec]]
+        in
+        Some (pat, value, spec)
+    in
+    { retained = ppat_tuple ~loc (List.map (fun p -> p.retained) parts)
+    ; rebuild = pexp_tuple ~loc (List.map (fun p -> p.rebuild) parts)
+    ; selected
+    }
+  | _ -> error ~loc "%%wrt expects variables, _, pairs or triples"
+;;
+
+let expand_wrt ~loc ~path:_ pat =
+  match project pat [%expr input] with
+  | { selected = None; _ } -> error ~loc "%%wrt must select at least one argument"
+  | { retained; rebuild; selected = Some (selected, value, spec) } ->
+    [%expr
+      { Fox.Wrt.get = (fun [%p pat] -> [%e value])
+      ; set = (fun [%p retained] [%p selected] -> [%e rebuild])
+      ; spec = (fun input -> [%e spec])
+      }]
+;;
+
 let rec spec ?field statics ty =
   let loc = ty.ptyp_loc in
   let dims =
@@ -265,7 +336,16 @@ let () =
       Ast_pattern.(pstr (pstr_value nonrecursive (__ ^:: nil) ^:: nil))
       expand
   in
-  Driver.register_transformation "ppx_fox" ~rules:[ Context_free.Rule.extension ext ];
+  let wrt =
+    Extension.declare
+      "wrt"
+      Extension.Context.expression
+      Ast_pattern.(ppat __ none)
+      expand_wrt
+  in
+  Driver.register_transformation
+    "ppx_fox"
+    ~rules:[ Context_free.Rule.extension ext; Context_free.Rule.extension wrt ];
   Deriving.add
     "fox"
     ~str_type_decl:(Deriving.Generator.make_noarg derive)

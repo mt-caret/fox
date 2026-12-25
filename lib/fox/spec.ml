@@ -70,24 +70,16 @@ let t_of_tree (type a) (t : a t) =
 let node fields = Value_tree.node (String.Map.of_alist_exn fields)
 let field t tree name = t_of_tree t (Value_tree.get_exn tree name)
 
-type (_, _) wrt =
-  | All : ('a, 'a) wrt
-  | Fst : ('a * 'b, 'a) wrt
-  | Snd : ('a * 'b, 'b) wrt
-  | First : ('a * 'b * 'c, 'a) wrt
-  | Second : ('a * 'b * 'c, 'b) wrt
-  | Third : ('a * 'b * 'c, 'c) wrt
+let unpair (type a b) (t : (a * b) t) =
+  match t.parts with
+  | Pair (x, y) -> x, y
+  | Opaque -> invalid_arg "Fox: selecting part of a pair requires Spec.pair"
+;;
 
-let select (type a b) (t : a t) (wrt : (a, b) wrt) : b t * (a -> b) * (a -> b -> a) =
-  match wrt, t.parts with
-  | All, _ -> t, Fn.id, fun _ x -> x
-  | Fst, Pair (x, _) -> x, fst, fun (_, y) x -> x, y
-  | Snd, Pair (_, y) -> y, snd, fun (x, _) y -> x, y
-  | First, Triple (x, _, _) -> x, (fun (x, _, _) -> x), fun (_, y, z) x -> x, y, z
-  | Second, Triple (_, y, _) -> y, (fun (_, y, _) -> y), fun (x, _, z) y -> x, y, z
-  | Third, Triple (_, _, z) -> z, (fun (_, _, z) -> z), fun (x, y, _) z -> x, y, z
-  | _, Opaque ->
-    invalid_arg "Fox: selecting an argument requires Spec.pair or Spec.triple"
+let untriple (type a b c) (t : (a * b * c) t) =
+  match t.parts with
+  | Triple (x, y, z) -> x, y, z
+  | Opaque -> invalid_arg "Fox: selecting part of a triple requires Spec.triple"
 ;;
 
 let check t x ~bindings ~input =

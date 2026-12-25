@@ -3,6 +3,16 @@ open! Fox_core
 module Dim = Dim
 module Spec = Spec
 
+module Wrt = struct
+  type ('a, 'p) t =
+    { get : 'a -> 'p
+    ; set : 'a -> 'p -> 'a
+    ; spec : 'a Spec.t -> 'p Spec.t
+    }
+
+  let all = { get = Fn.id; set = (fun _ x -> x); spec = Fn.id }
+end
+
 module Fn = struct
   type signature =
     { name : string
@@ -114,12 +124,12 @@ let vjp (type a b) (Fn.Fn fn as t : (a -> b) Fn.t) =
 let differentiate
   (type a p)
   ~name
-  ~(wrt : (a, p) Spec.wrt)
+  ~(wrt : (a, p) Wrt.t)
   (Fn.Fn fn as t : (a -> Value.t) Fn.t)
   ~output
   ~result
   =
-  let param, get, set = Spec.select fn.input wrt in
+  let param = wrt.spec fn.input in
   Fn.create
     ~name:(name ^ " " ^ fn.name)
     ~input:fn.input
@@ -127,8 +137,8 @@ let differentiate
     ~requires:fn.requires
     (fun args ->
       let value, gradient =
-        Fox_core.grad_and_value (Spec.treeable param) ~x:(get args) ~f:(fun x ->
-          let y = Fn.call t (set args x) in
+        Fox_core.grad_and_value (Spec.treeable param) ~x:(wrt.get args) ~f:(fun x ->
+          let y = Fn.call t (wrt.set args x) in
           (match Value.shape y with
            | { dims = [::]; type_ = T Float } -> ()
            | shape ->

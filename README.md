@@ -128,7 +128,7 @@ let%fox loss
   Value.sum (Value.mul diff diff)
 ;;
 
-let train_step = loss |> Fox.grad_and_value ~wrt:First |> Fox.jit
+let train_step = loss |> Fox.grad_and_value ~wrt:[%wrt? (model, _, _)] |> Fox.jit
 ```
 
 Here `loss` has type `(Model.t * Value.t * Value.t -> Value.t) Fox.Fn.t`.
@@ -142,10 +142,30 @@ Call `train_step (model, x, y)` to obtain the loss and a gradient of type
   `Fox.Fn.input` and `Fox.Fn.output` return the typed specs.
   `Fox.Fn.trace fn ~in_tree_def` produces the existing `Expr.t`.
 - `Fox.grad` and `Fox.grad_and_value` require a float scalar result.
-  Select `~wrt:All` for the whole input, `Fst` or `Snd` for a pair, or
-  `First`, `Second` or `Third` for a triple. `Fox.jvp` takes a primal and
-  an input tangent. `Fox.vjp` takes a primal and an output cotangent.
+- `Fox.jvp` takes a primal and an input tangent. `Fox.vjp` takes a primal
+  and an output cotangent.
   Both return a Fox function that produces the value and derivative.
+
+### Choosing which inputs to differentiate
+
+Choose `~wrt` when applying the gradient transformation. Each variable in
+`[%wrt? ...]` selects its position. The names are local to the pattern and
+can differ from the function's parameter names. Each `_` excludes that
+position from differentiation. Its value can still change between calls
+and affect the gradient.
+
+| Selection for `loss` | Gradient type |
+| --- | --- |
+| `~wrt:[%wrt? (model, _, _)]` | `Model.t` |
+| `~wrt:[%wrt? (model, _, y)]` | `Model.t * Value.t` |
+| `~wrt:Fox.Wrt.all` | `Model.t * Value.t * Value.t` |
+
+Patterns can nest pairs and triples, as in `[%wrt? (x, (_, bias))]`.
+Each tuple keeps selected components in order and unwraps a single
+remaining component. Select at least one input. A variable selects a
+whole subtree, including its shape contract and dictionary. Tuple
+patterns require specs built with `Fox.Spec.pair` or `Fox.Spec.triple`,
+which `let%fox` generates for tuple inputs.
 
 ### Shape contracts
 

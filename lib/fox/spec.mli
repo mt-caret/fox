@@ -30,14 +30,10 @@ val node : (string * Value_tree.t) list -> Value_tree.t
 
 val field : 'a t -> Value_tree.t -> string -> 'a
 
-type (_, _) wrt =
-  | All : ('a, 'a) wrt
-  | Fst : ('a * 'b, 'a) wrt
-  | Snd : ('a * 'b, 'b) wrt
-  | First : ('a * 'b * 'c, 'a) wrt
-  | Second : ('a * 'b * 'c, 'b) wrt
-  | Third : ('a * 'b * 'c, 'c) wrt
+(** Used by [%wrt? ...] to recover the component specs of [pair] and [triple]. Opaque
+    dictionaries created by [tree] cannot be decomposed. *)
+val unpair : ('a * 'b) t -> 'a t * 'b t
 
-val select : 'a t -> ('a, 'b) wrt -> 'b t * ('a -> 'b) * ('a -> 'b -> 'a)
+val untriple : ('a * 'b * 'c) t -> 'a t * 'b t * 'c t
 val check_input : 'a t -> 'a -> int String.Table.t
 val check_output : 'a t -> 'a -> bindings:int String.Table.t -> unit
