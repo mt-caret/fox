@@ -25,7 +25,7 @@ let%test_unit "function transformations retain the dictionaries and shape contra
   in
   let x = vector [ 2.; 3. ] in
   let dx = vector [ 4.; 6. ] in
-  let y, g = Fox.jit (Fox.grad_and_value ~wrt:Fox.Wrt.all f) x in
+  let y, g = Fox.jit (Fox.grad_and_value f) x in
   expect_value y (Value.of_float 13.);
   expect_value g dx;
   let _, tangent = Fox.jit (Fox.jvp f) (x, vector [ 1.; 1. ]) in
@@ -90,16 +90,24 @@ let%fox loss
 ;;
 
 let%test_unit "record gradients, nested calls, and fresh bindings on every trace" =
+  let%fox train_step (model : Model.t) (x : Value.t) (y : Value.t) : Value.t * Model.t =
+    let%fox objective (params : Model.t) : Value.t = Fox.Fn.call loss (params, x, y) in
+    Fox.Fn.call (Fox.grad_and_value objective) model
+  in
+  let run = Fox.jit train_step in
   let model : Model.t = { w = vector [ 2.; 3. ]; bias = Value.of_float 1. } in
   let x = matrix [ [ 1.; 0. ]; [ 0.; 1. ] ] in
   let y = vector [ 2.; 2. ] in
-  let run = loss |> Fox.grad_and_value ~wrt:[%wrt? model, _, _] |> Fox.jit in
   let value, grad = run (model, x, y) in
   expect_value value (Value.of_float 5.);
   expect_value grad.w (vector [ 2.; 4. ]);
   expect_value grad.bias (Value.of_float 6.);
-  let value, _ = run (model, matrix [ [ 1.; 1. ] ], vector [ 3. ]) in
+  let value, grad = run (model, matrix [ [ 1.; 1. ]; [ 1.; 0. ] ], vector [ 4.; 1. ]) in
+  expect_value value (Value.of_float 8.);
+  expect_value grad.w (vector [ 8.; 4. ]);
+  let value, grad = run (model, matrix [ [ 1.; 1. ] ], vector [ 3. ]) in
   expect_value value (Value.of_float 9.);
+  expect_value grad.w (vector [ 6.; 6. ]);
   expect_error (fun () -> run (model, x, vector [ 3. ])) [ "loss"; "batch"; "path y" ];
   expect_error
     (fun () -> run ({ model with bias = y }, x, y))
@@ -112,23 +120,18 @@ let%test_unit "record gradients, nested calls, and fresh bindings on every trace
   expect_value grad.bias (Value.of_float 6.)
 ;;
 
-let%test_unit "non-adjacent selections retain their input names and shape contracts" =
-  let grad = Fox.grad ~wrt:[%wrt? params, _, targets] loss in
-  let params, targets = Fox.Spec.unpair (Fox.Fn.output grad) in
-  (match Fox.Spec.schema params, Fox.Spec.schema targets with
-   | Named ("model", Node _), Named ("y", Tensor (Some [ Var "batch" ])) -> ()
-   | _ -> failwith "lost selected specs");
-  let run = Fox.jit grad in
+let%test_unit "the gradient has the full input structure and shape contract" =
+  let grad = Fox.grad loss in
+  let schema spec = Fox.Spec.Schema.sexp_of_t (Fox.Spec.schema spec) in
+  [%test_eq: Sexp.t] (schema (Fox.Fn.output grad)) (schema (Fox.Fn.input loss));
   let model : Model.t = { w = vector [ 2.; 3. ]; bias = Value.of_float 1. } in
   let x = matrix [ [ 1.; 0. ]; [ 0.; 1. ] ] in
   let y = vector [ 2.; 2. ] in
-  let dm, dy = run (model, x, y) in
+  let dm, dx, dy = Fox.jit grad (model, x, y) in
   expect_value dm.w (vector [ 2.; 4. ]);
   expect_value dm.bias (Value.of_float 6.);
-  expect_value dy (vector [ -2.; -4. ]);
-  let dm, dy = run (model, matrix [ [ 1.; 1. ] ], vector [ 3. ]) in
-  expect_value dm.w (vector [ 6.; 6. ]);
-  expect_value dy (vector [ -6. ])
+  expect_value dx (matrix [ [ 4.; 6. ]; [ 8.; 12. ] ]);
+  expect_value dy (vector [ -2.; -4. ])
 ;;
 
 let%fox flatten (x : (Value.t[@shape [ h; w ]])) : (Value.t[@shape [ h * w ]]) =
@@ -158,14 +161,12 @@ let%test_unit "static parameters, arithmetic, and checks before and after the bo
 
 let%fox multiply (x : Value.t) (y : Value.t) : Value.t = Value.mul x y
 
-let%test_unit "optional shapes, scalar gradients and typed argument selection" =
+let%test_unit "optional shapes and scalar results for gradients" =
   let x, y = Value.of_float 7., Value.of_float 3. in
-  let dx = Fox.jit (Fox.grad ~wrt:[%wrt? x, _] multiply) in
-  let dy = Fox.grad ~wrt:[%wrt? _, y] multiply in
-  expect_value (dx (x, y)) y;
-  expect_value (eval ~f:(fun () -> Fox.Fn.call dy (x, y))) x;
+  let%fox fixed_x (v : Value.t) : Value.t = Fox.Fn.call multiply (x, v) in
+  expect_value (eval ~f:(fun () -> Fox.Fn.call (Fox.grad fixed_x) y)) x;
   let v = vector [ 1.; 2. ] in
-  expect_error (fun () -> dx (v, v)) [ "float scalar" ]
+  expect_error (fun () -> Fox.jit (Fox.grad multiply) (v, v)) [ "float scalar" ]
 ;;
 
 let%fox affine (x : Value.t) (params : Value.t * Value.t) : Value.t =
@@ -173,9 +174,15 @@ let%fox affine (x : Value.t) (params : Value.t * Value.t) : Value.t =
   Value.O.((x * scale) + bias)
 ;;
 
-let%test_unit "a wildcard in a nested pair still supplies a runtime input" =
-  let wrt = [%wrt? x, (_, bias)] in
-  let run = Fox.jit (Fox.grad ~wrt affine) in
+let%test_unit "a local objective can differentiate two inputs and capture a third" =
+  let%fox gradients (x : Value.t) (params : Value.t * Value.t) : Value.t * Value.t =
+    let scale, bias = params in
+    let%fox objective (x : Value.t) (bias : Value.t) : Value.t =
+      Fox.Fn.call affine (x, (scale, bias))
+    in
+    Fox.Fn.call (Fox.grad objective) (x, bias)
+  in
+  let run = Fox.jit gradients in
   List.iter [ 3.; 5. ] ~f:(fun scale ->
     let dx, dbias = run (Value.of_float 2., (Value.of_float scale, Value.of_float 1.)) in
     expect_value dx (Value.of_float scale);
@@ -185,7 +192,7 @@ let%test_unit "a wildcard in a nested pair still supplies a runtime input" =
 let%test_unit "a local Fox function can capture a changing value" =
   let scale = ref (Value.of_float 3.) in
   let%fox scaled (x : Value.t) : Value.t = Value.mul x !scale in
-  let run = Fox.jit (Fox.grad_and_value ~wrt:Fox.Wrt.all scaled) in
+  let run = Fox.jit (Fox.grad_and_value scaled) in
   let check expected =
     let y, dx = run (Value.of_float 2.) in
     expect_value y (Value.of_float expected);
@@ -205,13 +212,25 @@ let%test_unit "a nested Fox function can capture an outer differentiation input"
     in
     Value.sum (Fox.Fn.call weighted x)
   in
-  let run = Fox.jit (Fox.grad ~wrt:[%wrt? weights, _] dot) in
+  let run = Fox.jit (Fox.grad dot) in
   let weights = vector [ 2.; 3. ] in
   let x = vector [ 4.; 5. ] in
-  expect_value (run (weights, x)) x;
+  let dw, dx = run (weights, x) in
+  expect_value dw x;
+  expect_value dx weights;
   expect_error
     (fun () -> run (weights, vector [ 1. ]))
     [ "dot"; "path x"; "shape mismatch" ]
+;;
+
+let%test_unit "an outer gradient can differentiate a capture of the inner gradient" =
+  let%fox slope (scale : Value.t) : Value.t =
+    let%fox scaled (x : Value.t) : Value.t = Value.mul scale x in
+    Fox.Fn.call (Fox.grad scaled) (Value.of_float 2.)
+  in
+  let value, derivative = Fox.jit (Fox.grad_and_value slope) (Value.of_float 3.) in
+  expect_value value (Value.of_float 3.);
+  expect_value derivative (Value.of_float 1.)
 ;;
 
 type alias = Value.t

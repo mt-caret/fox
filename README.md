@@ -128,12 +128,25 @@ let%fox loss
   Value.sum (Value.mul diff diff)
 ;;
 
-let train_step = loss |> Fox.grad_and_value ~wrt:[%wrt? (model, _, _)] |> Fox.jit
+let%fox train_step
+  (model : Model.t)
+  (x : Value.t [@shape [batch; features]])
+  (y : Value.t [@shape [batch]])
+  : (Value.t [@shape []]) * Model.t
+  =
+  let%fox objective (params : Model.t) : Value.t =
+    Fox.Fn.call loss (params, x, y)
+  in
+  Fox.Fn.call (Fox.grad_and_value objective) model
+;;
+
+let run_step = Fox.jit train_step
 ```
 
-Here `loss` has type `(Model.t * Value.t * Value.t -> Value.t) Fox.Fn.t`.
-Call `train_step (model, x, y)` to obtain the loss and a gradient of type
-`Model.t`. Construct the jitted function once and reuse it across batches.
+Call `run_step (model, x, y)` to obtain the loss and a gradient of type
+`Model.t`. The local `objective` takes the model as its only argument and
+captures `x` and `y`. Both remain runtime inputs to `train_step`, so you can
+reuse the same jitted function across batches.
 [MNIST](example/mnist.ml) uses this pattern with six parameter tensors.
 
 - `Fox.Fn.call` runs under the surrounding Fox handler. Use
@@ -141,16 +154,31 @@ Call `train_step (model, x, y)` to obtain the loss and a gradient of type
 - `Fox.Fn.signature` exposes the name, symbolic schemas and requirements.
   `Fox.Fn.input` and `Fox.Fn.output` return the typed specs.
   `Fox.Fn.trace fn ~in_tree_def` produces the existing `Expr.t`.
-- `Fox.grad` and `Fox.grad_and_value` require a float scalar result.
+- `Fox.grad` and `Fox.grad_and_value` require a float scalar result. Both
+  differentiate every explicit input. The gradient has the same structure
+  and shape contract as the input. `Fox.grad_and_value` returns the pair
+  `(value, gradient)`.
 - `Fox.jvp` takes a primal and an input tangent. `Fox.vjp` takes a primal
   and an output cotangent.
   Both return a Fox function that produces the value and derivative.
 
-### Local functions
+### Choosing which inputs to differentiate
 
-Use `let%fox ... in ...` inside an OCaml expression to capture values from
-the surrounding scope. You can return the resulting Fox function and
-transform it later.
+Pass the values you want gradients for as arguments to a local `let%fox`
+function. Capture the remaining values from the surrounding scope.
+For example, `Fox.grad loss` gives gradients for the model, features, and
+targets. To differentiate only the model and targets, capture `x`.
+
+```ocaml
+let gradients_for x =
+  let%fox objective (model : Model.t) (y : Value.t) : Value.t =
+    Fox.Fn.call loss (model, x, y)
+  in
+  Fox.grad objective
+;;
+```
+
+You can also return a local Fox function and transform it later.
 
 ```ocaml
 let make_scaled scale =
@@ -158,35 +186,13 @@ let make_scaled scale =
   scaled
 ;;
 
-let run = make_scaled (Value.of_float 3.) |> Fox.grad ~wrt:Fox.Wrt.all |> Fox.jit
+let run = make_scaled (Value.of_float 3.) |> Fox.grad |> Fox.jit
 ```
 
 For a scalar input, `run` returns the derivative with respect to `x`,
-which is 3. Only explicit inputs appear in the local function's signature
-and can be selected by its `~wrt`. If a local function captures an input of
-an enclosing Fox function, gradients of the enclosing function still flow
-through that capture.
-
-### Choosing which inputs to differentiate
-
-Choose `~wrt` when applying the gradient transformation. Each variable in
-`[%wrt? ...]` selects its position. The names are local to the pattern and
-can differ from the function's parameter names. Each `_` excludes that
-position from differentiation. Its value can still change between calls
-and affect the gradient.
-
-| Selection for `loss` | Gradient type |
-| --- | --- |
-| `~wrt:[%wrt? (model, _, _)]` | `Model.t` |
-| `~wrt:[%wrt? (model, _, y)]` | `Model.t * Value.t` |
-| `~wrt:Fox.Wrt.all` | `Model.t * Value.t * Value.t` |
-
-Patterns can nest pairs and triples, as in `[%wrt? (x, (_, bias))]`.
-Each tuple keeps selected components in order and unwraps a single
-remaining component. Select at least one input. A variable selects a
-whole subtree, including its shape contract and dictionary. Tuple
-patterns require specs built with `Fox.Spec.pair` or `Fox.Spec.triple`,
-which `let%fox` generates for tuple inputs.
+which is 3. A capture is fixed for the inner derivative. If the captured
+value is an input of an enclosing Fox function, differentiating that
+outer function can still propagate gradients through the capture.
 
 ### Shape contracts
 

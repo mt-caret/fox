@@ -15,18 +15,12 @@ type 'a treeable = (module Treeable.S with type t = 'a)
 type 'a t =
   { treeable : 'a treeable
   ; schema : Schema.t
-  ; parts : 'a parts
   }
-
-and _ parts =
-  | Opaque : 'a parts
-  | Pair : 'a t * 'b t -> ('a * 'b) parts
-  | Triple : 'a t * 'b t * 'c t -> ('a * 'b * 'c) parts
 
 let schema t = t.schema
 let treeable t = t.treeable
 let named name t = { t with schema = Named (name, t.schema) }
-let tree ?(schema = Schema.Any) treeable = { treeable; schema; parts = Opaque }
+let tree ?(schema = Schema.Any) treeable = { treeable; schema }
 let value = tree ~schema:(Tensor None) (module Value)
 let tensor dims = tree ~schema:(Tensor (Some dims)) (module Value)
 let scalar = tensor []
@@ -34,10 +28,9 @@ let scalar = tensor []
 let pair (type a b) (x : a t) (y : b t) : (a * b) t =
   let module X = (val x.treeable) in
   let module Y = (val y.treeable) in
-  { treeable = (module Treeable.Tuple2 (X) (Y))
-  ; schema = Node [ "fst", x.schema; "snd", y.schema ]
-  ; parts = Pair (x, y)
-  }
+  tree
+    ~schema:(Node [ "fst", x.schema; "snd", y.schema ])
+    (module Treeable.Tuple2 (X) (Y))
 ;;
 
 let triple (type a b c) (x : a t) (y : b t) (z : c t) : (a * b * c) t =
@@ -54,7 +47,7 @@ let triple (type a b c) (x : a t) (y : b t) (z : c t) : (a * b * c) t =
     ;;
   end
   in
-  { treeable = (module Flat); schema = nested.schema; parts = Triple (x, y, z) }
+  tree ~schema:nested.schema (module Flat)
 ;;
 
 let tree_of_t (type a) (t : a t) =
@@ -69,18 +62,6 @@ let t_of_tree (type a) (t : a t) =
 
 let node fields = Value_tree.node (String.Map.of_alist_exn fields)
 let field t tree name = t_of_tree t (Value_tree.get_exn tree name)
-
-let unpair (type a b) (t : (a * b) t) =
-  match t.parts with
-  | Pair (x, y) -> x, y
-  | Opaque -> invalid_arg "Fox: selecting part of a pair requires Spec.pair"
-;;
-
-let untriple (type a b c) (t : (a * b * c) t) =
-  match t.parts with
-  | Triple (x, y, z) -> x, y, z
-  | Opaque -> invalid_arg "Fox: selecting part of a triple requires Spec.triple"
-;;
 
 let check t x ~bindings ~input =
   let pending = ref [] in
