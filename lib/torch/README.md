@@ -35,7 +35,7 @@ required for a CPU-only host without a CUDA toolkit:
 
 The patch is captured reproducibly, not as an ad-hoc local pin:
 
-- [`../../opam-overlay/`](../../opam-overlay) is a local opam-repository whose only package is
+- [`../../opam-overlay/`](../../opam-overlay) is a local opam repository that includes
   `torch.v0.18~preview.133.03+642` — identical to the `ox` repo's, plus
   `patches: ["torch-cpu.patch"]`. It fetches the upstream tarball (by checksum) and applies
   `files/torch-cpu.patch`, so no patched sources are vendored.

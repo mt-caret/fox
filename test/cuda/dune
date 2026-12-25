@@ -1,0 +1,10 @@
+(executable
+ (name smoke)
+ (libraries core fox_core fox_jit openxla)
+ (preprocess
+  (pps ppx_jane)))
+
+(rule
+ (alias runtest-gpu)
+ (action
+  (run %{exe:smoke.exe})))

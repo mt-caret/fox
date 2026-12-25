@@ -1,38 +1,40 @@
 open! Core
 open! Fox_core
 
-let tensor_of_xla_literal literal ~shape =
+let tensor_of_buffer buffer ~shape =
   match Shape.type_ shape with
   | T Float ->
-    Xla.Literal.to_bigarray literal ~kind:Bigarray.float64
+    Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.float64
     |> Tensor.Private.of_float_bigarray
     |> Tensor.of_typed
   | T Bool ->
-    Xla.Literal.to_bigarray literal ~kind:Bigarray.char
+    Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.char
     |> Tensor.Private.of_char_bigarray
     |> Tensor.of_typed
 ;;
 
-let tensor_to_xla_literal tensor =
-  match Tensor.type_ tensor with
-  | T Float ->
-    Tensor.to_typed_exn Float tensor
-    |> Tensor.Private.to_bigarray
-    |> Xla.Literal.of_bigarray
-  | T Bool ->
-    (* [Xla.Literal.of_bigarray] makes a [char] bigarray a [U8] literal, but fox's bool
-       ops compile to [Pred]-typed XLA ops. Bools are stored as 0/1 bytes, which the
-       [U8 -> Pred] conversion maps to false/true. *)
-    Tensor.to_typed_exn Bool tensor
-    |> Tensor.Private.to_char_bigarray
-    |> Xla.Literal.of_bigarray
-    |> Xla.Literal.convert ~ty:Pred
+let buffer_of_tensor client (Tensor.T tensor) =
+  match Tensor.Typed.type_ tensor with
+  | Float -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_bigarray tensor)
+  | Bool -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_char_bigarray tensor)
 ;;
 
-let xla_element_type (shape : Shape.t) : Xla.Element_type.t =
-  match shape.type_ with
-  | T Float -> F64
-  | T Bool -> Pred
+let constant builder (Tensor.T tensor) =
+  match Tensor.Typed.type_ tensor with
+  | Float -> Openxla.Op.constant builder (Tensor.Private.to_bigarray tensor)
+  | Bool -> Openxla.Op.constant builder (Tensor.Private.to_char_bigarray tensor)
+;;
+
+let parameter builder ~index ~name shape =
+  let element_type : Openxla.Element_type.t =
+    match Shape.type_ shape with
+    | T Float -> F64
+    | T Bool -> Pred
+  in
+  let xla_shape =
+    Openxla.Shape.create element_type (Iarray.to_array (Shape.dims shape))
+  in
+  Openxla.Op.parameter builder ~index ~name xla_shape, shape
 ;;
 
 let xla_subcomp
@@ -51,8 +53,7 @@ let xla_subcomp
     | Var var -> Map.find_exn env var
     | Value value ->
       let tensor = Value.to_tensor_exn value in
-      let op = tensor_to_xla_literal tensor |> Xla.Op.constant ~builder in
-      op, Tensor.shape tensor
+      constant builder tensor, Tensor.shape tensor
   in
   let env =
     List.fold equations ~init:env ~f:(fun env { var; op } ->
@@ -62,43 +63,31 @@ let xla_subcomp
         | Unary (kind, (a, _)) ->
           let f =
             match kind with
-            | Neg -> Xla.Op.neg
-            | Sin -> Xla.Op.sin
-            | Cos -> Xla.Op.cos
-            | Sqrt -> Xla.Op.sqrt
-            | Exp -> Xla.Op.exp
-            | Log -> Xla.Op.log
-            | Sigmoid ->
-              fun x ->
-                let one =
-                  Tensor.Typed.ones ~dims:(Iarray.of_array (Xla.Op.dims x))
-                  |> Tensor.of_typed
-                  |> tensor_to_xla_literal
-                  |> Xla.Op.constant ~builder
-                in
-                let is_non_negative = Xla.Op.ge x (Xla.Op.zeros_like x) in
-                Xla.Op.select
-                  ~mask:is_non_negative
-                  ~on_true:(Xla.Op.div one (Xla.Op.add one (Xla.Op.exp (Xla.Op.neg x))))
-                  ~on_false:(Xla.Op.div (Xla.Op.exp x) (Xla.Op.add one (Xla.Op.exp x)))
+            | Neg -> Openxla.Op.neg
+            | Sin -> Openxla.Op.sin
+            | Cos -> Openxla.Op.cos
+            | Sqrt -> Openxla.Op.sqrt
+            | Exp -> Openxla.Op.exp
+            | Log -> Openxla.Op.log
+            | Sigmoid -> Openxla.Op.sigmoid
           in
           f a
         | Binary (kind, (a, _), (b, _)) ->
           let f =
             match kind with
-            | Add -> Xla.Op.add
-            | Sub -> Xla.Op.sub
-            | Mul -> Xla.Op.mul
-            | Div -> Xla.Op.div
-            | Eq -> Xla.Op.eq
-            | Gt -> Xla.Op.gt
-            | Lt -> Xla.Op.lt
+            | Add -> Openxla.Op.add
+            | Sub -> Openxla.Op.sub
+            | Mul -> Openxla.Op.mul
+            | Div -> Openxla.Op.div
+            | Eq -> Openxla.Op.eq
+            | Gt -> Openxla.Op.gt
+            | Lt -> Openxla.Op.lt
           in
           f a b
-        | Matmul ((a, _), (b, _)) -> Xla.Op.matmul a b
+        | Matmul ((a, _), (b, _)) -> Openxla.Op.matmul a b
         | Transpose (a, _) ->
           (* TODO: support arbitrary dimensions *)
-          Xla.Op.transpose a ~dim_indexes:[| 1; 0 |]
+          Openxla.Op.transpose a [| 1; 0 |]
         | Sum { value = value, in_shape; dims; keep_dims } ->
           let in_dims = Iarray.to_array (Shape.dims in_shape) in
           let dims =
@@ -106,25 +95,19 @@ let xla_subcomp
             | `All -> Array.init (Array.length in_dims) ~f:Fn.id
             | `Just dims -> Nonempty_list.to_list dims |> Array.of_list
           in
-          Xla.Op.reduce_sum value ~dims ~keep_dims
+          Openxla.Op.reduce_sum value ~axes:dims ~keep_dims
         | Broadcast { value = value, in_shape; dims = out_dims } ->
           let in_dims = Iarray.to_array (Shape.dims in_shape) in
           let out_dims = Iarray.to_array out_dims in
           let padding_length = Array.length out_dims - Array.length in_dims in
-          Xla.Op.broadcast_in_dim
+          Openxla.Op.broadcast_in_dim
             value
-            ~out_dims
-            ~broadcast_dims:(Array.mapi in_dims ~f:(fun i _ -> padding_length + i))
+            ~dims:out_dims
+            ~axes:(Array.mapi in_dims ~f:(fun i _ -> padding_length + i))
         | Reshape { value = value, in_shape; dims } ->
-          (* [dims] may contain a -1 placeholder; XLA requires concrete dims (passing -1
-             aborts the process via a C++ CHECK), so resolve it the same way the eager
-             backend and [Op.infer_shape] do. *)
-          let out_dims =
-            Op.infer_shape_exn (Reshape { value = in_shape; dims })
-            |> Shape.dims
-            |> Iarray.to_array
-          in
-          Xla.Op.reshape value ~dims:out_dims
+          (* Resolve -1 using Fox's shape rules before passing dimensions to OpenXLA. *)
+          let shape = Op.infer_shape_exn (Reshape { value = in_shape; dims }) in
+          Openxla.Op.reshape value (Iarray.to_array (Shape.dims shape))
       in
       let shape = Op.map op ~f:snd |> Op.infer_shape_exn in
       Map.add_exn env ~key:var ~data:(xla_op, shape))
@@ -134,29 +117,22 @@ let xla_subcomp
     |> Nonempty_list.to_list
     |> List.unzip
   in
-  Xla.Op.tuple ops ~builder, shapes
+  Openxla.Computation.tuple (Array.of_list ops), shapes
 ;;
 
 (* One CPU client serves every compilation. A client owns a thread pool sized to the
    host's core count that is only released when the GC finalizes it, so creating one per
    compilation accumulates threads (thousands on a many-core host) between collections. *)
-let xla_client = lazy (Xla.Client.cpu ())
+let default_client = lazy (Openxla.Client.cpu ())
 
-let xla_callable ?(print_hlo = false) (expr : Value.t Expr.t) =
+let xla_callable ?client ?(print_hlo = false) (expr : Value.t Expr.t) =
   (* A fresh builder per compilation. An XLA builder records its first error and replays
      it from every subsequent [build], so a single process-global builder would let one
      failed compilation poison every later (even unrelated, valid) one. *)
-  let xla_builder = Xla.Builder.create ~name:"xla_call" in
+  let builder = Openxla.Builder.create "xla_call" in
   let xla_params =
-    List.mapi expr.parameters ~f:(fun i { name; shape } ->
-      (* TODO: right now we assume all parameters are single-element tensors. *)
-      ( Xla.Op.parameter
-          name
-          ~id:i
-          ~ty:(xla_element_type shape)
-          ~dims:(Iarray.to_array (Shape.dims shape))
-          ~builder:xla_builder
-      , shape ))
+    List.mapi expr.parameters ~f:(fun index { name; shape } ->
+      parameter builder ~index ~name shape)
   in
   (* Hoisted constants become XLA parameters (after the real parameters), supplied per
      call at execution time rather than baked in, so one compiled executable serves any
@@ -166,43 +142,29 @@ let xla_callable ?(print_hlo = false) (expr : Value.t Expr.t) =
   let const_ops =
     Map.to_alist expr.consts
     |> List.mapi ~f:(fun i (var, _value) ->
-      let shape = Expr.Var.shape var in
-      let op =
-        Xla.Op.parameter
-          (Expr.Var.name var)
-          ~id:(num_params + i)
-          ~ty:(xla_element_type shape)
-          ~dims:(Iarray.to_array (Shape.dims shape))
-          ~builder:xla_builder
-      in
-      var, (op, shape))
+      ( var
+      , parameter
+          builder
+          ~index:(num_params + i)
+          ~name:(Expr.Var.name var)
+          (Expr.Var.shape var) ))
     |> Expr.Var.Map.of_alist_exn
   in
-  let out, out_shapes = xla_subcomp expr xla_params ~const_ops ~builder:xla_builder in
-  let xla_client = Lazy.force xla_client in
-  let xla_device = Xla.Client.addressable_devices xla_client |> List.hd_exn in
-  let computation = Xla.Computation.build ~root:out in
+  let computation, out_shapes = xla_subcomp expr xla_params ~const_ops ~builder in
   if print_hlo
-  then
-    Xla.Computation.proto computation
-    |> Xla.Hlo_module_proto.to_string
-    |> String.strip
-    |> print_endline;
-  let xla_exe = Xla.Executable.compile xla_client computation in
+  then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
+  let client =
+    Option.value_or_thunk client ~default:(fun () -> Lazy.force default_client)
+  in
+  let executable = Openxla.Executable.compile client computation in
   Staged.stage (fun inputs const_values ->
     let inputs =
-      List.map (inputs @ const_values) ~f:(fun tensor ->
-        tensor_to_xla_literal tensor |> Xla.Buffer.of_host_literal ~device:xla_device)
-      |> List.to_array
+      List.map (inputs @ const_values) ~f:(buffer_of_tensor client) |> List.to_array
     in
-    let buffers = Xla.Executable.execute_b xla_exe inputs in
-    let buffer = buffers.(0).(0) in
-    let out_literals =
-      Xla.Buffer.to_literal_sync buffer |> Xla.Literal.decompose_tuple |> Array.to_list
-    in
-    List.zip_exn out_literals out_shapes
+    let outputs = Openxla.Executable.run executable inputs in
+    List.zip_exn (Array.to_list outputs) out_shapes
     |> Nonempty_list.of_list_exn
-    |> Nonempty_list.map ~f:(fun (literal, shape) -> tensor_of_xla_literal literal ~shape))
+    |> Nonempty_list.map ~f:(fun (buffer, shape) -> tensor_of_buffer buffer ~shape))
 ;;
 
 module Structure = struct
@@ -225,6 +187,7 @@ let jit
   (type in_ out)
   (module In : Treeable_intf.S with type t = in_)
   (module Out : Treeable_intf.S with type t = out)
+  ?client
   ?print_hlo
   ~f
   ()
@@ -245,7 +208,7 @@ let jit
       Hashtbl.find_or_add
         cache
         (Expr.map expr ~f:(fun _ -> ()))
-        ~default:(fun () -> xla_callable ?print_hlo expr |> Staged.unstage)
+        ~default:(fun () -> xla_callable ?client ?print_hlo expr |> Staged.unstage)
     in
     let const_values = Map.data expr.consts |> List.map ~f:Value.to_tensor_exn in
     let output =
@@ -256,7 +219,10 @@ let jit
     Value_tree.unflatten output ~def:expr.out_tree_def |> Out.t_of_tree)
 ;;
 
-let jit' ?print_hlo ~f () = jit (module Value) (module Value) ?print_hlo ~f ()
+let jit' ?client ?print_hlo ~f () =
+  jit (module Value) (module Value) ?client ?print_hlo ~f ()
+;;
+
 let foo x = Value.O.(x * (x + Value.of_float 3.))
 
 let%expect_test "jit'" =
@@ -267,14 +233,14 @@ let%expect_test "jit'" =
   |> print_s;
   [%expect
     {|
-    HloModule xla_call.6, entry_computation_layout={(f64[],f64[])->(f64[])}
+    HloModule xla_call.1, entry_computation_layout={(f64[], f64[])->(f64[])}
 
-    ENTRY %xla_call.6 (v_0.1: f64[], c_0.2: f64[]) -> (f64[]) {
-      %v_0.1 = f64[] parameter(0)
-      %c_0.2 = f64[] parameter(1)
-      %add.3 = f64[] add(f64[] %v_0.1, f64[] %c_0.2)
-      %multiply.4 = f64[] multiply(f64[] %v_0.1, f64[] %add.3)
-      ROOT %tuple.5 = (f64[]) tuple(f64[] %multiply.4)
+    ENTRY xla_call.1 {
+      v_0.1 = f64[] parameter(0)
+      c_0.1 = f64[] parameter(1)
+      add.1 = f64[] add(v_0.1, c_0.1)
+      multiply.1 = f64[] multiply(v_0.1, add.1)
+      ROOT tuple.1 = (f64[]) tuple(multiply.1)
     }
     (Tensor 10 Float)
     |}];
@@ -291,15 +257,15 @@ let%expect_test "jit'" =
   |> print_s;
   [%expect
     {|
-    HloModule xla_call.7, entry_computation_layout={(f64[],f64[])->(f64[])}
+    HloModule xla_call.1, entry_computation_layout={(f64[], f64[])->(f64[])}
 
-    ENTRY %xla_call.7 (v_0.1: f64[], v_1.2: f64[]) -> (f64[]) {
-      %v_0.1 = f64[] parameter(0)
-      %sine.4 = f64[] sine(f64[] %v_0.1)
-      %v_1.2 = f64[] parameter(1)
-      %cosine.3 = f64[] cosine(f64[] %v_1.2)
-      %multiply.5 = f64[] multiply(f64[] %sine.4, f64[] %cosine.3)
-      ROOT %tuple.6 = (f64[]) tuple(f64[] %multiply.5)
+    ENTRY xla_call.1 {
+      v_0.1 = f64[] parameter(0)
+      sine.1 = f64[] sine(v_0.1)
+      v_1.1 = f64[] parameter(1)
+      cosine.1 = f64[] cosine(v_1.1)
+      multiply.1 = f64[] multiply(sine.1, cosine.1)
+      ROOT tuple.1 = (f64[]) tuple(multiply.1)
     }
     (Tensor -0.90019762973551742 Float)
     |}]
@@ -320,13 +286,13 @@ let%expect_test "jit and matmul" =
   |> print_s;
   [%expect
     {|
-    HloModule xla_call.5, entry_computation_layout={(f64[2,2]{1,0},f64[2,2]{1,0})->(f64[2,2]{1,0})}
+    HloModule xla_call.1, entry_computation_layout={(f64[2,2]{1,0}, f64[2,2]{1,0})->(f64[2,2]{1,0})}
 
-    ENTRY %xla_call.5 (v_0.1: f64[2,2], v_1.2: f64[2,2]) -> (f64[2,2]) {
-      %v_0.1 = f64[2,2]{1,0} parameter(0)
-      %v_1.2 = f64[2,2]{1,0} parameter(1)
-      %dot.3 = f64[2,2]{1,0} dot(f64[2,2]{1,0} %v_0.1, f64[2,2]{1,0} %v_1.2), lhs_contracting_dims={1}, rhs_contracting_dims={0}
-      ROOT %tuple.4 = (f64[2,2]{1,0}) tuple(f64[2,2]{1,0} %dot.3)
+    ENTRY xla_call.1 {
+      v_0.1 = f64[2,2]{1,0} parameter(0)
+      v_1.1 = f64[2,2]{1,0} parameter(1)
+      dot.1 = f64[2,2]{1,0} dot(v_0.1, v_1.1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+      ROOT tuple.1 = (f64[2,2]{1,0}) tuple(dot.1)
     }
     (Tensor ((19 22) (43 50)) (dims (2 2)) (type_ Float))
     |}]
@@ -340,19 +306,19 @@ let%expect_test "jit and sum" =
   |> print_s;
   [%expect
     {|
-    HloModule xla_call.9, entry_computation_layout={(f64[2,2]{1,0})->(f64[])}
+    HloModule xla_call.2, entry_computation_layout={(f64[2,2]{1,0})->(f64[])}
 
-    %sum.3 (x.4: f64[], y.5: f64[]) -> f64[] {
-      %x.4 = f64[] parameter(0)
-      %y.5 = f64[] parameter(1)
-      ROOT %add.6 = f64[] add(f64[] %x.4, f64[] %y.5)
+    sum.1 {
+      left.1 = f64[] parameter(0)
+      right.1 = f64[] parameter(1)
+      ROOT add.1 = f64[] add(left.1, right.1)
     }
 
-    ENTRY %xla_call.9 (v_0.1: f64[2,2]) -> (f64[]) {
-      %v_0.1 = f64[2,2]{1,0} parameter(0)
-      %constant.2 = f64[] constant(0)
-      %reduce.7 = f64[] reduce(f64[2,2]{1,0} %v_0.1, f64[] %constant.2), dimensions={0,1}, to_apply=%sum.3
-      ROOT %tuple.8 = (f64[]) tuple(f64[] %reduce.7)
+    ENTRY xla_call.2 {
+      v_0.1 = f64[2,2]{1,0} parameter(0)
+      constant.1 = f64[] constant(0)
+      reduce.1 = f64[] reduce(v_0.1, constant.1), dimensions={0,1}, to_apply=sum.1
+      ROOT tuple.1 = (f64[]) tuple(reduce.1)
     }
     (Tensor 10 Float)
     |}]
@@ -366,12 +332,12 @@ let%expect_test "jit and broadcast" =
   |> print_s;
   [%expect
     {|
-    HloModule xla_call.4, entry_computation_layout={(f64[2,2]{1,0})->(f64[2,2,2]{2,1,0})}
+    HloModule xla_call.1, entry_computation_layout={(f64[2,2]{1,0})->(f64[2,2,2]{2,1,0})}
 
-    ENTRY %xla_call.4 (v_0.1: f64[2,2]) -> (f64[2,2,2]) {
-      %v_0.1 = f64[2,2]{1,0} parameter(0)
-      %broadcast.2 = f64[2,2,2]{2,1,0} broadcast(f64[2,2]{1,0} %v_0.1), dimensions={1,2}
-      ROOT %tuple.3 = (f64[2,2,2]{2,1,0}) tuple(f64[2,2,2]{2,1,0} %broadcast.2)
+    ENTRY xla_call.1 {
+      v_0.1 = f64[2,2]{1,0} parameter(0)
+      broadcast.1 = f64[2,2,2]{2,1,0} broadcast(v_0.1), dimensions={1,2}
+      ROOT tuple.1 = (f64[2,2,2]{2,1,0}) tuple(broadcast.1)
     }
     (Tensor (((1 2) (3 4)) ((1 2) (3 4))) (dims (2 2 2)) (type_ Float))
     |}]
@@ -383,12 +349,12 @@ let%expect_test "jit caches the compiled executable per input structure" =
   let a = jitted (Value.of_float 2.) in
   [%expect
     {|
-    HloModule xla_call.4, entry_computation_layout={(f64[])->(f64[])}
+    HloModule xla_call.1, entry_computation_layout={(f64[])->(f64[])}
 
-    ENTRY %xla_call.4 (v_0.1: f64[]) -> (f64[]) {
-      %v_0.1 = f64[] parameter(0)
-      %multiply.2 = f64[] multiply(f64[] %v_0.1, f64[] %v_0.1)
-      ROOT %tuple.3 = (f64[]) tuple(f64[] %multiply.2)
+    ENTRY xla_call.1 {
+      v_0.1 = f64[] parameter(0)
+      multiply.1 = f64[] multiply(v_0.1, v_0.1)
+      ROOT tuple.1 = (f64[]) tuple(multiply.1)
     }
     |}];
   (* A second call with the same input structure reuses the compiled executable - nothing
@@ -399,12 +365,12 @@ let%expect_test "jit caches the compiled executable per input structure" =
   let c = jitted (Value.of_tensor (Tensor.of_list Float [ 1.; 2. ])) in
   [%expect
     {|
-    HloModule xla_call.4, entry_computation_layout={(f64[2]{0})->(f64[2]{0})}
+    HloModule xla_call.1, entry_computation_layout={(f64[2]{0})->(f64[2]{0})}
 
-    ENTRY %xla_call.4 (v_0.1: f64[2]) -> (f64[2]) {
-      %v_0.1 = f64[2]{0} parameter(0)
-      %multiply.2 = f64[2]{0} multiply(f64[2]{0} %v_0.1, f64[2]{0} %v_0.1)
-      ROOT %tuple.3 = (f64[2]{0}) tuple(f64[2]{0} %multiply.2)
+    ENTRY xla_call.1 {
+      v_0.1 = f64[2]{0} parameter(0)
+      multiply.1 = f64[2]{0} multiply(v_0.1, v_0.1)
+      ROOT tuple.1 = (f64[2]{0}) tuple(multiply.1)
     }
     |}];
   print_s [%message (a : Value.t) (b : Value.t) (c : Value.t)];
@@ -429,15 +395,15 @@ let%expect_test "distinct constants are fed as separate runtime parameters" =
   |> print_s;
   [%expect
     {|
-    HloModule xla_call.7, entry_computation_layout={(f64[],f64[],f64[])->(f64[])}
+    HloModule xla_call.1, entry_computation_layout={(f64[], f64[], f64[])->(f64[])}
 
-    ENTRY %xla_call.7 (v_0.1: f64[], c_0.2: f64[], c_1.3: f64[]) -> (f64[]) {
-      %v_0.1 = f64[] parameter(0)
-      %c_0.2 = f64[] parameter(1)
-      %multiply.4 = f64[] multiply(f64[] %v_0.1, f64[] %c_0.2)
-      %c_1.3 = f64[] parameter(2)
-      %add.5 = f64[] add(f64[] %multiply.4, f64[] %c_1.3)
-      ROOT %tuple.6 = (f64[]) tuple(f64[] %add.5)
+    ENTRY xla_call.1 {
+      v_0.1 = f64[] parameter(0)
+      c_0.1 = f64[] parameter(1)
+      multiply.1 = f64[] multiply(v_0.1, c_0.1)
+      c_1.1 = f64[] parameter(2)
+      add.1 = f64[] add(multiply.1, c_1.1)
+      ROOT tuple.1 = (f64[]) tuple(add.1)
     }
     (Tensor 11 Float)
     |}]
@@ -452,13 +418,13 @@ let%expect_test "one executable serves a closure whose captured constant changes
   let r1 = jitted (Value.of_float 2.) in
   [%expect
     {|
-    HloModule xla_call.5, entry_computation_layout={(f64[],f64[])->(f64[])}
+    HloModule xla_call.1, entry_computation_layout={(f64[], f64[])->(f64[])}
 
-    ENTRY %xla_call.5 (v_0.1: f64[], c_0.2: f64[]) -> (f64[]) {
-      %v_0.1 = f64[] parameter(0)
-      %c_0.2 = f64[] parameter(1)
-      %multiply.3 = f64[] multiply(f64[] %v_0.1, f64[] %c_0.2)
-      ROOT %tuple.4 = (f64[]) tuple(f64[] %multiply.3)
+    ENTRY xla_call.1 {
+      v_0.1 = f64[] parameter(0)
+      c_0.1 = f64[] parameter(1)
+      multiply.1 = f64[] multiply(v_0.1, c_0.1)
+      ROOT tuple.1 = (f64[]) tuple(multiply.1)
     }
     |}];
   (* The captured constant changes, but the structure does not: the executable is reused

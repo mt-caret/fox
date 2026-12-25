@@ -7,13 +7,65 @@ on:
     branches: [main, master]
 
 jobs:
+  openxla:
+    # Build the pinned adapter separately so Bazel and the OxCaml switch
+    # don't have to fit on the same disk. Cache the finished shared object.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v5
+        id: backend
+        with:
+          path: _openxla/libopenxla.so
+          key: openxla-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla') }}
+
+      - name: Make room for OpenXLA and LLVM
+        if: steps.backend.outputs.cache-hit != 'true'
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          swap-storage: false
+
+      # A cold LLVM build can outlast one hosted job. Preserve completed
+      # actions on failure so rerunning the job can resume the build.
+      - name: Restore partial Bazel build
+        id: partial
+        if: steps.backend.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: _openxla/bazel
+          key: bazel-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            bazel-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla') }}-
+
+      - name: Build CPU backend from source
+        id: compile
+        if: steps.backend.outputs.cache-hit != 'true'
+        env:
+          OPENXLA_BAZEL_CACHE: ${{ github.workspace }}/_openxla/bazel
+        run: timeout --signal=INT --kill-after=1m 5h tools/build-openxla --jobs 4
+
+      - name: Save partial Bazel build for a retry
+        if: failure() && steps.compile.outcome == 'failure'
+        uses: actions/cache/save@v5
+        with:
+          path: _openxla/bazel
+          key: ${{ steps.partial.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openxla-cpu
+          path: _openxla/libopenxla.so
+          if-no-files-found: error
+          retention-days: 1
+
   build:
-    # xla binds a prebuilt XLA extension blob; only the linux x86_64 archive is
-    # downloaded below, so this job is Linux-only (macOS would need the darwin archive).
+    needs: openxla
     runs-on: ubuntu-latest
 
     env:
       TZ: UTC
+      OPENXLA_LIBRARY: ${{ github.workspace }}/_openxla/libopenxla.so
 
     steps:
       # The OxCaml + Jane Street tree is large and overflows the ~14 GB free on a stock
@@ -57,13 +109,10 @@ jobs:
             oxcaml: "git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529"
             default: "git+https://github.com/ocaml/opam-repository.git"
 
-      # xla's C++ stubs need the XLA extension headers at *opam install* time (not just at
-      # dune build time), so fetch the blob and export XLA_EXTENSION_DIR before installing.
-      - name: Download XLA extension
-        run: |
-          wget -q https://github.com/elixir-nx/xla/releases/download/v0.4.4/xla_extension-x86_64-linux-gnu-cpu.tar.gz
-          tar -xzf xla_extension-x86_64-linux-gnu-cpu.tar.gz
-          echo "XLA_EXTENSION_DIR=$PWD/xla_extension" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          name: openxla-cpu
+          path: _openxla
 
       # The torch backend (fox_torch) needs libtorch at *opam install* time (torch's C++
       # stubs) and at runtime (the test binary's baked rpath). The opam `libtorch` package is
@@ -90,10 +139,10 @@ jobs:
           restore-keys: |
             opam-
 
-      # opam-overlay/ provides torch.v0.18~preview.133.03+642 patched for CPU libtorch 2.7.x
+      # The overlay provides the OpenXLA bindings and torch patched for CPU libtorch 2.7.x
       # (CUDA pieces stubbed; see lib/torch/README.md). It must out-rank the `oxcaml` repo so
       # its patched torch wins for that shared version. Re-added each run to be cache-robust.
-      - name: Register torch CPU overlay
+      - name: Register the Fox opam overlay
         run: |
           opam repo remove fox-overlay 2>/dev/null || true
           opam repo add fox-overlay "$PWD/opam-overlay" --rank 1
