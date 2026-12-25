@@ -143,8 +143,12 @@ let%fox objective_and_grad
   ~(y : (Value.t[@shape [ batch; 10 ]]))
   : (Value.t[@shape []]) * Model.t
   =
-  let%fox objective (params : Model.t) : Value.t = (loss [@fox]) params x y in
-  (Fox.grad_and_value objective [@fox]) model
+  let step =
+    Fox.grad_and_value
+      [%fox
+        fun [@name "objective"] (params : Model.t) : Value.t -> (loss [@fox]) params x y]
+  in
+  (step [@fox]) model
 ;;
 
 let loss_and_grad (model, (x, y)) = Fox.Fn.call objective_and_grad (model, ~x, ~y)

@@ -464,3 +464,42 @@ let%test_unit "differentiate a labelled gradient with a direction" =
   expect_value dx scale;
   expect_value db (Value.of_float 0.)
 ;;
+
+let%test_unit "an inline objective captures the batch and binds its own dimensions" =
+  let%fox step (model : Model.t) (x : (Value.t[@shape [ n; m ]])) (y : Value.t)
+    : Value.t * Model.t
+    =
+    let run =
+      Fox.grad_and_value
+        [%fox
+          fun [@name "objective"] ~(params : Model.t) : Value.t ->
+            let weights : (Value.t[@shape [ features ]]) = params.w in
+            (loss [@fox]) { params with w = weights } x y]
+    in
+    (run [@fox]) ~params:model
+  in
+  let model : Model.t = { w = vector [ 2.; 3. ]; bias = Value.of_float 1. } in
+  let value, grad = Fox.jit step model (matrix [ [ 1.; 0. ] ]) (vector [ 2. ]) in
+  expect_value value (Value.of_float 1.);
+  expect_value grad.w (vector [ 2.; 0. ]);
+  expect_value grad.bias (Value.of_float 2.)
+;;
+
+let%test_unit "inline Fox functions use an explicit name or a source location" =
+  let f =
+    [%fox
+      fun [@name "pairs"] [@requires n mod size = 0] (size : (int[@static]))
+        (x : (Value.t[@shape [ n ]]))
+        : Value.t ->
+        Value.sum x]
+  in
+  let grad = Fox.grad (f 2) in
+  [%test_eq: string] (Fox.Fn.signature grad).name "grad pairs";
+  expect_error
+    (fun () -> Fox.jit grad (vector [ 1. ]))
+    [ "grad pairs"; "requirement failed" ];
+  let unnamed = fun%fox (x : (Value.t[@shape []])) : Value.t -> x in
+  let name = (Fox.Fn.signature unnamed).name in
+  assert (String.is_substring name ~substring:"test_fn.ml:");
+  expect_error (fun () -> Fox.Fn.call unnamed (vector [ 1. ])) [ name; "rank mismatch" ]
+;;

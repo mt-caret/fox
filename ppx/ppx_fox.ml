@@ -14,6 +14,15 @@ let override = expression_attribute "fox.@spec" Attribute.Context.core_type
 let field_override = expression_attribute "fox.@spec" Attribute.Context.label_declaration
 let static = Attribute.declare_flag "fox.static" Attribute.Context.core_type
 let requires = expression_attribute "fox.requires" Attribute.Context.value_binding
+let function_requires = expression_attribute "fox.requires" Attribute.Context.expression
+
+let function_name =
+  Attribute.declare
+    "fox.name"
+    Attribute.Context.expression
+    Ast_pattern.(single_expr_payload (estring __))
+    Fun.id
+;;
 
 let rec dimension statics expr =
   let loc = expr.pexp_loc in
@@ -211,24 +220,19 @@ let curry ~loc labels =
   [%expr fun call -> [%e body]]
 ;;
 
-let local_pattern () =
-  Ast_pattern.(single_expr_payload (pexp_let nonrecursive (__ ^:: nil) __))
+let anonymous_name ~loc =
+  let pos = loc.loc_start in
+  Printf.sprintf "%s:%d:%d" pos.pos_fname pos.pos_lnum (pos.pos_cnum - pos.pos_bol + 1)
 ;;
 
-let rec expand_binding binding =
-  let loc = binding.pvb_loc in
-  let name =
-    match binding.pvb_pat.ppat_desc with
-    | Ppat_var name -> name.txt
-    | _ -> error ~loc "expected a function name"
-  in
+let rec expand_function ~loc ~name ~requires expr =
   let params, result, body =
-    match binding.pvb_expr.pexp_desc with
+    match expr.pexp_desc with
     | Pexp_function
         ( params
         , { ret_type_constraint = Some (Pconstraint result); _ }
         , Pfunction_body body ) -> params, result, body
-    | _ -> error ~loc "annotate the arguments and return type of let%%fox"
+    | _ -> error ~loc "annotate the arguments and return type of the Fox function"
   in
   let fixed, dynamic = split_static (List.map argument params) in
   let statics = List.map (fun arg -> arg.name) fixed in
@@ -245,10 +249,10 @@ let rec expand_binding binding =
          dynamic)
   in
   let output = spec statics result in
-  let binding, requires =
-    match Attribute.consume requires binding with
-    | None -> binding, []
-    | Some (binding, e) -> binding, requirements statics e
+  let requires =
+    match requires with
+    | None -> []
+    | Some e -> requirements statics e
   in
   let pat = tuple_pat ~loc labels (List.map (fun arg -> arg.pat) dynamic) in
   let check = gen_symbol ~prefix:"_fox_check" () in
@@ -287,13 +291,38 @@ let rec expand_binding binding =
     | [] -> create
     | _ -> pexp_let ~loc Nonrecursive specs create
   in
-  let expr =
-    List.fold_right
-      (fun arg expr -> pexp_fun ~loc (arg_label arg.label) None arg.pat expr)
-      fixed
-      create
+  List.fold_right
+    (fun arg expr -> pexp_fun ~loc (arg_label arg.label) None arg.pat expr)
+    fixed
+    create
+
+and expand_binding binding =
+  let loc = binding.pvb_loc in
+  let name =
+    match binding.pvb_pat.ppat_desc with
+    | Ppat_var name -> name.txt
+    | _ -> error ~loc "expected a function name"
   in
-  { binding with pvb_expr = expr }
+  let binding, requires =
+    match Attribute.consume requires binding with
+    | None -> binding, None
+    | Some (binding, e) -> binding, Some e
+  in
+  { binding with pvb_expr = expand_function ~loc ~name ~requires binding.pvb_expr }
+
+and expand_local ~loc ~continuation expr =
+  match expr.pexp_desc with
+  | Pexp_let (Immutable, Nonrecursive, [ binding ], body) ->
+    pexp_let ~loc Nonrecursive [ expand_binding binding ] (continuation body)
+  | Pexp_function _ ->
+    let name =
+      match Attribute.get function_name expr with
+      | Some name -> name
+      | None -> anonymous_name ~loc
+    in
+    let requires = Attribute.get function_requires expr in
+    expand_function ~loc ~name ~requires expr
+  | _ -> error ~loc "expected let%%fox ... in ... or fun%%fox ..."
 
 and expand_body ~statics ~check body =
   (* Build local specs next to the input and output specs so a local variable cannot
@@ -338,11 +367,14 @@ and expand_body ~statics ~check body =
           (* A local function gets a fresh environment. Its continuation still belongs to
              the surrounding function. *)
           let loc = expr.pexp_loc in
-          Ast_pattern.parse (local_pattern ()) loc payload (fun binding rest ->
-            let inner =
-              pexp_let ~loc Nonrecursive [ expand_binding binding ] (self#expression rest)
-            in
-            { expr with pexp_desc = inner.pexp_desc })
+          let inner =
+            Ast_pattern.parse
+              Ast_pattern.(single_expr_payload __)
+              loc
+              payload
+              (expand_local ~loc ~continuation:self#expression)
+          in
+          { expr with pexp_desc = inner.pexp_desc }
         | _ -> super#expression expr
 
       method! structure_item item =
@@ -446,9 +478,8 @@ let () =
     Extension.declare
       "fox"
       Extension.Context.expression
-      (local_pattern ())
-      (fun ~loc ~path:_ binding body ->
-         pexp_let ~loc Nonrecursive [ expand_binding binding ] body)
+      Ast_pattern.(single_expr_payload __)
+      (fun ~loc ~path:_ expr -> expand_local ~loc ~continuation:Fun.id expr)
   in
   Driver.register_transformation
     "ppx_fox"

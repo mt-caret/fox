@@ -149,6 +149,8 @@ Call `run_step model x y` to obtain the loss and a gradient of type
 captures `x` and `y`. Both remain runtime inputs to `train_step`, so you can
 reuse the same jitted function across batches.
 [MNIST](example/mnist.ml) uses this pattern with six parameter tensors.
+Its `linear` function checks that the input width matches the weight matrix
+and the bias matches the output width at each of the three layers.
 
 - `(loss [@fox]) model x y` calls the checked function under the surrounding
   Fox handler. Use `eval ~f:(fun () -> (loss [@fox]) model x y)` for eager
@@ -232,6 +234,22 @@ let gradients_for x =
 ;;
 ```
 
+Use `fun%fox` for a one-off objective. This version of the training step
+captures the batch and differentiates only the model.
+
+```ocaml
+let step_for x y =
+  Fox.grad_and_value (fun%fox[@name "objective"] (params : Model.t) : Value.t ->
+    (loss [@fox]) params x y)
+;;
+```
+
+`[@name "objective"]` sets the name shown by `Fox.Fn.signature` and in
+contract failures. Omit it to use the source file, line and column.
+OCamlformat can also print this as `[%fox fun [@name "objective"] …]`.
+An inline function accepts `[@requires …]` on the `fun` in the same way
+a named binding accepts `[@@requires …]`.
+
 You can also return a local Fox function and transform it later.
 
 ```ocaml
@@ -297,9 +315,10 @@ let norm_squared =
 ;;
 ```
 
-The PPX supports top-level and local nonrecursive bindings with one to three
-dynamic arguments and explicit parameter and result types. Arguments can be
-positional or labelled. Optional arguments are unsupported.
+The PPX supports top-level and local nonrecursive bindings and anonymous
+functions with one to three dynamic arguments and explicit parameter and
+result types. Arguments can be positional or labelled. Optional arguments
+are unsupported.
 Group larger inputs into records. It resolves `Value.t`, `Module.t` via
 `Module.fox_spec`, pairs and triples. Use `[@fox.spec my_spec]` for a custom
 type, including a legacy dictionary wrapped with
