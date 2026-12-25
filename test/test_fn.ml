@@ -99,24 +99,24 @@ let%test_unit "record gradients, nested calls, and fresh bindings on every trace
   let model : Model.t = { w = vector [ 2.; 3. ]; bias = Value.of_float 1. } in
   let x = matrix [ [ 1.; 0. ]; [ 0.; 1. ] ] in
   let y = vector [ 2.; 2. ] in
-  let value, grad = run (model, x, y) in
+  let value, grad = run model x y in
   expect_value value (Value.of_float 5.);
   expect_value grad.w (vector [ 2.; 4. ]);
   expect_value grad.bias (Value.of_float 6.);
-  let value, grad = run (model, matrix [ [ 1.; 1. ]; [ 1.; 0. ] ], vector [ 4.; 1. ]) in
+  let value, grad = run model (matrix [ [ 1.; 1. ]; [ 1.; 0. ] ]) (vector [ 4.; 1. ]) in
   expect_value value (Value.of_float 8.);
   expect_value grad.w (vector [ 8.; 4. ]);
-  let value, grad = run (model, matrix [ [ 1.; 1. ] ], vector [ 3. ]) in
+  let value, grad = run model (matrix [ [ 1.; 1. ] ]) (vector [ 3. ]) in
   expect_value value (Value.of_float 9.);
   expect_value grad.w (vector [ 6.; 6. ]);
-  expect_error (fun () -> run (model, x, vector [ 3. ])) [ "loss"; "batch"; "path y" ];
+  expect_error (fun () -> run model x (vector [ 3. ])) [ "loss"; "batch"; "path y" ];
   expect_error
-    (fun () -> run ({ model with bias = y }, x, y))
+    (fun () -> run { model with bias = y } x y)
     [ "model.bias"; "rank mismatch" ];
   expect_error
-    (fun () -> run (model, matrix [ [ 1. ]; [ 2. ] ], y))
+    (fun () -> run model (matrix [ [ 1. ]; [ 2. ] ]) y)
     [ "features"; "path x" ];
-  let v, grad = run (model, x, y) in
+  let v, grad = run model x y in
   expect_value v (Value.of_float 5.);
   expect_value grad.bias (Value.of_float 6.)
 ;;
@@ -162,6 +162,15 @@ let%test_unit "static parameters, arithmetic, and checks before and after the bo
 
 let%fox multiply (x : Value.t) (y : Value.t) : Value.t = Value.mul x y
 
+let%test_unit "JIT defaults to curried positional arguments with a tupled alternative" =
+  let run = Fox.jit multiply in
+  let run_tuple = Fox.jit_uncurried multiply in
+  let x, y = Value.of_float 2., Value.of_float 3. in
+  let twice = run x in
+  expect_value (twice y) (Value.of_float 6.);
+  expect_value (twice y) (run_tuple (x, y))
+;;
+
 let%test_unit "optional shapes and scalar results for gradients" =
   let x, y = Value.of_float 7., Value.of_float 3. in
   let%fox fixed_x (v : Value.t) : Value.t = Fox.Fn.call multiply (x, v) in
@@ -185,7 +194,7 @@ let%test_unit "a local objective can differentiate two inputs and capture a thir
   in
   let run = Fox.jit gradients in
   List.iter [ 3.; 5. ] ~f:(fun scale ->
-    let dx, dbias = run (Value.of_float 2., (Value.of_float scale, Value.of_float 1.)) in
+    let dx, dbias = run (Value.of_float 2.) (Value.of_float scale, Value.of_float 1.) in
     expect_value dx (Value.of_float scale);
     expect_value dbias (Value.of_float 1.))
 ;;
@@ -337,9 +346,8 @@ let%test_unit "intermediate dimensions use the static parameter despite shadowin
   let x = vector [ 1.; 2.; 3.; 4. ] in
   let y = eval ~f:(fun () -> (blocks ~width:2 [@fox]) ~x) in
   expect_value y (matrix [ [ 1.; 2. ]; [ 3.; 4. ] ]);
-  expect_error
-    (fun () -> Fox.jit (blocks ~width:4) x)
-    [ "blocks"; "path h"; "shape mismatch" ]
+  let run = Fox.jit (blocks ~width:4) in
+  expect_error (fun () -> run ~x) [ "blocks"; "path h"; "shape mismatch" ]
 ;;
 
 module Named = struct
@@ -360,8 +368,8 @@ let%test_unit "labels survive currying, aliases, reordered calls, JIT and gradie
   let expected = Value.of_float 10. in
   expect_value (Fox.jit use x) expected;
   expect_value (eval ~f:(fun () -> (Named.affine [@fox]) ~bias ~scale x)) expected;
-  expect_value (Fox.jit fn args) expected;
-  let run = Fox.jit_curried fn in
+  expect_value (Fox.jit_uncurried fn args) expected;
+  let run = Fox.jit fn in
   let shifted = run ~bias in
   expect_value (shifted x ~scale) expected;
   let tupled : ((scale:Value.t * Value.t * bias:Value.t) -> Value.t) Fox.Fn.t =

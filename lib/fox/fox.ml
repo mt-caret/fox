@@ -94,7 +94,7 @@ module Fn = struct
   ;;
 end
 
-let jit (type a b) ?print_hlo (Fn.Fn fn as t : (a -> b, _) Fn.with_call) =
+let jit_uncurried (type a b) ?print_hlo (Fn.Fn fn as t : (a -> b, _) Fn.with_call) =
   Fox_jit.jit
     (Spec.treeable fn.input)
     (Spec.treeable fn.output)
@@ -104,8 +104,8 @@ let jit (type a b) ?print_hlo (Fn.Fn fn as t : (a -> b, _) Fn.with_call) =
   |> Staged.unstage
 ;;
 
-let jit_curried (type a b c) ?print_hlo (Fn.Fn fn as t : (a -> b, c) Fn.with_call) =
-  fn.curry (jit ?print_hlo t)
+let jit (type a b c) ?print_hlo (Fn.Fn fn as t : (a -> b, c) Fn.with_call) =
+  fn.curry (jit_uncurried ?print_hlo t)
 ;;
 
 let jvp (type a b) (Fn.Fn fn as t : (a -> b, _) Fn.with_call) =

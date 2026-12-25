@@ -57,11 +57,13 @@ module Fn : sig
   val trace : ('a -> 'b, _) with_call -> in_tree_def:Value_tree.Def.t -> Value.t Expr.t
 end
 
-(** Uses the existing XLA cache. Contracts are checked on every trace. *)
-val jit : ?print_hlo:bool -> ('a -> 'b, _) Fn.with_call -> 'a -> 'b
+(** Compile with the labels and currying of the declaration. Contracts are checked on
+    every trace, and compiled XLA executables are cached. *)
+val jit : ?print_hlo:bool -> ('a -> 'b, 'call) Fn.with_call -> 'call
 
-(** Like [jit], with the same argument labels and currying as the declaration. *)
-val jit_curried : ?print_hlo:bool -> ('a -> 'b, 'call) Fn.with_call -> 'call
+(** Like [jit], taking one input in the same form as [Fn.call]. Multiple arguments form a
+    tuple in declaration order, preserving labels. *)
+val jit_uncurried : ?print_hlo:bool -> ('a -> 'b, _) Fn.with_call -> 'a -> 'b
 
 val jvp : ('a -> 'b, _) Fn.with_call -> ('a * 'a -> 'b * 'b) Fn.t
 

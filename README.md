@@ -144,7 +144,7 @@ let%fox train_step
 let run_step = Fox.jit train_step
 ```
 
-Call `run_step (model, x, y)` to obtain the loss and a gradient of type
+Call `run_step model x y` to obtain the loss and a gradient of type
 `Model.t`. The local `objective` takes the model as its only argument and
 captures `x` and `y`. Both remain runtime inputs to `train_step`, so you can
 reuse the same jitted function across batches.
@@ -172,14 +172,18 @@ supplying static parameters. The resulting OCaml function supports partial
 application and reordering of labelled arguments. Fox checks the contract
 when all dynamic arguments have been supplied.
 
+`Fox.jit f` preserves the argument order, labels, and currying of the
+`let%fox` declaration. Use `Fox.jit_uncurried f` to pass the inputs together
+in the same form as `Fox.Fn.call`.
+
 ```ocaml
 let%fox affine ~(scale : Value.t) (x : Value.t) ~(bias : Value.t) : Value.t =
   Value.add (Value.mul scale x) bias
 ;;
 
-let run_affine = Fox.jit_curried affine
+let run_affine = Fox.jit affine
 let shifted = run_affine ~bias:(Value.of_float 1.)
-let run_tuple = Fox.jit affine
+let run_tuple = Fox.jit_uncurried affine
 ```
 
 | Declaration | Curried call | Tupled call |
