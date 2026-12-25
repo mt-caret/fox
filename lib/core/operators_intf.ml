@@ -17,6 +17,10 @@ module type S = sig
   val eq : t -> t -> t
   val gt : t -> t -> t
   val lt : t -> t -> t
+
+  (** Multiplies matrices on their last two axes. Leading axes broadcast from the right. A
+      vector on the left acts as a row, and one on the right as a column. The temporary
+      axes are removed from the result, so two vectors give a scalar. *)
   val matmul : t -> t -> t
 
   (** Swaps the final two axes, preserving any leading batch axes. Requires rank >= 2. *)

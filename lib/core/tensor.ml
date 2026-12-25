@@ -282,6 +282,43 @@ module Typed = struct
     !is_equal
   ;;
 
+  let matmul
+    (T { bigarray = a; mapping = Float } as lhs : float t)
+    (T { bigarray = b; mapping = Float } as rhs : float t)
+    =
+    let%tydi { lhs; rhs; matrix_output; output } =
+      Matmul_shape.create_exn ~lhs:(dims lhs) ~rhs:(dims rhs)
+    in
+    let batch_rank = Iarray.length matrix_output - 2 in
+    (* Flatten the batch axes into a view, projecting each output index back onto each
+       input's non-singleton axes without copying broadcast matrices. *)
+    let view data dims =
+      let rank = Iarray.length dims in
+      let batch = Iarray.subo dims ~len:(rank - 2) in
+      let count = Iarray.fold batch ~init:1 ~f:( * ) in
+      let padding = batch_rank - Iarray.length batch in
+      let batch_index index =
+        Iarray.foldi batch ~init:0 ~f:(fun i acc dim ->
+          if dim = 1 then acc else (acc * dim) + index.:(padding + i))
+      in
+      Bigarray.reshape_3 data count dims.:(rank - 2) dims.:(rank - 1), batch_index
+    in
+    let a, left_index = view a lhs
+    and b, right_index = view b rhs in
+    let k = Iarray.last_exn lhs in
+    init Float ~dims:matrix_output ~f:(fun index ->
+      let ai = left_index index
+      and bi = right_index index in
+      let i = index.:(batch_rank)
+      and j = index.:(batch_rank + 1) in
+      let acc = ref 0. in
+      for l = 0 to k - 1 do
+        acc := !acc +. (a.{ai, i, l} *. b.{bi, l, j})
+      done;
+      !acc)
+    |> reshape ~dims:output
+  ;;
+
   let permute t ~axes =
     let out_dims = Iarray.map axes ~f:(Iarray.get (dims t)) in
     let inverse = Op.inverse_permutation_exn axes in
@@ -433,39 +470,7 @@ let eval_op (op : t Op.t) =
     (match Typed.type_ t1, Typed.type_ t2 with
      | Bool, _ | _, Bool ->
        raise_s [%message "eval_op: bool tensors not supported" (op : t Op.t)]
-     | Float, Float ->
-       (* TODO: support more than just 2D tensors for matmuls and transposes *)
-       (match Typed.dims t1, Typed.dims t2 with
-        | [: n; m :], [: m' :] ->
-          [%test_eq: int] m m';
-          let t = Typed.create_uninitialized Float [| n |] in
-          for i = 0 to n - 1 do
-            let acc = ref 0. in
-            for l = 0 to m - 1 do
-              acc := !acc +. (Typed.get t1 [: i; l :] *. Typed.get t2 [: l :])
-            done;
-            Typed.set t [: i :] !acc
-          done;
-          T t
-        | [: n; m :], [: m'; k :] ->
-          [%test_eq: int] m m';
-          let t = Typed.create_uninitialized Float [| n; k |] in
-          for i = 0 to n - 1 do
-            for j = 0 to k - 1 do
-              let acc = ref 0. in
-              for l = 0 to m - 1 do
-                acc := !acc +. (Typed.get t1 [: i; l :] *. Typed.get t2 [: l; j :])
-              done;
-              Typed.set t [: i; j :] !acc
-            done
-          done;
-          T t
-        | t1_dims, t2_dims ->
-          raise_s
-            [%message
-              "matmul: unsupported dimensions"
-                (t1_dims : int iarray)
-                (t2_dims : int iarray)]))
+     | Float, Float -> T (Typed.matmul t1 t2))
   | Transpose (T t) ->
     T (Typed.permute t ~axes:(Op.transpose_axes ~rank:(Typed.num_dims t)))
   | Permute { value = T t; axes } -> T (Typed.permute t ~axes)

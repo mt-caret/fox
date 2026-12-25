@@ -222,6 +222,55 @@ let linearize
 
 let linearize' ~f ~primals = linearize (module Value) (module Value) ~f ~primals
 
+let reshape_if_needed value ~dims =
+  if [%equal: int iarray] (Value.dims value) dims
+  then value
+  else Value.reshape value ~dims
+;;
+
+(* A broadcast repeats an input along new leading axes and stretched singleton axes. Its
+   transpose sums the contributions from all of those positions. *)
+let sum_to_dims cotangent ~dims =
+  let expanded = Value.dims cotangent in
+  let padding = Iarray.length expanded - Iarray.length dims in
+  let axes =
+    Iarray.filter_mapi expanded ~f:(fun i size ->
+      Option.some_if (i < padding || size <> dims.:(i - padding)) i)
+    |> Iarray.to_list
+    |> Nonempty_list.of_list
+  in
+  match axes with
+  | None -> cotangent
+  | Some axes ->
+    Value.sum cotangent ~dims:(`Just axes) ~keep_dims:true |> reshape_if_needed ~dims
+;;
+
+let transpose_matmul ~side var v cotangent =
+  let dims = Expr.Var.dims var in
+  let lhs, rhs =
+    match side with
+    | `Left -> dims, Value.dims v
+    | `Right -> Value.dims v, dims
+  in
+  match side, lhs, rhs with
+  (* A single matrix acting on a vector needs no temporary axes. *)
+  | `Left, [: _ :], [: _; _ :] -> Value.matmul cotangent (Value.transpose v)
+  | `Right, [: _; _ :], [: _ :] -> Value.matmul (Value.transpose v) cotangent
+  | _ ->
+    (* Restore the row and column axes of vector operands before applying dA = dY @ B^T or
+       dB = A^T @ dY over the broadcast batch. *)
+    let shape = Matmul_shape.create_exn ~lhs ~rhs in
+    let dy = reshape_if_needed cotangent ~dims:shape.matrix_output in
+    (match side with
+     | `Left ->
+       let b = reshape_if_needed v ~dims:shape.rhs in
+       Value.matmul dy (Value.transpose b) |> sum_to_dims ~dims:shape.lhs
+     | `Right ->
+       let a = reshape_if_needed v ~dims:shape.lhs in
+       Value.matmul (Value.transpose a) dy |> sum_to_dims ~dims:shape.rhs)
+    |> reshape_if_needed ~dims
+;;
+
 let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
   let accum_gradient ~ct_env var value =
     Map.update ct_env var ~f:(function
@@ -267,22 +316,9 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
         | Binary (Div, Var var, Value v) ->
           accum_gradient ~ct_env var (Value.div cotangent v)
         | Matmul (Var var, Value v) ->
-          (* [y = x @ v]. For a matrix [v] this is [x_ct = y_ct @ v^T]. When [v] is a
-             vector [m] the forward op is [x[n,m] @ v[m] = y[n]], whose transpose is the
-             outer product [x_ct[n,m] = y_ct[n] (x) v[m]]; [transpose] only handles rank
-             2, so express it as [y_ct[n,1] @ v[1,m]] instead. *)
-          let grad =
-            match Value.dims v with
-            | [: m :] ->
-              let n = (Value.dims cotangent).:(0) in
-              Value.matmul
-                (Value.reshape cotangent ~dims:[: n; 1 :])
-                (Value.reshape v ~dims:[: 1; m :])
-            | _ -> Value.matmul cotangent (Value.transpose v)
-          in
-          accum_gradient ~ct_env var grad
+          accum_gradient ~ct_env var (transpose_matmul ~side:`Left var v cotangent)
         | Matmul (Value v, Var var) ->
-          accum_gradient ~ct_env var (Value.matmul (Value.transpose v) cotangent)
+          accum_gradient ~ct_env var (transpose_matmul ~side:`Right var v cotangent)
         | Transpose (Var var) -> accum_gradient ~ct_env var (Value.transpose cotangent)
         | Permute { value = Var var; axes } ->
           Value.permute cotangent ~axes:(Op.inverse_permutation_exn axes)
@@ -300,33 +336,8 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
              Value.reshape cotangent ~dims:(Shape.dims shape_if_dims_were_kept))
           |> Value.broadcast ~dims:(Shape.dims var_shape)
           |> accum_gradient ~ct_env var
-        | Broadcast { value = Var var; dims = to_dims } ->
-          let from_dims = Expr.Var.dims var in
-          let padding_length = Iarray.length to_dims - Iarray.length from_dims in
-          let non_padded_broadcasts =
-            Iarray.sub to_dims ~pos:padding_length ~len:(Iarray.length from_dims)
-            |> Iarray.zip_exn from_dims
-            |> Iarray.to_list
-            |> List.filter_mapi ~f:(fun i (from, to_) ->
-              if from <> to_ then Some i else None)
-          in
-          let unpadded_cotangent =
-            match padding_length with
-            | 0 -> cotangent
-            | _ ->
-              Value.sum
-                cotangent
-                ~dims:(`Just (Nonempty_list.init padding_length ~f:Fn.id))
-                ~keep_dims:false
-          in
-          (match Nonempty_list.of_list non_padded_broadcasts with
-           | None -> unpadded_cotangent
-           | Some non_padded_broadcasts ->
-             Value.sum
-               unpadded_cotangent
-               ~dims:(`Just non_padded_broadcasts)
-               ~keep_dims:true)
-          |> accum_gradient ~ct_env var
+        | Broadcast { value = Var var; dims = _ } ->
+          sum_to_dims cotangent ~dims:(Expr.Var.dims var) |> accum_gradient ~ct_env var
         | Reshape { value = Var var; dims = _ } ->
           Value.reshape cotangent ~dims:(Expr.Var.dims var) |> accum_gradient ~ct_env var
         (* Nonlinear primitives are differentiated by JVP before this pass. Only their

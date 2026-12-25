@@ -193,37 +193,17 @@ let op_generator ~values_by_shape =
       and value2 = choose values in
       Some (Op.Binary (kind, value1, value2))
     | Matmul ((), ()) ->
+      let shapes = Map.keys values_by_shape in
       (match
-         let%bind.Option all_shapes =
-           match
-             Map.keys values_by_shape
-             |> List.filter ~f:(fun shape ->
-               Iarray.length (Shape.dims shape) = 2
-               &&
-               match Shape.type_ shape with
-               | T Float -> true
-               | T Bool -> false)
-           with
-           | [] -> None
-           | all_shapes -> Some all_shapes
-         in
-         match
-           List.concat_map all_shapes ~f:(fun lhs_shape ->
-             List.filter_map all_shapes ~f:(fun rhs_shape ->
-               match lhs_shape, rhs_shape with
-               | { dims = [: _; m :]; type_ = _ }, { dims = [: m' :]; type_ = _ }
-               | { dims = [: _; m :]; type_ = _ }, { dims = [: m'; _ :]; type_ = _ } ->
-                 Option.some_if (m = m') (lhs_shape, rhs_shape)
-               | _ -> None))
-         with
-         | [] -> None
-         | dim_pairs -> Some dim_pairs
+         List.cartesian_product shapes shapes
+         |> List.filter ~f:(fun (lhs, rhs) ->
+           Fox_core.Op.infer_shape (Matmul (lhs, rhs)) |> Or_error.is_ok)
        with
-       | None -> return None
-       | Some dim_pairs ->
-         let%bind lhs_dims, rhs_dims = choose dim_pairs in
-         let%map lhs = Map.find_exn values_by_shape lhs_dims |> choose
-         and rhs = Map.find_exn values_by_shape rhs_dims |> choose in
+       | [] -> return None
+       | pairs ->
+         let%bind lhs, rhs = choose pairs in
+         let%map lhs = Map.find_exn values_by_shape lhs |> choose
+         and rhs = Map.find_exn values_by_shape rhs |> choose in
          Some (Op.Matmul (lhs, rhs)))
     | Transpose () ->
       (match
@@ -319,24 +299,24 @@ let%expect_test "expr_generator" =
     ( v_1 )
     --------------------------------
     arg[5]: float ->
-    v_0[5]: float = permute arg axes=[0];
-    v_1[5]: float = permute v_0 axes=[0];
-    v_2[5]: float = permute v_1 axes=[0];
+    v_0[]: float = matmul arg arg;
+    v_1[5,1]: float = broadcast v_0 dims=[5, 1];
+    v_2[5,1]: float = neg v_1;
     ( v_2 )
     --------------------------------
-    arg[5]: float ->
-    v_0[5]: bool = lt arg arg;
-    v_1[5]: bool = permute v_0 axes=[0];
-    v_2[5]: bool = lt arg arg;
-    v_3[5]: bool = permute v_1 axes=[0];
+    arg[5,1]: float ->
+    v_0[1,5]: float = permute arg axes=[1, 0];
+    v_1[1,5]: float = cos v_0;
+    v_2[5,5]: float = matmul arg v_1;
+    v_3[5,1]: float = broadcast arg dims=[5, 1];
     ( v_3 )
     --------------------------------
-    arg[4]: float ->
-    v_0[4]: float = cos arg;
-    v_1[4]: float = log arg;
-    v_2[4]: float = broadcast v_1 dims=[4];
-    v_3[4]: float = permute v_0 axes=[0];
-    v_4[4]: float = div v_0 v_2;
+    arg[2,1,3]: float ->
+    v_0[2,3,1]: float = transpose arg;
+    v_1[2,1,3]: bool = lt arg arg;
+    v_2[1,2,3]: float = permute v_0 axes=[2, 0, 1];
+    v_3[2,3,1]: float = cos v_0;
+    v_4[1,3,2]: float = transpose v_2;
     ( v_4 )
     --------------------------------
     |}]
@@ -579,4 +559,90 @@ let%expect_test "permutations and their inverses across backends" =
      ((true true) (true true) (true true)))
     (((0 2 4) (6 8 10)) ((12 14 16) (18 20 22)))
     |}]
+;;
+
+let%expect_test "matmul broadcasts different batch axes on each side" =
+  let operand dims values =
+    Tensor.of_list Float values |> Tensor.reshape ~dims |> Value.of_tensor
+  in
+  let a = operand [: 2; 1; 1; 2 :] [ 1.; 2.; 3.; 4. ] in
+  let b = operand [: 1; 2; 2; 1 :] [ 5.; 6.; 7.; 8. ] in
+  let ones x = Tensor.Typed.ones ~dims:(Value.dims x) |> Value.of_typed_tensor in
+  let f (a, b) = Value.matmul a b in
+  let y, dy, (da, db) =
+    eval ~f:(fun () ->
+      let y, dy =
+        jvp
+          (module Value.Tuple2)
+          (module Value)
+          ~f
+          ~primals:(a, b)
+          ~tangents:(ones a, ones b)
+      in
+      let _, pullback = vjp (module Value.Tuple2) (module Value) ~f ~primals:(a, b) in
+      y, dy, pullback (ones y))
+  in
+  print_s [%message (y : Value.t) (dy : Value.t) (da : Value.t) (db : Value.t)];
+  [%expect
+    {|
+    ((y
+      (Tensor ((((17)) ((23))) (((39)) ((53)))) (dims (2 2 1 1)) (type_ Float)))
+     (dy
+      (Tensor ((((14)) ((18))) (((18)) ((22)))) (dims (2 2 1 1)) (type_ Float)))
+     (da (Tensor ((((12 14))) (((12 14)))) (dims (2 1 1 2)) (type_ Float)))
+     (db (Tensor ((((4) (6)) ((4) (6)))) (dims (1 2 2 1)) (type_ Float))))
+    |}]
+;;
+
+let%expect_test "matmul and both gradients across eager, XLA and Torch" =
+  let inputs =
+    let open Generator.Let_syntax in
+    let dim = Generator.int_inclusive 1 4 in
+    let%bind p = dim
+    and q = dim
+    and m = dim
+    and k = dim
+    and n = dim in
+    let operand rows cols =
+      let%bind dims =
+        choose
+          [ [: k :]
+          ; [: rows; cols :]
+          ; [: q; rows; cols :]
+          ; [: p; 1; rows; cols :]
+          ; [: 1; q; rows; cols :]
+          ; [: p; q; rows; cols :]
+          ]
+      in
+      Tensor.quickcheck_generator_with_dims ~dims
+    in
+    let%map lhs = operand m k
+    and rhs = operand k n in
+    lhs, rhs
+  in
+  let module Out = Treeable.Tuple2 (Value) (Value.Tuple2) in
+  let f primals =
+    let y, pullback =
+      vjp
+        (module Value.Tuple2)
+        (module Value)
+        ~f:(fun (a, b) -> Value.matmul a b)
+        ~primals
+    in
+    y, pullback y
+  in
+  let jit = Staged.unstage (Fox_jit.jit (module Value.Tuple2) (module Out) ~f ()) in
+  let values outputs =
+    Out.tree_of_t outputs |> Value_tree.flatten |> List.map ~f:Value.to_tensor_exn
+  in
+  Quickcheck.test
+    inputs
+    ~trials:32
+    ~sexp_of:[%sexp_of: Tensor.With_shape.t * Tensor.With_shape.t]
+    ~f:(fun (lhs, rhs) ->
+      let x = Value.of_tensor lhs, Value.of_tensor rhs in
+      let eager = eval ~f:(fun () -> f x) |> values in
+      let torch = Fox_torch.Pytorch.handle ~f:(fun () -> f x) |> values in
+      List.iter2_exn eager torch ~f:(fun a b -> assert (tensors_close a b));
+      List.iter2_exn eager (jit x |> values) ~f:(fun a b -> assert (tensors_close a b)))
 ;;

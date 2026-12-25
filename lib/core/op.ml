@@ -198,19 +198,12 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
         Or_error.error_s
           [%message "infer_shape: Matmul: type mismatch" ~op:(t : Shape.t t)]
     in
-    let dim_mismatch () =
-      Or_error.error_s [%message "infer_dims: Matmul: dims mismatch" ~op:(t : Shape.t t)]
+    let%map.Or_error shape =
+      Matmul_shape.create ~lhs:dims1 ~rhs:dims2
+      |> Result.map_error ~f:(fun message ->
+        Error.create_s [%message message ~op:(t : Shape.t t)])
     in
-    let%map.Or_error dims =
-      match dims1, dims2 with
-      | [: n; m :], [: m' :] -> if m <> m' then dim_mismatch () else Ok [: n :]
-      | [: n; m :], [: m'; k :] -> if m <> m' then dim_mismatch () else Ok [: n; k :]
-      | _ ->
-        Or_error.error_s
-          [%message
-            "infer_dims: Matmul: unsupported matmul dimensions" ~op:(t : Shape.t t)]
-    in
-    { Shape.dims; type_ = T Float }
+    { Shape.dims = shape.output; type_ = T Float }
   | Transpose { dims; type_ } ->
     let rank = Iarray.length dims in
     if rank < 2

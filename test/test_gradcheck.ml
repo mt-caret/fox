@@ -197,3 +197,43 @@ let%expect_test "finite differences for a non-self-inverse permutation" =
     (sample [: 2; 3; 4 :]);
   [%expect {| (permute (ok true)) |}]
 ;;
+
+let%expect_test "finite differences for both matmul operands" =
+  let rng = Splittable_random.of_int 0 in
+  let sample dims = Tensor.normal ~dims ~rng () |> Value.of_tensor in
+  let test name lhs rhs output =
+    let a = sample lhs
+    and b = sample rhs
+    and weights = sample output in
+    let loss a b = sum Value.O.(Value.matmul a b * weights) in
+    check ~name:[%string "%{name} lhs"] ~f:(fun x -> loss x b) a;
+    check ~name:[%string "%{name} rhs"] ~f:(loss a) b
+  in
+  test "dot" [: 3 :] [: 3 :] [::];
+  test "vector-matrix" [: 3 :] [: 3; 2 :] [: 2 :];
+  test "batched-vector" [: 2; 3; 4 :] [: 4 :] [: 2; 3 :];
+  test "vector-batched" [: 3 :] [: 2; 3; 4 :] [: 2; 4 :];
+  test "matching" [: 2; 3; 4 :] [: 2; 4; 2 :] [: 2; 3; 2 :];
+  test "missing batch" [: 3; 4 :] [: 2; 4; 2 :] [: 2; 3; 2 :];
+  test "padded singleton" [: 2; 3; 2; 4 :] [: 1; 4; 2 :] [: 2; 3; 2; 2 :];
+  test "crossed" [: 2; 1; 2; 3 :] [: 1; 3; 3; 2 :] [: 2; 3; 2; 2 :];
+  [%expect
+    {|
+    ("dot lhs" (ok true))
+    ("dot rhs" (ok true))
+    ("vector-matrix lhs" (ok true))
+    ("vector-matrix rhs" (ok true))
+    ("batched-vector lhs" (ok true))
+    ("batched-vector rhs" (ok true))
+    ("vector-batched lhs" (ok true))
+    ("vector-batched rhs" (ok true))
+    ("matching lhs" (ok true))
+    ("matching rhs" (ok true))
+    ("missing batch lhs" (ok true))
+    ("missing batch rhs" (ok true))
+    ("padded singleton lhs" (ok true))
+    ("padded singleton rhs" (ok true))
+    ("crossed lhs" (ok true))
+    ("crossed rhs" (ok true))
+    |}]
+;;

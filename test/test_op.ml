@@ -172,21 +172,42 @@ let%expect_test "matmul: rank and contraction-dim checks" =
      ("infer_dims: Matmul: dims mismatch"
       (op (Matmul ((dims (2 3)) (type_ Float)) ((dims (4 5)) (type_ Float))))))
     |}];
-  (* A rank-1 left operand is unsupported. *)
   infer (Matmul (f [: 3 :], f [: 3 :]));
-  [%expect
-    {|
-    (Error
-     ("infer_dims: Matmul: unsupported matmul dimensions"
-      (op (Matmul ((dims (3)) (type_ Float)) ((dims (3)) (type_ Float))))))
-    |}];
-  (* Rank-3 is unsupported (no batching). *)
+  infer (Matmul (f [: 3 :], f [: 3; 4 :]));
   infer (Matmul (f [: 2; 3; 4 :], f [: 4; 5 :]));
+  infer (Matmul (f [: 2; 3; 4 :], f [: 4 :]));
+  infer (Matmul (f [: 3 :], f [: 2; 3; 4 :]));
+  infer (Matmul (f [: 2; 1; 3; 4 :], f [: 1; 5; 4; 6 :]));
+  infer (Matmul (f [: 2; 5; 3; 4 :], f [: 5; 4; 6 :]));
+  [%expect
+    {|
+    (Ok ((dims ()) (type_ Float)))
+    (Ok ((dims (4)) (type_ Float)))
+    (Ok ((dims (2 3 5)) (type_ Float)))
+    (Ok ((dims (2 3)) (type_ Float)))
+    (Ok ((dims (2 4)) (type_ Float)))
+    (Ok ((dims (2 5 3 6)) (type_ Float)))
+    (Ok ((dims (2 5 3 6)) (type_ Float)))
+    |}];
+  infer (Matmul (f [::], f [: 3 :]));
+  infer (Matmul (f [: 3 :], f [::]));
+  infer (Matmul (f [: 2; 3; 4 :], f [: 2; 1; 5 :]));
+  infer (Matmul (f [: 2; 5; 3; 4 :], f [: 2; 4; 6 :]));
   [%expect
     {|
     (Error
-     ("infer_dims: Matmul: unsupported matmul dimensions"
-      (op (Matmul ((dims (2 3 4)) (type_ Float)) ((dims (4 5)) (type_ Float))))))
+     ("infer_dims: Matmul: scalar operand"
+      (op (Matmul ((dims ()) (type_ Float)) ((dims (3)) (type_ Float))))))
+    (Error
+     ("infer_dims: Matmul: scalar operand"
+      (op (Matmul ((dims (3)) (type_ Float)) ((dims ()) (type_ Float))))))
+    (Error
+     ("infer_dims: Matmul: dims mismatch"
+      (op (Matmul ((dims (2 3 4)) (type_ Float)) ((dims (2 1 5)) (type_ Float))))))
+    (Error
+     ("infer_dims: Matmul: incompatible batch dimensions"
+      (op
+       (Matmul ((dims (2 5 3 4)) (type_ Float)) ((dims (2 4 6)) (type_ Float))))))
     |}];
   (* Bool operands are unsupported. *)
   infer (Matmul (b [: 2; 3 :], f [: 3; 4 :]));
