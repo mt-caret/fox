@@ -68,7 +68,7 @@ let donation_aliases (expr : _ Expr.t) =
       then offer var parameter);
   List.iter expr.equations ~f:(fun { var; op } ->
     match op with
-    | Unary _ | Binary _ ->
+    | Unary _ | Binary _ | Select _ ->
       List.find_map (Op.to_list op) ~f:(function
         | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
         | _ -> None)
@@ -77,6 +77,8 @@ let donation_aliases (expr : _ Expr.t) =
     | Transpose _
     | Permute _
     | Sum _
+    | Max _
+    | Min _
     | Broadcast _
     | Reshape _
     | Slice _
@@ -113,6 +115,32 @@ let xla_subcomp ?(aliases = []) (expr : Value.t Expr.t) arguments ~const_ops ~bu
       let tensor = Value.to_tensor_exn value in
       constant builder tensor, Tensor.shape tensor
   in
+  let reduction_axes shape = function
+    | `All -> exclave_ Iarray.Local.init (Iarray.length (Shape.dims shape)) ~f:Fn.id
+    | `Just dims -> exclave_ Iarray.Local.of_list (Nonempty_list.to_list dims)
+  in
+  (* OpenXLA's fast CPU min/max can discard a NaN in either operand. Preserve the NaN on
+     each affected element or reduction slice, as the other backends do. *)
+  let not_nan x = Openxla.Op.eq x x in
+  let propagate_nan var ~valid result =
+    let nan =
+      Openxla.Op.broadcast_in_dim_iarray
+        (Openxla.Op.scalar_f64 builder Float.nan)
+        ~dims:(Expr.Var.dims var)
+        ~axes:[::]
+    in
+    Openxla.Op.select ~mask:valid ~on_true:result ~on_false:nan
+  in
+  let reduce_extremum var (value, shape) ~dims ~keep_dims ~kind =
+    let axes = reduction_axes shape dims in
+    let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
+    propagate_nan
+      var
+      ~valid
+      (match kind with
+       | `Max -> Openxla.Op.reduce_max_iarray value ~axes ~keep_dims
+       | `Min -> Openxla.Op.reduce_min_iarray value ~axes ~keep_dims)
+  in
   let env =
     List.fold equations ~init:env ~f:(fun env { var; op } ->
       let op = Op.map op ~f:(read_atom ~env) in
@@ -131,29 +159,35 @@ let xla_subcomp ?(aliases = []) (expr : Value.t Expr.t) arguments ~const_ops ~bu
           in
           f a
         | Binary (kind, (a, _), (b, _)) ->
-          let f =
-            match kind with
-            | Add -> Openxla.Op.add
-            | Sub -> Openxla.Op.sub
-            | Mul -> Openxla.Op.mul
-            | Div -> Openxla.Op.div
-            | Eq -> Openxla.Op.eq
-            | Gt -> Openxla.Op.gt
-            | Lt -> Openxla.Op.lt
+          let extremum result =
+            propagate_nan var ~valid:(Openxla.Op.bit_and (not_nan a) (not_nan b)) result
           in
-          f a b
+          (match kind with
+           | Add -> Openxla.Op.add a b
+           | Sub -> Openxla.Op.sub a b
+           | Mul -> Openxla.Op.mul a b
+           | Div -> Openxla.Op.div a b
+           | Maximum -> extremum (Openxla.Op.max a b)
+           | Minimum -> extremum (Openxla.Op.min a b)
+           | Eq -> Openxla.Op.eq a b
+           | Gt -> Openxla.Op.gt a b
+           | Lt -> Openxla.Op.lt a b)
+        | Select { mask = mask, _; on_true = on_true, _; on_false = on_false, _ } ->
+          Openxla.Op.select ~mask ~on_true ~on_false
         | Matmul ((a, _), (b, _)) -> Openxla.Op.matmul a b
         | Transpose (a, shape) ->
           let rank = Iarray.length (Shape.dims shape) in
           Openxla.Op.transpose_iarray a (Op.transpose_axes ~rank)
         | Permute { value = a, _; axes } -> Openxla.Op.transpose_iarray a axes
         | Sum { value = value, in_shape; dims; keep_dims } ->
-          let axes =
-            match dims with
-            | `All -> Iarray.Local.init (Iarray.length (Shape.dims in_shape)) ~f:Fn.id
-            | `Just dims -> Iarray.Local.of_list (Nonempty_list.to_list dims)
-          in
-          Openxla.Op.reduce_sum_iarray value ~axes ~keep_dims
+          Openxla.Op.reduce_sum_iarray
+            value
+            ~axes:(reduction_axes in_shape dims)
+            ~keep_dims
+        | Max { value; dims; keep_dims } ->
+          reduce_extremum var value ~dims ~keep_dims ~kind:`Max
+        | Min { value; dims; keep_dims } ->
+          reduce_extremum var value ~dims ~keep_dims ~kind:`Min
         | Broadcast { value = value, in_shape; dims = out_dims } ->
           let rank = Iarray.length (Shape.dims in_shape) in
           let padding = Iarray.length out_dims - rank in

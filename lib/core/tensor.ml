@@ -330,11 +330,17 @@ module Typed = struct
       get t (Iarray.map inverse ~f:(Iarray.get index)))
   ;;
 
-  let sum_single_axis t ~axis ~keep_dim =
+  let reduce_single_axis t ~axis ~keep_dim ~kind =
+    let identity, combine =
+      match kind with
+      | `Sum -> 0., ( +. )
+      | `Max -> Float.neg_infinity, Float.max
+      | `Min -> Float.infinity, Float.min
+    in
     let dims = Iarray.to_array (dims t) in
     let dims_length = Array.length dims in
     if axis < 0 || axis >= dims_length
-    then raise_s [%message "sum_single_axis: axis out of bounds" (axis : int)];
+    then raise_s [%message "reduce_single_axis: axis out of bounds" (axis : int)];
     let dims_left = Array.subo dims ~len:axis in
     let dims_right = Array.subo dims ~pos:(axis + 1) ~len:(dims_length - axis - 1) in
     let result_dims =
@@ -353,15 +359,16 @@ module Typed = struct
             | Equal -> 0
             | Greater -> index.(i - 1))
       in
-      let acc = ref 0. in
+      let acc = ref identity in
       for i = 0 to dims.(axis) - 1 do
         index.(axis) <- i;
-        acc := !acc +. get t (Iarray.of_array index)
+        acc := combine !acc (get t (Iarray.of_array index))
       done;
       !acc)
   ;;
 
-  let%expect_test "sum_single_axis" =
+  let%expect_test "reduce_single_axis" =
+    let sum_single_axis = reduce_single_axis ~kind:`Sum in
     let t = of_list2_exn Float [ [ 1.; 2. ]; [ 3.; 4. ] ] in
     sum_single_axis t ~axis:0 ~keep_dim:false |> [%sexp_of: float t] |> print_s;
     [%expect {| (4 6) |}];
@@ -438,6 +445,22 @@ let select_slices t ~dim ~size ~index =
 ;;
 
 let eval_op (op : t Op.t) =
+  let reduce value ~kind ~dims ~keep_dims =
+    let t = to_typed_exn Float value in
+    let rank = Typed.num_dims t in
+    (* Reducing in descending order preserves the remaining axis indices. *)
+    let axes =
+      match dims with
+      | `Just dims ->
+        Nonempty_list.to_list dims
+        |> List.map ~f:(fun dim -> if dim < 0 then rank + dim else dim)
+        |> List.sort ~compare:(Comparable.reverse Int.compare)
+      | `All -> List.init rank ~f:(fun i -> rank - 1 - i)
+    in
+    T
+      (List.fold axes ~init:t ~f:(fun t axis ->
+         Typed.reduce_single_axis t ~axis ~keep_dim:keep_dims ~kind))
+  in
   match op with
   | Unary (kind, T t) ->
     (match Typed.type_ t with
@@ -462,7 +485,7 @@ let eval_op (op : t Op.t) =
     (match Typed.type_ t1, Typed.type_ t2 with
      | Bool, Bool ->
        (match kind with
-        | Add | Sub | Mul | Div | Gt | Lt ->
+        | Add | Sub | Mul | Div | Maximum | Minimum | Gt | Lt ->
           raise_s [%message "eval_op: bool tensors not supported" (op : t Op.t)]
         | Eq -> T (Typed.map2 Bool t1 t2 ~f:Bool.equal))
      | Float, Float ->
@@ -471,11 +494,22 @@ let eval_op (op : t Op.t) =
         | Sub -> T (Typed.map2 Float t1 t2 ~f:( -. ))
         | Mul -> T (Typed.map2 Float t1 t2 ~f:( *. ))
         | Div -> T (Typed.map2 Float t1 t2 ~f:( /. ))
+        | Maximum -> T (Typed.map2 Float t1 t2 ~f:Float.max)
+        | Minimum -> T (Typed.map2 Float t1 t2 ~f:Float.min)
         | Eq -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( = ))
         | Gt -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( > ))
         | Lt -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( < )))
      | Bool, Float | Float, Bool ->
        raise_s [%message "eval_op: mixed types not supported" (op : t Op.t)])
+  | Select { mask; on_true = T on_true; on_false } ->
+    let mask = to_typed_exn Bool mask in
+    let type_ = Typed.type_ on_true in
+    let on_false = to_typed_exn type_ on_false in
+    (match Typed.num_dims mask with
+     | 0 -> if Typed.item mask then T on_true else T on_false
+     | _ ->
+       init type_ ~dims:(Typed.dims on_true) ~f:(fun index ->
+         Typed.get (if Typed.get mask index then on_true else on_false) index))
   | Matmul (T t1, T t2) ->
     (match Typed.type_ t1, Typed.type_ t2 with
      | Bool, _ | _, Bool ->
@@ -484,23 +518,9 @@ let eval_op (op : t Op.t) =
   | Transpose (T t) ->
     T (Typed.permute t ~axes:(Op.transpose_axes ~rank:(Typed.num_dims t)))
   | Permute { value = T t; axes } -> T (Typed.permute t ~axes)
-  | Sum { value = T t; dims = dims_to_sum; keep_dims } ->
-    (match Typed.type_ t with
-     | Bool -> raise_s [%message "eval_op: bool tensors not supported" (op : t Op.t)]
-     | Float ->
-       let dims_length = Iarray.length (Typed.dims t) in
-       let dims_to_sum =
-         (match dims_to_sum with
-          | `Just dims_to_sum ->
-            Nonempty_list.map dims_to_sum ~f:(fun dim ->
-              if dim < 0 then dims_length + dim else dim)
-            |> Nonempty_list.to_list
-          | `All -> List.range 0 dims_length)
-         |> List.sort ~compare:(Comparable.reverse Int.compare)
-       in
-       T
-         (List.fold dims_to_sum ~init:t ~f:(fun t axis ->
-            Typed.sum_single_axis t ~axis ~keep_dim:keep_dims)))
+  | Sum { value; dims; keep_dims } -> reduce value ~kind:`Sum ~dims ~keep_dims
+  | Max { value; dims; keep_dims } -> reduce value ~kind:`Max ~dims ~keep_dims
+  | Min { value; dims; keep_dims } -> reduce value ~kind:`Min ~dims ~keep_dims
   | Broadcast { value = T t; dims = to_dims } ->
     let from_dims = Iarray.to_array (Typed.dims t) in
     let dims_padding_length = Iarray.length to_dims - Array.length from_dims in

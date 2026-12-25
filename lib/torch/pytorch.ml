@@ -64,6 +64,16 @@ module Backend = struct
 
       let eval (op : t Op.t) : t =
         let module Tt = Torch.Tensor in
+        let reduction_axes value = function
+          | `All -> List.init (List.length (Tt.shape value)) ~f:Fn.id
+          | `Just dims -> Nonempty_list.to_list dims
+        in
+        (* Torch's amax and amin reject empty slices. Fill them with the same identities
+           as the eager and OpenXLA reductions. *)
+        let empty_reduction identity =
+          let out = Op.map op ~f:shape |> Op.infer_shape_exn in
+          Tt.broadcast_to (Tt.of_double0 identity) ~size:(Iarray.to_list out.dims)
+        in
         match op with
         | Unary (kind, a) ->
           (match kind with
@@ -80,19 +90,27 @@ module Backend = struct
            | Sub -> Tt.sub a b
            | Mul -> Tt.mul a b
            | Div -> Tt.div a b
+           | Maximum -> Tt.max_other a b
+           | Minimum -> Tt.min_other a b
            | Eq -> Tt.eq_tensor a b
            | Gt -> Tt.gt_tensor a b
            | Lt -> Tt.lt_tensor a b)
+        | Select { mask; on_true; on_false } ->
+          Tt.where_self ~condition:(Tt.to_type mask ~type_:Kind.(T Bool)) on_true on_false
         | Matmul (a, b) -> Tt.matmul a b
         | Transpose a -> Tt.transpose a ~dim0:(-2) ~dim1:(-1)
         | Permute { value; axes } -> Tt.permute value ~dims:(Iarray.to_list axes)
         | Sum { value; dims; keep_dims } ->
-          let dim =
-            match dims with
-            | `All -> List.init (List.length (Tt.shape value)) ~f:Fn.id
-            | `Just dims -> Nonempty_list.to_list dims
-          in
+          let dim = reduction_axes value dims in
           Tt.sum_dim_intlist value ~dim:(Some dim) ~keepdim:keep_dims ~dtype:double
+        | Max { value; dims; keep_dims } ->
+          if List.mem (Tt.shape value) 0 ~equal:Int.equal
+          then empty_reduction Float.neg_infinity
+          else Tt.amax value ~dim:(reduction_axes value dims) ~keepdim:keep_dims
+        | Min { value; dims; keep_dims } ->
+          if List.mem (Tt.shape value) 0 ~equal:Int.equal
+          then empty_reduction Float.infinity
+          else Tt.amin value ~dim:(reduction_axes value dims) ~keepdim:keep_dims
         | Broadcast { value; dims } -> Tt.broadcast_to value ~size:(Iarray.to_list dims)
         | Reshape { value; dims } -> Tt.reshape value ~shape:(Iarray.to_list dims)
         | Slice { value; dim; start; stop } ->

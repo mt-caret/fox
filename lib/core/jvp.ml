@@ -30,14 +30,46 @@ let lift
   =
   let zeros () = Value.of_typed_tensor (Tensor.Typed.create Float ~dims 0.) in
   match Value.coerce value ~type_id:Dual_number.type_id with
-  | Some x ->
-    if Id.equal t.id x.id
-    then x
-    else dual_number t ~primal:value ~tangent:(Some (zeros ()))
-  | None ->
+  | Some x when Id.equal t.id x.id -> x
+  | Some _ | None ->
     (match type_ with
      | T Float -> dual_number t ~primal:value ~tangent:(Some (zeros ()))
      | T Bool -> dual_number t ~primal:value ~tangent:None)
+;;
+
+(* Empty outputs have a constant tangent. Avoid broadcasting the scalar weights and the
+   zeros used by the transpose into a zero-length dimension. *)
+let masked_tangent a b ~f =
+  Option.map2 a b ~f:(fun da db ->
+    let dims = Value.dims da in
+    if Iarray.mem dims 0 ~equal:Int.equal
+    then Value.of_tensor (Tensor.zeros ~dims)
+    else f da db)
+;;
+
+let extremum_tangent ~input ~primal ~dims ~keep_dims tangent =
+  let input_dims = Value.dims input in
+  if Iarray.mem input_dims 0 ~equal:Int.equal
+  then Value.of_tensor (Tensor.zeros ~dims:(Value.dims primal))
+  else (
+    let kept =
+      match keep_dims with
+      | true -> primal
+      | false ->
+        let shape =
+          Op.infer_shape_exn (Sum { value = Value.shape input; dims; keep_dims = true })
+        in
+        Value.reshape primal ~dims:(Shape.dims shape)
+    in
+    (* Count ties over all reduced axes together. Sequential per-axis averages would give
+       unequal weights when slices have different numbers of ties. *)
+    let mask = Value.eq input (Value.broadcast kept ~dims:input_dims) in
+    let fill x = Value.broadcast (Value.of_float x) ~dims:input_dims in
+    let zero = fill 0. in
+    let sum_selected on_true =
+      Value.select ~mask ~on_true ~on_false:zero |> Value.sum ~dims ~keep_dims
+    in
+    Value.div (sum_selected tangent) (sum_selected (fill 1.)))
 ;;
 
 let handle t ~f =
@@ -122,12 +154,33 @@ let handle t ~f =
             (Option.map2 a.tangent b.tangent ~f:(fun a_tangent b_tangent ->
                Value.O.(
                  ((a_tangent * b.primal) - (a.primal * b_tangent)) / (b.primal * b.primal))))
+      | Binary (((Maximum | Minimum) as kind), a, b) ->
+        let primal = Op.eval (module Value) (Binary (kind, a.primal, b.primal)) in
+        dual_number
+          t
+          ~primal
+          ~tangent:
+            (masked_tangent a.tangent b.tangent ~f:(fun da db ->
+               Value.select
+                 ~mask:(Value.eq a.primal b.primal)
+                 ~on_true:(Value.scale (Value.add da db) 0.5)
+                 ~on_false:
+                   (Value.select
+                      ~mask:(Value.eq primal a.primal)
+                      ~on_true:da
+                      ~on_false:db)))
       | Binary (Eq, a, b) ->
         dual_number t ~primal:Value.O.(a.primal = b.primal) ~tangent:None
       | Binary (Gt, a, b) ->
         dual_number t ~primal:Value.O.(a.primal > b.primal) ~tangent:None
       | Binary (Lt, a, b) ->
         dual_number t ~primal:Value.O.(a.primal < b.primal) ~tangent:None
+      | Select { mask; on_true; on_false } ->
+        let select on_true on_false = Value.select ~mask:mask.primal ~on_true ~on_false in
+        dual_number
+          t
+          ~primal:(select on_true.primal on_false.primal)
+          ~tangent:(masked_tangent on_true.tangent on_false.tangent ~f:select)
       | Matmul (a, b) ->
         dual_number
           t
@@ -150,6 +203,15 @@ let handle t ~f =
           t
           ~primal:(Value.sum ~dims ~keep_dims value.primal)
           ~tangent:(Option.map value.tangent ~f:(Value.sum ~dims ~keep_dims))
+      | (Max { value; dims; keep_dims } | Min { value; dims; keep_dims }) as op ->
+        let primal = Op.map op ~f:Dual_number.primal |> Op.eval (module Value) in
+        dual_number
+          t
+          ~primal
+          ~tangent:
+            (Option.map
+               value.tangent
+               ~f:(extremum_tangent ~input:value.primal ~primal ~dims ~keep_dims))
       | Broadcast { value; dims } ->
         dual_number
           t

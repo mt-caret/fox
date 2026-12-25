@@ -315,6 +315,26 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
           accum_gradient ~ct_env var (Value.mul v cotangent)
         | Binary (Div, Var var, Value v) ->
           accum_gradient ~ct_env var (Value.div cotangent v)
+        | Select { mask = Value mask; on_true; on_false } ->
+          (* The mask depends only on the primals. Each branch receives its selected
+             entries of the cotangent, even if both branches refer to the same var. *)
+          let zero = Value.of_float 0. |> Value.broadcast ~dims:(Value.dims cotangent) in
+          let ct_env =
+            match on_true with
+            | Value _ -> ct_env
+            | Var var ->
+              accum_gradient
+                ~ct_env
+                var
+                (Value.select ~mask ~on_true:cotangent ~on_false:zero)
+          in
+          (match on_false with
+           | Value _ -> ct_env
+           | Var var ->
+             accum_gradient
+               ~ct_env
+               var
+               (Value.select ~mask ~on_true:zero ~on_false:cotangent))
         | Matmul (Var var, Value v) ->
           accum_gradient ~ct_env var (transpose_matmul ~side:`Left var v cotangent)
         | Matmul (Value v, Var var) ->
@@ -381,11 +401,14 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
         (* Nonlinear primitives are differentiated by JVP before this pass. Only their
            linear tangent equations have a transpose. *)
         | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), _)
-        | Binary ((Add | Sub | Mul | Div | Eq | Gt | Lt), _, _)
+        | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
+        | Select _
         | Matmul _
         | Transpose _
         | Permute _
         | Sum _
+        | Max _
+        | Min _
         | Broadcast _
         | Reshape _
         | Slice _

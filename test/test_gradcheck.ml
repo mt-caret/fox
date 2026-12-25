@@ -148,6 +148,38 @@ let%expect_test "finite-difference gradient checks: binary ops with constants" =
     |}]
 ;;
 
+let%expect_test "finite-difference gradients of select, extrema and softmax" =
+  let other = vec [ 0.; 0.; 2. ] in
+  check
+    ~name:"select"
+    ~f:(fun x ->
+      sum (Value.select ~mask:(Value.gt x other) ~on_true:x ~on_false:Value.O.(x * x)))
+    v3;
+  check ~name:"maximum" ~f:(fun x -> sum (Value.maximum x other)) v3;
+  check ~name:"minimum" ~f:(fun x -> sum (Value.minimum other x)) v3;
+  check ~name:"max" ~f:(fun x -> Value.max x) m23;
+  check ~name:"min axis -1" ~f:(fun x -> sum (Value.min x ~dims:(`Just [ -1 ]))) m23;
+  check
+    ~name:"max keep dims"
+    ~f:(fun x -> sum (Value.max x ~dims:(`Just [ 0 ]) ~keep_dims:true))
+    m23;
+  (* A weighted sum has a nonzero gradient, unlike the sum of probabilities. *)
+  check
+    ~name:"weighted softmax"
+    ~f:(fun x -> sum Value.O.(Value.softmax ~dim:(-1) x * m23))
+    (mat [ [ 1000.; 1001.; 999. ]; [ -1000.; -1000.; -1001. ] ]);
+  [%expect
+    {|
+    (select (ok true))
+    (maximum (ok true))
+    (minimum (ok true))
+    (max (ok true))
+    ("min axis -1" (ok true))
+    ("max keep dims" (ok true))
+    ("weighted softmax" (ok true))
+    |}]
+;;
+
 let%expect_test "finite-difference gradient checks: compositions" =
   check ~name:"sum (sin (x*x))" ~f:(fun x -> sum (Value.sin Value.O.(x * x))) v3;
   check ~name:"sum (exp (sin x))" ~f:(fun x -> sum (Value.exp (Value.sin x))) v3;

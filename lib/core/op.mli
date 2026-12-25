@@ -18,6 +18,8 @@ module Binary : sig
     | Sub
     | Mul
     | Div
+    | Maximum
+    | Minimum
     | Eq
     | Gt
     | Lt
@@ -27,6 +29,11 @@ end
 type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
+  | Select of
+      { mask : 'value
+      ; on_true : 'value
+      ; on_false : 'value
+      }
   | Matmul of 'value * 'value
   | Transpose of 'value
   | Permute of
@@ -34,6 +41,16 @@ type 'value t =
       ; axes : int iarray
       }
   | Sum of
+      { value : 'value
+      ; dims : [ `Just of int Nonempty_list.t | `All ]
+      ; keep_dims : bool
+      }
+  | Max of
+      { value : 'value
+      ; dims : [ `Just of int Nonempty_list.t | `All ]
+      ; keep_dims : bool
+      }
+  | Min of
       { value : 'value
       ; dims : [ `Just of int Nonempty_list.t | `All ]
       ; keep_dims : bool

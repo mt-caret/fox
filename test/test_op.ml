@@ -86,6 +86,38 @@ let%expect_test "sum: dims, keep_dims, duplicates" =
     |}]
 ;;
 
+let%expect_test "select and extrema shape inference" =
+  let dims = [: 2; 3 :] in
+  infer (Select { mask = b [::]; on_true = b dims; on_false = b dims });
+  [%expect {| (Ok ((dims (2 3)) (type_ Bool))) |}];
+  infer (Select { mask = b dims; on_true = f dims; on_false = f dims });
+  [%expect {| (Ok ((dims (2 3)) (type_ Float))) |}];
+  infer (Max { value = f dims; dims = `Just [ -1 ]; keep_dims = true });
+  [%expect {| (Ok ((dims (2 1)) (type_ Float))) |}];
+  infer (Min { value = f dims; dims = `All; keep_dims = false });
+  [%expect {| (Ok ((dims ()) (type_ Float))) |}]
+;;
+
+let%test_unit "select and extrema reject invalid types and dimensions" =
+  let dims = [: 2; 3 :] in
+  List.iter
+    [ Op.Select { mask = f dims; on_true = f dims; on_false = f dims }
+    ; Select { mask = b [: 3 :]; on_true = f dims; on_false = f dims }
+    ; Select { mask = b dims; on_true = f dims; on_false = b dims }
+    ; Select { mask = b dims; on_true = f dims; on_false = f [::] }
+    ; Binary (Maximum, f dims, f [: 3 :])
+    ; Binary (Minimum, b dims, b dims)
+    ; Max { value = f dims; dims = `Just [ 1; -1 ]; keep_dims = false }
+    ; Min { value = f dims; dims = `Just [ -3 ]; keep_dims = true }
+    ; Min { value = b dims; dims = `All; keep_dims = true }
+    ]
+    ~f:(fun op ->
+      match Op.infer_shape op with
+      | Error _ -> ()
+      | Ok shape ->
+        raise_s [%message "invalid shape accepted" (op : Shape.t Op.t) (shape : Shape.t)])
+;;
+
 let%expect_test "broadcast: rank padding and dim stretching" =
   infer (Broadcast { value = f [: 3 :]; dims = [: 2; 3 :] });
   [%expect {| (Ok ((dims (2 3)) (type_ Float))) |}];

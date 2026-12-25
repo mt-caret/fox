@@ -14,9 +14,19 @@ module type S = sig
   val sub : t -> t -> t
   val mul : t -> t -> t
   val div : t -> t -> t
+
+  (** Elementwise extrema on equally shaped float tensors. Ties split the derivative
+      equally between the two operands. *)
+  val maximum : t -> t -> t
+
+  val minimum : t -> t -> t
   val eq : t -> t -> t
   val gt : t -> t -> t
   val lt : t -> t -> t
+
+  (** Choose elementwise between tensors of the same shape and type. [mask] must be a
+      boolean tensor of that shape or a scalar boolean. *)
+  val select : mask:t -> on_true:t -> on_false:t -> t
 
   (** Multiplies matrices on their last two axes. Leading axes broadcast from the right. A
       vector on the left acts as a row, and one on the right as a column. The temporary
@@ -50,6 +60,13 @@ module type S = sig
   val scatter_add : t -> dim:int -> indices:int iarray -> size:int -> t
 
   val sum : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
+
+  (** Reduce float tensors over the specified dimensions (all by default). Ties split the
+      derivative equally among all occurrences of the extremum. On empty slices, [max]
+      returns negative infinity and [min] returns positive infinity. *)
+  val max : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
+
+  val min : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
   val mean : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
 
   val var

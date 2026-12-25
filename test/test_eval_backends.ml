@@ -110,6 +110,8 @@ module Op = struct
       | Sub
       | Mul
       | Div
+      | Maximum
+      | Minimum
       | Eq
       | Gt
       | Lt
@@ -127,6 +129,11 @@ module Op = struct
   type 'value t = 'value Op.t =
     | Unary of Unary.t * 'value
     | Binary of Binary.t * 'value * 'value
+    | Select of
+        { mask : 'value
+        ; on_true : 'value
+        ; on_false : 'value
+        }
     | Matmul of 'value * 'value
     | Transpose of 'value
     | Permute of
@@ -134,6 +141,22 @@ module Op = struct
         ; axes : Dims.t
         }
     | Sum of
+        { value : 'value
+        ; dims :
+            [ `Just of (int Nonempty_list.t[@quickcheck.generator reduce_dims_generator])
+            | `All
+            ]
+        ; keep_dims : bool
+        }
+    | Max of
+        { value : 'value
+        ; dims :
+            [ `Just of (int Nonempty_list.t[@quickcheck.generator reduce_dims_generator])
+            | `All
+            ]
+        ; keep_dims : bool
+        }
+    | Min of
         { value : 'value
         ; dims :
             [ `Just of (int Nonempty_list.t[@quickcheck.generator reduce_dims_generator])
@@ -233,6 +256,29 @@ let op_generator ~values_by_shape =
       let%map value1 = choose values
       and value2 = choose values in
       Some (Op.Binary (kind, value1, value2))
+    | Select { mask = (); on_true = (); on_false = () } ->
+      let%bind shape, values = choose (Map.to_alist values_by_shape) in
+      let dims = Shape.dims shape in
+      let%map mask =
+        match Map.find values_by_shape { dims; type_ = T Bool } with
+        | Some masks -> choose masks
+        | None ->
+          let%map bits =
+            Generator.list_with_length
+              ~length:(Iarray.fold dims ~init:1 ~f:( * ))
+              Generator.bool
+          in
+          Expr.Atom.Value
+            (Tensor.of_list Bool bits |> Tensor.reshape ~dims |> Value.of_tensor)
+      and on_true = choose values
+      and on_false =
+        match Shape.type_ shape, values with
+        | T Float, [ _ ] ->
+          let%map tensor = Tensor.quickcheck_generator_with_dims ~dims in
+          Expr.Atom.Value (Value.of_tensor tensor)
+        | _ -> choose values
+      in
+      Some (Op.Select { mask; on_true; on_false })
     | Matmul ((), ()) ->
       let shapes = Map.keys values_by_shape in
       (match
@@ -262,22 +308,6 @@ let op_generator ~values_by_shape =
         Generator.list_permutations (List.range 0 (Iarray.length (Shape.dims shape)))
       in
       Some (Op.Permute { value; axes = Iarray.of_list axes })
-    | Sum { value = (); dims; keep_dims } ->
-      (* Filter to operand shapes for which the sum is actually valid - this rejects bool
-         shapes (sum is float-only) and, for [`Just], out-of-bounds reduction dims. *)
-      let valid_shapes =
-        Map.keys values_by_shape
-        |> List.filter ~f:(fun shape ->
-          Fox_core.Op.infer_shape (Op.Sum { value = shape; dims; keep_dims })
-          |> Or_error.is_ok)
-      in
-      (match valid_shapes with
-       | [] -> return None
-       | valid_shapes ->
-         let%map value =
-           choose valid_shapes >>| Map.find_exn values_by_shape >>= choose
-         in
-         Some (Op.Sum { value; dims; keep_dims }))
     | Slice _ ->
       with_axis (fun ~shape:_ ~value ~dim ~size ->
         let%bind start = Generator.int_inclusive 0 (size - 1) in
@@ -306,7 +336,7 @@ let op_generator ~values_by_shape =
           let%bind size = Generator.int_inclusive 1 5 in
           let%map indices = index_vector ~length ~size in
           Some (Op.Scatter_add { value; dim; indices; size }))
-    | (Broadcast { value = (); dims = _ } | Reshape { value = (); dims = _ }) as op ->
+    | (Sum _ | Max _ | Min _ | Broadcast _ | Reshape _) as op ->
       (match
          Map.keys values_by_shape
          |> List.filter ~f:(fun input_shape ->
@@ -353,39 +383,41 @@ let%expect_test "expr_generator" =
   let random = Splittable_random.of_int 0 in
   for i = 1 to 5 do
     let expr = Generator.generate (expr_generator ~op_nums:i) ~size:6 ~random in
-    Expr.to_string_hum expr ~value_to_string:Value.to_string |> print_endline;
+    Expr.to_string_hum expr ~value_to_string:(fun value ->
+      [%sexp (Value.shape value : Shape.t)] |> Sexp.to_string)
+    |> print_endline;
     print_endline "--------------------------------"
   done;
   [%expect
     {|
     arg[4]: float ->
-    v_0[3]: float = gather arg dim=0 indices=[0, 2, 3];
+    v_0[8]: float = concat arg arg dim=0;
     ( v_0 )
     --------------------------------
-    arg[2,1,1,3]: float ->
-    v_0[2,1,5,3]: float = scatter_add arg dim=2 indices=[3] size=5;
-    v_1[2,1,1,3]: float = exp arg;
+    arg[6]: float ->
+    v_0[5]: float = scatter_add arg dim=0 indices=[3, 0, 3, 3, 4, 4] size=5;
+    v_1[1]: float = slice v_0 dim=0 start=4 stop=5;
     ( v_1 )
     --------------------------------
-    arg[3,1,1,1,2]: float ->
-    v_0[3,1,1,1,2]: float = permute arg axes=[0, 3, 1, 2, 4];
-    v_1[3,2,1]: float = reshape arg dims=[3, 2, 1];
-    v_2[1,2,1]: float = slice v_1 dim=0 start=0 stop=1;
+    arg[2,3]: float ->
+    v_0[2,3]: float = div arg arg;
+    v_1[3,2]: float = transpose v_0;
+    v_2[2,2]: float = matmul v_0 v_1;
     ( v_2 )
     --------------------------------
     arg[6]: float ->
-    v_0[3]: float = slice arg dim=0 start=3 stop=6;
-    v_1[4]: float = scatter_add arg dim=0 indices=[3, 2, 0, 1, 2, 3] size=4;
-    v_2[]: float = matmul arg arg;
-    v_3[10]: float = concat v_1 arg dim=-1;
+    v_0[12]: float = concat arg arg dim=0;
+    v_1[5]: float = gather v_0 dim=0 indices=[10, 7, 8, 10, 3];
+    v_2[]: float = sum v_1 dims=all keep_dims=false;
+    v_3[5]: float = scatter_add v_0 dim=0 indices=[4, 1, 4, 0, 1, 1, 4, 1, 0, 0, 0, 0] size=5;
     ( v_3 )
     --------------------------------
-    arg[6]: float ->
-    v_0[4]: float = gather arg dim=0 indices=[0, 5, 4, 2];
-    v_1[4]: float = exp v_0;
-    v_2[6]: bool = lt arg arg;
-    v_3[6]: float = broadcast arg dims=[6];
-    v_4[2]: float = gather v_1 dim=-1 indices=[2, 1];
+    arg[6,1]: float ->
+    v_0[6,1]: float = slice arg dim=1 start=0 stop=1;
+    v_1[1,6]: float = transpose v_0;
+    v_2[2,1,1,3]: float = reshape v_1 dims=[2, 1, 1, 3];
+    v_3[2,1,1,4]: float = scatter_add v_2 dim=-1 indices=[1, 0, 3] size=4;
+    v_4[6]: float = reshape v_2 dims=[6];
     ( v_4 )
     --------------------------------
     |}]
@@ -532,6 +564,119 @@ let%expect_test "torch backend matches eager on fixed matmul/transpose/sum" =
   [%expect {| ((3) (7)) |}];
   run (fun v -> Value.mean v ~keep_dims:false);
   [%expect {| 2.5 |}]
+;;
+
+let check_backends input ~f =
+  let eager = eval ~f:(fun () -> f input) |> Value.to_tensor_exn in
+  let jit = Staged.unstage (Fox_jit.jit' ~f ()) input |> Value.to_tensor_exn in
+  let torch = Fox_torch.Pytorch.handle ~f:(fun () -> f input) |> Value.to_tensor_exn in
+  if not (tensors_close eager jit && tensors_close eager torch)
+  then raise_s [%message (eager : Tensor.t) (jit : Tensor.t) (torch : Tensor.t)];
+  print_s [%sexp (eager : Tensor.t)]
+;;
+
+let%expect_test "softmax shifts each slice by its own maximum" =
+  let x = Value.of_tensor (Tensor.of_list Float [ 1000.; 0. ]) in
+  check_backends x ~f:(Value.softmax ~dim:0);
+  [%expect {| (1 0) |}];
+  let x =
+    Value.of_tensor (Tensor.of_list2_exn Float [ [ 1000.; 0. ]; [ -1000.; -1000. ] ])
+  in
+  check_backends x ~f:(Value.softmax ~dim:(-1));
+  [%expect {| ((1 0) (0.5 0.5)) |}];
+  let weights = Value.of_tensor (Tensor.of_list2_exn Float [ [ 1.; 2. ]; [ 3.; 1. ] ]) in
+  check_backends x ~f:(fun x ->
+    grad' ~f:(fun x -> Value.sum Value.O.(Value.softmax ~dim:1 x * weights)) ~x);
+  [%expect {| ((0 0) (0.5 -0.5)) |}]
+;;
+
+let%expect_test "select masks, branches and cotangents" =
+  let x = Value.of_tensor (Tensor.of_list Float [ 1.; -2.; 3. ]) in
+  let positive x = Value.gt x (Value.neg x) in
+  check_backends x ~f:(fun x ->
+    Value.select ~mask:(positive x) ~on_true:x ~on_false:(Value.neg x));
+  [%expect {| (1 2 3) |}];
+  check_backends x ~f:(fun x ->
+    Value.select
+      ~mask:(positive (Value.sum x))
+      ~on_true:(positive x)
+      ~on_false:(positive (Value.neg x)));
+  [%expect {| (true false true) |}];
+  check_backends x ~f:(fun x ->
+    grad'
+      ~f:(fun x -> Value.select ~mask:(positive x) ~on_true:x ~on_false:x |> Value.sum)
+      ~x);
+  [%expect {| (1 1 1) |}];
+  check_backends x ~f:(fun x ->
+    grad'
+      ~f:(fun x ->
+        Value.select ~mask:(positive x) ~on_true:(Value.neg x) ~on_false:x |> Value.sum)
+      ~x);
+  [%expect {| (-1 1 -1) |}];
+  (* An inner derivative can close over a boolean mask from the outer derivative. *)
+  let f x =
+    let mask = positive x in
+    derivative ~x ~f:(fun y -> Value.select ~mask ~on_true:Value.O.(y * y) ~on_false:y)
+  in
+  check_backends (Value.of_float 2.) ~f:(fun x -> derivative ~f ~x);
+  [%expect {| 2 |}]
+;;
+
+let%expect_test "extrema share derivatives equally across ties" =
+  let mat rows = Value.of_tensor (Tensor.of_list2_exn Float rows) in
+  let x = mat [ [ 3.; 3.; -5. ]; [ 3.; -7.; -7. ] ] in
+  let threshold = Value.of_float 3. in
+  let expand t = Value.broadcast t ~dims:(Value.dims x) in
+  check_backends x ~f:(fun x ->
+    grad' ~f:(fun x -> Value.maximum x (expand threshold) |> Value.sum) ~x);
+  [%expect {| ((0.5 0.5 0) (0.5 0 0)) |}];
+  check_backends threshold ~f:(fun t ->
+    grad' ~f:(fun t -> Value.minimum x (expand t) |> Value.sum) ~x:t);
+  [%expect {| 1.5 |}];
+  let f x = Value.max x ~dims:(`Just [ 0; -1 ]) in
+  let tangent = mat [ [ 1.; 2.; 3. ]; [ 6.; 5.; 4. ] ] in
+  check_backends x ~f:(fun primal -> jvp' ~f ~primal ~tangent |> snd);
+  [%expect {| 3 |}];
+  check_backends x ~f:(fun primal ->
+    let _, pullback = vjp' ~f ~primal in
+    pullback (Value.of_float 6.));
+  [%expect {| ((2 2 0) (2 0 0)) |}];
+  check_backends x ~f:(fun primal ->
+    let _, pullback = vjp' ~f:(fun x -> Value.min x ~dims:(`Just [ -1 ])) ~primal in
+    pullback (Value.of_tensor (Tensor.of_list Float [ 2.; 6. ])));
+  [%expect {| ((0 0 2) (0 3 3)) |}]
+;;
+
+let%expect_test "extrema of empty slices have constant identities" =
+  let x = Value.of_tensor (Tensor.of_list2_exn Float [ []; [] ]) in
+  check_backends x ~f:(fun x -> Value.min x ~dims:(`Just [ -1 ]) ~keep_dims:true);
+  [%expect {| ((INF) (INF)) |}];
+  let f x = Value.max x in
+  check_backends x ~f;
+  [%expect {| -INF |}];
+  check_backends x ~f:(fun x -> grad' ~f ~x);
+  [%expect {| ((dims (2 0))) |}];
+  let check_pullback f =
+    check_backends x ~f:(fun primal ->
+      let _, pullback = vjp' ~f ~primal in
+      pullback x)
+  in
+  check_pullback (fun x -> Value.maximum x x);
+  [%expect {| ((dims (2 0))) |}];
+  check_pullback (fun x -> Value.select ~mask:(Value.eq x x) ~on_true:x ~on_false:x);
+  [%expect {| ((dims (2 0))) |}]
+;;
+
+let%expect_test "extrema propagate NaNs only within the affected slice" =
+  let x = Value.of_tensor (Tensor.of_list2_exn Float [ [ 7.; Float.nan ]; [ 2.; 3. ] ]) in
+  check_backends x ~f:(fun x -> Value.max ~dims:(`Just [ 1 ]) x);
+  [%expect {| (NAN 3) |}];
+  check_backends x ~f:(fun x -> Value.min ~dims:(`Just [ 0 ]) ~keep_dims:true x);
+  [%expect {| ((2 NAN)) |}];
+  check_backends x ~f:(fun x -> Value.maximum x (Value.transpose x));
+  [%expect {| ((7 NAN) (NAN 3)) |}];
+  check_backends x ~f:(fun x -> Value.minimum x (Value.transpose x));
+  [%expect {| ((7 NAN) (NAN 3)) |}]
 ;;
 
 let%expect_test "indexing and its linearization agree across eager, Torch and XLA" =

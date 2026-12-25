@@ -20,6 +20,8 @@ module Binary = struct
     | Sub
     | Mul
     | Div
+    | Maximum
+    | Minimum
     | Eq
     | Gt
     | Lt
@@ -31,6 +33,11 @@ end
 type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
+  | Select of
+      { mask : 'value
+      ; on_true : 'value
+      ; on_false : 'value
+      }
   | Matmul of 'value * 'value
   | Transpose of 'value
   | Permute of
@@ -38,6 +45,16 @@ type 'value t =
       ; axes : int iarray
       }
   | Sum of
+      { value : 'value
+      ; dims : [ `Just of int Nonempty_list.t | `All ]
+      ; keep_dims : bool
+      }
+  | Max of
+      { value : 'value
+      ; dims : [ `Just of int Nonempty_list.t | `All ]
+      ; keep_dims : bool
+      }
+  | Min of
       { value : 'value
       ; dims : [ `Just of int Nonempty_list.t | `All ]
       ; keep_dims : bool
@@ -77,10 +94,14 @@ let map t ~f =
   match t with
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
+  | Select { mask; on_true; on_false } ->
+    Select { mask = f mask; on_true = f on_true; on_false = f on_false }
   | Matmul (a, b) -> Matmul (f a, f b)
   | Transpose a -> Transpose (f a)
   | Permute { value; axes } -> Permute { value = f value; axes }
   | Sum { value; dims; keep_dims } -> Sum { value = f value; dims; keep_dims }
+  | Max { value; dims; keep_dims } -> Max { value = f value; dims; keep_dims }
+  | Min { value; dims; keep_dims } -> Min { value = f value; dims; keep_dims }
   | Broadcast { value; dims } -> Broadcast { value = f value; dims }
   | Reshape { value; dims } -> Reshape { value = f value; dims }
   | Slice { value; dim; start; stop } -> Slice { value = f value; dim; start; stop }
@@ -93,10 +114,13 @@ let map t ~f =
 let to_list = function
   | Unary (_, a) -> [ a ]
   | Binary (_, a, b) -> [ a; b ]
+  | Select { mask; on_true; on_false } -> [ mask; on_true; on_false ]
   | Matmul (a, b) -> [ a; b ]
   | Transpose a -> [ a ]
   | Permute { value; axes = _ } -> [ value ]
-  | Sum { value; dims = _; keep_dims = _ } -> [ value ]
+  | Sum { value; dims = _; keep_dims = _ }
+  | Max { value; dims = _; keep_dims = _ }
+  | Min { value; dims = _; keep_dims = _ } -> [ value ]
   | Broadcast { value; dims = _ } -> [ value ]
   | Reshape { value; dims = _ } -> [ value ]
   | Slice { value; dim = _; start = _; stop = _ }
@@ -126,15 +150,20 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Sub -> M.sub
       | Mul -> M.mul
       | Div -> M.div
+      | Maximum -> M.maximum
+      | Minimum -> M.minimum
       | Eq -> M.eq
       | Gt -> M.gt
       | Lt -> M.lt
     in
     f a b
+  | Select { mask; on_true; on_false } -> M.select ~mask ~on_true ~on_false
   | Matmul (a, b) -> M.matmul a b
   | Transpose a -> M.transpose a
   | Permute { value; axes } -> M.permute value ~axes
   | Sum { value; dims; keep_dims } -> M.sum value ~dims ~keep_dims
+  | Max { value; dims; keep_dims } -> M.max value ~dims ~keep_dims
+  | Min { value; dims; keep_dims } -> M.min value ~dims ~keep_dims
   | Broadcast { value; dims } -> M.broadcast value ~dims
   | Reshape { value; dims } -> M.reshape value ~dims
   | Slice { value; dim; start; stop } -> M.slice value ~dim ~start ~stop
@@ -150,14 +179,15 @@ let to_string t ~f =
   match t with
   | Unary (kind, a) -> [%string "%{kind#Unary} %{f a}"]
   | Binary (kind, a, b) -> [%string "%{kind#Binary} %{f a} %{f b}"]
+  | Select { mask; on_true; on_false } ->
+    [%string "select %{f mask} %{f on_true} %{f on_false}"]
   | Matmul (a, b) -> [%string "matmul %{f a} %{f b}"]
   | Transpose a -> [%string "transpose %{f a}"]
-  | Permute { value; axes } ->
-    let axes =
-      Iarray.to_list axes |> List.map ~f:Int.to_string |> String.concat ~sep:", "
-    in
-    [%string "permute %{f value} axes=[%{axes}]"]
-  | Sum { value; dims; keep_dims } ->
+  | Permute { value; axes } -> [%string "permute %{f value} axes=[%{ints axes}]"]
+  | Sum { value; dims; keep_dims }
+  | Max { value; dims; keep_dims }
+  | Min { value; dims; keep_dims } ->
+    let name = String.lowercase (Variants.to_name t) in
     let dims =
       match dims with
       | `All -> "all"
@@ -169,7 +199,7 @@ let to_string t ~f =
         in
         [%string "[%{dims}]"]
     in
-    [%string "sum %{f value} dims=%{dims} keep_dims=%{keep_dims#Bool}"]
+    [%string "%{name} %{f value} dims=%{dims} keep_dims=%{keep_dims#Bool}"]
   | Broadcast { value; dims } -> [%string "broadcast %{f value} dims=[%{ints dims}]"]
   | Reshape { value; dims } -> [%string "reshape %{f value} dims=[%{ints dims}]"]
   | Slice { value; dim; start; stop } ->
@@ -222,17 +252,16 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
      | T Bool ->
        Or_error.error_s
          [%message "infer_shape: Unary: Bool not supported" ~op:(t : Shape.t t)])
-  | Binary
-      ( ((Add | Sub | Mul | Div | Eq | Gt | Lt) as binary_op)
-      , { dims = dims1; type_ = type1 }
-      , { dims = dims2; type_ = type2 } ) ->
+  | Binary (binary_op, { dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 })
+    ->
     let%map.Or_error () =
       if [%equal: int iarray] dims1 dims2
       then Ok ()
       else Or_error.error_s [%message "infer_dims: dims mismatch" ~op:(t : Shape.t t)]
     and () =
       match binary_op, type1, type2 with
-      | (Add | Sub | Mul | Div | Eq | Gt | Lt), T Float, T Float -> Ok ()
+      | (Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), T Float, T Float ->
+        Ok ()
       | Eq, T Bool, T Bool -> Ok ()
       | _, _, _ ->
         Or_error.error_s
@@ -241,9 +270,25 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     { Shape.dims = dims1
     ; type_ =
         (match binary_op with
-         | Add | Sub | Mul | Div -> T Float
+         | Add | Sub | Mul | Div | Maximum | Minimum -> T Float
          | Eq | Gt | Lt -> T Bool)
     }
+  | Select { mask; on_true; on_false } ->
+    let%bind.Or_error () =
+      match Shape.type_ mask with
+      | T Bool -> Ok ()
+      | T Float ->
+        Or_error.error_s
+          [%message "infer_shape: Select: expected a boolean mask" ~op:(t : Shape.t t)]
+    in
+    if not (Shape.equal on_true on_false)
+    then
+      Or_error.error_s
+        [%message "infer_shape: Select: branch mismatch" ~op:(t : Shape.t t)]
+    else if Iarray.is_empty mask.dims || [%equal: int iarray] mask.dims on_true.dims
+    then Ok on_true
+    else
+      Or_error.error_s [%message "infer_dims: Select: mask mismatch" ~op:(t : Shape.t t)]
   | Matmul ({ dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 }) ->
     let%bind.Or_error () =
       match type1, type2 with
@@ -274,25 +319,29 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     else
       Or_error.error_s
         [%message "infer_dims: Permute: invalid permutation" ~op:(t : Shape.t t)]
-  | Sum { value = { dims; type_ }; dims = dims_to_sum; keep_dims } ->
+  | Sum { value = { dims; type_ }; dims = axes; keep_dims }
+  | Max { value = { dims; type_ }; dims = axes; keep_dims }
+  | Min { value = { dims; type_ }; dims = axes; keep_dims } ->
     let%bind.Or_error () =
       match type_ with
       | T Float -> Ok ()
       | T Bool ->
         Or_error.error_s
-          [%message "infer_shape: Sum: Bool not supported" ~op:(t : Shape.t t)]
+          [%message
+            [%string "infer_shape: %{Variants.to_name t}: Bool not supported"]
+              ~op:(t : Shape.t t)]
     in
     let%map.Or_error dims =
-      match dims_to_sum with
+      match axes with
       | `All -> Ok (if keep_dims then Iarray.map dims ~f:(fun _ -> 1) else [::])
-      | `Just dims_to_sum ->
+      | `Just axes ->
         let dims_length = Iarray.length dims in
         (* Validate bounds, then normalize negative dims, then reject duplicates - the
            duplicate check must run *after* normalization so that sign-aliased dims (e.g.
            0 and -rank on the same axis) are caught, not just literal repeats. *)
         let%bind.Or_error () =
           match
-            Nonempty_list.for_all dims_to_sum ~f:(fun dim ->
+            Nonempty_list.for_all axes ~f:(fun dim ->
               dim < dims_length && dims_length + dim >= 0)
           with
           | true -> Ok ()
@@ -301,7 +350,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
               [%message "infer_dims: dims out of bounds" ~op:(t : Shape.t t)]
         in
         let normalized_dims =
-          Nonempty_list.map dims_to_sum ~f:(fun dim ->
+          Nonempty_list.map axes ~f:(fun dim ->
             if dim < 0 then dims_length + dim else dim)
         in
         let%map.Or_error () =
@@ -310,15 +359,15 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
           then
             Or_error.error_s
               [%message
-                "infer_dims: Sum: duplicate reduction dimension" ~op:(t : Shape.t t)]
+                [%string
+                  "infer_dims: %{Variants.to_name t}: duplicate reduction dimension"]
+                  ~op:(t : Shape.t t)]
           else Ok ()
         in
-        let dims_to_sum = Nonempty_list.to_list normalized_dims |> Int.Set.of_list in
+        let axes = Nonempty_list.to_list normalized_dims |> Int.Set.of_list in
         if keep_dims
-        then
-          Iarray.mapi dims ~f:(fun index dim ->
-            if Set.mem dims_to_sum index then 1 else dim)
-        else Iarray.filteri dims ~f:(fun index _dim -> not (Set.mem dims_to_sum index))
+        then Iarray.mapi dims ~f:(fun index dim -> if Set.mem axes index then 1 else dim)
+        else Iarray.filteri dims ~f:(fun index _dim -> not (Set.mem axes index))
     in
     { Shape.dims; type_ = T Float }
   | Broadcast { value = { dims = from_dims; type_ }; dims = to_dims } ->
@@ -451,15 +500,26 @@ module Make_operators (M : sig
   let sub a b = eval (Binary (Sub, a, b))
   let mul a b = eval (Binary (Mul, a, b))
   let div a b = eval (Binary (Div, a, b))
+  let maximum a b = eval (Binary (Maximum, a, b))
+  let minimum a b = eval (Binary (Minimum, a, b))
   let eq a b = eval (Binary (Eq, a, b))
   let gt a b = eval (Binary (Gt, a, b))
   let lt a b = eval (Binary (Lt, a, b))
+  let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
   let matmul a b = eval (Matmul (a, b))
   let transpose a = eval (Transpose a)
   let permute value ~axes = eval (Permute { value; axes })
 
   let sum ?(dims = `All) ?(keep_dims = false) value =
     eval (Sum { value; dims; keep_dims })
+  ;;
+
+  let max ?(dims = `All) ?(keep_dims = false) value =
+    eval (Max { value; dims; keep_dims })
+  ;;
+
+  let min ?(dims = `All) ?(keep_dims = false) value =
+    eval (Min { value; dims; keep_dims })
   ;;
 
   let broadcast value ~dims = eval (Broadcast { value; dims })
@@ -523,9 +583,11 @@ module Make_operators (M : sig
     var ?dims ?keep_dims ?correction value |> sqrt
   ;;
 
-  (* TODO: subtract max to avoid overflow *)
   let softmax ~dim value =
-    let exp_value = exp value in
+    let max_value =
+      max value ~dims:(`Just [ dim ]) ~keep_dims:true |> broadcast ~dims:(dims value)
+    in
+    let exp_value = exp O.(value - max_value) in
     let sum_exp_value =
       sum exp_value ~dims:(`Just [ dim ]) ~keep_dims:true |> broadcast ~dims:(dims value)
     in
