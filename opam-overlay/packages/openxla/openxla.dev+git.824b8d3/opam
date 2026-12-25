@@ -9,9 +9,12 @@ bug-reports: "https://github.com/mt-caret/ocaml-openxla/issues"
 depends: [
   "ocaml" {>= "5.4"}
   "oxcaml"
+  "base"
   "dune" {>= "3.17"}
   "ppx_c_bindings"
+  "ppx_jane"
   "ppxlib"
+  "ocamlformat" {with-dev-setup}
   "toplevel_expect_test" {with-test}
   "odoc" {with-doc}
 ]
@@ -32,6 +35,6 @@ dev-repo: "git+https://github.com/mt-caret/ocaml-openxla.git"
 available: os = "linux" & arch = "x86_64"
 build-env: [[OPENXLA_BINDINGS_ONLY = "1"]]
 url {
-  src: "https://codeload.github.com/mt-caret/ocaml-openxla/tar.gz/2cc5d741b7afab83ef30c91ac981af167df35c0b"
-  checksum: "sha256=d088e0469596d5ba2fc70ab599ab1ad3637e85826896d1f6a1fb5e449ee0e0a5"
+  src: "https://codeload.github.com/mt-caret/ocaml-openxla/tar.gz/824b8d382ad08a3c83697a8cf53f0049dd518e67"
+  checksum: "sha256=0328bfe4c91cc721cb4600cfb12b2196a33e6628b0c20047c9deca795bd6375e"
 }

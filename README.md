@@ -50,7 +50,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/2cc5d741b7afab83ef30c91ac981af167df35c0b)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/824b8d382ad08a3c83697a8cf53f0049dd518e67)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader checks that the adapter ABI matches the bindings.
 
@@ -71,7 +71,7 @@ copied back to the host. For compatible elementwise updates, the JIT lets
 OpenXLA reuse a temporary input allocation for the result. Host tensors
 remain usable. Compiled executables stay cached across calls.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/2cc5d741b7afab83ef30c91ac981af167df35c0b/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/824b8d382ad08a3c83697a8cf53f0049dd518e67/docs/building.md#cuda)
 at the pinned revision. With the toolkit on the runtime search paths,
 set `OPENXLA_GPU_PLUGIN` to the resulting `pjrt_c_api_gpu_plugin.so` and run
 `opam exec -- dune build @runtest-gpu --force`.
