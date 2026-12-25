@@ -1,7 +1,7 @@
 open! Core
 open! Fox_core
 
-let tensor_of_buffer buffer ~shape =
+let tensor_of_buffer (buffer @ local) ~shape =
   match Shape.type_ shape with
   | T Float ->
     Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.float64
@@ -13,10 +13,12 @@ let tensor_of_buffer buffer ~shape =
     |> Tensor.of_typed
 ;;
 
-let buffer_of_tensor client (Tensor.T tensor) =
+let buffer_of_tensor (scope @ local) client (Tensor.T tensor) = exclave_
   match Tensor.Typed.type_ tensor with
-  | Float -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_bigarray tensor)
-  | Bool -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_char_bigarray tensor)
+  | Float ->
+    Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_bigarray tensor)
+  | Bool ->
+    Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_char_bigarray tensor)
 ;;
 
 let constant builder (Tensor.T tensor) =
@@ -31,9 +33,7 @@ let parameter builder ~index ~name shape =
     | T Float -> F64
     | T Bool -> Pred
   in
-  let xla_shape =
-    Openxla.Shape.create element_type (Iarray.to_array (Shape.dims shape))
-  in
+  let xla_shape = Openxla.Shape.create_iarray element_type (Shape.dims shape) in
   Openxla.Op.parameter builder ~index ~name xla_shape, shape
 ;;
 
@@ -87,27 +87,23 @@ let xla_subcomp
         | Matmul ((a, _), (b, _)) -> Openxla.Op.matmul a b
         | Transpose (a, _) ->
           (* TODO: support arbitrary dimensions *)
-          Openxla.Op.transpose a [| 1; 0 |]
+          Openxla.Op.transpose_iarray a [: 1; 0 :]
         | Sum { value = value, in_shape; dims; keep_dims } ->
-          let in_dims = Iarray.to_array (Shape.dims in_shape) in
-          let dims =
+          let axes =
             match dims with
-            | `All -> Array.init (Array.length in_dims) ~f:Fn.id
-            | `Just dims -> Nonempty_list.to_list dims |> Array.of_list
+            | `All -> Iarray.Local.init (Iarray.length (Shape.dims in_shape)) ~f:Fn.id
+            | `Just dims -> Iarray.Local.of_list (Nonempty_list.to_list dims)
           in
-          Openxla.Op.reduce_sum value ~axes:dims ~keep_dims
+          Openxla.Op.reduce_sum_iarray value ~axes ~keep_dims
         | Broadcast { value = value, in_shape; dims = out_dims } ->
-          let in_dims = Iarray.to_array (Shape.dims in_shape) in
-          let out_dims = Iarray.to_array out_dims in
-          let padding_length = Array.length out_dims - Array.length in_dims in
-          Openxla.Op.broadcast_in_dim
-            value
-            ~dims:out_dims
-            ~axes:(Array.mapi in_dims ~f:(fun i _ -> padding_length + i))
+          let rank = Iarray.length (Shape.dims in_shape) in
+          let padding = Iarray.length out_dims - rank in
+          let axes = Iarray.Local.init rank ~f:(fun i -> padding + i) in
+          Openxla.Op.broadcast_in_dim_iarray value ~dims:out_dims ~axes
         | Reshape { value = value, in_shape; dims } ->
           (* Resolve -1 using Fox's shape rules before passing dimensions to OpenXLA. *)
           let shape = Op.infer_shape_exn (Reshape { value = in_shape; dims }) in
-          Openxla.Op.reshape value (Iarray.to_array (Shape.dims shape))
+          Openxla.Op.reshape_iarray value (Shape.dims shape)
       in
       let shape = Op.map op ~f:snd |> Op.infer_shape_exn in
       Map.add_exn env ~key:var ~data:(xla_op, shape))
@@ -157,14 +153,28 @@ let xla_callable ?client ?(print_hlo = false) (expr : Value.t Expr.t) =
     Option.value_or_thunk client ~default:(fun () -> Lazy.force default_client)
   in
   let executable = Openxla.Executable.compile client computation in
+  let out_shapes = Nonempty_list.of_list_exn out_shapes in
+  let num_outputs = Nonempty_list.length out_shapes in
   Staged.stage (fun inputs const_values ->
-    let inputs =
-      List.map (inputs @ const_values) ~f:(buffer_of_tensor client) |> List.to_array
-    in
-    let outputs = Openxla.Executable.run executable inputs in
-    List.zip_exn (Array.to_list outputs) out_shapes
-    |> Nonempty_list.of_list_exn
-    |> Nonempty_list.map ~f:(fun (buffer, shape) -> tensor_of_buffer buffer ~shape))
+    Openxla.Buffer.with_scope (fun scope ->
+      (* Keep cleanup on the exception path, and release large buffers after last use. *)
+      let upload tensors = exclave_
+        (List.map [@alloc stack]) tensors ~f:(buffer_of_tensor scope client)
+      in
+      let arguments =
+        (List.append [@alloc stack]) (upload inputs) (upload const_values)
+        |> Iarray.Local.of_list
+      in
+      let outputs = Openxla.Executable.run_in scope executable arguments in
+      for i = 0 to Iarray.length arguments - 1 do
+        Openxla.Buffer.release arguments.:(i)
+      done;
+      assert (Iarray.length outputs = num_outputs);
+      Nonempty_list.mapi out_shapes ~f:(fun i shape ->
+        let result = tensor_of_buffer outputs.:(i) ~shape in
+        Openxla.Buffer.release outputs.:(i);
+        result)
+      [@nontail]))
 ;;
 
 module Structure = struct

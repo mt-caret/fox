@@ -41,5 +41,20 @@ let () =
   check
     (gradient x)
     ~expected:(Tensor.of_list2_exn Float [ [ 2.; 4.; 6. ]; [ 4.; 0.; -2. ] ]);
+  (* Both executables are warm. Reusing them should release the device buffers on every
+     call, even though all the host results are still reachable. *)
+  let baseline = Openxla.Client.bytes_in_use client in
+  let results = List.init 32 ~f:(fun _ -> predict (x, w), gradient x) in
+  (match baseline, Openxla.Client.bytes_in_use client with
+   | Some before, Some after ->
+     if Int64.(after > before)
+     then raise_s [%message "Live CUDA memory grew" (before : int64) (after : int64)];
+     printf
+       "Live CUDA bytes after 64 cached JIT calls: %Ld (initially %Ld)\n%!"
+       after
+       before
+   | _ -> ());
+  let (_, flags), _ = List.last_exn results in
+  check flags ~expected:(Tensor.of_list2_exn Bool [ [ false; true ]; [ true; false ] ]);
   printf "Fox JIT passed on %s\n%!" (Openxla.Client.device_kind client)
 ;;

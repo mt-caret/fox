@@ -1,0 +1,36 @@
+# From the pinned openxla.opam. Opam installs the bindings, and tools/build-openxla builds the adapter.
+opam-version: "2.0"
+synopsis: "OCaml bindings to OpenXLA for CPU and CUDA"
+maintainer: ["Masayuki Takeda"]
+authors: ["Masayuki Takeda"]
+license: "MIT"
+homepage: "https://github.com/mt-caret/ocaml-openxla"
+bug-reports: "https://github.com/mt-caret/ocaml-openxla/issues"
+depends: [
+  "ocaml" {>= "5.4"}
+  "oxcaml"
+  "dune" {>= "3.17"}
+  "ppx_c_bindings"
+  "ppxlib"
+  "odoc" {with-doc}
+]
+build: [
+  [
+    "dune"
+    "build"
+    "-p"
+    name
+    "-j"
+    jobs
+    "@install"
+    "@runtest" {with-test}
+    "@doc" {with-doc}
+  ]
+]
+dev-repo: "git+https://github.com/mt-caret/ocaml-openxla.git"
+available: os = "linux" & arch = "x86_64"
+build-env: [[OPENXLA_BINDINGS_ONLY = "1"]]
+url {
+  src: "https://codeload.github.com/mt-caret/ocaml-openxla/tar.gz/60839c2820a03df581ea96f738b0875998a3fd44"
+  checksum: "sha256=9c4ad6f1e5d1047573ea0fcb31afab304dae74b74602aee01ee39fbe17d9482a"
+}
