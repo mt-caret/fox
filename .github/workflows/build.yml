@@ -126,8 +126,8 @@ jobs:
           rm -f libtorch.zip
           echo "LIBTORCH=$PWD/libtorch" >> "$GITHUB_ENV"
 
-      # Cache the compiled switch alongside opam's metadata. Keep the restore prefix
-      # separate from legacy opam-* switches that still pin the old xla.dev package.
+      # Restore only an exact switch. After an overlay update the old OpenXLA
+      # version can be missing from the repository, preventing opam from upgrading.
       - name: Cache opam switch
         uses: actions/cache@v5
         with:
@@ -135,8 +135,6 @@ jobs:
             ~/.opam
             _opam
           key: fox-opam-openxla-${{ hashFiles('fox.opam.locked', 'opam-overlay/**') }}
-          restore-keys: |
-            fox-opam-openxla-
 
       # The overlay provides the OpenXLA bindings and torch patched for CPU libtorch 2.7.x
       # (CUDA pieces stubbed; see lib/torch/README.md). It must out-rank the `oxcaml` repo so
@@ -149,7 +147,11 @@ jobs:
       - name: Install opam dependencies
         env:
           OPAMJOBS: 2
-        run: opam install . --deps-only --with-test --locked
+        run: |
+          # Disk cleanup can remove libffi even if conf-libffi is cached.
+          sudo apt-get update
+          sudo apt-get install -y libffi-dev
+          opam install . --deps-only --with-test --locked
 
       - name: Build
         run: opam exec -- dune build @default
