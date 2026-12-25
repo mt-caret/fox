@@ -18,8 +18,9 @@ let create () = { id = Id.create () }
 
 let dual_number t ~primal ~tangent : Dual_number.t =
   Option.iter tangent ~f:(fun tangent ->
-    [%test_eq: int iarray] (Value.dims primal) (Value.dims tangent);
-    assert (Type.Packed.equal (Value.type_ primal) (Value.type_ tangent)));
+    match Value.type_ primal with
+    | T Float -> [%test_eq: Shape.t] (Value.shape primal) (Value.shape tangent)
+    | T Bool | T Int64 -> invalid_arg "Fox.jvp: only float inputs have tangents");
   { primal; tangent; id = t.id }
 ;;
 
@@ -34,7 +35,7 @@ let lift
   | Some _ | None ->
     (match type_ with
      | T Float -> dual_number t ~primal:value ~tangent:(Some (zeros ()))
-     | T Bool -> dual_number t ~primal:value ~tangent:None)
+     | T Bool | T Int64 -> dual_number t ~primal:value ~tangent:None)
 ;;
 
 (* Empty outputs have a constant tangent. Avoid broadcasting the scalar weights and the
@@ -240,15 +241,17 @@ let handle t ~f =
              |> Nonempty_list.option_all
              |> Option.map ~f:(Value.concat ~dim))
       | Gather { value; dim; indices } ->
+        let gather = Value.gather ~dim ~indices:indices.primal in
         dual_number
           t
-          ~primal:(Value.gather value.primal ~dim ~indices)
-          ~tangent:(Option.map value.tangent ~f:(Value.gather ~dim ~indices))
+          ~primal:(gather value.primal)
+          ~tangent:(Option.map value.tangent ~f:gather)
       | Scatter_add { value; dim; indices; size } ->
+        let scatter_add = Value.scatter_add ~dim ~indices:indices.primal ~size in
         dual_number
           t
-          ~primal:(Value.scatter_add value.primal ~dim ~indices ~size)
-          ~tangent:(Option.map value.tangent ~f:(Value.scatter_add ~dim ~indices ~size))
+          ~primal:(scatter_add value.primal)
+          ~tangent:(Option.map value.tangent ~f:scatter_add)
     in
     Dual_number.to_value result)
 ;;

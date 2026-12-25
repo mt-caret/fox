@@ -80,12 +80,12 @@ type 'value t =
   | Gather of
       { value : 'value
       ; dim : int
-      ; indices : int iarray
+      ; indices : 'value
       }
   | Scatter_add of
       { value : 'value
       ; dim : int
-      ; indices : int iarray
+      ; indices : 'value
       ; size : int
       }
 [@@deriving sexp_of, compare, hash, variants]
@@ -106,9 +106,9 @@ let map t ~f =
   | Reshape { value; dims } -> Reshape { value = f value; dims }
   | Slice { value; dim; start; stop } -> Slice { value = f value; dim; start; stop }
   | Concat { values; dim } -> Concat { values = Nonempty_list.map values ~f; dim }
-  | Gather { value; dim; indices } -> Gather { value = f value; dim; indices }
+  | Gather { value; dim; indices } -> Gather { value = f value; dim; indices = f indices }
   | Scatter_add { value; dim; indices; size } ->
-    Scatter_add { value = f value; dim; indices; size }
+    Scatter_add { value = f value; dim; indices = f indices; size }
 ;;
 
 let to_list = function
@@ -123,9 +123,9 @@ let to_list = function
   | Min { value; dims = _; keep_dims = _ } -> [ value ]
   | Broadcast { value; dims = _ } -> [ value ]
   | Reshape { value; dims = _ } -> [ value ]
-  | Slice { value; dim = _; start = _; stop = _ }
-  | Gather { value; dim = _; indices = _ }
-  | Scatter_add { value; dim = _; indices = _; size = _ } -> [ value ]
+  | Slice { value; dim = _; start = _; stop = _ } -> [ value ]
+  | Gather { value; dim = _; indices } | Scatter_add { value; dim = _; indices; size = _ }
+    -> [ value; indices ]
   | Concat { values; dim = _ } -> Nonempty_list.to_list values
 ;;
 
@@ -208,25 +208,81 @@ let to_string t ~f =
     let values = Nonempty_list.to_list values |> List.map ~f |> String.concat ~sep:" " in
     [%string "concat %{values} dim=%{dim#Int}"]
   | Gather { value; dim; indices } ->
-    [%string "gather %{f value} dim=%{dim#Int} indices=[%{ints indices}]"]
+    [%string "gather %{f value} dim=%{dim#Int} indices=%{f indices}"]
   | Scatter_add { value; dim; indices; size } ->
     [%string
-      "scatter_add %{f value} dim=%{dim#Int} indices=[%{ints indices}] size=%{size#Int}"]
+      "scatter_add %{f value} dim=%{dim#Int} indices=%{f indices} size=%{size#Int}"]
+;;
+
+let axis_of_rank ~rank dim =
+  if dim < -rank || dim >= rank then None else Some (if dim < 0 then dim + rank else dim)
 ;;
 
 let normalize_dim dims dim =
-  let rank = Iarray.length dims in
-  if dim < -rank || dim >= rank
-  then
+  match axis_of_rank ~rank:(Iarray.length dims) dim with
+  | Some axis -> Ok axis
+  | None ->
     Or_error.error_s [%message "dimension out of bounds" (dim : int) (dims : int iarray)]
-  else Ok (if dim < 0 then dim + rank else dim)
+;;
+
+let index_bound t ~dims =
+  match t with
+  | Gather { value; dim; indices } ->
+    let shape = dims value in
+    let dim = normalize_dim shape dim |> ok_exn in
+    Some (indices, shape.:(dim))
+  | Scatter_add { value = _; dim = _; indices; size } -> Some (indices, size)
+  | Unary _
+  | Binary _
+  | Select _
+  | Matmul _
+  | Transpose _
+  | Permute _
+  | Sum _
+  | Max _
+  | Min _
+  | Broadcast _
+  | Reshape _
+  | Slice _
+  | Concat _ -> None
+;;
+
+let normalize_scatter_dim ~updates ~indices dim =
+  let rank = Iarray.length updates - Iarray.length indices + 1 in
+  match axis_of_rank ~rank dim with
+  | Some axis -> Ok axis
+  | None ->
+    Or_error.error_s
+      [%message
+        "scatter dimension out of bounds"
+          (dim : int)
+          (updates : int iarray)
+          (indices : int iarray)]
+;;
+
+let replace_dims dims ~dim ~length ~with_ =
+  let rank = Iarray.length dims in
+  if dim < 0 || length < 0 || length > rank - dim
+  then invalid_arg "replace_dims: span out of bounds";
+  let inserted = Iarray.length with_ in
+  Iarray.init
+    (rank - length + inserted)
+    ~f:(fun i ->
+      if i < dim
+      then dims.:(i)
+      else if i < dim + inserted
+      then with_.:(i - dim)
+      else dims.:(i - inserted + length))
 ;;
 
 let check_indices ~indices ~size =
-  match Iarray.find indices ~f:(fun index -> index < 0 || index >= size) with
-  | Some index ->
-    Or_error.error_s [%message "index out of bounds" (index : int) (size : int)]
-  | None -> Ok ()
+  match Shape.type_ indices with
+  | T Float | T Bool ->
+    Or_error.error_s [%message "expected Int64 indices" (indices : Shape.t)]
+  | T Int64 ->
+    if size = 0 && not (Iarray.mem (Shape.dims indices) 0 ~equal:Int.equal)
+    then Or_error.error_s [%message "cannot index an empty axis" (indices : Shape.t)]
+    else Ok ()
 ;;
 
 let transpose_axes ~rank =
@@ -245,13 +301,19 @@ let inverse_permutation_exn axes =
 ;;
 
 let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
+  let require_float = function
+    | Type.Packed.T Type.Float -> Ok ()
+    | (T Bool | T Int64) as type_ ->
+      let name = Variants.to_name t in
+      let dtype = [%sexp_of: Type.Packed.t] type_ |> Sexp.to_string in
+      Or_error.error_s
+        [%message
+          [%string "infer_shape: %{name}: %{dtype} not supported"] ~op:(t : Shape.t t)]
+  in
   match t with
   | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), { dims; type_ }) ->
-    (match type_ with
-     | T Float -> Ok { dims; type_ }
-     | T Bool ->
-       Or_error.error_s
-         [%message "infer_shape: Unary: Bool not supported" ~op:(t : Shape.t t)])
+    let%map.Or_error () = require_float type_ in
+    { Shape.dims; type_ }
   | Binary (binary_op, { dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 })
     ->
     let%map.Or_error () =
@@ -277,7 +339,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     let%bind.Or_error () =
       match Shape.type_ mask with
       | T Bool -> Ok ()
-      | T Float ->
+      | T Float | T Int64 ->
         Or_error.error_s
           [%message "infer_shape: Select: expected a boolean mask" ~op:(t : Shape.t t)]
     in
@@ -322,15 +384,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   | Sum { value = { dims; type_ }; dims = axes; keep_dims }
   | Max { value = { dims; type_ }; dims = axes; keep_dims }
   | Min { value = { dims; type_ }; dims = axes; keep_dims } ->
-    let%bind.Or_error () =
-      match type_ with
-      | T Float -> Ok ()
-      | T Bool ->
-        Or_error.error_s
-          [%message
-            [%string "infer_shape: %{Variants.to_name t}: Bool not supported"]
-              ~op:(t : Shape.t t)]
-    in
+    let%bind.Or_error () = require_float type_ in
     let%map.Or_error dims =
       match axes with
       | `All -> Ok (if keep_dims then Iarray.map dims ~f:(fun _ -> 1) else [::])
@@ -452,13 +506,16 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   | Gather { value = { dims; type_ }; dim; indices } ->
     let%bind.Or_error dim = normalize_dim dims dim in
     let%map.Or_error () = check_indices ~indices ~size:dims.:(dim) in
-    { Shape.dims = Iarray.set dims dim (Iarray.length indices); type_ }
+    { Shape.dims = replace_dims dims ~dim ~length:1 ~with_:indices.dims; type_ }
   | Scatter_add { value = { dims; type_ }; dim; indices; size } ->
-    let%bind.Or_error dim = normalize_dim dims dim in
+    let%bind.Or_error dim =
+      normalize_scatter_dim ~updates:dims ~indices:indices.dims dim
+    in
+    let length = Iarray.length indices.dims in
+    let%bind.Or_error () = require_float type_ in
     let%bind.Or_error () =
       if size < 0
-         || Iarray.length indices <> dims.:(dim)
-         || not (Type.Packed.equal type_ (T Float))
+         || not ([%equal: int iarray] (Iarray.sub dims ~pos:dim ~len:length) indices.dims)
       then
         Or_error.error_s
           [%message
@@ -466,7 +523,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
       else Ok ()
     in
     let%map.Or_error () = check_indices ~indices ~size in
-    { Shape.dims = Iarray.set dims dim size; type_ }
+    { Shape.dims = replace_dims dims ~dim ~length ~with_:[: size :]; type_ }
 ;;
 
 let infer_shape_exn t = infer_shape t |> ok_exn
@@ -540,7 +597,10 @@ module Make_operators (M : sig
   let gather value ~dim ~indices = eval (Gather { value; dim = axis value dim; indices })
 
   let scatter_add value ~dim ~indices ~size =
-    eval (Scatter_add { value; dim = axis value dim; indices; size })
+    let dim =
+      normalize_scatter_dim ~updates:(dims value) ~indices:(dims indices) dim |> ok_exn
+    in
+    eval (Scatter_add { value; dim; indices; size })
   ;;
 
   module O = struct

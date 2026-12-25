@@ -50,14 +50,20 @@ module type S = sig
   (** Concatenate along [dim]. All types, ranks and other dimensions must match. *)
   val concat : t Nonempty_list.t -> dim:int -> t
 
-  (** [gather x ~dim ~indices] selects slices in the given order, replacing the length of
-      [dim] with the number of indices. Indices are static, zero-based and in bounds.
-      Repeated indices are allowed. *)
-  val gather : t -> dim:int -> indices:int iarray -> t
+  (** [gather x ~dim ~indices] replaces axis [dim] of [x] with the dimensions of the
+      [Int64] tensor [indices]. Scalar indices remove the axis. Indices can repeat and
+      must be in the range [0 <= i < size] of the selected axis. By default, out-of-bounds
+      indices raise [Invalid_argument] at execution. The underlying primitive clamps each
+      index to the nearest valid position on a nonempty axis. *)
+  val gather : t -> dim:int -> indices:t -> t
 
-  (** The transpose of [gather]. Add slices of a float tensor to a zero tensor with length
-      [size] on [dim], summing contributions at repeated indices. *)
-  val scatter_add : t -> dim:int -> indices:int iarray -> size:int -> t
+  (** The transpose of [gather]. Add float updates to a zero tensor of length [size] along
+      output axis [dim], summing contributions at repeated indices. The update shape must
+      be the result of gathering from that output with the same [Int64] indices. Negative
+      [dim] counts from the end of the output. As for [gather], indices outside
+      [0 <= i < size] raise [Invalid_argument] by default. The primitive clamps them to
+      the nearest valid position on a nonempty axis. *)
+  val scatter_add : t -> dim:int -> indices:t -> size:int -> t
 
   val sum : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
 

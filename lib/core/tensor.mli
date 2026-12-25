@@ -57,6 +57,12 @@ val of_lit : 'a Type.t -> 'a -> t
 val zeros : dims:int iarray -> t
 val allclose : ?equal_nan:bool -> t -> t -> bool
 
+(** A rank-one int64 tensor for indexing. *)
+val indices : int iarray -> t
+
+(** Raise [Invalid_argument] if an index is outside the interval [0 <= i < size]. *)
+val check_indices_exn : t -> size:int -> unit
+
 include Operators_intf.S with type t := t
 
 val normal
@@ -75,6 +81,12 @@ module Just_shape : sig
   type nonrec t = t [@@deriving sexp_of]
 end
 
+module For_testing : sig
+  (** Evaluate a raw operation with valid shapes and normalized axes. Out-of-bounds
+      indices are clamped to the nearest endpoint. *)
+  val eval_unchecked : t Op.t -> t
+end
+
 module Private : sig
   val to_bigarray
     :  float Typed.t
@@ -84,6 +96,10 @@ module Private : sig
     :  bool Typed.t
     -> (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
 
+  val to_int64_bigarray
+    :  int64 Typed.t
+    -> (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
   val of_float_bigarray
     :  (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Genarray.t
     -> float Typed.t
@@ -91,4 +107,8 @@ module Private : sig
   val of_char_bigarray
     :  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
     -> bool Typed.t
+
+  val of_int64_bigarray
+    :  (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Genarray.t
+    -> int64 Typed.t
 end

@@ -2,9 +2,9 @@
     programs on [Torch.Tensor.t]s, primarily so results can be differential-tested against
     the eager [Tensor] backend.
 
-    fox is float64 and its element types are [Float] and [Bool]. Floats map to torch
-    [Double] tensors; bools (stored as 0/1 bytes) map to torch [Uint8] tensors, and torch
-    comparisons (which yield [Bool] tensors) are normalised back to fox [Bool]. *)
+    Fox floats map to Torch [Double] tensors and integers to [Int64]. Booleans are stored
+    as 0/1 bytes and map to Torch [Uint8]. Torch comparisons produce [Bool] tensors, which
+    convert back to Fox booleans. *)
 
 open! Core
 open! Fox_core
@@ -12,6 +12,12 @@ open! Fox_core
 (** The tensor primitives implemented over [Torch.Tensor.t]. Mirrors the eager [Tensor]
     backend op-for-op via [Op.Make_operators]. *)
 module Backend : Operators_intf.S with type t = Torch.Tensor.t
+
+module For_testing : sig
+  (** Evaluate a raw operation with valid shapes and normalized axes. Out-of-bounds
+      indices are clamped to the nearest endpoint. *)
+  val eval_unchecked : Torch.Tensor.t Op.t -> Torch.Tensor.t
+end
 
 (** Converts a fox eager tensor to a torch tensor via bigarrays. *)
 val of_tensor : Tensor.t -> Torch.Tensor.t

@@ -89,20 +89,46 @@ let%expect_test "finite-difference gradient checks: indexing" =
     v3;
   check
     ~name:"reordered and repeated gather"
-    ~f:(fun x -> sum Value.O.(Value.gather x ~dim:1 ~indices:[: 2; 0; 2 :] * m23))
+    ~f:(fun x ->
+      sum Value.O.(Value.gather x ~dim:1 ~indices:(Value.indices [: 2; 0; 2 :]) * m23))
     m23;
   check
     ~name:"scatter-add"
     ~f:(fun x ->
-      let y = Value.scatter_add x ~dim:0 ~indices:[: 1; 0; 1 :] ~size:2 in
+      let y = Value.scatter_add x ~dim:0 ~indices:(Value.indices [: 1; 0; 1 :]) ~size:2 in
       sum Value.O.(y * y))
     m32;
+  let scalar = Value.of_tensor (Tensor.of_lit Int64 1L) in
+  check
+    ~name:"scalar gather"
+    ~f:(fun x -> sum Value.O.(Value.gather x ~dim:(-2) ~indices:scalar * v3))
+    m23;
+  check
+    ~name:"scalar scatter-add"
+    ~f:(fun x ->
+      sum Value.O.(Value.scatter_add x ~dim:(-2) ~indices:scalar ~size:2 * m23))
+    v3;
+  let indices =
+    Tensor.of_list2_exn Int64 [ [ 2L; 0L; 2L ]; [ 2L; 1L; 0L ] ] |> Value.of_tensor
+  in
+  check
+    ~name:"matrix gather"
+    ~f:(fun x -> sum Value.O.(Value.gather x ~dim:(-1) ~indices * m23))
+    v3;
+  check
+    ~name:"matrix scatter-add"
+    ~f:(fun x -> sum Value.O.(Value.scatter_add x ~dim:(-1) ~indices ~size:3 * v3))
+    m23;
   [%expect
     {|
     ("interior slice" (ok true))
     ("concat with repeated input and constant" (ok true))
     ("reordered and repeated gather" (ok true))
     (scatter-add (ok true))
+    ("scalar gather" (ok true))
+    ("scalar scatter-add" (ok true))
+    ("matrix gather" (ok true))
+    ("matrix scatter-add" (ok true))
     |}]
 ;;
 
@@ -267,7 +293,7 @@ let%expect_test "finite differences through batched attention with repeated keys
   let sample () = Tensor.normal ~dims:[: 2; 3; 2 :] ~rng () |> Value.of_tensor in
   let weights = sample () in
   let f x =
-    let keys = Value.gather x ~dim:1 ~indices:[: 2; 0; 2 :] in
+    let keys = Value.gather x ~dim:1 ~indices:(Value.indices [: 2; 0; 2 :]) in
     let scores = Value.matmul x (Value.transpose keys) in
     let attended = Value.matmul (Value.softmax scores ~dim:2) keys in
     sum Value.O.(attended * weights)

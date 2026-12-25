@@ -32,3 +32,27 @@ let%expect_test "partially_apply_expr_flat" =
     ( p_3, (Tensor 4 Float), p_1 )
     |}]
 ;;
+
+let%expect_test "partial evaluation uses runtime indices when only the table is known" =
+  let table = Value.of_tensor (Tensor.of_list Float [ 2.; 3.; 5. ]) in
+  let ids = Value.indices [: 2; 0 :] in
+  let known, expr =
+    eval ~f:(fun () ->
+      partially_apply_expr_flat
+        [ Known table; Known ids; Unknown { name = "ids"; shape = Value.shape ids } ]
+        ~f:(function
+          | [ table; known; runtime ] ->
+            let gather indices = Value.gather table ~dim:0 ~indices in
+            [ gather known ], [ gather runtime ], Value.tree_def ~dims:[: 2 :]
+          | _ -> assert false))
+  in
+  let replay ids = eval ~f:(fun () -> eval_expr' expr ids) in
+  List.iter
+    (known @ [ replay ids; replay (Value.indices [: 1; 1 :]) ])
+    ~f:(fun value -> print_s [%sexp (Value.to_tensor_exn value : Tensor.t)]);
+  [%expect {|
+    (5 2)
+    (5 2)
+    (3 3)
+    |}]
+;;

@@ -7,6 +7,14 @@ open! Fox_core
 let infer op = Op.infer_shape op |> [%sexp_of: Shape.t Or_error.t] |> print_s
 let f dims : Shape.t = { dims; type_ = T Float }
 let b dims : Shape.t = { dims; type_ = T Bool }
+let ids dims : Shape.t = { dims; type_ = T Int64 }
+
+let reject op =
+  match Op.infer_shape op with
+  | Error _ -> ()
+  | Ok shape ->
+    raise_s [%message "invalid shape accepted" (op : Shape.t Op.t) (shape : Shape.t)]
+;;
 
 let%expect_test "sum: reduction-dim bounds (regression: bounds check was a no-op)" =
   (* Out-of-bounds positive and negative reduction dims must be rejected, not silently
@@ -111,11 +119,7 @@ let%test_unit "select and extrema reject invalid types and dimensions" =
     ; Min { value = f dims; dims = `Just [ -3 ]; keep_dims = true }
     ; Min { value = b dims; dims = `All; keep_dims = true }
     ]
-    ~f:(fun op ->
-      match Op.infer_shape op with
-      | Error _ -> ()
-      | Ok shape ->
-        raise_s [%message "invalid shape accepted" (op : Shape.t Op.t) (shape : Shape.t)])
+    ~f:reject
 ;;
 
 let%expect_test "broadcast: rank padding and dim stretching" =
@@ -190,8 +194,8 @@ let%expect_test "indexing: shape inference and bounds" =
   slice ~dim:(-1) ~start:1 ~stop:3;
   slice ~dim:0 ~start:2 ~stop:2;
   infer (Concat { values = [ matrix; f [: 2; 1 :]; matrix ]; dim = -1 });
-  infer (Gather { value = b [: 2; 3; 4 :]; dim = 1; indices = [: 2; 0 :] });
-  infer (Scatter_add { value = matrix; dim = 0; indices = [: 2; 2 :]; size = 4 });
+  infer (Gather { value = b [: 2; 3; 4 :]; dim = 1; indices = ids [: 2 :] });
+  infer (Scatter_add { value = matrix; dim = 0; indices = ids [: 2 :]; size = 4 });
   [%expect
     {|
     (Ok ((dims (2 2)) (type_ Float)))
@@ -244,24 +248,71 @@ let%expect_test "indexing: shape inference and bounds" =
        (Concat
         (values (((dims (2 3)) (type_ Float)) ((dims (2 3)) (type_ Bool))))
         (dim 1)))))
-    |}];
-  infer (Gather { value = f [::]; dim = 0; indices = [: 0 :] });
-  infer (Gather { value = matrix; dim = 0; indices = [: -1 :] });
-  infer (Gather { value = matrix; dim = 1; indices = [: 1; 3 :] });
-  infer (Scatter_add { value = matrix; dim = 0; indices = [: 1 :]; size = 2 });
-  infer (Scatter_add { value = matrix; dim = 0; indices = [: 0; 1 :]; size = 1 });
+    |}]
+;;
+
+let%expect_test "gather and scatter-add replace matching spans of dimensions" =
+  let indices = ids [: 5; 6 :] in
+  infer (Gather { value = f [: 2; 3; 4 :]; dim = -2; indices });
+  infer (Scatter_add { value = f [: 2; 5; 6; 4 :]; dim = -2; indices; size = 3 });
+  infer (Gather { value = ids [: 3 :]; dim = 0; indices = ids [::] });
+  infer (Scatter_add { value = f [::]; dim = -1; indices = ids [::]; size = 3 });
+  let indices = ids [: 0; 5 :] in
+  infer (Gather { value = f [: 2; 0; 3 :]; dim = 1; indices });
+  infer (Scatter_add { value = f [: 2; 0; 5; 3 :]; dim = 1; indices; size = 0 });
   [%expect
     {|
-    (Error ("dimension out of bounds" (dim 0) (dims ())))
-    (Error ("index out of bounds" (index -1) (size 2)))
-    (Error ("index out of bounds" (index 3) (size 3)))
-    (Error
-     ("infer_shape: Scatter_add: invalid updates or size"
-      (op
-       (Scatter_add (value ((dims (2 3)) (type_ Float))) (dim 0) (indices (1))
-        (size 2)))))
-    (Error ("index out of bounds" (index 1) (size 1)))
+    (Ok ((dims (2 5 6 4)) (type_ Float)))
+    (Ok ((dims (2 3 4)) (type_ Float)))
+    (Ok ((dims ()) (type_ Int64)))
+    (Ok ((dims (3)) (type_ Float)))
+    (Ok ((dims (2 0 5 3)) (type_ Float)))
+    (Ok ((dims (2 0 3)) (type_ Float)))
     |}]
+;;
+
+let%test_unit "indexing rejects invalid axes, mismatched updates and non-integer indices" =
+  let value = f [: 2; 3 :] in
+  let indices = ids [: 2; 3 :] in
+  List.iter
+    [ Op.Gather { value = f [::]; dim = 0; indices }
+    ; Gather { value; dim = 0; indices = f [::] }
+    ; Gather { value; dim = 1; indices = b [: 2 :] }
+    ; Gather { value = f [: 0 :]; dim = 0; indices = ids [::] }
+    ; Scatter_add { value; dim = 0; indices = f [: 2 :]; size = 2 }
+    ; Scatter_add { value; dim = 0; indices = ids [: 3; 2 :]; size = 1 }
+    ; Scatter_add { value = f [: 6 :]; dim = 0; indices; size = 1 }
+    ; Scatter_add { value; dim = -2; indices; size = 1 }
+    ; Scatter_add { value; dim = 0; indices; size = -1 }
+    ; Scatter_add { value; dim = 0; indices; size = 0 }
+    ]
+    ~f:reject
+;;
+
+let%test_unit "gather and its transpose report the same exclusive index bound" =
+  let value = f [: 2; 7; 4 :] in
+  let indices = ids [: 5; 6 :] in
+  let gather = Op.Gather { value; dim = -2; indices } in
+  let updates = Op.infer_shape_exn gather in
+  let scatter = Op.Scatter_add { value = updates; dim = -2; indices; size = 7 } in
+  let bound op = Op.index_bound op ~dims:Shape.dims in
+  [%test_eq: (Shape.t * int) option] (bound gather) (Some (indices, 7));
+  [%test_eq: (Shape.t * int) option] (bound scatter) (bound gather);
+  [%test_eq: (Shape.t * int) option] (bound (Transpose value)) None
+;;
+
+let%test_unit "integer tensors cannot serve as masks or arithmetic operands" =
+  let value = ids [: 2; 2 :] in
+  List.iter
+    [ Op.Unary (Neg, value)
+    ; Binary (Add, value, value)
+    ; Matmul (value, value)
+    ; Select { mask = value; on_true = value; on_false = value }
+    ; Sum { value; dims = `All; keep_dims = false }
+    ; Max { value; dims = `All; keep_dims = false }
+    ; Scatter_add { value; dim = 0; indices = ids [: 2 :]; size = 2 }
+    ]
+    ~f:reject
 ;;
 
 let%expect_test "matmul: rank and contraction-dim checks" =

@@ -154,3 +154,65 @@ let%expect_test "grad" =
   |> print_s;
   [%expect {| (Tensor (1 1 1 1) (dims (4)) (type_ Float)) |}]
 ;;
+
+let%expect_test "gather and scatter transpose with repeated, non-vector indices" =
+  let vec values = Value.of_tensor (Tensor.of_list Float values) in
+  let row values = Value.of_tensor (Tensor.of_list2_exn Float [ values ]) in
+  let x = vec [ 1.; -2.; 3. ] in
+  let dx = vec [ 4.; 5.; 6. ] in
+  let dy = row [ 7.; 8.; 9. ] in
+  eval ~f:(fun () ->
+    (* Comparisons determine the indices, but only the gathered values have tangents. *)
+    let indices x =
+      Value.select
+        ~mask:(Value.gt x (Value.neg x))
+        ~on_true:(Value.indices [: 2; 1; 2 :])
+        ~on_false:(Value.indices [: 0; 0; 1 :])
+      |> Value.reshape ~dims:[: 1; 3 :]
+    in
+    let gather x = Value.gather x ~dim:(-1) ~indices:(indices x) in
+    let y, tangent = jvp' ~f:gather ~primal:x ~tangent:dx in
+    let _, pullback = vjp' ~f:gather ~primal:x in
+    let scatter_add y = Value.scatter_add y ~dim:(-1) ~indices:(indices x) ~size:3 in
+    let scattered, transpose = vjp' ~f:scatter_add ~primal:dy in
+    List.iter
+      [ y; tangent; pullback dy; scattered; transpose dx ]
+      ~f:(fun v -> print_s [%sexp (Value.to_tensor_exn v : Tensor.t)]));
+  [%expect {|
+    ((3 1 3))
+    ((6 4 6))
+    (8 0 16)
+    (8 0 16)
+    ((6 4 6))
+    |}]
+;;
+
+let%test_unit "non-floating inputs and outputs have no tangents" =
+  let x = Value.of_tensor (Tensor.of_list Float [ 1. ]) in
+  let _, pullback = eval ~f:(fun () -> vjp' ~f:Fn.id ~primal:x) in
+  List.iter
+    [ Value.indices [: 0 :]; Value.of_tensor (Tensor.of_list Bool [ true ]) ]
+    ~f:(fun discrete ->
+      (match eval ~f:(fun () -> jvp' ~f:Fn.id ~primal:discrete ~tangent:discrete) with
+       | exception Invalid_argument _ -> ()
+       | _ -> failwith "accepted a non-floating tangent");
+      (match eval ~f:(fun () -> pullback discrete) with
+       | exception Invalid_argument _ -> ()
+       | _ -> failwith "accepted a non-floating cotangent");
+      match eval ~f:(fun () -> vjp' ~f:(fun _ -> discrete) ~primal:x) with
+      | exception Invalid_argument _ -> ()
+      | _ -> failwith "accepted a non-floating result")
+;;
+
+let%test_unit "a constant output does not hide an input type mismatch" =
+  let expr =
+    build_expr
+      (module Value)
+      (module Value)
+      ~in_tree_def:(Value_tree.Def.leaf_of_shape { dims = [: 1 :]; type_ = T Int64 })
+      ~f:(fun _ -> Value.of_float 1.)
+  in
+  match eval_expr' expr (Value.of_tensor (Tensor.of_list Float [ 0. ])) with
+  | exception Invalid_argument _ -> ()
+  | _ -> failwith "accepted a float in place of an integer parameter"
+;;

@@ -43,13 +43,14 @@ let rec flatten : 'value General.t -> 'value list = function
 ;;
 
 module Def = struct
-  type t = int iarray General.t [@@deriving sexp, compare, hash]
+  type t = Shape.t General.t [@@deriving sexp, compare, hash]
 
   include functor Hashable.Make
 
-  let leaf ~dims = General.leaf dims
+  let leaf_of_shape = General.leaf
+  let leaf ~dims = leaf_of_shape { Shape.dims; type_ = T Float }
   let node = General.node
-  let create tree = General.map tree ~f:Value0.dims
+  let create tree = General.map tree ~f:Value0.shape
   let length = General.length
   let flatten = flatten
 end
@@ -58,10 +59,18 @@ let to_def = Def.create
 
 let rec unflatten' values ~(def : Def.t) ~sexp_of_value : _ General.t =
   match def with
-  | Leaf dims ->
+  | Leaf shape ->
     (match values with
      | [ value ] ->
-       [%test_result: int iarray] (Value0.dims value) ~expect:dims;
+       let actual = Value0.shape value in
+       if not (Shape.equal actual shape)
+       then
+         invalid_arg
+           (Sexp.to_string_hum
+              [%message
+                "Value_tree.unflatten: unexpected tensor shape"
+                  ~expected:(shape : Shape.t)
+                  (actual : Shape.t)]);
        Leaf value
      | _ -> raise_s [%message "Expected singleton leaf value" (values : value list)])
   | Node children ->
@@ -82,5 +91,4 @@ let rec unflatten' values ~(def : Def.t) ~sexp_of_value : _ General.t =
     String.Map.of_alist_exn children |> node
 ;;
 
-(* TODO: test flatten and unflatten roundtrip *)
 let unflatten values ~def = unflatten' values ~def ~sexp_of_value:[%sexp_of: Value0.t]

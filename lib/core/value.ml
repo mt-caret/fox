@@ -19,6 +19,7 @@ let of_typed_tensor (type a) (tensor : a Tensor.Typed.t) =
 ;;
 
 let of_tensor (Tensor.T tensor) = of_typed_tensor tensor
+let indices values = of_tensor (Tensor.indices values)
 
 let to_typed_tensor_exn type_ t =
   coerce_exn t ~type_id:(Type.type_equal_id type_ |> Tensor.Typed.type_equal_id)

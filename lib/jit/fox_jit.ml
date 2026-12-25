@@ -11,6 +11,10 @@ let tensor_of_buffer (buffer @ local) ~shape =
     Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.char
     |> Tensor.Private.of_char_bigarray
     |> Tensor.of_typed
+  | T Int64 ->
+    Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.int64
+    |> Tensor.Private.of_int64_bigarray
+    |> Tensor.of_typed
 ;;
 
 let buffer_of_tensor (scope @ local) client (Tensor.T tensor) = exclave_
@@ -19,12 +23,15 @@ let buffer_of_tensor (scope @ local) client (Tensor.T tensor) = exclave_
     Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_bigarray tensor)
   | Bool ->
     Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_char_bigarray tensor)
+  | Int64 ->
+    Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_int64_bigarray tensor)
 ;;
 
 let constant builder (Tensor.T tensor) =
   match Tensor.Typed.type_ tensor with
   | Float -> Openxla.Op.constant builder (Tensor.Private.to_bigarray tensor)
   | Bool -> Openxla.Op.constant builder (Tensor.Private.to_char_bigarray tensor)
+  | Int64 -> Openxla.Op.constant builder (Tensor.Private.to_int64_bigarray tensor)
 ;;
 
 let parameter builder ~index ~name shape =
@@ -32,6 +39,7 @@ let parameter builder ~index ~name shape =
     match Shape.type_ shape with
     | T Float -> F64
     | T Bool -> Pred
+    | T Int64 -> S64
   in
   let xla_shape = Openxla.Shape.create_iarray element_type (Shape.dims shape) in
   Openxla.Op.parameter builder ~index ~name xla_shape, shape
@@ -92,16 +100,76 @@ let donation_aliases (expr : _ Expr.t) =
         { Openxla.Computation.parameter; output }))
 ;;
 
-let xla_subcomp ?(aliases = []) (expr : Value.t Expr.t) arguments ~const_ops ~builder =
-  let index_vector indices =
-    Bigarray.Array1.init
-      Bigarray.int64
-      Bigarray.c_layout
-      (Iarray.length indices)
-      (fun i -> Int64.of_int indices.:(i))
-    |> Bigarray.genarray_of_array1
-    |> Openxla.Op.constant builder
+(* The same IDs may occur in a gather and its transpose. Check them once against the
+   smallest axis size, including on cache hits. *)
+let index_bounds (expr : Value.t Expr.t) =
+  let add bounds indices size =
+    match (indices : Value.t Expr.Atom.t) with
+    | Var var ->
+      Map.update bounds var ~f:(function
+        | None -> size
+        | Some n -> Int.min size n)
+    | Value value ->
+      Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
+      bounds
   in
+  let bounds =
+    List.fold expr.equations ~init:Expr.Var.Map.empty ~f:(fun bounds { op; var = _ } ->
+      match Op.index_bound op ~dims:Expr.Atom.dims with
+      | Some (indices, size) -> add bounds indices size
+      | None -> bounds)
+  in
+  let host = expr.parameters @ Map.keys expr.consts in
+  let device = List.fold host ~init:bounds ~f:Map.remove in
+  let checks = List.map host ~f:(Map.find bounds) in
+  let check inputs consts =
+    if Map.length bounds > Map.length device
+    then
+      List.iter2_exn checks (inputs @ consts) ~f:(fun bound tensor ->
+        Option.iter bound ~f:(fun size -> Tensor.check_indices_exn tensor ~size))
+  in
+  check, device
+;;
+
+let index_vector (indices, shape) =
+  let dims = Shape.dims shape in
+  let length = Iarray.fold dims ~init:1 ~f:( * ) in
+  let vector =
+    match Iarray.length dims with
+    | 1 -> indices
+    | _ -> Openxla.Op.reshape_iarray indices [: length :]
+  in
+  vector, length
+;;
+
+let index_limit builder ~length n =
+  Openxla.Op.broadcast_in_dim_iarray
+    (Openxla.Op.scalar_s64 builder (Int64.of_int n))
+    ~dims:[: length :]
+    ~axes:[::]
+;;
+
+(* Validate the original indices separately from the numerical operations. All checks for
+   device-computed indices share one extra scalar output. *)
+let indices_valid ~builder ~env bounds =
+  let module X = Openxla.Op in
+  Map.to_alist bounds
+  |> List.map ~f:(fun (var, size) ->
+    let ids, length = index_vector (Map.find_exn env var) in
+    let limit = index_limit builder ~length in
+    X.bit_and (X.ge ids (limit 0)) (X.lt ids (limit size))
+    |> X.reduce_all_iarray ~axes:[: 0 :])
+  |> List.reduce ~f:X.bit_and
+;;
+
+let xla_subcomp
+  ?(aliases = [])
+  (expr : Value.t Expr.t)
+  arguments
+  ~const_ops
+  ~builder
+  ~bounds
+  =
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -213,17 +281,30 @@ let xla_subcomp ?(aliases = []) (expr : Value.t Expr.t) arguments ~const_ops ~bu
             (Nonempty_list.map values ~f:fst |> Nonempty_list.to_array)
             ~axis:dim
         | Gather { value = value, _; dim; indices } ->
-          Openxla.Op.index_select value ~axis:dim ~indices:(index_vector indices)
-        | Scatter_add { value = updates, in_shape; dim; indices; size } ->
-          let dims = Shape.dims in_shape in
+          let vector, _ = index_vector indices in
+          let slices = Openxla.Op.index_select value ~axis:dim ~indices:vector in
+          Openxla.Op.reshape_iarray slices (Expr.Var.dims var)
+        | Scatter_add { value = updates, _; dim; indices; size } ->
+          let dims = Expr.Var.dims var in
           let dim = Op.normalize_dim dims dim |> ok_exn in
+          let vector, length = index_vector indices in
+          (* XLA gathers clamp, while XLA scatters discard out-of-range updates. Clamp
+             before scattering to make the operations adjoints. *)
+          let clamped =
+            match length with
+            | 0 -> vector
+            | _ ->
+              let limit = index_limit builder ~length in
+              Openxla.Op.max vector (limit 0) |> Openxla.Op.min (limit (size - 1))
+          in
+          let updates = Openxla.Op.reshape_iarray updates (Iarray.set dims dim length) in
           let zeros =
             Openxla.Op.broadcast_in_dim_iarray
               (Openxla.Op.scalar_f64 builder 0.)
-              ~dims:(Iarray.set dims dim size)
+              ~dims
               ~axes:[::]
           in
-          Openxla.Op.index_add zeros ~axis:dim ~indices:(index_vector indices) ~updates
+          Openxla.Op.index_add zeros ~axis:dim ~indices:clamped ~updates
       in
       let shape = Op.map op ~f:snd |> Op.infer_shape_exn in
       Map.add_exn env ~key:var ~data:(xla_op, shape))
@@ -233,6 +314,11 @@ let xla_subcomp ?(aliases = []) (expr : Value.t Expr.t) arguments ~const_ops ~bu
     |> Nonempty_list.to_list
     |> List.unzip
   in
+  let ops, shapes =
+    match indices_valid ~builder ~env bounds with
+    | None -> ops, shapes
+    | Some valid -> ops @ [ valid ], shapes @ [ { Shape.dims = [::]; type_ = T Bool } ]
+  in
   Openxla.Computation.tuple ~aliases (Array.of_list ops), shapes
 ;;
 
@@ -241,7 +327,7 @@ let xla_subcomp ?(aliases = []) (expr : Value.t Expr.t) arguments ~const_ops ~bu
    compilation accumulates threads (thousands on a many-core host) between collections. *)
 let default_client = lazy (Openxla.Client.cpu ())
 
-let xla_callable ?client ?(print_hlo = false) (expr : Value.t Expr.t) =
+let compile ?client ?(print_hlo = false) ~bounds (expr : Value.t Expr.t) =
   (* A fresh builder per compilation. An XLA builder records its first error and replays
      it from every subsequent [build], so a single process-global builder would let one
      failed compilation poison every later (even unrelated, valid) one. *)
@@ -269,7 +355,7 @@ let xla_callable ?client ?(print_hlo = false) (expr : Value.t Expr.t) =
   let aliases = donation_aliases expr in
   let donate_inputs = not (List.is_empty aliases) in
   let computation, out_shapes =
-    xla_subcomp ~aliases expr xla_params ~const_ops ~builder
+    xla_subcomp ~aliases expr xla_params ~const_ops ~builder ~bounds
   in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
@@ -278,25 +364,42 @@ let xla_callable ?client ?(print_hlo = false) (expr : Value.t Expr.t) =
   in
   let executable = Openxla.Executable.compile client computation in
   let out_shapes = Iarray.of_list out_shapes in
+  fun inputs const_values ->
+    (* Each call uploads fresh copies, including captured constants. Donation consumes
+       those device buffers and leaves all Fox host tensors usable. *)
+    Openxla.Executable.run_map
+      ~donate_inputs
+      executable
+      ~inputs:(fun scope -> exclave_
+        let upload tensors = exclave_
+          (List.map [@alloc stack]) tensors ~f:(buffer_of_tensor scope client)
+        in
+        let inputs = upload inputs in
+        let const_values = upload const_values in
+        (List.append [@alloc stack]) inputs const_values |> Iarray.Local.of_list)
+      ~f:(fun i buffer -> tensor_of_buffer buffer ~shape:out_shapes.:(i))
+;;
+
+let xla_callable ?client ?print_hlo expr =
+  let check_indices, bounds = index_bounds expr in
+  let run = compile ?client ?print_hlo ~bounds expr in
   Staged.stage (fun inputs const_values ->
+    check_indices inputs const_values;
+    let outputs = run inputs const_values in
     let outputs =
-      (* Each call uploads fresh copies, including captured constants. Donation consumes
-         those device buffers and leaves all Fox host tensors usable. *)
-      Openxla.Executable.run_map
-        ~donate_inputs
-        executable
-        ~inputs:(fun scope -> exclave_
-          let upload tensors = exclave_
-            (List.map [@alloc stack]) tensors ~f:(buffer_of_tensor scope client)
-          in
-          let inputs = upload inputs in
-          let const_values = upload const_values in
-          (List.append [@alloc stack]) inputs const_values |> Iarray.Local.of_list)
-        ~f:(fun i buffer -> tensor_of_buffer buffer ~shape:out_shapes.:(i))
+      match Map.is_empty bounds with
+      | true -> outputs
+      | false ->
+        if not (Tensor.item_exn Bool (Iarray.last_exn outputs))
+        then invalid_arg "Fox: index out of bounds";
+        Iarray.sub outputs ~pos:0 ~len:(Iarray.length outputs - 1)
     in
-    assert (Iarray.length outputs = Iarray.length out_shapes);
     Nonempty_list.of_iarray outputs |> Option.value_exn)
 ;;
+
+module For_testing = struct
+  let compile_unchecked ?client expr = compile ?client ~bounds:Expr.Var.Map.empty expr
+end
 
 module Structure = struct
   (* The value-free structure of a traced program - the compilation cache key. *)
@@ -329,10 +432,7 @@ let jit
     let input_tree = In.tree_of_t input in
     let input_tree_def = Value_tree.to_def input_tree in
     let flattened_input_tensors =
-      (* [build_expr] stages every input as a float parameter, so inputs must be float. *)
-      Value_tree.flatten input_tree
-      |> List.map ~f:(fun value ->
-        Value.to_typed_tensor_exn Float value |> Tensor.of_typed)
+      Value_tree.flatten input_tree |> List.map ~f:Value.to_tensor_exn
     in
     let expr = build_expr (module In) (module Out) ~f ~in_tree_def:input_tree_def in
     let callable =

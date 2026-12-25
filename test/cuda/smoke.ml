@@ -12,7 +12,7 @@ let check_attention client x =
      transpose, and a large common shift tests stable softmax. *)
   let loss x =
     let q = Value.reshape x ~dims:[: 2; 3; 1 :] in
-    let kv = Value.gather q ~dim:1 ~indices:[: 0; 1; 0 :] in
+    let kv = Value.gather q ~dim:1 ~indices:(Value.indices [: 0; 1; 0 :]) in
     let scores = Value.matmul q (Value.permute kv ~axes:[: 0; 2; 1 :]) in
     let offset = Value.broadcast (Value.of_float 1000.) ~dims:(Value.dims scores) in
     let weights = Value.softmax ~dim:2 (Value.add scores offset) in
@@ -32,6 +32,28 @@ let check_attention client x =
     assert (Float.is_finite x));
   check result ~expected:(Value.to_tensor_exn reference);
   check gradient ~expected:(Value.to_tensor_exn reference_grad)
+;;
+
+let check_indices client =
+  let module Input = Treeable.Tuple2 (Value) (Value.Tuple2) in
+  let f (table, (mask, ids)) =
+    let indices = Value.select ~mask ~on_true:ids ~on_false:(Value.indices [: 1; 0 :]) in
+    grad_and_value' ~x:table ~f:(fun x -> Value.gather x ~dim:0 ~indices |> Value.sum)
+  in
+  let run =
+    Staged.unstage (Fox_jit.jit (module Input) (module Value.Tuple2) ~client ~f ())
+  in
+  let batch bit =
+    ( Value.of_tensor (Tensor.of_list Float [ 3.; 5. ])
+    , ( Value.of_tensor (Tensor.of_list Bool [ bit; true ])
+      , Value.of_tensor (Tensor.of_list Int64 [ Int64.max_value; 1L ]) ) )
+  in
+  (match run (batch true) with
+   | exception Invalid_argument _ -> ()
+   | _ -> failwith "CUDA accepted an out-of-bounds index");
+  let loss, gradient = run (batch false) in
+  check loss ~expected:(Tensor.of_lit Float 10.);
+  check gradient ~expected:(Tensor.of_list Float [ 0.; 2. ])
 ;;
 
 let () =
@@ -57,6 +79,7 @@ let () =
   in
   let y, positive = predict (x, w) in
   check_attention client x;
+  check_indices client;
   check y ~expected:(Tensor.of_list2_exn Float [ [ -2.; 6. ]; [ 3.; -3. ] ]);
   check positive ~expected:(Tensor.of_list2_exn Bool [ [ false; true ]; [ true; false ] ]);
   let gradient =

@@ -41,7 +41,8 @@ let jvp
   let primals_tree_def, tangents_tree_def =
     Value_tree.to_def primals_tree, Value_tree.to_def tangents_tree
   in
-  [%test_eq: Value_tree.Def.t] primals_tree_def tangents_tree_def;
+  if not ([%compare.equal: Value_tree.Def.t] primals_tree_def tangents_tree_def)
+  then invalid_arg "Fox.jvp: primals and tangents must have matching shapes and types";
   let inputs =
     List.zip_exn (Value_tree.flatten primals_tree) (Value_tree.flatten tangents_tree)
     |> List.map ~f:(fun (primal, tangent) ->
@@ -60,10 +61,9 @@ let jvp
     Jvp.handle jvp ~f:(fun () -> f inputs)
     |> List.map ~f:(Jvp.lift jvp)
     |> List.map ~f:(fun dual_number ->
-      ( Jvp.Dual_number.primal dual_number
-      , Option.value_exn
-          ~message:"None tangent not supported in jvp"
-          (Jvp.Dual_number.tangent dual_number) ))
+      match Jvp.Dual_number.tangent dual_number with
+      | Some tangent -> Jvp.Dual_number.primal dual_number, tangent
+      | None -> invalid_arg "Fox.jvp: only float outputs have tangents")
     |> List.unzip
   in
   let out_tree_def = Set_once.get_exn out_tree_def in
@@ -98,9 +98,7 @@ let build_expr
   let staging = Staging.create () in
   let parameters =
     Value_tree.Def.flatten in_tree_def
-    |> List.map ~f:(fun dims ->
-      (* TODO: support arbitrary types here. *)
-      Staging.fresh_var staging ~shape:{ dims; type_ = T Float })
+    |> List.map ~f:(fun shape -> Staging.fresh_var staging ~shape)
   in
   let f, out_tree_def =
     flatten_function (module In) (module Out) ~f ~in_tree_def ~here:[%here]
@@ -138,7 +136,13 @@ let eval_expr_flat (expr : Value.t Expr.t) (input : Value.t list) =
     | Value value -> value
   in
   let env =
-    List.zip_exn expr.parameters input
+    List.map2_exn expr.parameters input ~f:(fun parameter value ->
+      if not (Shape.equal (Expr.Var.shape parameter) (Value.shape value))
+      then
+        invalid_arg
+          [%string
+            "Fox.eval_expr: input shape or type mismatch for %{Expr.Var.name parameter}"];
+      parameter, value)
     |> Expr.Var.Map.of_alist_exn
     |> Map.merge_disjoint_exn expr.consts
   in
@@ -393,10 +397,10 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
             in
             ct_env, stop)
           |> fst
-        | Gather { value = Var var; dim; indices } ->
+        | Gather { value = Var var; dim; indices = Value indices } ->
           Value.scatter_add cotangent ~dim ~indices ~size:(Expr.Var.dims var).:(dim)
           |> accum_gradient ~ct_env var
-        | Scatter_add { value = Var var; dim; indices; size = _ } ->
+        | Scatter_add { value = Var var; dim; indices = Value indices; size = _ } ->
           Value.gather cotangent ~dim ~indices |> accum_gradient ~ct_env var
         (* Nonlinear primitives are differentiated by JVP before this pass. Only their
            linear tangent equations have a transpose. *)
@@ -469,11 +473,13 @@ let vjp
     Value_tree.unflatten primal_outputs ~def:expr.out_tree_def |> Out.t_of_tree
   in
   let f_vjp (cotangents : out) =
+    let cotangents_tree = Out.tree_of_t cotangents in
+    if not
+         ([%compare.equal: Value_tree.Def.t]
+            (Value_tree.to_def cotangents_tree)
+            expr.out_tree_def)
+    then invalid_arg "Fox.vjp: cotangents must match the output shapes and types";
     match
-      let cotangents_tree = Out.tree_of_t cotangents in
-      [%test_result: Value_tree.Def.t]
-        (Value_tree.to_def cotangents_tree)
-        ~expect:expr.out_tree_def;
       eval_expr_transposed
         expr
         tangent_vars

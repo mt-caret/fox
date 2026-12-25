@@ -16,9 +16,17 @@ val type_ : t -> Type.Packed.t
 val shape : t -> Shape.t
 val coerce : t -> type_id:'a Type_equal.Id.t -> 'a option
 val coerce_exn : t -> type_id:'a Type_equal.Id.t -> 'a
+
+(** Describes a single float input. For a different element type use
+    [Value_tree.Def.leaf_of_shape]. *)
 val tree_def : dims:int iarray -> Value_tree.Def.t
+
 val of_typed_tensor : 'a Tensor.Typed.t -> t
 val of_tensor : Tensor.t -> t
+
+(** Create a rank-one Int64 tensor of indices. *)
+val indices : int iarray -> t
+
 val to_typed_tensor_exn : 'a Type.t -> t -> 'a Tensor.Typed.t
 val to_tensor_exn : t -> Tensor.t
 val of_float : float -> t

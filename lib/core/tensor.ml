@@ -4,6 +4,7 @@ module Typed = struct
   type ('physical_type, 'physical_layout, 'logical_type) mapping =
     | Float : (float, Bigarray.float64_elt, float) mapping
     | Bool : (char, Bigarray.int8_unsigned_elt, bool) mapping
+    | Int64 : (int64, Bigarray.int64_elt, int64) mapping
 
   type _ t =
     | T :
@@ -21,6 +22,13 @@ module Typed = struct
     match mapping with
     | Float -> Float
     | Bool -> Bool
+    | Int64 -> Int64
+  ;;
+
+  let to_int64_bigarray (T { bigarray; mapping = Int64 } : int64 t)
+    : (int64, Bigarray.int64_elt, _) Bigarray.Genarray.t
+    =
+    bigarray
   ;;
 
   let shape t : Shape.t = { dims = dims t; type_ = T (type_ t) }
@@ -43,6 +51,7 @@ module Typed = struct
     | 0 ->
       (match mapping with
        | Float -> Bigarray.Genarray.get bigarray [||]
+       | Int64 -> Bigarray.Genarray.get bigarray [||]
        | Bool -> Bigarray.Genarray.get bigarray [||] |> char_to_bool)
     | _ -> raise_s [%message "Tensor.item: dims > 0" ~dims:(dims t : int iarray)]
   ;;
@@ -51,6 +60,7 @@ module Typed = struct
     let index = Iarray.to_array index in
     match mapping with
     | Float -> Bigarray.Genarray.get bigarray index
+    | Int64 -> Bigarray.Genarray.get bigarray index
     | Bool -> Bigarray.Genarray.get bigarray index |> char_to_bool
   ;;
 
@@ -58,12 +68,14 @@ module Typed = struct
     let index = Iarray.to_array index in
     match mapping with
     | Float -> Bigarray.Genarray.set bigarray index value
+    | Int64 -> Bigarray.Genarray.set bigarray index value
     | Bool -> Bigarray.Genarray.set bigarray index (char_of_bool value)
   ;;
 
   let fill (type a) (T { bigarray; mapping } : a t) (value : a) =
     match mapping with
     | Float -> Bigarray.Genarray.fill bigarray value
+    | Int64 -> Bigarray.Genarray.fill bigarray value
     | Bool -> Bigarray.Genarray.fill bigarray (char_of_bool value)
   ;;
 
@@ -78,6 +90,7 @@ module Typed = struct
     match type_ t with
     | Float -> [%sexp_of: float]
     | Bool -> [%sexp_of: bool]
+    | Int64 -> [%sexp_of: int64]
   ;;
 
   let rec sexp_of_t : 'a. ('a -> Sexp.t) -> 'a t -> Sexp.t =
@@ -114,6 +127,11 @@ module Typed = struct
         { bigarray = Bigarray.Genarray.create Bigarray.float64 Bigarray.c_layout dims
         ; mapping = Float
         }
+    | Int64 ->
+      T
+        { bigarray = Bigarray.Genarray.create Bigarray.int64 Bigarray.c_layout dims
+        ; mapping = Int64
+        }
     | Bool ->
       T
         { bigarray = Bigarray.Genarray.create Bigarray.char Bigarray.c_layout dims
@@ -130,6 +148,13 @@ module Typed = struct
             Bigarray.Genarray.init Bigarray.float64 Bigarray.c_layout dims (fun index ->
               f (Iarray.of_array index))
         ; mapping = Float
+        }
+    | Int64 ->
+      T
+        { bigarray =
+            Bigarray.Genarray.init Bigarray.int64 Bigarray.c_layout dims (fun index ->
+              f (Iarray.of_array index))
+        ; mapping = Int64
         }
     | Bool ->
       T
@@ -282,7 +307,8 @@ module Typed = struct
             | true, true -> equal_nan
             | true, false | false, true -> false
             | false, false -> Float.robustly_compare value1 value2 = 0)
-         | Bool -> Bool.equal value1 value2);
+         | Bool -> Bool.equal value1 value2
+         | Int64 -> Int64.equal value1 value2);
     !is_equal
   ;;
 
@@ -394,6 +420,7 @@ let to_typed_exn (type a) (type_ : a Type.t) (T t) : a Typed.t =
   match type_, Typed.type_ t with
   | Bool, Bool -> t
   | Float, Float -> t
+  | Int64, Int64 -> t
   | _, _ ->
     raise_s [%message "to_typed: type mismatch" (type_ : _ Type.t) (t : _ Typed.t)]
 ;;
@@ -408,6 +435,7 @@ let item_exn (type a) (type_ : a Type.t) (T t) : a =
   match type_, Typed.type_ t with
   | Bool, Bool -> Typed.item t
   | Float, Float -> Typed.item t
+  | Int64, Int64 -> Typed.item t
   | _, _ ->
     raise_s [%message "item_exn: type mismatch" (type_ : _ Type.t) (t : _ Typed.t)]
 ;;
@@ -416,6 +444,7 @@ let get_exn (type a) (type_ : a Type.t) (T t) index : a =
   match type_, Typed.type_ t with
   | Bool, Bool -> Typed.get t index
   | Float, Float -> Typed.get t index
+  | Int64, Int64 -> Typed.get t index
   | _, _ -> raise_s [%message "get_exn: type mismatch" (type_ : _ Type.t) (t : _ Typed.t)]
 ;;
 
@@ -435,16 +464,45 @@ let allclose ?equal_nan (T t1) (T t2) =
   match Typed.type_ t1, Typed.type_ t2 with
   | Bool, Bool -> Typed.allclose ?equal_nan t1 t2
   | Float, Float -> Typed.allclose ?equal_nan t1 t2
+  | Int64, Int64 -> Typed.allclose ?equal_nan t1 t2
   | _, _ -> false
+;;
+
+let indices values =
+  init Int64 ~dims:[: Iarray.length values :] ~f:(fun i -> Int64.of_int values.:(i.:(0)))
+;;
+
+let flat_indices indices =
+  let bigarray = to_typed_exn Int64 indices |> Typed.to_int64_bigarray in
+  Bigarray.reshape_1 bigarray (length indices)
+;;
+
+let check_indices_exn indices ~size =
+  (* Even an empty result can have out-of-bounds indices when a different axis has length
+     zero. Check the entire index tensor independently of the result. *)
+  let flat = flat_indices indices in
+  let limit = Int64.of_int size in
+  for i = 0 to Bigarray.Array1.dim flat - 1 do
+    let index = flat.{i} in
+    if Int64.(index < 0L || index >= limit)
+    then invalid_arg [%string "index %{index#Int64} out of bounds for size %{size#Int}"]
+  done
+;;
+
+let clamped_indices indices ~size =
+  let flat = flat_indices indices in
+  let last = Int64.of_int (size - 1) in
+  Iarray.init (Bigarray.Array1.dim flat) ~f:(fun i ->
+    Int64.clamp_exn flat.{i} ~min:0L ~max:last |> Int64.to_int_exn)
 ;;
 
 let select_slices t ~dim ~size ~index =
   let dims = Iarray.set (Typed.dims t) dim size in
-  init (Typed.type_ t) ~dims ~f:(fun position ->
+  Typed.init (Typed.type_ t) ~dims ~f:(fun position ->
     Typed.get t (Iarray.update position dim ~f:index))
 ;;
 
-let eval_op (op : t Op.t) =
+let eval_unchecked (op : t Op.t) =
   let reduce value ~kind ~dims ~keep_dims =
     let t = to_typed_exn Float value in
     let rank = Typed.num_dims t in
@@ -464,7 +522,7 @@ let eval_op (op : t Op.t) =
   match op with
   | Unary (kind, T t) ->
     (match Typed.type_ t with
-     | Bool -> raise_s [%message "eval_op: bool tensors not supported" (op : t Op.t)]
+     | Bool | Int64 -> raise_s [%message "eval_op: expected float tensor" (op : t Op.t)]
      | Float ->
        let f =
          match kind with
@@ -499,6 +557,8 @@ let eval_op (op : t Op.t) =
         | Eq -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( = ))
         | Gt -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( > ))
         | Lt -> T (Typed.map2 Bool t1 t2 ~f:Float.O.( < )))
+     | Int64, _ | _, Int64 ->
+       raise_s [%message "eval_op: integer arithmetic not supported" (op : t Op.t)]
      | Bool, Float | Float, Bool ->
        raise_s [%message "eval_op: mixed types not supported" (op : t Op.t)])
   | Select { mask; on_true = T on_true; on_false } ->
@@ -510,11 +570,7 @@ let eval_op (op : t Op.t) =
      | _ ->
        init type_ ~dims:(Typed.dims on_true) ~f:(fun index ->
          Typed.get (if Typed.get mask index then on_true else on_false) index))
-  | Matmul (T t1, T t2) ->
-    (match Typed.type_ t1, Typed.type_ t2 with
-     | Bool, _ | _, Bool ->
-       raise_s [%message "eval_op: bool tensors not supported" (op : t Op.t)]
-     | Float, Float -> T (Typed.matmul t1 t2))
+  | Matmul (a, b) -> T (Typed.matmul (to_typed_exn Float a) (to_typed_exn Float b))
   | Transpose (T t) ->
     T (Typed.permute t ~axes:(Op.transpose_axes ~rank:(Typed.num_dims t)))
   | Permute { value = T t; axes } -> T (Typed.permute t ~axes)
@@ -535,7 +591,7 @@ let eval_op (op : t Op.t) =
          Typed.get t (Iarray.of_array from_index)))
   | Reshape { value = T t; dims = to_dims } -> T (Typed.reshape t ~dims:to_dims)
   | Slice { value = T t; dim; start; stop } ->
-    select_slices t ~dim ~size:(stop - start) ~index:(( + ) start)
+    T (select_slices t ~dim ~size:(stop - start) ~index:(( + ) start))
   | Concat { values; dim } ->
     let (T first) = Nonempty_list.hd values in
     let type_ = Typed.type_ first in
@@ -551,11 +607,23 @@ let eval_op (op : t Op.t) =
     in
     T result
   | Gather { value = T t; dim; indices } ->
-    select_slices t ~dim ~size:(Iarray.length indices) ~index:(Iarray.get indices)
+    let out = Op.map op ~f:shape |> Op.infer_shape_exn in
+    let index = clamped_indices indices ~size:(Typed.dims t).:(dim) in
+    let flat =
+      select_slices t ~dim ~size:(Iarray.length index) ~index:(Iarray.get index)
+    in
+    T (Typed.reshape flat ~dims:out.dims)
   | Scatter_add { value; dim; indices; size } ->
-    let result = Typed.zeros ~dims:(Iarray.set (dims value) dim size) in
-    Typed.iteri (to_typed_exn Float value) ~f:(fun index x ->
-      let dest = Iarray.update index dim ~f:(Iarray.get indices) in
+    let out = Op.map op ~f:shape |> Op.infer_shape_exn in
+    let index = clamped_indices indices ~size in
+    let result = Typed.zeros ~dims:out.dims in
+    let updates =
+      Typed.reshape
+        (to_typed_exn Float value)
+        ~dims:(Iarray.set out.dims dim (Iarray.length index))
+    in
+    Typed.iteri updates ~f:(fun position x ->
+      let dest = Iarray.update position dim ~f:(Iarray.get index) in
       Typed.set result dest (Typed.get result dest +. x));
     T result
 ;;
@@ -563,7 +631,12 @@ let eval_op (op : t Op.t) =
 include Op.Make_operators (struct
     type nonrec t = t [@@deriving sexp_of]
 
-    let eval = eval_op
+    let eval op =
+      Option.iter (Op.index_bound op ~dims) ~f:(fun (indices, size) ->
+        check_indices_exn indices ~size);
+      eval_unchecked op
+    ;;
+
     let of_float float = T (Typed.of_lit Float float)
     let shape t : Shape.t = { dims = dims t; type_ = type_ t }
   end)
@@ -679,6 +752,10 @@ module Just_shape = struct
   let sexp_of_t t = [%sexp_of: int iarray] (dims t)
 end
 
+module For_testing = struct
+  let eval_unchecked = eval_unchecked
+end
+
 module Private = struct
   let to_bigarray (T { bigarray; mapping = Float } : float Typed.t)
     : (float, Bigarray.float64_elt, _) Bigarray.Genarray.t
@@ -692,6 +769,8 @@ module Private = struct
     bigarray
   ;;
 
+  let to_int64_bigarray = Typed.to_int64_bigarray
+  let of_int64_bigarray bigarray = Typed.T { bigarray; mapping = Int64 }
   let of_float_bigarray bigarray = Typed.T { bigarray; mapping = Float }
   let of_char_bigarray bigarray = Typed.T { bigarray; mapping = Bool }
 end

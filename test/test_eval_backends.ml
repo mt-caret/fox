@@ -72,9 +72,7 @@ module Tensor = struct
             if Tensor.Typed.allclose ~equal_nan:true tensor tensor'
             then None
             else Some (T tensor', tensor'))
-        | Bool ->
-          (* TODO: consider shrinking bool tensors *)
-          Sequence.empty
+        | Bool | Int64 -> Sequence.empty
       in
       Sequence.interleave (Sequence.of_list [ sliced_tensors; smaller_tensors ]))
   ;;
@@ -86,6 +84,7 @@ module Tensor = struct
         hash_state
         := match Tensor.Typed.type_ tensor with
            | Float -> Float.hash_fold_t !hash_state value
+           | Int64 -> Int64.hash_fold_t !hash_state value
            | Bool -> Bool.hash_fold_t !hash_state value);
       !hash_state)
   ;;
@@ -185,12 +184,12 @@ module Op = struct
     | Gather of
         { value : 'value
         ; dim : int
-        ; indices : Dims.t
+        ; indices : 'value
         }
     | Scatter_add of
         { value : 'value
         ; dim : int
-        ; indices : Dims.t
+        ; indices : 'value
         ; size : int
         }
   [@@deriving quickcheck]
@@ -231,10 +230,14 @@ let op_generator ~values_by_shape =
       let%bind dim = choose [ axis; axis - rank ] in
       f ~shape ~value ~dim ~size:dims.:(axis)
   in
-  let index_vector ~length ~size =
-    List.init length ~f:(fun _ -> Generator.int_inclusive 0 (size - 1))
-    |> Generator.all
-    |> Generator.map ~f:Iarray.of_list
+  let index_tensor ~dims ~size =
+    let%map indices =
+      Generator.list_with_length
+        ~length:(Iarray.fold dims ~init:1 ~f:( * ))
+        (Generator.int_inclusive 0 (size - 1))
+    in
+    Expr.Atom.Value
+      (Tensor.indices (Iarray.of_list indices) |> Tensor.reshape ~dims |> Value.of_tensor)
   in
   Op.quickcheck_generator Generator.unit
   |> generator_filter_bind ~f:(function
@@ -325,17 +328,27 @@ let op_generator ~values_by_shape =
         Some (Op.Concat { values = [ value; other ]; dim }))
     | Gather _ ->
       with_axis (fun ~shape:_ ~value ~dim ~size ->
-        let%bind length = Generator.int_inclusive 1 5 in
-        let%map indices = index_vector ~length ~size in
+        let%bind length = Generator.int_inclusive 1 4 in
+        let%bind dims = choose [ [::]; [: length :]; [: 2; length :] ] in
+        let%map indices = index_tensor ~dims ~size in
         Some (Op.Gather { value; dim; indices }))
     | Scatter_add _ ->
-      with_axis (fun ~shape ~value ~dim ~size:length ->
-        match Shape.type_ shape with
-        | T Bool -> return None
-        | T Float ->
-          let%bind size = Generator.int_inclusive 1 5 in
-          let%map indices = index_vector ~length ~size in
-          Some (Op.Scatter_add { value; dim; indices; size }))
+      (* An index tensor consumes a contiguous span of the update shape. A scalar consumes
+         no axes and inserts one, even for a scalar update. *)
+      let%bind shape, values = choose (Map.to_alist values_by_shape) in
+      (match Shape.type_ shape with
+       | T Bool | T Int64 -> return None
+       | T Float ->
+         let dims = Shape.dims shape in
+         let rank = Iarray.length dims in
+         let%bind length = Generator.int_inclusive 0 (Int.min rank 2)
+         and size = Generator.int_inclusive 1 5 in
+         let output_rank = rank - length + 1 in
+         let%bind axis = Generator.int_inclusive 0 (output_rank - 1) in
+         let%map dim = choose [ axis; axis - output_rank ]
+         and value = choose values
+         and indices = index_tensor ~dims:(Iarray.sub dims ~pos:axis ~len:length) ~size in
+         Some (Op.Scatter_add { value; dim; indices; size }))
     | (Sum _ | Max _ | Min _ | Broadcast _ | Reshape _) as op ->
       (match
          Map.keys values_by_shape
@@ -376,7 +389,7 @@ let expr_generator ~op_nums =
     ~consts:Expr.Var.Map.empty
     ~equations:(List.rev equations)
     ~return_vals:[ Expr.Atom.Var out ]
-    ~out_tree_def:(Value_tree.Def.leaf ~dims:(Expr.Var.dims out))
+    ~out_tree_def:(Value_tree.Def.leaf_of_shape (Expr.Var.shape out))
 ;;
 
 let%expect_test "expr_generator" =
@@ -395,29 +408,29 @@ let%expect_test "expr_generator" =
     ( v_0 )
     --------------------------------
     arg[6]: float ->
-    v_0[5]: float = scatter_add arg dim=0 indices=[3, 0, 3, 3, 4, 4] size=5;
-    v_1[1]: float = slice v_0 dim=0 start=4 stop=5;
+    v_0[1,6]: float = scatter_add arg dim=0 indices=((dims())(type_ Int64)) size=1;
+    v_1[6]: float = reshape v_0 dims=[6];
     ( v_1 )
     --------------------------------
-    arg[2,3]: float ->
-    v_0[2,3]: float = div arg arg;
-    v_1[3,2]: float = transpose v_0;
-    v_2[2,2]: float = matmul v_0 v_1;
+    arg[5]: float ->
+    v_0[3]: float = gather arg dim=0 indices=((dims(3))(type_ Int64));
+    v_1[2,4]: float = gather arg dim=0 indices=((dims(2 4))(type_ Int64));
+    v_2[5]: float = scatter_add arg dim=0 indices=((dims(5))(type_ Int64)) size=5;
     ( v_2 )
     --------------------------------
     arg[6]: float ->
-    v_0[12]: float = concat arg arg dim=0;
-    v_1[5]: float = gather v_0 dim=0 indices=[10, 7, 8, 10, 3];
-    v_2[]: float = sum v_1 dims=all keep_dims=false;
-    v_3[5]: float = scatter_add v_0 dim=0 indices=[4, 1, 4, 0, 1, 1, 4, 1, 0, 0, 0, 0] size=5;
+    v_0[]: float = gather arg dim=-1 indices=((dims())(type_ Int64));
+    v_1[12]: float = concat arg arg dim=0;
+    v_2[]: float = gather arg dim=-1 indices=((dims())(type_ Int64));
+    v_3[]: float = matmul v_1 v_1;
     ( v_3 )
     --------------------------------
-    arg[6,1]: float ->
-    v_0[6,1]: float = slice arg dim=1 start=0 stop=1;
-    v_1[1,6]: float = transpose v_0;
-    v_2[2,1,1,3]: float = reshape v_1 dims=[2, 1, 1, 3];
-    v_3[2,1,1,4]: float = scatter_add v_2 dim=-1 indices=[1, 0, 3] size=4;
-    v_4[6]: float = reshape v_2 dims=[6];
+    arg[2,1,3,1]: float ->
+    v_0[1,1,3,1]: float = slice arg dim=0 start=1 stop=2;
+    v_1[1,1,3,1]: float = sub v_0 v_0;
+    v_2[1,1,3,1]: float = gather v_0 dim=3 indices=((dims(1))(type_ Int64));
+    v_3[6]: float = reshape arg dims=[6];
+    v_4[]: float = sum arg dims=all keep_dims=false;
     ( v_4 )
     --------------------------------
     |}]
@@ -440,7 +453,7 @@ let tensors_close ?(atol = 1e-8) a b =
   [%equal: int iarray] (Tensor.dims a) (Tensor.dims b)
   &&
   match Tensor.type_ a, Tensor.type_ b with
-  | T Bool, T Bool -> Tensor.allclose a b
+  | T Bool, T Bool | T Int64, T Int64 -> Tensor.allclose a b
   | T Float, T Float ->
     let flat t = Tensor.reshape t ~dims:[: Tensor.length t :] in
     let a = flat a
@@ -480,7 +493,7 @@ let test_programs ~gradients =
             Expr.return_vals expr |> Nonempty_list.hd |> Expr.Atom.shape |> Shape.type_
           with
           | T Float -> true
-          | T Bool -> false)
+          | T Bool | T Int64 -> false)
     in
     Quickcheck.test
       programs
@@ -590,7 +603,9 @@ let%expect_test "softmax shifts each slice by its own maximum" =
 let%expect_test "softmax of empty batches and empty reduction axes" =
   let x = Value.of_tensor (Tensor.of_list2_exn Float [ [ 1.; 2. ]; [ 3.; 4. ] ]) in
   let empty_batch x = Value.slice x ~dim:0 ~start:1 ~stop:1 |> Value.softmax ~dim:1 in
-  let empty_rows x = Value.gather x ~dim:1 ~indices:[::] |> Value.softmax ~dim:1 in
+  let empty_rows x =
+    Value.gather x ~dim:1 ~indices:(Value.indices [::]) |> Value.softmax ~dim:1
+  in
   check_backends x ~f:empty_batch;
   [%expect {| ((dims (0 2))) |}];
   check_backends x ~f:empty_rows;
@@ -709,7 +724,7 @@ let%expect_test "indexing and its linearization agree across eager, Torch and XL
     Value.concat
       [ Value.slice x ~dim:1 ~start:1 ~stop:2
       ; matrix [ [ 9. ]; [ 8. ] ]
-      ; Value.gather x ~dim:(-1) ~indices:[: 2; 0; 2 :]
+      ; Value.gather x ~dim:(-1) ~indices:(Value.indices [: 2; 0; 2 :])
       ]
       ~dim:(-1)
   in
@@ -724,14 +739,16 @@ let%expect_test "indexing and its linearization agree across eager, Torch and XL
   run (fun x ->
     let mask = Value.gt x (Value.broadcast (Value.of_float 3.) ~dims:(Value.dims x)) in
     Value.concat
-      [ Value.gather mask ~dim:0 ~indices:[: 1; 0 :]
+      [ Value.gather mask ~dim:0 ~indices:(Value.indices [: 1; 0 :])
       ; Value.slice mask ~dim:(-2) ~start:1 ~stop:2
       ]
       ~dim:0);
   [%expect {| ((true true true) (false false false) (true true true)) |}];
   let empty x =
     Value.concat
-      [ Value.slice x ~dim:1 ~start:3 ~stop:3; Value.gather x ~dim:1 ~indices:[::] ]
+      [ Value.slice x ~dim:1 ~start:3 ~stop:3
+      ; Value.gather x ~dim:1 ~indices:(Value.indices [::])
+      ]
       ~dim:1
   in
   run empty;
@@ -740,8 +757,33 @@ let%expect_test "indexing and its linearization agree across eager, Torch and XL
   [%expect {| ((0 0 0) (0 0 0)) |}]
 ;;
 
-let%expect_test "JIT distinguishes static gather indices of equal length" =
-  let indices = ref [: 2; 0 :] in
+let%expect_test "structural operations preserve Int64 values beyond float precision" =
+  let x =
+    Tensor.of_list2_exn Int64 [ [ 9007199254740993L; -2L ]; [ 4L; 5L ] ]
+    |> Value.of_tensor
+  in
+  check_backends x ~f:(fun x ->
+    let rows = Value.gather x ~dim:0 ~indices:(Value.indices [: 1; 0 :]) in
+    let mask =
+      Tensor.of_list Bool [ true; false ]
+      |> Value.of_tensor
+      |> Value.broadcast ~dims:[: 2; 2 :]
+    in
+    let selected = Value.select ~mask ~on_true:rows ~on_false:(Value.transpose x) in
+    let first = Value.slice x ~dim:0 ~start:0 ~stop:1 in
+    Value.concat [ selected; first ] ~dim:0
+    |> Value.permute ~axes:[: 1; 0 :]
+    |> Value.reshape ~dims:[: 1; 6 :]
+    |> Value.broadcast ~dims:[: 2; 6 :]);
+  [%expect
+    {|
+    ((4 9007199254740993 9007199254740993 4 5 -2)
+     (4 9007199254740993 9007199254740993 4 5 -2))
+    |}]
+;;
+
+let%expect_test "JIT reads current values of captured index tensors" =
+  let indices = ref (Value.indices [: 2; 0 :]) in
   let gather =
     Staged.unstage (Fox_jit.jit' ~f:(fun x -> Value.gather x ~dim:0 ~indices:!indices) ())
   in
@@ -752,7 +794,7 @@ let%expect_test "JIT distinguishes static gather indices of equal length" =
     |> print_s
   in
   run ();
-  indices := [: 1; 1 :];
+  indices := Value.indices [: 1; 1 :];
   run ();
   [%expect {|
     (3 1)

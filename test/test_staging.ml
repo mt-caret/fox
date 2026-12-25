@@ -164,3 +164,52 @@ let%expect_test "nth_order_derivative build_expr" =
     ( v_13 )
     |}]
 ;;
+
+let%expect_test "tree definitions retain element types across staging and evaluation" =
+  let mask = Value.of_tensor (Tensor.of_list Bool [ true; false ]) in
+  let ids = Value.indices [: 3; 2 :] in
+  let tree = Value.Tuple2.tree_of_t (mask, ids) in
+  let in_tree_def = Value_tree.to_def tree in
+  (match Value_tree.unflatten [ ids; mask ] ~def:in_tree_def with
+   | exception Invalid_argument _ -> ()
+   | _ -> failwith "swapped tensor types were accepted");
+  let inputs =
+    Value_tree.unflatten (Value_tree.flatten tree) ~def:in_tree_def
+    |> Value.Tuple2.t_of_tree
+  in
+  let expr =
+    build_expr
+      (module Value.Tuple2)
+      (module Value.Tuple2)
+      ~in_tree_def
+      ~f:(fun (mask, ids) ->
+        Value.select ~mask ~on_true:ids ~on_false:(Value.indices [: 0; 0 :]), mask)
+  in
+  print_s [%sexp (List.map expr.parameters ~f:Expr.Var.shape : Shape.t list)];
+  print_s [%sexp (Value_tree.Def.flatten expr.out_tree_def : Shape.t list)];
+  let selected, mask =
+    eval ~f:(fun () -> eval_expr (module Value.Tuple2) (module Value.Tuple2) expr inputs)
+  in
+  print_s
+    [%sexp
+      ((Value.to_tensor_exn selected, Value.to_tensor_exn mask) : Tensor.t * Tensor.t)];
+  [%expect
+    {|
+    (((dims (2)) (type_ Bool)) ((dims (2)) (type_ Int64)))
+    (((dims (2)) (type_ Int64)) ((dims (2)) (type_ Bool)))
+    ((3 0) (true false))
+    |}]
+;;
+
+let%test_unit "cache keys track captured index shapes across value changes" =
+  let structure indices =
+    build_expr' ~in_dims:[: 4 :] ~f:(fun x ->
+      Value.gather x ~dim:0 ~indices:(Value.indices indices))
+    |> Expr.map ~f:(fun _ -> ())
+  in
+  let key = structure [: 0; 1 :] in
+  let repeated = structure [: 2; 2 :] in
+  [%test_eq: unit Expr.t] key repeated;
+  [%test_eq: int] ([%hash: unit Expr.t] key) ([%hash: unit Expr.t] repeated);
+  assert (not ([%compare.equal: unit Expr.t] key (structure [: 0 :])))
+;;

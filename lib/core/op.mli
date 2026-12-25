@@ -26,6 +26,9 @@ module Binary : sig
   [@@deriving sexp, enumerate, compare, hash]
 end
 
+(** On a nonempty axis, the raw [Gather] and [Scatter_add] primitives clamp negative
+    indices to zero and indices at or above the axis size to its last position. Public
+    indexing operations check bounds before applying these primitives. *)
 type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
@@ -76,12 +79,12 @@ type 'value t =
   | Gather of
       { value : 'value
       ; dim : int
-      ; indices : int iarray
+      ; indices : 'value
       }
   | Scatter_add of
       { value : 'value
       ; dim : int
-      ; indices : int iarray
+      ; indices : 'value
       ; size : int
       }
 [@@deriving sexp_of, compare, hash]
@@ -95,6 +98,14 @@ val inverse_permutation_exn : int iarray -> int iarray
 
 (** Check an axis against the rank of [dims] and resolve a negative axis. *)
 val normalize_dim : int iarray -> int -> int Or_error.t
+
+(** The index tensor and its exclusive upper bound for [Gather] and [Scatter_add]. Raises
+    if the gather axis is invalid. Other operations return [None]. *)
+val index_bound : 'a t -> dims:('a -> int iarray) -> ('a * int) option
+
+(** Replace [length] consecutive dimensions starting at the nonnegative [dim] with
+    [with_]. A length of zero inserts dimensions, including at the end. *)
+val replace_dims : int iarray -> dim:int -> length:int -> with_:int iarray -> int iarray
 
 val infer_shape : Shape.t t -> Shape.t Or_error.t
 val infer_shape_exn : Shape.t t -> Shape.t
