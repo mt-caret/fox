@@ -98,23 +98,27 @@ module Model = struct
     }
   ;;
 
-  let linear ~h ~b ~bs x =
-    let open Value.O in
-    let b = Value.broadcast b ~dims:(Iarray.append [: bs :] (Value.dims b)) in
-    Value.matmul x h + b
+  let%fox linear
+    ~(h : (Value.t[@shape [ inputs; outputs ]]))
+    ~(b : (Value.t[@shape [ outputs ]]))
+    (x : (Value.t[@shape [ batch; inputs ]]))
+    : (Value.t[@shape [ batch; outputs ]])
+    =
+    let y = Value.matmul x h in
+    Value.add y (Value.broadcast b ~dims:(Value.dims y))
   ;;
 
   let%fox run (model : t) ~(x : (Value.t[@shape [ batch; 784 ]]))
     : (Value.t[@shape [ batch; 10 ]])
     =
-    let bs = (Value.dims x).:(0) in
+    let { h1; b1; h2; b2; h3; b3 } = model in
     let hidden1 : (Value.t[@shape [ batch; 128 ]]) =
-      linear ~h:model.h1 ~b:model.b1 ~bs x |> Value.sigmoid
+      (linear [@fox]) ~h:h1 ~b:b1 x |> Value.sigmoid
     in
     let hidden2 : (Value.t[@shape [ batch; 64 ]]) =
-      linear ~h:model.h2 ~b:model.b2 ~bs hidden1 |> Value.sigmoid
+      (linear [@fox]) ~h:h2 ~b:b2 hidden1 |> Value.sigmoid
     in
-    linear ~h:model.h3 ~b:model.b3 ~bs hidden2
+    (linear [@fox]) ~h:h3 ~b:b3 hidden2
   ;;
 end
 
