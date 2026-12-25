@@ -251,10 +251,6 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
       let ct_env =
         match op with
         | Unary (Neg, Var var) -> accum_gradient ~ct_env var (Value.neg cotangent)
-        | Unary (Sin, Var var) -> accum_gradient ~ct_env var (Value.cos cotangent)
-        | Unary (Cos, Var var) ->
-          accum_gradient ~ct_env var (Value.neg (Value.sin cotangent))
-        | Unary (Exp, Var var) -> accum_gradient ~ct_env var (Value.exp cotangent)
         | Binary (Add, Var var, Value _) | Binary (Add, Value _, Var var) ->
           accum_gradient ~ct_env var cotangent
         | Binary (Add, Var v1, Var v2) ->
@@ -330,6 +326,8 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
           |> accum_gradient ~ct_env var
         | Reshape { value = Var var; dims = _ } ->
           Value.reshape cotangent ~dims:(Expr.Var.dims var) |> accum_gradient ~ct_env var
+        (* Nonlinear primitives are differentiated by JVP before this pass. Only their
+           linear tangent equations have a transpose. *)
         | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), _)
         | Binary ((Add | Sub | Mul | Div | Eq | Gt | Lt), _, _)
         | Matmul _ | Transpose _ | Sum _ | Broadcast _ | Reshape _ ->
