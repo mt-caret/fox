@@ -30,12 +30,20 @@ let dual_number t ~primal ~tangent : Dual_number.t =
 ;;
 
 let lift t value : Dual_number.t =
+  let zeros () =
+    (* A captured traced input can be as large as an entire batch. Materialize its zero
+       tangent in the program instead of uploading another batch of zeros. *)
+    let dims = Value.dims value in
+    match Value.coerce value ~type_id:Expr.Var.type_id with
+    | Some _ when not (Iarray.mem dims 0 ~equal:Int.equal) ->
+      Value.broadcast (Value.scalar_like value 0.) ~dims
+    | _ -> zero_tangent (Value.shape value)
+  in
   match Value.coerce value ~type_id:Dual_number.type_id with
   | Some x when Id.equal t.id x.id -> x
   | Some _ | None ->
     (match Value.type_ value with
-     | T Float | T Float32 ->
-       dual_number t ~primal:value ~tangent:(Some (zero_tangent (Value.shape value)))
+     | T Float | T Float32 -> dual_number t ~primal:value ~tangent:(Some (zeros ()))
      | T Bool | T Int64 -> dual_number t ~primal:value ~tangent:None)
 ;;
 

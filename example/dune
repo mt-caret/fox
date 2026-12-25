@@ -19,6 +19,7 @@
   (with-stdout-to
    %{null}
    (progn
+    (run %{exe:fox_examples.exe} mnist -check)
     (run %{exe:fox_examples.exe} nanogpt)
     (run %{exe:fox_examples.exe} whisper)
     (run %{exe:fox_examples.exe} vit)
@@ -30,6 +31,7 @@
   (with-stdout-to
    %{null}
    (progn
+    (run %{exe:fox_examples.exe} mnist -check -cuda)
     (run %{exe:fox_examples.exe} nanogpt -cuda)
     (run %{exe:fox_examples.exe} whisper -cuda)
     (run %{exe:fox_examples.exe} vit -cuda)
