@@ -278,8 +278,10 @@ module Typed = struct
          &&
          match type_ t1 with
          | Float ->
-           Float.robustly_compare value1 value2 = 0
-           || (equal_nan && Float.is_nan value1 && Float.is_nan value2)
+           (match Float.is_nan value1, Float.is_nan value2 with
+            | true, true -> equal_nan
+            | true, false | false, true -> false
+            | false, false -> Float.robustly_compare value1 value2 = 0)
          | Bool -> Bool.equal value1 value2);
     !is_equal
   ;;

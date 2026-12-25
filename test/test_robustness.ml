@@ -11,6 +11,19 @@ let jit f x =
 let vec l = Value.of_tensor (Tensor.of_list Float l)
 let mat l = Value.of_tensor (Tensor.of_list2_exn Float l)
 
+let%test_unit "allclose only accepts matching NaNs when requested" =
+  let nan = Tensor.of_list Float [ Float.nan ] in
+  let finite = Tensor.of_list Float [ 1. ] in
+  let infinity = Tensor.of_list Float [ Float.infinity ] in
+  assert (not (Tensor.allclose nan nan));
+  assert (Tensor.allclose ~equal_nan:true nan nan);
+  assert (not (Tensor.allclose ~equal_nan:true nan finite));
+  assert (not (Tensor.allclose ~equal_nan:true finite nan));
+  assert (not (Tensor.allclose ~equal_nan:true nan infinity));
+  assert (not (Tensor.allclose finite infinity));
+  assert (Tensor.allclose infinity infinity)
+;;
+
 let%expect_test "jit: reshape with -1 resolves (regression: previously aborted the \
                  process)"
   =
