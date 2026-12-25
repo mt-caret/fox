@@ -182,13 +182,10 @@ let%test_unit "a wildcard in a nested pair still supplies a runtime input" =
     expect_value dbias (Value.of_float 1.))
 ;;
 
-let%test_unit "a local module's Fox function can capture a changing value" =
+let%test_unit "a local Fox function can capture a changing value" =
   let scale = ref (Value.of_float 3.) in
-  let module Local = struct
-    let%fox scaled (x : Value.t) : Value.t = Value.mul x !scale
-  end
-  in
-  let run = Fox.jit (Fox.grad_and_value ~wrt:Fox.Wrt.all Local.scaled) in
+  let%fox scaled (x : Value.t) : Value.t = Value.mul x !scale in
+  let run = Fox.jit (Fox.grad_and_value ~wrt:Fox.Wrt.all scaled) in
   let check expected =
     let y, dx = run (Value.of_float 2.) in
     expect_value y (Value.of_float expected);
@@ -197,6 +194,24 @@ let%test_unit "a local module's Fox function can capture a changing value" =
   check 6.;
   scale := Value.of_float 5.;
   check 10.
+;;
+
+let%test_unit "a nested Fox function can capture an outer differentiation input" =
+  let%fox dot (weights : (Value.t[@shape [ n ]])) (x : (Value.t[@shape [ n ]]))
+    : (Value.t[@shape []])
+    =
+    let%fox weighted (v : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+      Value.mul weights v
+    in
+    Value.sum (Fox.Fn.call weighted x)
+  in
+  let run = Fox.jit (Fox.grad ~wrt:[%wrt? weights, _] dot) in
+  let weights = vector [ 2.; 3. ] in
+  let x = vector [ 4.; 5. ] in
+  expect_value (run (weights, x)) x;
+  expect_error
+    (fun () -> run (weights, vector [ 1. ]))
+    [ "dot"; "path x"; "shape mismatch" ]
 ;;
 
 type alias = Value.t

@@ -186,7 +186,8 @@ let rec requirements statics e =
   | _ -> error ~loc "expected dimension equalities joined by &&"
 ;;
 
-let expand ~loc ~path:_ binding =
+let expand_binding binding =
+  let loc = binding.pvb_loc in
   let name =
     match binding.pvb_pat.ppat_desc with
     | Ppat_var name -> name.txt
@@ -263,7 +264,7 @@ let expand ~loc ~path:_ binding =
       fixed
       create
   in
-  pstr_value ~loc Nonrecursive [ { binding with pvb_expr = expr } ]
+  { binding with pvb_expr = expr }
 ;;
 
 let fields ~loc = function
@@ -329,12 +330,21 @@ let derive_sig ~loc ~path:_ decl =
 ;;
 
 let () =
-  let ext =
+  let top_level =
     Extension.declare
       "fox"
       Extension.Context.structure_item
       Ast_pattern.(pstr (pstr_value nonrecursive (__ ^:: nil) ^:: nil))
-      expand
+      (fun ~loc ~path:_ binding ->
+        pstr_value ~loc Nonrecursive [ expand_binding binding ])
+  in
+  let local =
+    Extension.declare
+      "fox"
+      Extension.Context.expression
+      Ast_pattern.(single_expr_payload (pexp_let nonrecursive (__ ^:: nil) __))
+      (fun ~loc ~path:_ binding body ->
+        pexp_let ~loc Nonrecursive [ expand_binding binding ] body)
   in
   let wrt =
     Extension.declare
@@ -345,7 +355,7 @@ let () =
   in
   Driver.register_transformation
     "ppx_fox"
-    ~rules:[ Context_free.Rule.extension ext; Context_free.Rule.extension wrt ];
+    ~rules:Context_free.Rule.[ extension top_level; extension local; extension wrt ];
   Deriving.add
     "fox"
     ~str_type_decl:(Deriving.Generator.make_noarg derive)

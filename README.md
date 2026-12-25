@@ -146,6 +146,27 @@ Call `train_step (model, x, y)` to obtain the loss and a gradient of type
   and an output cotangent.
   Both return a Fox function that produces the value and derivative.
 
+### Local functions
+
+Use `let%fox ... in ...` inside an OCaml expression to capture values from
+the surrounding scope. You can return the resulting Fox function and
+transform it later.
+
+```ocaml
+let make_scaled scale =
+  let%fox scaled (x : Value.t) : Value.t = Value.mul x scale in
+  scaled
+;;
+
+let run = make_scaled (Value.of_float 3.) |> Fox.grad ~wrt:Fox.Wrt.all |> Fox.jit
+```
+
+For a scalar input, `run` returns the derivative with respect to `x`,
+which is 3. Only explicit inputs appear in the local function's signature
+and can be selected by its `~wrt`. If a local function captures an input of
+an enclosing Fox function, gradients of the enclosing function still flow
+through that capture.
+
 ### Choosing which inputs to differentiate
 
 Choose `~wrt` when applying the gradient transformation. Each variable in
@@ -210,7 +231,7 @@ let norm_squared =
 ;;
 ```
 
-The PPX supports structure-level, nonrecursive bindings with one to three
+The PPX supports top-level and local nonrecursive bindings with one to three
 unlabelled dynamic arguments and explicit parameter and result types.
 Group larger inputs into records. It resolves `Value.t`, `Module.t` via
 `Module.fox_spec`, pairs and triples. Use `[@fox.spec my_spec]` for a custom
