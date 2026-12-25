@@ -12,6 +12,7 @@ depends: [
   "dune" {>= "3.17"}
   "ppx_c_bindings"
   "ppxlib"
+  "toplevel_expect_test" {with-test}
   "odoc" {with-doc}
 ]
 build: [
@@ -31,6 +32,6 @@ dev-repo: "git+https://github.com/mt-caret/ocaml-openxla.git"
 available: os = "linux" & arch = "x86_64"
 build-env: [[OPENXLA_BINDINGS_ONLY = "1"]]
 url {
-  src: "https://codeload.github.com/mt-caret/ocaml-openxla/tar.gz/ccdb76b29e179b8a69d489769f4999a9d874b0bc"
-  checksum: "sha256=aae6d238c0edebad34e385563394ab7dd7aa11d1b1fecccb09ece1b04980cc04"
+  src: "https://codeload.github.com/mt-caret/ocaml-openxla/tar.gz/2cc5d741b7afab83ef30c91ac981af167df35c0b"
+  checksum: "sha256=d088e0469596d5ba2fc70ab599ab1ad3637e85826896d1f6a1fb5e449ee0e0a5"
 }

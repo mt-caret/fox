@@ -108,6 +108,56 @@ let%expect_test "jit: mixed outputs and a changing boolean constant" =
     |}]
 ;;
 
+let%test_unit "jit donation follows single-use elementwise paths in output order" =
+  let module Pair = Treeable.Tuple2 (Value) (Value) in
+  let x = mat [ [ 1.; 2. ]; [ 3.; 4. ] ] in
+  let in_tree_def = Pair.tree_of_t (x, x) |> Value_tree.to_def in
+  let aliases f =
+    build_expr (module Pair) (module Pair) ~in_tree_def ~f
+    |> Fox_jit.donation_aliases
+    |> List.map ~f:(fun { parameter; output } -> parameter, output)
+  in
+  [%test_eq: (int * int) list]
+    (aliases (fun (x, y) -> Value.neg y, Value.O.(x * x)))
+    [ 1, 0; 0, 1 ];
+  (* [x] is shared. The second output can reuse [y]. *)
+  [%test_eq: (int * int) list]
+    (aliases (fun (x, y) -> Value.neg x, Value.O.(x + y)))
+    [ 1, 1 ];
+  (* Square matrices have matching dimensions even across a transpose or dot. *)
+  [%test_eq: (int * int) list]
+    (aliases (fun (x, y) -> Value.transpose x, Value.matmul y y))
+    [];
+  [%test_eq: (int * int) list]
+    (aliases (fun (x, y) -> Value.O.(x > x), Value.reshape y ~dims:[: 4 :]))
+    []
+;;
+
+let%test_unit "jit donation preserves host arguments, constants and earlier results" =
+  let bias = vec [ 3.; 5. ] in
+  let x = vec [ 1.; -2. ] in
+  let run =
+    Fox_jit.jit
+      (module Value)
+      (module Treeable.Tuple2 (Value) (Value))
+      ~f:(fun x -> Value.neg bias, Value.O.(x * x))
+      ()
+    |> Staged.unstage
+  in
+  let first = run x in
+  let second = run (vec [ 2.; -3. ]) in
+  let third = run x in
+  let check value expected =
+    assert (Tensor.allclose (Value.to_tensor_exn value) (Tensor.of_list Float expected))
+  in
+  check x [ 1.; -2. ];
+  check bias [ 3.; 5. ];
+  List.iter [ first; second; third ] ~f:(fun (neg_bias, _) -> check neg_bias [ -3.; -5. ]);
+  check (snd first) [ 1.; 4. ];
+  check (snd second) [ 4.; 9. ];
+  check (snd third) [ 1.; 4. ]
+;;
+
 let%expect_test "gradients of outputs independent of the input are zero" =
   let x = Value.of_float 3. in
   print_s [%sexp (eval ~f:(fun () -> grad' ~f:(fun _ -> Value.of_float 5.) ~x) : Value.t)];

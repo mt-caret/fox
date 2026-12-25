@@ -37,12 +37,52 @@ let parameter builder ~index ~name shape =
   Openxla.Op.parameter builder ~index ~name xla_shape, shape
 ;;
 
-let xla_subcomp
-  ({ parameters; consts = _; equations; return_vals; out_tree_def = _ } : Value.t Expr.t)
-  arguments
-  ~const_ops
-  ~builder
-  =
+(* Forward a possible input buffer along shape-preserving elementwise operations.
+   Requiring one consumer per step prevents two outputs claiming the same buffer and
+   avoids forcing copies when another branch still needs the original data. *)
+let donation_aliases (expr : _ Expr.t) =
+  let uses = Hashtbl.create (module Expr.Var) in
+  let count = function
+    | Expr.Atom.Var var -> Hashtbl.incr uses var
+    | Value _ -> ()
+  in
+  List.iter expr.equations ~f:(fun { op; _ } ->
+    match op with
+    | Binary (_, Var x, Var y) when Expr.Var.equal x y ->
+      (* For example, [x * x] reads the same element twice in one operation. *)
+      Hashtbl.incr uses x
+    | _ -> List.iter (Op.to_list op) ~f:count);
+  let outputs = Nonempty_list.to_list expr.return_vals in
+  List.iter outputs ~f:count;
+  let donors = Hashtbl.create (module Expr.Var) in
+  let offer var parameter =
+    match Hashtbl.find uses var with
+    | Some 1 -> Hashtbl.set donors ~key:var ~data:parameter
+    | _ -> ()
+  in
+  List.iteri
+    (expr.parameters @ Map.keys expr.consts)
+    ~f:(fun parameter var ->
+      let dims = Expr.Var.dims var in
+      if not (Iarray.is_empty dims || Iarray.mem dims 0 ~equal:Int.equal)
+      then offer var parameter);
+  List.iter expr.equations ~f:(fun { var; op } ->
+    match op with
+    | Unary _ | Binary _ ->
+      List.find_map (Op.to_list op) ~f:(function
+        | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
+        | _ -> None)
+      |> Option.iter ~f:(offer var)
+    | Matmul _ | Transpose _ | Sum _ | Broadcast _ | Reshape _ -> ());
+  List.filter_mapi outputs ~f:(fun output -> function
+    | Value _ -> None
+    | Var var ->
+      Option.map (Hashtbl.find donors var) ~f:(fun parameter ->
+        { Openxla.Computation.parameter; output }))
+;;
+
+let xla_subcomp ?(aliases = []) (expr : Value.t Expr.t) arguments ~const_ops ~builder =
+  let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
     |> Expr.Var.Map.of_alist_exn
@@ -113,7 +153,7 @@ let xla_subcomp
     |> Nonempty_list.to_list
     |> List.unzip
   in
-  Openxla.Computation.tuple (Array.of_list ops), shapes
+  Openxla.Computation.tuple ~aliases (Array.of_list ops), shapes
 ;;
 
 (* One CPU client serves every compilation. A client owns a thread pool sized to the
@@ -146,7 +186,11 @@ let xla_callable ?client ?(print_hlo = false) (expr : Value.t Expr.t) =
           (Expr.Var.shape var) ))
     |> Expr.Var.Map.of_alist_exn
   in
-  let computation, out_shapes = xla_subcomp expr xla_params ~const_ops ~builder in
+  let aliases = donation_aliases expr in
+  let donate_inputs = not (List.is_empty aliases) in
+  let computation, out_shapes =
+    xla_subcomp ~aliases expr xla_params ~const_ops ~builder
+  in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
   let client =
@@ -156,14 +200,18 @@ let xla_callable ?client ?(print_hlo = false) (expr : Value.t Expr.t) =
   let out_shapes = Iarray.of_list out_shapes in
   Staged.stage (fun inputs const_values ->
     let outputs =
+      (* Each call uploads fresh copies, including captured constants. Donation consumes
+         those device buffers and leaves all Fox host tensors usable. *)
       Openxla.Executable.run_map
+        ~donate_inputs
         executable
         ~inputs:(fun scope -> exclave_
           let upload tensors = exclave_
             (List.map [@alloc stack]) tensors ~f:(buffer_of_tensor scope client)
           in
-          (List.append [@alloc stack]) (upload inputs) (upload const_values)
-          |> Iarray.Local.of_list)
+          let inputs = upload inputs in
+          let const_values = upload const_values in
+          (List.append [@alloc stack]) inputs const_values |> Iarray.Local.of_list)
         ~f:(fun i buffer -> tensor_of_buffer buffer ~shape:out_shapes.:(i))
     in
     assert (Iarray.length outputs = Iarray.length out_shapes);
@@ -368,7 +416,7 @@ let%expect_test "jit caches the compiled executable per input structure" =
   let c = jitted (Value.of_tensor (Tensor.of_list Float [ 1.; 2. ])) in
   [%expect
     {|
-    HloModule xla_call.1, entry_computation_layout={(f64[2]{0})->(f64[2]{0})}
+    HloModule xla_call.1, input_output_alias={ {0}: (0, {}, may-alias) }, entry_computation_layout={(f64[2]{0})->(f64[2]{0})}
 
     ENTRY xla_call.1 {
       v_0.1 = f64[2]{0} parameter(0)
