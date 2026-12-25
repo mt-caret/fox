@@ -14,7 +14,28 @@ many features.
 - **JIT Compilation**: Just-in-time compilation to XLA
 - **Tree-based Value Representation**: Efficient handling of complex data structures through tree-based representations
 
-<!-- TODO: add usage example -->
+### Batched attention
+
+For an input shaped `[batch; tokens; features]`, this example gathers three
+keys per batch and returns one context vector per token. The repeated key
+receives both contributions when computing the gradient.
+
+```ocaml
+open! Core
+open! Fox_core
+
+let attention x =
+  let keys = Value.gather x ~dim:1 ~indices:[: 2; 0; 2 :] in
+  let scores = Value.matmul x (Value.transpose keys) in
+  Value.matmul (Value.softmax scores ~dim:(-1)) keys
+;;
+
+let gradient x = grad' ~x ~f:(fun x -> Value.sum (attention x))
+let run = Staged.unstage (Fox_jit.jit' ~f:gradient ())
+```
+
+Gather indices are static, zero-based OCaml integers. `Value.transpose`
+swaps the last two axes. Use `Value.permute ~axes` for other permutations.
 
 ## Building
 
