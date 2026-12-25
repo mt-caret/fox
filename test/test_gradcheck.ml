@@ -74,6 +74,38 @@ let m32 = mat [ [ 0.5; -0.3 ]; [ 1.2; 0.7 ]; [ 0.9; -0.4 ] ]
 let v3 = vec [ 0.5; -0.3; 1.2 ]
 let sum = Value.sum ~keep_dims:false
 
+let%expect_test "finite-difference gradient checks: indexing" =
+  check
+    ~name:"interior slice"
+    ~f:(fun x ->
+      let y = Value.slice x ~dim:(-1) ~start:1 ~stop:2 in
+      sum Value.O.(y * y))
+    m23;
+  check
+    ~name:"concat with repeated input and constant"
+    ~f:(fun x ->
+      let y = Value.concat [ x; vec [ 0.4 ]; x ] ~dim:0 in
+      sum Value.O.(y * vec [ 1.; 2.; 3.; 4.; 5.; 6.; 7. ]))
+    v3;
+  check
+    ~name:"reordered and repeated gather"
+    ~f:(fun x -> sum Value.O.(Value.gather x ~dim:1 ~indices:[: 2; 0; 2 :] * m23))
+    m23;
+  check
+    ~name:"scatter-add"
+    ~f:(fun x ->
+      let y = Value.scatter_add x ~dim:0 ~indices:[: 1; 0; 1 :] ~size:2 in
+      sum Value.O.(y * y))
+    m32;
+  [%expect
+    {|
+    ("interior slice" (ok true))
+    ("concat with repeated input and constant" (ok true))
+    ("reordered and repeated gather" (ok true))
+    (scatter-add (ok true))
+    |}]
+;;
+
 let%expect_test "finite-difference gradient checks: unary ops" =
   check ~name:"neg" ~f:(fun x -> sum (Value.neg x)) v3;
   check ~name:"sin" ~f:(fun x -> sum (Value.sin x)) v3;

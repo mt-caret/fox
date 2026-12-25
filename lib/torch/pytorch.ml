@@ -95,6 +95,18 @@ module Backend = struct
           Tt.sum_dim_intlist value ~dim:(Some dim) ~keepdim:keep_dims ~dtype:double
         | Broadcast { value; dims } -> Tt.broadcast_to value ~size:(Iarray.to_list dims)
         | Reshape { value; dims } -> Tt.reshape value ~shape:(Iarray.to_list dims)
+        | Slice { value; dim; start; stop } ->
+          Tt.narrow value ~dim ~start ~length:(stop - start)
+        | Concat { values; dim } -> Tt.cat (Nonempty_list.to_list values) ~dim
+        | Gather { value; dim; indices } ->
+          Tt.index_select value ~dim ~index:(Tt.of_int1 (Iarray.to_array indices))
+        | Scatter_add { value; dim; indices; size } ->
+          let dims = Iarray.set (Shape.dims (shape value)) dim size in
+          Tt.index_add
+            (Tt.zeros ~kind:double (Iarray.to_list dims))
+            ~dim
+            ~index:(Tt.of_int1 (Iarray.to_array indices))
+            ~source:value
       ;;
     end)
 end

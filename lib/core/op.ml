@@ -50,6 +50,27 @@ type 'value t =
       { value : 'value
       ; dims : int iarray
       }
+  | Slice of
+      { value : 'value
+      ; dim : int
+      ; start : int
+      ; stop : int
+      }
+  | Concat of
+      { values : 'value Nonempty_list.t
+      ; dim : int
+      }
+  | Gather of
+      { value : 'value
+      ; dim : int
+      ; indices : int iarray
+      }
+  | Scatter_add of
+      { value : 'value
+      ; dim : int
+      ; indices : int iarray
+      ; size : int
+      }
 [@@deriving sexp_of, compare, hash, variants]
 
 let map t ~f =
@@ -62,6 +83,11 @@ let map t ~f =
   | Sum { value; dims; keep_dims } -> Sum { value = f value; dims; keep_dims }
   | Broadcast { value; dims } -> Broadcast { value = f value; dims }
   | Reshape { value; dims } -> Reshape { value = f value; dims }
+  | Slice { value; dim; start; stop } -> Slice { value = f value; dim; start; stop }
+  | Concat { values; dim } -> Concat { values = Nonempty_list.map values ~f; dim }
+  | Gather { value; dim; indices } -> Gather { value = f value; dim; indices }
+  | Scatter_add { value; dim; indices; size } ->
+    Scatter_add { value = f value; dim; indices; size }
 ;;
 
 let to_list = function
@@ -73,6 +99,10 @@ let to_list = function
   | Sum { value; dims = _; keep_dims = _ } -> [ value ]
   | Broadcast { value; dims = _ } -> [ value ]
   | Reshape { value; dims = _ } -> [ value ]
+  | Slice { value; dim = _; start = _; stop = _ }
+  | Gather { value; dim = _; indices = _ }
+  | Scatter_add { value; dim = _; indices = _; size = _ } -> [ value ]
+  | Concat { values; dim = _ } -> Nonempty_list.to_list values
 ;;
 
 let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
@@ -107,9 +137,16 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
   | Sum { value; dims; keep_dims } -> M.sum value ~dims ~keep_dims
   | Broadcast { value; dims } -> M.broadcast value ~dims
   | Reshape { value; dims } -> M.reshape value ~dims
+  | Slice { value; dim; start; stop } -> M.slice value ~dim ~start ~stop
+  | Concat { values; dim } -> M.concat values ~dim
+  | Gather { value; dim; indices } -> M.gather value ~dim ~indices
+  | Scatter_add { value; dim; indices; size } -> M.scatter_add value ~dim ~indices ~size
 ;;
 
 let to_string t ~f =
+  let ints values =
+    Iarray.to_list values |> List.map ~f:Int.to_string |> String.concat ~sep:", "
+  in
   match t with
   | Unary (kind, a) -> [%string "%{kind#Unary} %{f a}"]
   | Binary (kind, a, b) -> [%string "%{kind#Binary} %{f a} %{f b}"]
@@ -133,16 +170,33 @@ let to_string t ~f =
         [%string "[%{dims}]"]
     in
     [%string "sum %{f value} dims=%{dims} keep_dims=%{keep_dims#Bool}"]
-  | Broadcast { value; dims } ->
-    let dims =
-      Iarray.to_list dims |> List.map ~f:Int.to_string |> String.concat ~sep:", "
-    in
-    [%string "broadcast %{f value} dims=[%{dims}]"]
-  | Reshape { value; dims } ->
-    let dims =
-      Iarray.to_list dims |> List.map ~f:Int.to_string |> String.concat ~sep:", "
-    in
-    [%string "reshape %{f value} dims=[%{dims}]"]
+  | Broadcast { value; dims } -> [%string "broadcast %{f value} dims=[%{ints dims}]"]
+  | Reshape { value; dims } -> [%string "reshape %{f value} dims=[%{ints dims}]"]
+  | Slice { value; dim; start; stop } ->
+    [%string "slice %{f value} dim=%{dim#Int} start=%{start#Int} stop=%{stop#Int}"]
+  | Concat { values; dim } ->
+    let values = Nonempty_list.to_list values |> List.map ~f |> String.concat ~sep:" " in
+    [%string "concat %{values} dim=%{dim#Int}"]
+  | Gather { value; dim; indices } ->
+    [%string "gather %{f value} dim=%{dim#Int} indices=[%{ints indices}]"]
+  | Scatter_add { value; dim; indices; size } ->
+    [%string
+      "scatter_add %{f value} dim=%{dim#Int} indices=[%{ints indices}] size=%{size#Int}"]
+;;
+
+let normalize_dim dims dim =
+  let rank = Iarray.length dims in
+  if dim < -rank || dim >= rank
+  then
+    Or_error.error_s [%message "dimension out of bounds" (dim : int) (dims : int iarray)]
+  else Ok (if dim < 0 then dim + rank else dim)
+;;
+
+let check_indices ~indices ~size =
+  match Iarray.find indices ~f:(fun index -> index < 0 || index >= size) with
+  | Some index ->
+    Or_error.error_s [%message "index out of bounds" (index : int) (size : int)]
+  | None -> Ok ()
 ;;
 
 let transpose_axes ~rank =
@@ -321,6 +375,49 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
           [%message "infer_dims: more than one -1 in dims" ~op:(t : Shape.t t)]
     in
     { Shape.dims; type_ }
+  | Slice { value = { dims; type_ }; dim; start; stop } ->
+    let%bind.Or_error dim = normalize_dim dims dim in
+    if start < 0 || stop < start || stop > dims.:(dim)
+    then
+      Or_error.error_s
+        [%message "infer_shape: Slice: invalid interval" ~op:(t : Shape.t t)]
+    else Ok { Shape.dims = Iarray.set dims dim (stop - start); type_ }
+  | Concat { values = { dims; type_ } :: rest; dim } ->
+    let%bind.Or_error dim = normalize_dim dims dim in
+    let%map.Or_error size =
+      List.fold_result rest ~init:dims.:(dim) ~f:(fun size shape ->
+        let other = Shape.dims shape in
+        if (not (Type.Packed.equal type_ (Shape.type_ shape)))
+           || Iarray.length other <> Iarray.length dims
+           || not (Iarray.for_alli other ~f:(fun i n -> i = dim || n = dims.:(i)))
+        then
+          Or_error.error_s
+            [%message "infer_shape: Concat: incompatible shapes" ~op:(t : Shape.t t)]
+        else if other.:(dim) > Int.max_value - size
+        then
+          Or_error.error_s
+            [%message "infer_shape: Concat: dimension overflow" ~op:(t : Shape.t t)]
+        else Ok (size + other.:(dim)))
+    in
+    { Shape.dims = Iarray.set dims dim size; type_ }
+  | Gather { value = { dims; type_ }; dim; indices } ->
+    let%bind.Or_error dim = normalize_dim dims dim in
+    let%map.Or_error () = check_indices ~indices ~size:dims.:(dim) in
+    { Shape.dims = Iarray.set dims dim (Iarray.length indices); type_ }
+  | Scatter_add { value = { dims; type_ }; dim; indices; size } ->
+    let%bind.Or_error dim = normalize_dim dims dim in
+    let%bind.Or_error () =
+      if size < 0
+         || Iarray.length indices <> dims.:(dim)
+         || not (Type.Packed.equal type_ (T Float))
+      then
+        Or_error.error_s
+          [%message
+            "infer_shape: Scatter_add: invalid updates or size" ~op:(t : Shape.t t)]
+      else Ok ()
+    in
+    let%map.Or_error () = check_indices ~indices ~size in
+    { Shape.dims = Iarray.set dims dim size; type_ }
 ;;
 
 let infer_shape_exn t = infer_shape t |> ok_exn
@@ -367,6 +464,24 @@ module Make_operators (M : sig
 
   let broadcast value ~dims = eval (Broadcast { value; dims })
   let reshape value ~dims = eval (Reshape { value; dims })
+  let dims value = M.shape value |> Shape.dims
+
+  (* Canonical axes let all backends and transformations index dimensions directly. *)
+  let axis value dim = normalize_dim (dims value) dim |> ok_exn
+
+  let slice value ~dim ~start ~stop =
+    eval (Slice { value; dim = axis value dim; start; stop })
+  ;;
+
+  let concat values ~dim =
+    eval (Concat { values; dim = axis (Nonempty_list.hd values) dim })
+  ;;
+
+  let gather value ~dim ~indices = eval (Gather { value; dim = axis value dim; indices })
+
+  let scatter_add value ~dim ~indices ~size =
+    eval (Scatter_add { value; dim = axis value dim; indices; size })
+  ;;
 
   module O = struct
     let ( ~- ) = neg
@@ -379,7 +494,6 @@ module Make_operators (M : sig
     let ( < ) = lt
   end
 
-  let dims value = M.shape value |> Shape.dims
   let scale value float = O.(value * broadcast (M.of_float float) ~dims:(dims value))
   let length value = Iarray.fold (dims value) ~init:1 ~f:( * )
 

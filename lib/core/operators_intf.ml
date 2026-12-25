@@ -31,6 +31,24 @@ module type S = sig
   val permute : t -> axes:int iarray -> t
 
   val reshape : t -> dims:int iarray -> t
+
+  (** [slice x ~dim ~start ~stop] takes the half-open interval from [start] to [stop] on
+      one axis, preserving rank. Requires [0 <= start <= stop <= size]. For all indexing
+      operations, negative [dim] counts from the end. *)
+  val slice : t -> dim:int -> start:int -> stop:int -> t
+
+  (** Concatenate along [dim]. All types, ranks and other dimensions must match. *)
+  val concat : t Nonempty_list.t -> dim:int -> t
+
+  (** [gather x ~dim ~indices] selects slices in the given order, replacing the length of
+      [dim] with the number of indices. Indices are static, zero-based and in bounds.
+      Repeated indices are allowed. *)
+  val gather : t -> dim:int -> indices:int iarray -> t
+
+  (** The transpose of [gather]. Add slices of a float tensor to a zero tensor with length
+      [size] on [dim], summing contributions at repeated indices. *)
+  val scatter_add : t -> dim:int -> indices:int iarray -> size:int -> t
+
   val sum : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
   val mean : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
 

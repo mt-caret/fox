@@ -160,6 +160,29 @@ let handle t ~f =
           t
           ~primal:(Value.reshape value.primal ~dims)
           ~tangent:(Option.map value.tangent ~f:(Value.reshape ~dims))
+      | Slice { value; dim; start; stop } ->
+        dual_number
+          t
+          ~primal:(Value.slice value.primal ~dim ~start ~stop)
+          ~tangent:(Option.map value.tangent ~f:(Value.slice ~dim ~start ~stop))
+      | Concat { values; dim } ->
+        dual_number
+          t
+          ~primal:(Value.concat (Nonempty_list.map values ~f:Dual_number.primal) ~dim)
+          ~tangent:
+            (Nonempty_list.map values ~f:Dual_number.tangent
+             |> Nonempty_list.option_all
+             |> Option.map ~f:(Value.concat ~dim))
+      | Gather { value; dim; indices } ->
+        dual_number
+          t
+          ~primal:(Value.gather value.primal ~dim ~indices)
+          ~tangent:(Option.map value.tangent ~f:(Value.gather ~dim ~indices))
+      | Scatter_add { value; dim; indices; size } ->
+        dual_number
+          t
+          ~primal:(Value.scatter_add value.primal ~dim ~indices ~size)
+          ~tangent:(Option.map value.tangent ~f:(Value.scatter_add ~dim ~indices ~size))
     in
     Dual_number.to_value result)
 ;;

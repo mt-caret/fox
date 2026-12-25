@@ -94,7 +94,9 @@ module Typed = struct
   ;;
 
   let sexp_of_t sexp_of_a t =
-    if length t > 30
+    (* [Bigarray.Genarray.slice_left] cannot traverse an empty inner dimension. *)
+    let size = length t in
+    if size = 0 || size > 30
     then [%sexp { dims : int iarray = dims t }]
     else sexp_of_t sexp_of_a t
   ;;
@@ -427,6 +429,12 @@ let allclose ?equal_nan (T t1) (T t2) =
   | _, _ -> false
 ;;
 
+let select_slices t ~dim ~size ~index =
+  let dims = Iarray.set (Typed.dims t) dim size in
+  init (Typed.type_ t) ~dims ~f:(fun position ->
+    Typed.get t (Iarray.update position dim ~f:index))
+;;
+
 let eval_op (op : t Op.t) =
   match op with
   | Unary (kind, T t) ->
@@ -504,6 +512,30 @@ let eval_op (op : t Op.t) =
          in
          Typed.get t (Iarray.of_array from_index)))
   | Reshape { value = T t; dims = to_dims } -> T (Typed.reshape t ~dims:to_dims)
+  | Slice { value = T t; dim; start; stop } ->
+    select_slices t ~dim ~size:(stop - start) ~index:(( + ) start)
+  | Concat { values; dim } ->
+    let (T first) = Nonempty_list.hd values in
+    let type_ = Typed.type_ first in
+    let size = Nonempty_list.sum (module Int) values ~f:(fun t -> (dims t).:(dim)) in
+    let dims = Iarray.set (Typed.dims first) dim size in
+    let result = Typed.create_uninitialized type_ (Iarray.to_array dims) in
+    let (_ : int) =
+      Nonempty_list.fold values ~init:0 ~f:(fun offset value ->
+        let t = to_typed_exn type_ value in
+        Typed.iteri t ~f:(fun index x ->
+          Typed.set result (Iarray.update index dim ~f:(( + ) offset)) x);
+        offset + (Typed.dims t).:(dim))
+    in
+    T result
+  | Gather { value = T t; dim; indices } ->
+    select_slices t ~dim ~size:(Iarray.length indices) ~index:(Iarray.get indices)
+  | Scatter_add { value; dim; indices; size } ->
+    let result = Typed.zeros ~dims:(Iarray.set (dims value) dim size) in
+    Typed.iteri (to_typed_exn Float value) ~f:(fun index x ->
+      let dest = Iarray.update index dim ~f:(Iarray.get indices) in
+      Typed.set result dest (Typed.get result dest +. x));
+    T result
 ;;
 
 include Op.Make_operators (struct

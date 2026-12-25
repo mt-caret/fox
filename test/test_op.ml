@@ -152,6 +152,86 @@ let%expect_test "reshape: explicit and inferred (-1) dims" =
     |}]
 ;;
 
+let%expect_test "indexing: shape inference and bounds" =
+  let matrix = f [: 2; 3 :] in
+  let slice ~dim ~start ~stop = infer (Slice { value = matrix; dim; start; stop }) in
+  slice ~dim:(-1) ~start:1 ~stop:3;
+  slice ~dim:0 ~start:2 ~stop:2;
+  infer (Concat { values = [ matrix; f [: 2; 1 :]; matrix ]; dim = -1 });
+  infer (Gather { value = b [: 2; 3; 4 :]; dim = 1; indices = [: 2; 0 :] });
+  infer (Scatter_add { value = matrix; dim = 0; indices = [: 2; 2 :]; size = 4 });
+  [%expect
+    {|
+    (Ok ((dims (2 2)) (type_ Float)))
+    (Ok ((dims (0 3)) (type_ Float)))
+    (Ok ((dims (2 7)) (type_ Float)))
+    (Ok ((dims (2 2 4)) (type_ Bool)))
+    (Ok ((dims (4 3)) (type_ Float)))
+    |}];
+  slice ~dim:2 ~start:0 ~stop:1;
+  slice ~dim:(-3) ~start:0 ~stop:1;
+  slice ~dim:1 ~start:(-1) ~stop:1;
+  slice ~dim:1 ~start:2 ~stop:1;
+  slice ~dim:1 ~start:0 ~stop:4;
+  [%expect
+    {|
+    (Error ("dimension out of bounds" (dim 2) (dims (2 3))))
+    (Error ("dimension out of bounds" (dim -3) (dims (2 3))))
+    (Error
+     ("infer_shape: Slice: invalid interval"
+      (op
+       (Slice (value ((dims (2 3)) (type_ Float))) (dim 1) (start -1) (stop 1)))))
+    (Error
+     ("infer_shape: Slice: invalid interval"
+      (op
+       (Slice (value ((dims (2 3)) (type_ Float))) (dim 1) (start 2) (stop 1)))))
+    (Error
+     ("infer_shape: Slice: invalid interval"
+      (op
+       (Slice (value ((dims (2 3)) (type_ Float))) (dim 1) (start 0) (stop 4)))))
+    |}];
+  List.iter
+    [ f [: 2 :]; f [: 3; 3 :]; b [: 2; 3 :] ]
+    ~f:(fun other -> infer (Concat { values = [ matrix; other ]; dim = 1 }));
+  [%expect
+    {|
+    (Error
+     ("infer_shape: Concat: incompatible shapes"
+      (op
+       (Concat (values (((dims (2 3)) (type_ Float)) ((dims (2)) (type_ Float))))
+        (dim 1)))))
+    (Error
+     ("infer_shape: Concat: incompatible shapes"
+      (op
+       (Concat
+        (values (((dims (2 3)) (type_ Float)) ((dims (3 3)) (type_ Float))))
+        (dim 1)))))
+    (Error
+     ("infer_shape: Concat: incompatible shapes"
+      (op
+       (Concat
+        (values (((dims (2 3)) (type_ Float)) ((dims (2 3)) (type_ Bool))))
+        (dim 1)))))
+    |}];
+  infer (Gather { value = f [::]; dim = 0; indices = [: 0 :] });
+  infer (Gather { value = matrix; dim = 0; indices = [: -1 :] });
+  infer (Gather { value = matrix; dim = 1; indices = [: 1; 3 :] });
+  infer (Scatter_add { value = matrix; dim = 0; indices = [: 1 :]; size = 2 });
+  infer (Scatter_add { value = matrix; dim = 0; indices = [: 0; 1 :]; size = 1 });
+  [%expect
+    {|
+    (Error ("dimension out of bounds" (dim 0) (dims ())))
+    (Error ("index out of bounds" (index -1) (size 2)))
+    (Error ("index out of bounds" (index 3) (size 3)))
+    (Error
+     ("infer_shape: Scatter_add: invalid updates or size"
+      (op
+       (Scatter_add (value ((dims (2 3)) (type_ Float))) (dim 0) (indices (1))
+        (size 2)))))
+    (Error ("index out of bounds" (index 1) (size 1)))
+    |}]
+;;
+
 let%expect_test "matmul: rank and contraction-dim checks" =
   infer (Matmul (f [: 2; 3 :], f [: 3; 4 :]));
   [%expect {| (Ok ((dims (2 4)) (type_ Float))) |}];

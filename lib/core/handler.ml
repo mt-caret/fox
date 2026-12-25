@@ -323,6 +323,11 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
         | Permute { value = Var var; axes } ->
           Value.permute cotangent ~axes:(Op.inverse_permutation_exn axes)
           |> accum_gradient ~ct_env var
+        | Sum { value = Var var; dims = _; keep_dims = _ }
+          when Iarray.mem (Expr.Var.dims var) 0 ~equal:Int.equal ->
+          (* An empty slice or gather contributes nothing. Broadcasting a cotangent to an
+             empty input would also violate [broadcast]'s positive-size rule. *)
+          ct_env
         | Sum { value = Var var; dims; keep_dims } ->
           let var_shape = Expr.Var.shape var in
           (match keep_dims with
@@ -340,11 +345,52 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
           sum_to_dims cotangent ~dims:(Expr.Var.dims var) |> accum_gradient ~ct_env var
         | Reshape { value = Var var; dims = _ } ->
           Value.reshape cotangent ~dims:(Expr.Var.dims var) |> accum_gradient ~ct_env var
+        | Slice { value = Var var; dim; start; stop } ->
+          let dims = Expr.Var.dims var in
+          let pad size =
+            Value.broadcast (Value.of_float 0.) ~dims:(Iarray.set dims dim size)
+          in
+          if Iarray.mem (Value.dims cotangent) 0 ~equal:Int.equal
+          then ct_env
+          else (
+            let padded =
+              match start, dims.:(dim) - stop with
+              | 0, 0 -> cotangent
+              | 0, after -> Value.concat [ cotangent; pad after ] ~dim
+              | before, 0 -> Value.concat [ pad before; cotangent ] ~dim
+              | before, after -> Value.concat [ pad before; cotangent; pad after ] ~dim
+            in
+            accum_gradient ~ct_env var padded)
+        | Concat { values; dim } ->
+          (* Even a constant operand consumes its segment of the cotangent. *)
+          Nonempty_list.fold values ~init:(ct_env, 0) ~f:(fun (ct_env, start) atom ->
+            let stop = start + (Expr.Atom.dims atom).:(dim) in
+            let ct_env =
+              match atom with
+              | Value _ -> ct_env
+              | Var var ->
+                Value.slice cotangent ~dim ~start ~stop |> accum_gradient ~ct_env var
+            in
+            ct_env, stop)
+          |> fst
+        | Gather { value = Var var; dim; indices } ->
+          Value.scatter_add cotangent ~dim ~indices ~size:(Expr.Var.dims var).:(dim)
+          |> accum_gradient ~ct_env var
+        | Scatter_add { value = Var var; dim; indices; size = _ } ->
+          Value.gather cotangent ~dim ~indices |> accum_gradient ~ct_env var
         (* Nonlinear primitives are differentiated by JVP before this pass. Only their
            linear tangent equations have a transpose. *)
         | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), _)
         | Binary ((Add | Sub | Mul | Div | Eq | Gt | Lt), _, _)
-        | Matmul _ | Transpose _ | Permute _ | Sum _ | Broadcast _ | Reshape _ ->
+        | Matmul _
+        | Transpose _
+        | Permute _
+        | Sum _
+        | Broadcast _
+        | Reshape _
+        | Slice _
+        | Gather _
+        | Scatter_add _ ->
           raise_s
             [%message
               "Invalid var/val op combination"

@@ -73,7 +73,16 @@ let donation_aliases (expr : _ Expr.t) =
         | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
         | _ -> None)
       |> Option.iter ~f:(offer var)
-    | Matmul _ | Transpose _ | Permute _ | Sum _ | Broadcast _ | Reshape _ -> ());
+    | Matmul _
+    | Transpose _
+    | Permute _
+    | Sum _
+    | Broadcast _
+    | Reshape _
+    | Slice _
+    | Concat _
+    | Gather _
+    | Scatter_add _ -> ());
   List.filter_mapi outputs ~f:(fun output -> function
     | Value _ -> None
     | Var var ->
@@ -82,6 +91,15 @@ let donation_aliases (expr : _ Expr.t) =
 ;;
 
 let xla_subcomp ?(aliases = []) (expr : Value.t Expr.t) arguments ~const_ops ~builder =
+  let index_vector indices =
+    Bigarray.Array1.init
+      Bigarray.int64
+      Bigarray.c_layout
+      (Iarray.length indices)
+      (fun i -> Int64.of_int indices.:(i))
+    |> Bigarray.genarray_of_array1
+    |> Openxla.Op.constant builder
+  in
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -145,6 +163,33 @@ let xla_subcomp ?(aliases = []) (expr : Value.t Expr.t) arguments ~const_ops ~bu
           (* Resolve -1 using Fox's shape rules before passing dimensions to OpenXLA. *)
           let shape = Op.infer_shape_exn (Reshape { value = in_shape; dims }) in
           Openxla.Op.reshape_iarray value (Shape.dims shape)
+        | Slice { value = value, in_shape; dim; start; stop } ->
+          let dims = Shape.dims in_shape in
+          let dim = Op.normalize_dim dims dim |> ok_exn in
+          let starts =
+            Iarray.Local.init (Iarray.length dims) ~f:(fun i ->
+              if i = dim then start else 0)
+          in
+          let limits =
+            Iarray.Local.mapi dims ~f:(fun i n -> if i = dim then stop else n)
+          in
+          Openxla.Op.slice_iarray value ~starts ~limits
+        | Concat { values; dim } ->
+          Openxla.Op.concatenate
+            (Nonempty_list.map values ~f:fst |> Nonempty_list.to_array)
+            ~axis:dim
+        | Gather { value = value, _; dim; indices } ->
+          Openxla.Op.index_select value ~axis:dim ~indices:(index_vector indices)
+        | Scatter_add { value = updates, in_shape; dim; indices; size } ->
+          let dims = Shape.dims in_shape in
+          let dim = Op.normalize_dim dims dim |> ok_exn in
+          let zeros =
+            Openxla.Op.broadcast_in_dim_iarray
+              (Openxla.Op.scalar_f64 builder 0.)
+              ~dims:(Iarray.set dims dim size)
+              ~axes:[::]
+          in
+          Openxla.Op.index_add zeros ~axis:dim ~indices:(index_vector indices) ~updates
       in
       let shape = Op.map op ~f:snd |> Op.infer_shape_exn in
       Map.add_exn env ~key:var ~data:(xla_op, shape))

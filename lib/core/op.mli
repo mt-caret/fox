@@ -46,6 +46,27 @@ type 'value t =
       { value : 'value
       ; dims : int iarray
       }
+  | Slice of
+      { value : 'value
+      ; dim : int
+      ; start : int
+      ; stop : int
+      }
+  | Concat of
+      { values : 'value Nonempty_list.t
+      ; dim : int
+      }
+  | Gather of
+      { value : 'value
+      ; dim : int
+      ; indices : int iarray
+      }
+  | Scatter_add of
+      { value : 'value
+      ; dim : int
+      ; indices : int iarray
+      ; size : int
+      }
 [@@deriving sexp_of, compare, hash]
 
 val map : 'a t -> f:('a -> 'b) -> 'b t
@@ -54,6 +75,10 @@ val eval : (module Operators_intf.S with type t = 'a) -> 'a t -> 'a
 val to_string : 'a t -> f:('a -> string) -> string
 val transpose_axes : rank:int -> int iarray
 val inverse_permutation_exn : int iarray -> int iarray
+
+(** Check an axis against the rank of [dims] and resolve a negative axis. *)
+val normalize_dim : int iarray -> int -> int Or_error.t
+
 val infer_shape : Shape.t t -> Shape.t Or_error.t
 val infer_shape_exn : Shape.t t -> Shape.t
 

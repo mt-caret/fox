@@ -149,6 +149,27 @@ module Op = struct
         { value : 'value
         ; dims : Dims.t
         }
+    | Slice of
+        { value : 'value
+        ; dim : int
+        ; start : int
+        ; stop : int
+        }
+    | Concat of
+        { values : 'value Nonempty_list.t
+        ; dim : int
+        }
+    | Gather of
+        { value : 'value
+        ; dim : int
+        ; indices : Dims.t
+        }
+    | Scatter_add of
+        { value : 'value
+        ; dim : int
+        ; indices : Dims.t
+        ; size : int
+        }
   [@@deriving quickcheck]
 end
 
@@ -172,6 +193,26 @@ let generator_filter_bind generator ~f =
 
 let op_generator ~values_by_shape =
   let open Generator.Let_syntax in
+  let with_axis f =
+    match
+      Map.keys values_by_shape
+      |> List.filter ~f:(fun shape -> not (Iarray.is_empty (Shape.dims shape)))
+    with
+    | [] -> return None
+    | shapes ->
+      let%bind shape = choose shapes in
+      let dims = Shape.dims shape in
+      let rank = Iarray.length dims in
+      let%bind axis = Generator.int_inclusive 0 (rank - 1)
+      and value = choose (Map.find_exn values_by_shape shape) in
+      let%bind dim = choose [ axis; axis - rank ] in
+      f ~shape ~value ~dim ~size:dims.:(axis)
+  in
+  let index_vector ~length ~size =
+    List.init length ~f:(fun _ -> Generator.int_inclusive 0 (size - 1))
+    |> Generator.all
+    |> Generator.map ~f:Iarray.of_list
+  in
   Op.quickcheck_generator Generator.unit
   |> generator_filter_bind ~f:(function
     | Unary (kind, ()) ->
@@ -237,6 +278,34 @@ let op_generator ~values_by_shape =
            choose valid_shapes >>| Map.find_exn values_by_shape >>= choose
          in
          Some (Op.Sum { value; dims; keep_dims }))
+    | Slice _ ->
+      with_axis (fun ~shape:_ ~value ~dim ~size ->
+        let%bind start = Generator.int_inclusive 0 (size - 1) in
+        let%map stop = Generator.int_inclusive (start + 1) size in
+        Some (Op.Slice { value; dim; start; stop }))
+    | Concat _ ->
+      with_axis (fun ~shape ~value ~dim ~size:_ ->
+        let compatible =
+          Map.keys values_by_shape
+          |> List.filter ~f:(fun other ->
+            Fox_core.Op.infer_shape (Concat { values = [ shape; other ]; dim })
+            |> Or_error.is_ok)
+        in
+        let%map other = choose compatible >>| Map.find_exn values_by_shape >>= choose in
+        Some (Op.Concat { values = [ value; other ]; dim }))
+    | Gather _ ->
+      with_axis (fun ~shape:_ ~value ~dim ~size ->
+        let%bind length = Generator.int_inclusive 1 5 in
+        let%map indices = index_vector ~length ~size in
+        Some (Op.Gather { value; dim; indices }))
+    | Scatter_add _ ->
+      with_axis (fun ~shape ~value ~dim ~size:length ->
+        match Shape.type_ shape with
+        | T Bool -> return None
+        | T Float ->
+          let%bind size = Generator.int_inclusive 1 5 in
+          let%map indices = index_vector ~length ~size in
+          Some (Op.Scatter_add { value; dim; indices; size }))
     | (Broadcast { value = (); dims = _ } | Reshape { value = (); dims = _ }) as op ->
       (match
          Map.keys values_by_shape
@@ -290,33 +359,33 @@ let%expect_test "expr_generator" =
   [%expect
     {|
     arg[4]: float ->
-    v_0[4]: float = broadcast arg dims=[4];
+    v_0[3]: float = gather arg dim=0 indices=[0, 2, 3];
     ( v_0 )
     --------------------------------
-    arg[2,2]: float ->
-    v_0[2,2]: float = sub arg arg;
-    v_1[2,2]: float = sin v_0;
+    arg[2,1,1,3]: float ->
+    v_0[2,1,5,3]: float = scatter_add arg dim=2 indices=[3] size=5;
+    v_1[2,1,1,3]: float = exp arg;
     ( v_1 )
     --------------------------------
-    arg[5]: float ->
-    v_0[]: float = matmul arg arg;
-    v_1[5,1]: float = broadcast v_0 dims=[5, 1];
-    v_2[5,1]: float = neg v_1;
+    arg[3,1,1,1,2]: float ->
+    v_0[3,1,1,1,2]: float = permute arg axes=[0, 3, 1, 2, 4];
+    v_1[3,2,1]: float = reshape arg dims=[3, 2, 1];
+    v_2[1,2,1]: float = slice v_1 dim=0 start=0 stop=1;
     ( v_2 )
     --------------------------------
-    arg[5,1]: float ->
-    v_0[1,5]: float = permute arg axes=[1, 0];
-    v_1[1,5]: float = cos v_0;
-    v_2[5,5]: float = matmul arg v_1;
-    v_3[5,1]: float = broadcast arg dims=[5, 1];
+    arg[6]: float ->
+    v_0[3]: float = slice arg dim=0 start=3 stop=6;
+    v_1[4]: float = scatter_add arg dim=0 indices=[3, 2, 0, 1, 2, 3] size=4;
+    v_2[]: float = matmul arg arg;
+    v_3[10]: float = concat v_1 arg dim=-1;
     ( v_3 )
     --------------------------------
-    arg[2,1,3]: float ->
-    v_0[2,3,1]: float = transpose arg;
-    v_1[2,1,3]: bool = lt arg arg;
-    v_2[1,2,3]: float = permute v_0 axes=[2, 0, 1];
-    v_3[2,3,1]: float = cos v_0;
-    v_4[1,3,2]: float = transpose v_2;
+    arg[6]: float ->
+    v_0[4]: float = gather arg dim=0 indices=[0, 5, 4, 2];
+    v_1[4]: float = exp v_0;
+    v_2[6]: bool = lt arg arg;
+    v_3[6]: float = broadcast arg dims=[6];
+    v_4[2]: float = gather v_1 dim=-1 indices=[2, 1];
     ( v_4 )
     --------------------------------
     |}]
@@ -463,6 +532,72 @@ let%expect_test "torch backend matches eager on fixed matmul/transpose/sum" =
   [%expect {| ((3) (7)) |}];
   run (fun v -> Value.mean v ~keep_dims:false);
   [%expect {| 2.5 |}]
+;;
+
+let%expect_test "indexing and its linearization agree across eager, Torch and XLA" =
+  let matrix rows = Value.of_tensor (Tensor.of_list2_exn Float rows) in
+  let x = matrix [ [ 1.; 2.; 3. ]; [ 4.; 5.; 6. ] ] in
+  let run f =
+    let eager = eval ~f:(fun () -> f x) |> Value.to_tensor_exn in
+    let torch = Fox_torch.Pytorch.handle ~f:(fun () -> f x) |> Value.to_tensor_exn in
+    let jit = Staged.unstage (Fox_jit.jit' ~f ()) x |> Value.to_tensor_exn in
+    assert (tensors_close eager torch);
+    assert (tensors_close eager jit);
+    print_s [%sexp (eager : Tensor.t)]
+  in
+  let f x =
+    Value.concat
+      [ Value.slice x ~dim:1 ~start:1 ~stop:2
+      ; matrix [ [ 9. ]; [ 8. ] ]
+      ; Value.gather x ~dim:(-1) ~indices:[: 2; 0; 2 :]
+      ]
+      ~dim:(-1)
+  in
+  run f;
+  [%expect {| ((2 9 3 1 3) (5 8 6 4 6)) |}];
+  run (fun x -> jvp' ~f ~primal:x ~tangent:(Value.neg x) |> snd);
+  [%expect {| ((-2 0 -3 -1 -3) (-5 0 -6 -4 -6)) |}];
+  run (fun x ->
+    let _, pullback = vjp' ~f ~primal:x in
+    pullback (matrix [ [ 1.; 2.; 3.; 4.; 5. ]; [ 6.; 7.; 8.; 9.; 10. ] ]));
+  [%expect {| ((4 1 8) (9 6 18)) |}];
+  run (fun x ->
+    let mask = Value.gt x (Value.broadcast (Value.of_float 3.) ~dims:(Value.dims x)) in
+    Value.concat
+      [ Value.gather mask ~dim:0 ~indices:[: 1; 0 :]
+      ; Value.slice mask ~dim:(-2) ~start:1 ~stop:2
+      ]
+      ~dim:0);
+  [%expect {| ((true true true) (false false false) (true true true)) |}];
+  let empty x =
+    Value.concat
+      [ Value.slice x ~dim:1 ~start:3 ~stop:3; Value.gather x ~dim:1 ~indices:[::] ]
+      ~dim:1
+  in
+  run empty;
+  [%expect {| ((dims (2 0))) |}];
+  run (fun x -> grad' ~x ~f:(fun x -> Value.sum (empty x)));
+  [%expect {| ((0 0 0) (0 0 0)) |}]
+;;
+
+let%expect_test "JIT distinguishes static gather indices of equal length" =
+  let indices = ref [: 2; 0 :] in
+  let gather =
+    Staged.unstage (Fox_jit.jit' ~f:(fun x -> Value.gather x ~dim:0 ~indices:!indices) ())
+  in
+  let run () =
+    gather (Value.of_tensor (Tensor.of_list Float [ 1.; 2.; 3. ]))
+    |> Value.to_tensor_exn
+    |> [%sexp_of: Tensor.t]
+    |> print_s
+  in
+  run ();
+  indices := [: 1; 1 :];
+  run ();
+  [%expect {|
+    (3 1)
+    (2 2)
+    |}]
 ;;
 
 let%expect_test "grad+jit vs grad+eval" =
