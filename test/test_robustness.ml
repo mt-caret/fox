@@ -158,6 +158,19 @@ let%test_unit "jit donation preserves host arguments, constants and earlier resu
   check (snd third) [ 1.; 4. ]
 ;;
 
+let%expect_test "grad of a constant preserves the vector input shape under jit (#3)" =
+  let f x = grad' ~f:(fun _ -> Value.of_float 0.) ~x in
+  let x = vec [ 1.; 1. ] in
+  let eager = eval ~f:(fun () -> f x) in
+  let compiled = Staged.unstage (Fox_jit.jit' ~f ()) x in
+  print_s [%message (eager : Value.t) (compiled : Value.t)];
+  [%expect
+    {|
+    ((eager (Tensor (0 0) (dims (2)) (type_ Float)))
+     (compiled (Tensor (0 0) (dims (2)) (type_ Float))))
+    |}]
+;;
+
 let%expect_test "gradients of outputs independent of the input are zero" =
   let x = Value.of_float 3. in
   print_s [%sexp (eval ~f:(fun () -> grad' ~f:(fun _ -> Value.of_float 5.) ~x) : Value.t)];
