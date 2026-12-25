@@ -81,6 +81,123 @@ task, or omit it to check inference and gradients across backends.
 See [training examples](example/README.md) for datasets, results, and the
 separate MNIST classifier.
 
+## First-class Fox functions
+
+In this workspace, add `fox` and `fox_core` to your Dune libraries and
+`ppx_fox` to your preprocessors. A training executable can use this stanza.
+
+```lisp
+(executable
+ (name train)
+ (libraries core fox_core fox)
+ (preprocess (pps ppx_jane ppx_fox)))
+```
+
+`let%fox` packages a function with its input and output descriptions.
+`[@@deriving fox]` gives a record named `t` a `fox_spec` and the two
+conversions required by `Treeable.S`. A model can then travel through JIT
+and differentiation without passing its dictionary at each call.
+
+```ocaml
+open Fox_core
+
+module Model = struct
+  type t =
+    { w : Value.t [@shape [features]]
+    ; bias : Value.t [@shape []]
+    }
+  [@@deriving fox]
+end
+
+let%fox predict
+  (model : Model.t)
+  (x : Value.t [@shape [batch; features]])
+  : (Value.t [@shape [batch]])
+  =
+  let y = Value.matmul x model.w in
+  Value.add y (Value.broadcast model.bias ~dims:(Value.dims y))
+;;
+
+let%fox loss
+  (model : Model.t)
+  (x : Value.t [@shape [batch; features]])
+  (y : Value.t [@shape [batch]])
+  : (Value.t [@shape []])
+  =
+  let diff = Value.sub (Fox.Fn.call predict (model, x)) y in
+  Value.sum (Value.mul diff diff)
+;;
+
+let train_step = loss |> Fox.grad_and_value ~wrt:First |> Fox.jit
+```
+
+Here `loss` has type `(Model.t * Value.t * Value.t -> Value.t) Fox.Fn.t`.
+Call `train_step (model, x, y)` to obtain the loss and a gradient of type
+`Model.t`. Construct the jitted function once and reuse it across batches.
+[MNIST](example/mnist.ml) uses this pattern with six parameter tensors.
+
+- `Fox.Fn.call` runs under the surrounding Fox handler. Use
+  `eval ~f:(fun () -> Fox.Fn.call loss (model, x, y))` for eager execution.
+- `Fox.Fn.signature` exposes the name, symbolic schemas and requirements.
+  `Fox.Fn.input` and `Fox.Fn.output` return the typed specs.
+  `Fox.Fn.trace fn ~in_tree_def` produces the existing `Expr.t`.
+- `Fox.grad` and `Fox.grad_and_value` require a float scalar result.
+  Select `~wrt:All` for the whole input, `Fst` or `Snd` for a pair, or
+  `First`, `Second` or `Third` for a triple. `Fox.jvp` takes a primal and
+  an input tangent. `Fox.vjp` takes a primal and an output cotangent.
+  Both return a Fox function that produces the value and derivative.
+
+### Shape contracts
+
+Each call binds dimension names from input axes in a fresh environment.
+Repeated names must agree across arguments and record fields. An empty
+shape `[]` means scalar. Omitting `[@shape]` leaves the rank and sizes open.
+Input checks run before the body and output checks run after it. During JIT
+these checks run while tracing, before XLA compilation or execution. The
+existing XLA path accepts float inputs and retraces on every call to observe
+changing captures.
+
+Use leading `[@static]` parameters to construct a specialized function.
+For example, `Fox.jit (chunk 4)` accepts a vector whose length is divisible
+by four.
+
+```ocaml
+let%fox chunk
+  (size : int [@static])
+  (x : Value.t [@shape [n]])
+  : (Value.t [@shape [n / size; size]])
+  =
+  Value.reshape x ~dims:[: -1; size :]
+[@@requires n mod size = 0]
+;;
+```
+
+Dimension expressions support nonnegative integers, names, `+`, `-`, `*`,
+integer `/` and `mod`. Requirements are equalities joined with `&&`. Bind
+each variable on at least one bare input axis or supply it as a static
+integer. Fox evaluates expressions once the variables are known. It cannot
+infer `h` and `w` from a product `h * w` alone.
+
+### Without the PPX
+
+```ocaml
+let norm_squared =
+  Fox.Fn.create
+    ~name:"norm_squared"
+    ~input:(Fox.Spec.tensor [ Var "n" ])
+    ~output:Fox.Spec.scalar
+    (fun x -> Value.sum (Value.mul x x))
+;;
+```
+
+The PPX supports structure-level, nonrecursive bindings with one to three
+unlabelled dynamic arguments and explicit parameter and result types.
+Group larger inputs into records. It resolves `Value.t`, `Module.t` via
+`Module.fox_spec`, pairs and triples. Use `[@fox.spec my_spec]` for a custom
+type, including a legacy dictionary wrapped with
+`Fox.Spec.tree (module My_treeable)`. See [the frontend tests](test/test_fn.ml)
+for examples.
+
 ## Building
 
 Fox uses [OxCaml](https://oxcaml.org/) 5.4.0+ox on Linux x86-64. Its JIT uses

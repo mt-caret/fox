@@ -59,28 +59,14 @@ end
 
 module Model = struct
   type t =
-    { h1 : Value.t
-    ; b1 : Value.t
-    ; h2 : Value.t
-    ; b2 : Value.t
-    ; h3 : Value.t
-    ; b3 : Value.t
+    { h1 : Value.t [@shape [ 784; 128 ]]
+    ; b1 : Value.t [@shape [ 128 ]]
+    ; h2 : Value.t [@shape [ 128; 64 ]]
+    ; b2 : Value.t [@shape [ 64 ]]
+    ; h3 : Value.t [@shape [ 64; 10 ]]
+    ; b3 : Value.t [@shape [ 10 ]]
     }
-  [@@deriving typed_fields, sexp_of]
-
-  let field_treeable (type a) (local_ (field : a Typed_field.t))
-    : (a -> Value_tree.t) * (module Treeable.S with type t = a)
-    =
-    match field with
-    | H1 -> Value.tree_of_t, (module Value)
-    | B1 -> Value.tree_of_t, (module Value)
-    | H2 -> Value.tree_of_t, (module Value)
-    | B2 -> Value.tree_of_t, (module Value)
-    | H3 -> Value.tree_of_t, (module Value)
-    | B3 -> Value.tree_of_t, (module Value)
-  ;;
-
-  include functor Treeable.Of_typed_fields
+  [@@deriving fox, sexp_of]
 
   let create ~rng =
     let weights inputs outputs =
@@ -130,18 +116,24 @@ module Model = struct
   let cross_entropy_loss t ~x ~y = Training.cross_entropy (run t x) y
 end
 
+let%fox loss
+  (model : Model.t)
+  (x : (Value.t[@shape [ batch; 784 ]]))
+  (y : (Value.t[@shape [ batch; 10 ]]))
+  : (Value.t[@shape []])
+  =
+  Model.cross_entropy_loss model ~x ~y
+;;
+
 let seed = 42
 let batch_size = 128
 let learning_rate = 1.
 
 module Input = Treeable.Tuple2 (Model) (Value.Tuple2)
 
-let loss_and_grad (model, (x, y)) =
-  grad_and_value
-    (module Model)
-    ~f:(fun model -> Model.cross_entropy_loss model ~x ~y)
-    ~x:model
-;;
+let objective_and_grad = loss |> Fox.grad_and_value ~wrt:First
+
+let loss_and_grad (model, (x, y)) = Fox.Fn.call objective_and_grad (model, x, y)
 
 let update model grad =
   Model.map2 model grad ~f:(fun a b -> Value.O.(a - Value.scale b learning_rate))

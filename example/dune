@@ -4,6 +4,7 @@
   core
   core_unix.command_unix
   expect_test_helpers_core
+  fox
   fox_core
   fox_datasets
   fox_jit
@@ -11,7 +12,7 @@
   fox_torch
   openxla)
  (preprocess
-  (pps ppx_jane ppx_typed_fields)))
+  (pps ppx_jane ppx_fox)))
 
 (rule
  (alias runtest)

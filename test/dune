@@ -4,6 +4,7 @@
  (libraries
   core
   expect_test_helpers_core
+  fox
   fox_core
   fox_jit
   fox_torch
@@ -11,7 +12,7 @@
   ox.kernel
   unboxed.float32)
  (preprocess
-  (pps ppx_jane)))
+  (pps ppx_jane ppx_fox)))
 
 ; Check that backend callbacks cannot retain borrowed payloads.
 

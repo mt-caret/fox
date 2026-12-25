@@ -23,6 +23,7 @@
   base_quickcheck
   expect_test_helpers_core
   ppx_jane
+  ppxlib
   ppx_typed_fields
   splittable_random
   openxla
