@@ -198,7 +198,7 @@ let%expect_test "matmul: rank and contraction-dim checks" =
     |}]
 ;;
 
-let%expect_test "transpose: rank-2 only" =
+let%expect_test "transpose: swaps the final two axes" =
   infer (Transpose (f [: 2; 3 :]));
   [%expect {| (Ok ((dims (3 2)) (type_ Float))) |}];
   infer (Transpose (f [: 3 :]));
@@ -216,11 +216,32 @@ let%expect_test "transpose: rank-2 only" =
       (op (Transpose ((dims ()) (type_ Float))))))
     |}];
   infer (Transpose (f [: 2; 3; 4 :]));
+  [%expect {| (Ok ((dims (2 4 3)) (type_ Float))) |}]
+;;
+
+let%expect_test "permute: axes must be a permutation of the input axes" =
+  infer (Permute { value = b [: 2; 3; 4 :]; axes = [: 1; 2; 0 :] });
+  infer (Permute { value = f [::]; axes = [::] });
+  infer (Permute { value = f [: 2; 3 :]; axes = [: 1 :] });
+  infer (Permute { value = f [: 2; 3 :]; axes = [: 1; 1 :] });
+  infer (Permute { value = f [: 2; 3 :]; axes = [: 2; 0 :] });
+  infer (Permute { value = f [: 2; 3 :]; axes = [: 0; -1 :] });
   [%expect
     {|
+    (Ok ((dims (3 4 2)) (type_ Bool)))
+    (Ok ((dims ()) (type_ Float)))
     (Error
-     ("infer_dims: Transpose: unsupported transpose dimensions"
-      (op (Transpose ((dims (2 3 4)) (type_ Float))))))
+     ("infer_dims: Permute: invalid permutation"
+      (op (Permute (value ((dims (2 3)) (type_ Float))) (axes (1))))))
+    (Error
+     ("infer_dims: Permute: invalid permutation"
+      (op (Permute (value ((dims (2 3)) (type_ Float))) (axes (1 1))))))
+    (Error
+     ("infer_dims: Permute: invalid permutation"
+      (op (Permute (value ((dims (2 3)) (type_ Float))) (axes (2 0))))))
+    (Error
+     ("infer_dims: Permute: invalid permutation"
+      (op (Permute (value ((dims (2 3)) (type_ Float))) (axes (0 -1))))))
     |}]
 ;;
 

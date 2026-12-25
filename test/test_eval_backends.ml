@@ -129,6 +129,10 @@ module Op = struct
     | Binary of Binary.t * 'value * 'value
     | Matmul of 'value * 'value
     | Transpose of 'value
+    | Permute of
+        { value : 'value
+        ; axes : Dims.t
+        }
     | Sum of
         { value : 'value
         ; dims :
@@ -224,12 +228,19 @@ let op_generator ~values_by_shape =
     | Transpose () ->
       (match
          Map.keys values_by_shape
-         |> List.filter ~f:(fun shape -> Iarray.length (Shape.dims shape) = 2)
+         |> List.filter ~f:(fun shape -> Iarray.length (Shape.dims shape) >= 2)
        with
        | [] -> return None
        | all_dims ->
          let%map value = choose all_dims >>| Map.find_exn values_by_shape >>= choose in
          Some (Op.Transpose value))
+    | Permute { value = (); axes = _ } ->
+      let%bind shape = choose (Map.keys values_by_shape) in
+      let%map value = choose (Map.find_exn values_by_shape shape)
+      and axes =
+        Generator.list_permutations (List.range 0 (Iarray.length (Shape.dims shape)))
+      in
+      Some (Op.Permute { value; axes = Iarray.of_list axes })
     | Sum { value = (); dims; keep_dims } ->
       (* Filter to operand shapes for which the sum is actually valid - this rejects bool
          shapes (sum is float-only) and, for [`Just], out-of-bounds reduction dims. *)
@@ -308,24 +319,24 @@ let%expect_test "expr_generator" =
     ( v_1 )
     --------------------------------
     arg[5]: float ->
-    v_0[5]: float = div arg arg;
-    v_1[5]: bool = lt v_0 v_0;
-    v_2[5]: float = cos arg;
+    v_0[5]: float = permute arg axes=[0];
+    v_1[5]: float = permute v_0 axes=[0];
+    v_2[5]: float = permute v_1 axes=[0];
     ( v_2 )
     --------------------------------
-    arg[4]: float ->
-    v_0[4]: float = sub arg arg;
-    v_1[4]: bool = lt arg arg;
-    v_2[4]: bool = gt arg arg;
-    v_3[4]: bool = lt arg arg;
+    arg[5]: float ->
+    v_0[5]: bool = lt arg arg;
+    v_1[5]: bool = permute v_0 axes=[0];
+    v_2[5]: bool = lt arg arg;
+    v_3[5]: bool = permute v_1 axes=[0];
     ( v_3 )
     --------------------------------
     arg[4]: float ->
-    v_0[4]: bool = gt arg arg;
-    v_1[4]: float = sin arg;
-    v_2[4]: bool = reshape v_0 dims=[4];
-    v_3[4]: float = div v_1 v_1;
-    v_4[4]: bool = lt arg v_1;
+    v_0[4]: float = cos arg;
+    v_1[4]: float = log arg;
+    v_2[4]: float = broadcast v_1 dims=[4];
+    v_3[4]: float = permute v_0 axes=[0];
+    v_4[4]: float = div v_0 v_2;
     ( v_4 )
     --------------------------------
     |}]
@@ -536,4 +547,36 @@ let%expect_test "eval grad expr vs xla" =
         let eval_result = eval ~f:(fun () -> f value) in
         let xla_result = Staged.unstage (Fox_jit.jit' ~f ()) value in
         assert (agree (Value.to_tensor_exn eval_result) (Value.to_tensor_exn xla_result))))
+;;
+
+let%expect_test "permutations and their inverses across backends" =
+  let x =
+    Tensor.Typed.arange 12
+    |> Tensor.of_typed
+    |> Tensor.reshape ~dims:[: 2; 2; 3 :]
+    |> Value.of_tensor
+  in
+  let check f =
+    let eager = eval ~f:(fun () -> f x) |> Value.to_tensor_exn in
+    let torch = Fox_torch.Pytorch.handle ~f:(fun () -> f x) |> Value.to_tensor_exn in
+    let jit = Staged.unstage (Fox_jit.jit' ~f ()) x |> Value.to_tensor_exn in
+    assert (tensors_close eager torch && tensors_close eager jit);
+    print_s [%sexp (eager : Tensor.t)]
+  in
+  let permute = Value.permute ~axes:[: 1; 2; 0 :] in
+  check permute;
+  check Value.transpose;
+  check (fun x -> permute Value.O.(x > Value.scale x 0.));
+  check (fun x ->
+    grad' ~x ~f:(fun x ->
+      let p = permute x in
+      Value.sum Value.O.(p * p)));
+  [%expect
+    {|
+    (((0 6) (1 7) (2 8)) ((3 9) (4 10) (5 11)))
+    (((0 3) (1 4) (2 5)) ((6 9) (7 10) (8 11)))
+    (((false true) (true true) (true true))
+     ((true true) (true true) (true true)))
+    (((0 2 4) (6 8 10)) ((12 14 16) (18 20 22)))
+    |}]
 ;;

@@ -186,3 +186,14 @@ let%expect_test "finite-difference gradient checks: structural ops" =
     (mean (ok true))
     |}]
 ;;
+
+let%expect_test "finite differences for a non-self-inverse permutation" =
+  let rng = Splittable_random.of_int 0 in
+  let sample dims = Tensor.normal ~dims ~rng () |> Value.of_tensor in
+  let weights = sample [: 3; 4; 2 :] in
+  check
+    ~name:"permute"
+    ~f:(fun x -> sum Value.O.(Value.permute x ~axes:[: 1; 2; 0 :] * weights))
+    (sample [: 2; 3; 4 :]);
+  [%expect {| (permute (ok true)) |}]
+;;

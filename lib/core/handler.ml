@@ -284,6 +284,9 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
         | Matmul (Value v, Var var) ->
           accum_gradient ~ct_env var (Value.matmul (Value.transpose v) cotangent)
         | Transpose (Var var) -> accum_gradient ~ct_env var (Value.transpose cotangent)
+        | Permute { value = Var var; axes } ->
+          Value.permute cotangent ~axes:(Op.inverse_permutation_exn axes)
+          |> accum_gradient ~ct_env var
         | Sum { value = Var var; dims; keep_dims } ->
           let var_shape = Expr.Var.shape var in
           (match keep_dims with
@@ -330,7 +333,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
            linear tangent equations have a transpose. *)
         | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), _)
         | Binary ((Add | Sub | Mul | Div | Eq | Gt | Lt), _, _)
-        | Matmul _ | Transpose _ | Sum _ | Broadcast _ | Reshape _ ->
+        | Matmul _ | Transpose _ | Permute _ | Sum _ | Broadcast _ | Reshape _ ->
           raise_s
             [%message
               "Invalid var/val op combination"

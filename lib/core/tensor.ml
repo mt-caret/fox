@@ -282,6 +282,13 @@ module Typed = struct
     !is_equal
   ;;
 
+  let permute t ~axes =
+    let out_dims = Iarray.map axes ~f:(Iarray.get (dims t)) in
+    let inverse = Op.inverse_permutation_exn axes in
+    init (type_ t) ~dims:out_dims ~f:(fun index ->
+      get t (Iarray.map inverse ~f:(Iarray.get index)))
+  ;;
+
   let sum_single_axis t ~axis ~keep_dim =
     let dims = Iarray.to_array (dims t) in
     let dims_length = Array.length dims in
@@ -460,12 +467,8 @@ let eval_op (op : t Op.t) =
                 (t1_dims : int iarray)
                 (t2_dims : int iarray)]))
   | Transpose (T t) ->
-    (match Typed.dims t with
-     | [: n; m :] ->
-       T
-         (Typed.init (Typed.type_ t) ~dims:[: m; n :] ~f:(fun index ->
-            Typed.get t [: index.:(1); index.:(0) :]))
-     | dims -> raise_s [%message "transpose: unsupported dimensions" (dims : int iarray)])
+    T (Typed.permute t ~axes:(Op.transpose_axes ~rank:(Typed.num_dims t)))
+  | Permute { value = T t; axes } -> T (Typed.permute t ~axes)
   | Sum { value = T t; dims = dims_to_sum; keep_dims } ->
     (match Typed.type_ t with
      | Bool -> raise_s [%message "eval_op: bool tensors not supported" (op : t Op.t)]

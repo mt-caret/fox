@@ -140,6 +140,11 @@ let handle t ~f =
           t
           ~primal:(Value.transpose a.primal)
           ~tangent:(Option.map a.tangent ~f:Value.transpose)
+      | Permute { value; axes } ->
+        dual_number
+          t
+          ~primal:(Value.permute value.primal ~axes)
+          ~tangent:(Option.map value.tangent ~f:(Value.permute ~axes))
       | Sum { value; dims; keep_dims } ->
         dual_number
           t

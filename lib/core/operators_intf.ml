@@ -18,7 +18,14 @@ module type S = sig
   val gt : t -> t -> t
   val lt : t -> t -> t
   val matmul : t -> t -> t
+
+  (** Swaps the final two axes, preserving any leading batch axes. Requires rank >= 2. *)
   val transpose : t -> t
+
+  (** [permute t ~axes] takes output axis [i] from input axis [axes.:(i)]. [axes] must
+      list each zero-based input axis exactly once. *)
+  val permute : t -> axes:int iarray -> t
+
   val reshape : t -> dims:int iarray -> t
   val sum : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
   val mean : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t

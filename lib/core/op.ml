@@ -33,6 +33,10 @@ type 'value t =
   | Binary of Binary.t * 'value * 'value
   | Matmul of 'value * 'value
   | Transpose of 'value
+  | Permute of
+      { value : 'value
+      ; axes : int iarray
+      }
   | Sum of
       { value : 'value
       ; dims : [ `Just of int Nonempty_list.t | `All ]
@@ -54,6 +58,7 @@ let map t ~f =
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
   | Matmul (a, b) -> Matmul (f a, f b)
   | Transpose a -> Transpose (f a)
+  | Permute { value; axes } -> Permute { value = f value; axes }
   | Sum { value; dims; keep_dims } -> Sum { value = f value; dims; keep_dims }
   | Broadcast { value; dims } -> Broadcast { value = f value; dims }
   | Reshape { value; dims } -> Reshape { value = f value; dims }
@@ -64,6 +69,7 @@ let to_list = function
   | Binary (_, a, b) -> [ a; b ]
   | Matmul (a, b) -> [ a; b ]
   | Transpose a -> [ a ]
+  | Permute { value; axes = _ } -> [ value ]
   | Sum { value; dims = _; keep_dims = _ } -> [ value ]
   | Broadcast { value; dims = _ } -> [ value ]
   | Reshape { value; dims = _ } -> [ value ]
@@ -97,6 +103,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     f a b
   | Matmul (a, b) -> M.matmul a b
   | Transpose a -> M.transpose a
+  | Permute { value; axes } -> M.permute value ~axes
   | Sum { value; dims; keep_dims } -> M.sum value ~dims ~keep_dims
   | Broadcast { value; dims } -> M.broadcast value ~dims
   | Reshape { value; dims } -> M.reshape value ~dims
@@ -108,6 +115,11 @@ let to_string t ~f =
   | Binary (kind, a, b) -> [%string "%{kind#Binary} %{f a} %{f b}"]
   | Matmul (a, b) -> [%string "matmul %{f a} %{f b}"]
   | Transpose a -> [%string "transpose %{f a}"]
+  | Permute { value; axes } ->
+    let axes =
+      Iarray.to_list axes |> List.map ~f:Int.to_string |> String.concat ~sep:", "
+    in
+    [%string "permute %{f value} axes=[%{axes}]"]
   | Sum { value; dims; keep_dims } ->
     let dims =
       match dims with
@@ -131,6 +143,21 @@ let to_string t ~f =
       Iarray.to_list dims |> List.map ~f:Int.to_string |> String.concat ~sep:", "
     in
     [%string "reshape %{f value} dims=[%{dims}]"]
+;;
+
+let transpose_axes ~rank =
+  if rank < 2 then invalid_arg "transpose requires at least two axes";
+  Iarray.init rank ~f:(fun i ->
+    if i = rank - 2 then rank - 1 else if i = rank - 1 then rank - 2 else i)
+;;
+
+let inverse_permutation_exn axes =
+  Iarray.create ~len:(Iarray.length axes) (-1) ~mutate:(fun inverse ->
+    for i = 0 to Iarray.length axes - 1 do
+      let axis = axes.:(i) in
+      if inverse.(axis) <> -1 then invalid_arg "duplicate axis in permutation";
+      inverse.(axis) <- i
+    done)
 ;;
 
 let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
@@ -185,15 +212,21 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     in
     { Shape.dims; type_ = T Float }
   | Transpose { dims; type_ } ->
-    let%map.Or_error dims =
-      match dims with
-      | [: n; k :] -> Ok [: k; n :]
-      | _ ->
-        Or_error.error_s
-          [%message
-            "infer_dims: Transpose: unsupported transpose dimensions" ~op:(t : Shape.t t)]
-    in
-    { Shape.dims; type_ }
+    let rank = Iarray.length dims in
+    if rank < 2
+    then
+      Or_error.error_s
+        [%message
+          "infer_dims: Transpose: unsupported transpose dimensions" ~op:(t : Shape.t t)]
+    else Ok { dims = Iarray.map (transpose_axes ~rank) ~f:(Iarray.get dims); type_ }
+  | Permute { value = { dims; type_ }; axes } ->
+    if [%equal: int iarray]
+         (Iarray.sort axes ~compare:Int.compare)
+         (Iarray.init (Iarray.length dims) ~f:Fn.id)
+    then Ok { dims = Iarray.map axes ~f:(Iarray.get dims); type_ }
+    else
+      Or_error.error_s
+        [%message "infer_dims: Permute: invalid permutation" ~op:(t : Shape.t t)]
   | Sum { value = { dims; type_ }; dims = dims_to_sum; keep_dims } ->
     let%bind.Or_error () =
       match type_ with
@@ -333,6 +366,7 @@ module Make_operators (M : sig
   let lt a b = eval (Binary (Lt, a, b))
   let matmul a b = eval (Matmul (a, b))
   let transpose a = eval (Transpose a)
+  let permute value ~axes = eval (Permute { value; axes })
 
   let sum ?(dims = `All) ?(keep_dims = false) value =
     eval (Sum { value; dims; keep_dims })

@@ -73,7 +73,7 @@ let donation_aliases (expr : _ Expr.t) =
         | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
         | _ -> None)
       |> Option.iter ~f:(offer var)
-    | Matmul _ | Transpose _ | Sum _ | Broadcast _ | Reshape _ -> ());
+    | Matmul _ | Transpose _ | Permute _ | Sum _ | Broadcast _ | Reshape _ -> ());
   List.filter_mapi outputs ~f:(fun output -> function
     | Value _ -> None
     | Var var ->
@@ -125,9 +125,10 @@ let xla_subcomp ?(aliases = []) (expr : Value.t Expr.t) arguments ~const_ops ~bu
           in
           f a b
         | Matmul ((a, _), (b, _)) -> Openxla.Op.matmul a b
-        | Transpose (a, _) ->
-          (* TODO: support arbitrary dimensions *)
-          Openxla.Op.transpose_iarray a [: 1; 0 :]
+        | Transpose (a, shape) ->
+          let rank = Iarray.length (Shape.dims shape) in
+          Openxla.Op.transpose_iarray a (Op.transpose_axes ~rank)
+        | Permute { value = a, _; axes } -> Openxla.Op.transpose_iarray a axes
         | Sum { value = value, in_shape; dims; keep_dims } ->
           let axes =
             match dims with

@@ -29,6 +29,10 @@ type 'value t =
   | Binary of Binary.t * 'value * 'value
   | Matmul of 'value * 'value
   | Transpose of 'value
+  | Permute of
+      { value : 'value
+      ; axes : int iarray
+      }
   | Sum of
       { value : 'value
       ; dims : [ `Just of int Nonempty_list.t | `All ]
@@ -48,6 +52,8 @@ val map : 'a t -> f:('a -> 'b) -> 'b t
 val to_list : 'a t -> 'a list
 val eval : (module Operators_intf.S with type t = 'a) -> 'a t -> 'a
 val to_string : 'a t -> f:('a -> string) -> string
+val transpose_axes : rank:int -> int iarray
+val inverse_permutation_exn : int iarray -> int iarray
 val infer_shape : Shape.t t -> Shape.t Or_error.t
 val infer_shape_exn : Shape.t t -> Shape.t
 

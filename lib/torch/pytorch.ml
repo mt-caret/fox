@@ -84,7 +84,8 @@ module Backend = struct
            | Gt -> Tt.gt_tensor a b
            | Lt -> Tt.lt_tensor a b)
         | Matmul (a, b) -> Tt.matmul a b
-        | Transpose a -> Tt.transpose a ~dim0:0 ~dim1:1
+        | Transpose a -> Tt.transpose a ~dim0:(-2) ~dim1:(-1)
+        | Permute { value; axes } -> Tt.permute value ~dims:(Iarray.to_list axes)
         | Sum { value; dims; keep_dims } ->
           let dim =
             match dims with
