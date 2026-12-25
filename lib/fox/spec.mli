@@ -25,6 +25,10 @@ val triple : 'a t -> 'b t -> 'c t -> ('a * 'b * 'c) t
 val tree_of_t : 'a t -> 'a -> Value_tree.t
 val t_of_tree : 'a t -> Value_tree.t -> 'a
 
+(** Change the representation of a tree with a pair of inverse functions. The PPX uses
+    this for labelled tuples. *)
+val map : 'a t -> f:('a -> 'b) -> f_inverse:('b -> 'a) -> 'b t
+
 (** Helpers used by [@@deriving fox]. *)
 val node : (string * Value_tree.t) list -> Value_tree.t
 

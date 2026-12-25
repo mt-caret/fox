@@ -104,16 +104,18 @@ module Model = struct
     Value.matmul x h + b
   ;;
 
-  let run { h1; b1; h2; b2; h3; b3 } x =
-    match Value.dims x with
-    | [: bs; 784 :] ->
-      let x (* bs x 128 *) = linear ~h:h1 ~b:b1 ~bs x |> Value.sigmoid in
-      let x (* bs x 64 *) = linear ~h:h2 ~b:b2 ~bs x |> Value.sigmoid in
-      linear ~h:h3 ~b:b3 ~bs x
-    | _ -> raise_s [%message "Invalid input dimensions" ~dims:(Value.dims x : int iarray)]
+  let%fox run (model : t) ~(x : (Value.t[@shape [ batch; 784 ]]))
+    : (Value.t[@shape [ batch; 10 ]])
+    =
+    let bs = (Value.dims x).:(0) in
+    let hidden1 : (Value.t[@shape [ batch; 128 ]]) =
+      linear ~h:model.h1 ~b:model.b1 ~bs x |> Value.sigmoid
+    in
+    let hidden2 : (Value.t[@shape [ batch; 64 ]]) =
+      linear ~h:model.h2 ~b:model.b2 ~bs hidden1 |> Value.sigmoid
+    in
+    linear ~h:model.h3 ~b:model.b3 ~bs hidden2
   ;;
-
-  let cross_entropy_loss t ~x ~y = Training.cross_entropy (run t x) y
 end
 
 let%fox loss
@@ -122,7 +124,7 @@ let%fox loss
   (y : (Value.t[@shape [ batch; 10 ]]))
   : (Value.t[@shape []])
   =
-  Model.cross_entropy_loss model ~x ~y
+  Training.cross_entropy ((Model.run [@fox]) model ~x) y
 ;;
 
 let seed = 42
@@ -133,15 +135,15 @@ module Input = Treeable.Tuple2 (Model) (Value.Tuple2)
 
 let%fox objective_and_grad
   (model : Model.t)
-  (x : (Value.t[@shape [ batch; 784 ]]))
-  (y : (Value.t[@shape [ batch; 10 ]]))
+  ~(x : (Value.t[@shape [ batch; 784 ]]))
+  ~(y : (Value.t[@shape [ batch; 10 ]]))
   : (Value.t[@shape []]) * Model.t
   =
-  let%fox objective (params : Model.t) : Value.t = Fox.Fn.call loss (params, x, y) in
-  Fox.Fn.call (Fox.grad_and_value objective) model
+  let%fox objective (params : Model.t) : Value.t = (loss [@fox]) params x y in
+  (Fox.grad_and_value objective [@fox]) model
 ;;
 
-let loss_and_grad (model, (x, y)) = Fox.Fn.call objective_and_grad (model, x, y)
+let loss_and_grad (model, (x, y)) = Fox.Fn.call objective_and_grad (model, ~x, ~y)
 
 let update model grad =
   Model.map2 model grad ~f:(fun a b -> Value.O.(a - Value.scale b learning_rate))
@@ -273,7 +275,7 @@ let train ~client ~download initial =
          ~client
          ~result:`Host
          ~f:(fun (model, (x, y)) ->
-           let logits = Model.run model x in
+           let logits = (Model.run [@fox]) model ~x in
            Training.cross_entropy logits y, logits)
          ())
   in

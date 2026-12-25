@@ -12,24 +12,43 @@ module Fn = struct
     }
   [@@deriving sexp_of]
 
-  type _ t =
+  type check_shape = Value.t Spec.t -> Value.t -> Value.t
+
+  type (_, _) with_call =
     | Fn :
         { name : string
         ; input : 'a Spec.t
         ; output : 'b Spec.t
         ; requires : (Dim.t * Dim.t) list
-        ; body : 'a -> 'b
+        ; body : check_shape:check_shape -> 'a -> 'b
+        ; curry : ('a -> 'b) -> 'call
         }
-        -> ('a -> 'b) t
+        -> ('a -> 'b, 'call) with_call
 
-  let create ?(requires = []) ~name ~input ~output body =
-    Fn { name; input; output; requires; body }
+  type 'f t = ('f, 'f) with_call
+
+  let create_with_call ?(requires = []) ~name ~input ~output ~curry body =
+    Fn { name; input; output; requires; body; curry }
   ;;
 
-  let input (type a b) (Fn fn : (a -> b) t) = fn.input
-  let output (type a b) (Fn fn : (a -> b) t) = fn.output
+  let create ?requires ~name ~input ~output body =
+    create_with_call
+      ?requires
+      ~name
+      ~input
+      ~output
+      ~curry:Core.Fn.id
+      (fun ~check_shape:_ -> body)
+  ;;
 
-  let signature (type f) (Fn fn : f t) =
+  let tupled (type a b) (Fn fn : (a -> b, _) with_call) : (a -> b) t =
+    Fn { fn with curry = Core.Fn.id }
+  ;;
+
+  let input (type a b) (Fn fn : (a -> b, _) with_call) = fn.input
+  let output (type a b) (Fn fn : (a -> b, _) with_call) = fn.output
+
+  let signature (type f) (Fn fn : (f, _) with_call) =
     { name = fn.name
     ; input = Spec.schema fn.input
     ; output = Spec.schema fn.output
@@ -37,7 +56,7 @@ module Fn = struct
     }
   ;;
 
-  let call (type a b) (Fn fn : (a -> b) t) x =
+  let call (type a b) (Fn fn : (a -> b, _) with_call) x =
     let check f =
       try f () with
       | exn -> Exn.reraise exn ("Fox function " ^ fn.name)
@@ -59,17 +78,23 @@ module Fn = struct
                   (right : int)]);
         bindings)
     in
-    let result = fn.body x in
+    let check_shape spec v =
+      check (fun () -> Spec.check_output spec v ~bindings);
+      v
+    in
+    let result = fn.body ~check_shape x in
     check (fun () -> Spec.check_output fn.output result ~bindings);
     result
   ;;
 
-  let trace (type a b) (Fn fn as t : (a -> b) t) ~in_tree_def =
+  let curried (type a b c) (Fn fn as t : (a -> b, c) with_call) = fn.curry (call t)
+
+  let trace (type a b) (Fn fn as t : (a -> b, _) with_call) ~in_tree_def =
     build_expr (Spec.treeable fn.input) (Spec.treeable fn.output) ~f:(call t) ~in_tree_def
   ;;
 end
 
-let jit (type a b) ?print_hlo (Fn.Fn fn as t : (a -> b) Fn.t) =
+let jit (type a b) ?print_hlo (Fn.Fn fn as t : (a -> b, _) Fn.with_call) =
   Fox_jit.jit
     (Spec.treeable fn.input)
     (Spec.treeable fn.output)
@@ -79,7 +104,11 @@ let jit (type a b) ?print_hlo (Fn.Fn fn as t : (a -> b) Fn.t) =
   |> Staged.unstage
 ;;
 
-let jvp (type a b) (Fn.Fn fn as t : (a -> b) Fn.t) =
+let jit_curried (type a b c) ?print_hlo (Fn.Fn fn as t : (a -> b, c) Fn.with_call) =
+  fn.curry (jit ?print_hlo t)
+;;
+
+let jvp (type a b) (Fn.Fn fn as t : (a -> b, _) Fn.with_call) =
   Fn.create
     ~name:("jvp " ^ fn.name)
     ~input:(Spec.pair fn.input fn.input)
@@ -94,7 +123,7 @@ let jvp (type a b) (Fn.Fn fn as t : (a -> b) Fn.t) =
          ~tangents)
 ;;
 
-let vjp (type a b) (Fn.Fn fn as t : (a -> b) Fn.t) =
+let vjp (type a b) (Fn.Fn fn as t : (a -> b, _) Fn.with_call) =
   Fn.create
     ~name:("vjp " ^ fn.name)
     ~input:(Spec.pair fn.input fn.output)
@@ -111,7 +140,13 @@ let vjp (type a b) (Fn.Fn fn as t : (a -> b) Fn.t) =
        y, pullback cotangents)
 ;;
 
-let differentiate (type a) ~name (Fn.Fn fn as t : (a -> Value.t) Fn.t) ~output ~result =
+let differentiate
+  (type a)
+  ~name
+  (Fn.Fn fn as t : (a -> Value.t, _) Fn.with_call)
+  ~output
+  ~result
+  =
   Fn.create
     ~name:(name ^ " " ^ fn.name)
     ~input:fn.input

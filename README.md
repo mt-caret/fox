@@ -124,7 +124,8 @@ let%fox loss
   (y : Value.t [@shape [batch]])
   : (Value.t [@shape []])
   =
-  let diff = Value.sub (Fox.Fn.call predict (model, x)) y in
+  let prediction : Value.t [@shape [batch]] = (predict [@fox]) model x in
+  let diff = Value.sub prediction y in
   Value.sum (Value.mul diff diff)
 ;;
 
@@ -135,9 +136,9 @@ let%fox train_step
   : (Value.t [@shape []]) * Model.t
   =
   let%fox objective (params : Model.t) : Value.t =
-    Fox.Fn.call loss (params, x, y)
+    (loss [@fox]) params x y
   in
-  Fox.Fn.call (Fox.grad_and_value objective) model
+  (Fox.grad_and_value objective [@fox]) model
 ;;
 
 let run_step = Fox.jit train_step
@@ -149,8 +150,9 @@ captures `x` and `y`. Both remain runtime inputs to `train_step`, so you can
 reuse the same jitted function across batches.
 [MNIST](example/mnist.ml) uses this pattern with six parameter tensors.
 
-- `Fox.Fn.call` runs under the surrounding Fox handler. Use
-  `eval ~f:(fun () -> Fox.Fn.call loss (model, x, y))` for eager execution.
+- `(loss [@fox]) model x y` calls the checked function under the surrounding
+  Fox handler. Use `eval ~f:(fun () -> (loss [@fox]) model x y)` for eager
+  execution. Unmarked `loss` remains a Fox function for transformations.
 - `Fox.Fn.signature` exposes the name, symbolic schemas and requirements.
   `Fox.Fn.input` and `Fox.Fn.output` return the typed specs.
   `Fox.Fn.trace fn ~in_tree_def` produces the existing `Expr.t`.
@@ -162,6 +164,40 @@ reuse the same jitted function across batches.
   and an output cotangent.
   Both return a Fox function that produces the value and derivative.
 
+### Calling conventions
+
+`(f [@fox])` expands to `Fox.Fn.curried f`. It works with local functions,
+module paths, aliases, and expressions such as `(chunk 4 [@fox])` after
+supplying static parameters. The resulting OCaml function supports partial
+application and reordering of labelled arguments. Fox checks the contract
+when all dynamic arguments have been supplied.
+
+```ocaml
+let%fox affine ~(scale : Value.t) (x : Value.t) ~(bias : Value.t) : Value.t =
+  Value.add (Value.mul scale x) bias
+;;
+
+let run_affine = Fox.jit_curried affine
+let shifted = run_affine ~bias:(Value.of_float 1.)
+let run_tuple = Fox.jit affine
+```
+
+| Declaration | Curried call | Tupled call |
+| --- | --- | --- |
+| Positional | `(loss [@fox]) model x y` | `Fox.Fn.call loss (model, x, y)` |
+| Mixed | `(affine [@fox]) ~bias ~scale x` | `Fox.Fn.call affine (~scale, x, ~bias)` |
+
+`shifted ~scale x` and `run_tuple (~scale, x, ~bias:(Value.of_float 1.))`
+give the same result. Tuples use declaration order and retain the labels of
+named arguments. A single argument passes through directly. Gradients use
+the same tuple structure, so `Fox.jit (Fox.grad affine) (~scale, x, ~bias)`
+returns a tuple with labels `scale` and `bias` on its first and last fields.
+
+The inferred type `('tupled, 'curried) Fox.Fn.with_call` records both calling
+conventions. Use `Fox.Fn.tupled f` where a signature requires the original
+`'f Fox.Fn.t`. Manually created functions and the results of AD transforms
+use their tupled calling convention for both forms.
+
 ### Choosing which inputs to differentiate
 
 Pass the values you want gradients for as arguments to a local `let%fox`
@@ -172,7 +208,7 @@ targets. To differentiate only the model and targets, capture `x`.
 ```ocaml
 let gradients_for x =
   let%fox objective (model : Model.t) (y : Value.t) : Value.t =
-    Fox.Fn.call loss (model, x, y)
+    (loss [@fox]) model x y
   in
   Fox.grad objective
 ;;
@@ -199,10 +235,16 @@ outer function can still propagate gradients through the capture.
 Each call binds dimension names from input axes in a fresh environment.
 Repeated names must agree across arguments and record fields. An empty
 shape `[]` means scalar. Omitting `[@shape]` leaves the rank and sizes open.
-Input checks run before the body and output checks run after it. During JIT
-these checks run while tracing, before XLA compilation or execution. The
-existing XLA path accepts float inputs and retraces on every call to observe
-changing captures.
+Input checks run before the body and output checks run after it. Inside
+`let%fox`, annotate an intermediate tensor with
+`let hidden : Value.t [@shape [batch; 128]] = ... in`. Fox checks its shape
+as soon as the binding is evaluated, using the same input dimensions and
+static parameters as the result contract. A nested `let%fox` gets a fresh
+environment. Local checks stay out of `Fox.Fn.signature`.
+
+All three checks run during eager evaluation and tracing. Under JIT they
+run before XLA compilation or execution. The existing XLA path accepts
+float inputs and retraces on every call to observe changing captures.
 
 Use leading `[@static]` parameters to construct a specialized function.
 For example, `Fox.jit (chunk 4)` accepts a vector whose length is divisible
@@ -238,7 +280,8 @@ let norm_squared =
 ```
 
 The PPX supports top-level and local nonrecursive bindings with one to three
-unlabelled dynamic arguments and explicit parameter and result types.
+dynamic arguments and explicit parameter and result types. Arguments can be
+positional or labelled. Optional arguments are unsupported.
 Group larger inputs into records. It resolves `Value.t`, `Module.t` via
 `Module.fox_spec`, pairs and triples. Use `[@fox.spec my_spec]` for a custom
 type, including a legacy dictionary wrapped with

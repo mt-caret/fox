@@ -60,6 +60,17 @@ let t_of_tree (type a) (t : a t) =
   T.t_of_tree
 ;;
 
+let map (type a b) (t : a t) ~(f : a -> b) ~(f_inverse : b -> a) =
+  let module T = struct
+    type t = b
+
+    let tree_of_t x = tree_of_t t (f_inverse x)
+    let t_of_tree x = f (t_of_tree t x)
+  end
+  in
+  tree ~schema:t.schema (module T)
+;;
+
 let node fields = Value_tree.node (String.Map.of_alist_exn fields)
 let field t tree name = t_of_tree t (Value_tree.get_exn tree name)
 

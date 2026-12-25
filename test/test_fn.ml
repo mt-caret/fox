@@ -85,14 +85,15 @@ let%fox loss
   (y : (Value.t[@shape [ batch ]]))
   : (Value.t[@shape []])
   =
-  let diff = Value.sub (Fox.Fn.call predict (model, x)) y in
+  let prediction : (Value.t[@shape [ batch ]]) = (predict [@fox]) model x in
+  let diff = Value.sub prediction y in
   Value.sum (Value.mul diff diff)
 ;;
 
 let%test_unit "record gradients, nested calls, and fresh bindings on every trace" =
   let%fox train_step (model : Model.t) (x : Value.t) (y : Value.t) : Value.t * Model.t =
-    let%fox objective (params : Model.t) : Value.t = Fox.Fn.call loss (params, x, y) in
-    Fox.Fn.call (Fox.grad_and_value objective) model
+    let%fox objective (params : Model.t) : Value.t = (loss [@fox]) params x y in
+    (Fox.grad_and_value objective [@fox]) model
   in
   let run = Fox.jit train_step in
   let model : Model.t = { w = vector [ 2.; 3. ]; bias = Value.of_float 1. } in
@@ -178,7 +179,7 @@ let%test_unit "a local objective can differentiate two inputs and capture a thir
   let%fox gradients (x : Value.t) (params : Value.t * Value.t) : Value.t * Value.t =
     let scale, bias = params in
     let%fox objective (x : Value.t) (bias : Value.t) : Value.t =
-      Fox.Fn.call affine (x, (scale, bias))
+      (affine [@fox]) x (scale, bias)
     in
     Fox.Fn.call (Fox.grad objective) (x, bias)
   in
@@ -210,7 +211,7 @@ let%test_unit "a nested Fox function can capture an outer differentiation input"
     let%fox weighted (v : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
       Value.mul weights v
     in
-    Value.sum (Fox.Fn.call weighted x)
+    Value.sum ((weighted [@fox]) x)
   in
   let run = Fox.jit (Fox.grad dot) in
   let weights = vector [ 2.; 3. ] in
@@ -288,4 +289,121 @@ let%test_unit "input contracts fail before the body runs" =
   expect_error
     (fun () -> Fox.Fn.call unbound (vector [ 1. ]))
     [ "Unbound dimension"; "unknown" ]
+;;
+
+let%test_unit "an intermediate check can fail before a valid scalar output" =
+  let calls = ref 0 in
+  let%fox reduce (x : (Value.t[@shape [ batch; width ]])) : (Value.t[@shape []]) =
+    let hidden : (Value.t[@shape [ batch; width ]]) =
+      Int.incr calls;
+      Value.transpose x
+    in
+    Value.sum hidden
+  in
+  let trace dims = Fox.Fn.trace reduce ~in_tree_def:(Value.tree_def ~dims) in
+  let _ = trace [: 2; 2 :] in
+  let mismatch =
+    [ "reduce"; "path hidden"; "axis 0"; "batch"; "expected 2"; "actual 3" ]
+  in
+  expect_error (fun () -> trace [: 2; 3 :]) mismatch;
+  [%test_eq: int] !calls 2;
+  let x = matrix [ [ 1.; 2.; 3. ]; [ 4.; 5.; 6. ] ] in
+  expect_error (fun () -> eval ~f:(fun () -> (reduce [@fox]) x)) mismatch;
+  expect_error (fun () -> Fox.jit reduce x) mismatch
+;;
+
+let%test_unit "a nested binding gets fresh dimensions and the continuation keeps its own" =
+  let%fox outer (x : (Value.t[@shape [ n; m ]])) : (Value.t[@shape []]) =
+    let%fox inner (y : (Value.t[@shape [ n; m ]])) : Value.t =
+      let (flat : (Value.t[@shape [ n * m ]])) = Value.reshape y ~dims:[: -1 :] in
+      let restored : (Value.t[@shape [ m; n ]]) = Value.transpose y in
+      Value.add restored (Value.reshape flat ~dims:(Value.dims restored))
+    in
+    let z : (Value.t[@shape [ n; m ]]) = (inner [@fox]) (Value.transpose x) in
+    Value.sum z
+  in
+  let x = matrix [ [ 1.; 2.; 3. ]; [ 4.; 5.; 6. ] ] in
+  expect_value (Fox.jit outer x) (Value.of_float 42.)
+;;
+
+let%test_unit "intermediate dimensions use the static parameter despite shadowing" =
+  let%fox blocks ~(width : (int[@static])) ~(x : (Value.t[@shape [ n ]])) : Value.t =
+    let width = 2 in
+    let h : (Value.t[@shape [ n / width; width ]]) =
+      Value.reshape x ~dims:[: -1; width :]
+    in
+    h
+  in
+  let x = vector [ 1.; 2.; 3.; 4. ] in
+  let y = eval ~f:(fun () -> (blocks ~width:2 [@fox]) ~x) in
+  expect_value y (matrix [ [ 1.; 2. ]; [ 3.; 4. ] ]);
+  expect_error
+    (fun () -> Fox.jit (blocks ~width:4) x)
+    [ "blocks"; "path h"; "shape mismatch" ]
+;;
+
+module Named = struct
+  let%fox affine ~(scale : Value.t) (x : Value.t) ~bias:(b : Value.t) : Value.t =
+    Value.O.((scale * x) + b)
+  ;;
+end
+
+let%test_unit "labels survive currying, aliases, reordered calls, JIT and gradients" =
+  let scale, x, bias = Value.of_float 2., Value.of_float 3., Value.of_float 4. in
+  let args = ~scale, x, ~bias in
+  let fn = Named.affine in
+  let%fox use (x : Value.t) : Value.t =
+    let partial = (fn [@fox]) ~bias in
+    let fn x = partial x ~scale in
+    fn x
+  in
+  let expected = Value.of_float 10. in
+  expect_value (Fox.jit use x) expected;
+  expect_value (eval ~f:(fun () -> (Named.affine [@fox]) ~bias ~scale x)) expected;
+  expect_value (Fox.jit fn args) expected;
+  let run = Fox.jit_curried fn in
+  let shifted = run ~bias in
+  expect_value (shifted x ~scale) expected;
+  let tupled : ((scale:Value.t * Value.t * bias:Value.t) -> Value.t) Fox.Fn.t =
+    Fox.Fn.tupled fn
+  in
+  expect_value (eval ~f:(fun () -> Fox.Fn.call tupled args)) expected;
+  let ~scale:ds, dx, ~bias:db = Fox.jit (Fox.grad fn) args in
+  expect_value ds x;
+  expect_value dx scale;
+  expect_value db (Value.of_float 1.)
+;;
+
+let%test_unit "labelled tuples round trip as a single argument and as a result" =
+  let%fox swap (pair : left:Value.t * right:Value.t) : right:Value.t * left:Value.t =
+    let ~left, ~right = pair in
+    ~right, ~left
+  in
+  let left, right = Value.of_float 1., Value.of_float 2. in
+  let ~right:r, ~left:l = Fox.jit swap (~left, ~right) in
+  expect_value l left;
+  expect_value r right
+;;
+
+let%test_unit "an intermediate validates existing bindings without adding new dimensions" =
+  let%fox check (x : Value.t) : Value.t =
+    let named : (Value.t[@shape [ unbound ]]) = x in
+    named
+  in
+  let x = vector [ 1.; 2. ] in
+  expect_error (fun () -> Fox.Fn.call check x) [ "check"; "Unbound dimension"; "unbound" ];
+  let%fox rank (x : Value.t) : Value.t =
+    let scalar : (Value.t[@shape []]) = x in
+    scalar
+  in
+  expect_error (fun () -> Fox.Fn.call rank x) [ "rank mismatch"; "path scalar" ]
+;;
+
+let%test_unit "positional partial application delays the contract check until the call" =
+  let%fox dot (x : (Value.t[@shape [ n ]])) (y : (Value.t[@shape [ n ]])) : Value.t =
+    Value.sum (Value.mul x y)
+  in
+  let with_x = (dot [@fox]) (vector [ 2.; 3. ]) in
+  expect_value (eval ~f:(fun () -> with_x (vector [ 1.; 2. ]))) (Value.of_float 8.);
+  expect_error (fun () -> with_x (vector [ 1. ])) [ "dot"; "path y"; "shape mismatch" ]
 ;;
