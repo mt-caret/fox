@@ -79,6 +79,29 @@ let%test_unit "type and shape errors need no download" =
   Fox_jit.release x
 ;;
 
+let%test_unit "the zero tangent of a captured device operand uploads only a scalar" =
+  let transfers = Transfers.create () in
+  let input = Tensor.Typed.create Float32 ~dims:[: 128 :] 2. |> Tensor.of_typed in
+  let weights = Value.of_tensor input |> Fox_jit.device_put ~transfers in
+  let f x = grad' ~x ~f:(fun x -> Value.sum (Value.mul x weights)) in
+  let run = Staged.unstage (Fox_jit.jit' ~transfers ~f ()) in
+  let gradient = run weights in
+  (* The weights, a zero for their captured tangent and a unit cotangent. *)
+  [%test_eq: int] (Transfers.uploaded_elements transfers) (Tensor.length input + 2);
+  [%test_eq: int] (Transfers.downloads transfers) 0;
+  assert (Tensor.allclose input (Value.to_tensor_exn gradient));
+  List.iter [ weights; gradient ] ~f:Fox_jit.release
+;;
+
+let%test_unit "constant device outputs can be differentiated without an outer handler" =
+  let scalar = Fox_jit.device_put (Value.of_float 1.) in
+  let array = Fox_jit.device_put (vector [ 2.; 3. ]) in
+  check (grad' ~x:array ~f:(fun _ -> scalar)) [ 0.; 0. ];
+  let _, tangent = jvp' ~primal:scalar ~tangent:scalar ~f:(fun _ -> array) in
+  check tangent [ 0.; 0. ];
+  List.iter [ scalar; array ] ~f:Fox_jit.release
+;;
+
 let%test_unit "invalid calls preserve donors before execution" =
   let other = Openxla.Client.cpu () in
   let x = Fox_jit.device_put (vector [ 1.; 2. ]) in

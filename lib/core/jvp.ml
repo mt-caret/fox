@@ -29,15 +29,19 @@ let dual_number t ~primal ~tangent : Dual_number.t =
   { primal; tangent; id = t.id }
 ;;
 
-let lift t value : Dual_number.t =
+let lift_value t ~operand value : Dual_number.t =
   let zeros () =
-    (* A captured traced input can be as large as an entire batch. Materialize its zero
-       tangent in the program instead of uploading another batch of zeros. *)
+    (* Build zeros for captured arrays from a scalar. An operand already requires an
+       operation handler, but a function returning a bare device constant can run without
+       one. *)
     let dims = Value.dims value in
-    match Value.coerce value ~type_id:Expr.Var.type_id with
-    | Some _ when not (Iarray.mem dims 0 ~equal:Int.equal) ->
-      Value.broadcast (Value.scalar_like value 0.) ~dims
-    | _ -> zero_tangent (Value.shape value)
+    let can_broadcast =
+      Option.is_some (Value.coerce value ~type_id:Expr.Var.type_id)
+      || (operand && Option.is_some (Value.Private.buffer value))
+    in
+    if can_broadcast && not (Iarray.mem dims 0 ~equal:Int.equal)
+    then Value.broadcast (Value.scalar_like value 0.) ~dims
+    else zero_tangent (Value.shape value)
   in
   match Value.coerce value ~type_id:Dual_number.type_id with
   | Some x when Id.equal t.id x.id -> x
@@ -47,12 +51,32 @@ let lift t value : Dual_number.t =
      | T Bool | T Int64 -> dual_number t ~primal:value ~tangent:None)
 ;;
 
+let lift t = lift_value t ~operand:false
+
 (* Empty outputs have a constant tangent. Avoid broadcasting the scalar weights and the
    zeros used by the transpose into a zero-length dimension. *)
 let masked_tangent a b ~f =
   Option.map2 a b ~f:(fun da db ->
     let dims = Value.dims da in
     if Iarray.mem dims 0 ~equal:Int.equal then zero_tangent (Value.shape da) else f da db)
+;;
+
+let unary_tangent kind ~input ~primal tangent =
+  let dims = Value.dims input in
+  (* The factors in the sqrt and sigmoid rules cannot broadcast into an empty axis. *)
+  if Iarray.mem dims 0 ~equal:Int.equal
+  then zero_tangent (Value.shape primal)
+  else (
+    match kind with
+    | Op.Unary.Neg -> Value.neg tangent
+    | Sin -> Value.O.(Value.cos input * tangent)
+    | Cos -> Value.O.(-Value.sin input * tangent)
+    | Sqrt -> Value.div tangent (Value.scale primal 2.)
+    | Exp -> Value.mul primal tangent
+    | Log -> Value.div tangent input
+    | Sigmoid ->
+      let one = Value.broadcast (Value.scalar_like primal 1.) ~dims in
+      Value.O.(primal * (one - primal) * tangent))
 ;;
 
 let extremum_tangent ~input ~primal ~dims ~keep_dims tangent =
@@ -87,57 +111,13 @@ let extremum_tangent ~input ~primal ~dims ~keep_dims tangent =
 let handle t ~f =
   Fox_effect.handle ~f ~handle:(fun op ->
     let result =
-      match Op.map op ~f:(lift t) with
-      | Unary (Neg, a) ->
+      match Op.map op ~f:(lift_value t ~operand:true) with
+      | Unary (kind, a) ->
+        let primal = Op.eval (module Value) (Unary (kind, a.primal)) in
         dual_number
           t
-          ~primal:Value.O.(-a.primal)
-          ~tangent:(Option.map a.tangent ~f:Value.neg)
-      | Unary (Sin, a) ->
-        dual_number
-          t
-          ~primal:(Value.sin a.primal)
-          ~tangent:
-            (Option.map a.tangent ~f:(fun tangent ->
-               Value.O.(Value.cos a.primal * tangent)))
-      | Unary (Cos, a) ->
-        dual_number
-          t
-          ~primal:(Value.cos a.primal)
-          ~tangent:
-            (Option.map a.tangent ~f:(fun tangent ->
-               Value.O.(-Value.sin a.primal * tangent)))
-      | Unary (Sqrt, a) ->
-        dual_number
-          t
-          ~primal:(Value.sqrt a.primal)
-          ~tangent:
-            (Option.map a.tangent ~f:(fun tangent ->
-               Value.div tangent (Value.scale (Value.sqrt a.primal) 2.)))
-      | Unary (Exp, a) ->
-        dual_number
-          t
-          ~primal:(Value.exp a.primal)
-          ~tangent:
-            (Option.map a.tangent ~f:(fun tangent ->
-               Value.O.(Value.exp a.primal * tangent)))
-      | Unary (Log, a) ->
-        dual_number
-          t
-          ~primal:(Value.log a.primal)
-          ~tangent:(Option.map a.tangent ~f:(fun tangent -> Value.div tangent a.primal))
-      | Unary (Sigmoid, a) ->
-        dual_number
-          t
-          ~primal:(Value.sigmoid a.primal)
-          ~tangent:
-            (Option.map a.tangent ~f:(fun tangent ->
-               Value.O.(
-                 Value.sigmoid a.primal
-                 * ((Value.scalar_like a.primal 1.
-                     |> Value.broadcast ~dims:(Value.dims a.primal))
-                    - Value.sigmoid a.primal)
-                 * tangent)))
+          ~primal
+          ~tangent:(Option.map a.tangent ~f:(unary_tangent kind ~input:a.primal ~primal))
       | Binary (Add, a, b) ->
         dual_number
           t
@@ -160,13 +140,15 @@ let handle t ~f =
             (Option.map2 a.tangent b.tangent ~f:(fun a_tangent b_tangent ->
                Value.O.((a_tangent * b.primal) + (a.primal * b_tangent))))
       | Binary (Div, a, b) ->
+        (* Differentiate [primal * b = a]. Squaring the denominator can underflow or
+           overflow even when the quotient and both partial derivatives are finite. *)
+        let primal = Value.div a.primal b.primal in
         dual_number
           t
-          ~primal:Value.O.(a.primal / b.primal)
+          ~primal
           ~tangent:
-            (Option.map2 a.tangent b.tangent ~f:(fun a_tangent b_tangent ->
-               Value.O.(
-                 ((a_tangent * b.primal) - (a.primal * b_tangent)) / (b.primal * b.primal))))
+            (Option.map2 a.tangent b.tangent ~f:(fun da db ->
+               Value.O.((da - (primal * db)) / b.primal)))
       | Binary (((Maximum | Minimum) as kind), a, b) ->
         let primal = Op.eval (module Value) (Binary (kind, a.primal, b.primal)) in
         dual_number

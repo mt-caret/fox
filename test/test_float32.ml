@@ -123,6 +123,46 @@ let%test_unit "derivative and JVP keep unit tangents and captured constants in f
   check_pair ~f:derivatives ~input:(scalar 0.) (scalar 0.125, scalar 0.25)
 ;;
 
+let%test_unit "division derivatives avoid overflow and underflow in squared divisors" =
+  let check type_ exponent =
+    let input = Tensor.of_lit type_ (2. ** exponent) in
+    let b = Value.of_tensor input in
+    let check_partial f sign =
+      (* At x = b, the partials of x/b and b/x are 1/b and -1/b. Rescale before comparing
+         so a tiny nonzero derivative cannot pass as zero. *)
+      let derivatives x = Value.mul b (derivative ~f ~x), Value.mul b (grad' ~f ~x) in
+      let expected = Tensor.of_lit type_ sign in
+      check_pair ~f:derivatives ~input (expected, expected)
+    in
+    check_partial (fun x -> Value.div x b) 1.;
+    check_partial (fun x -> Value.div b x) (-1.)
+  in
+  List.iter [ -80.; 80. ] ~f:(check Float32);
+  List.iter [ -600.; 600. ] ~f:(check Float)
+;;
+
+let%test_unit "unary derivatives preserve empty axes" =
+  List.iter [ Type.Float32; Float ] ~f:(fun type_ ->
+    let input = Tensor.Typed.create type_ ~dims:[: 2; 0 :] 0. |> Tensor.of_typed in
+    List.iter [ Value.sqrt; Value.sigmoid ] ~f:(fun f ->
+      let derivatives x =
+        let _, tangent = jvp' ~f ~primal:x ~tangent:x in
+        tangent, grad' ~x ~f:(fun x -> Value.sum (f x))
+      in
+      check_pair ~f:derivatives ~input (input, input)))
+;;
+
+let%test_unit "second derivatives of a quotient in forward and reverse mode" =
+  let f x =
+    let one = Value.scalar_like x 1. in
+    Value.O.(Value.exp x * Value.sigmoid x / Value.sqrt (one + x))
+  in
+  let second x = nth_order_derivative ~n:2 ~f ~x, grad' ~x ~f:(fun x -> grad' ~x ~f) in
+  List.iter [ Type.Float32; Float ] ~f:(fun type_ ->
+    let expected = Tensor.of_lit type_ 0.625 in
+    check_pair ~f:second ~input:(Tensor.of_lit type_ 0.) (expected, expected))
+;;
+
 let check_gradient ~f ~input ~loss ~gradient =
   check_pair ~f:(fun x -> grad_and_value' ~f ~x) ~input (scalar loss, gradient)
 ;;

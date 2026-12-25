@@ -79,12 +79,12 @@ let%expect_test "linearize" =
   [%expect
     {|
     v_0[]: float v_1[]: float ->
-    v_2[]: float = cos v_0;
-    v_3[]: float = mul v_2 v_1;
-    v_4[]: float = sin v_0;
-    v_5[]: float = neg v_3;
+    v_2[]: float = sin v_0;
+    v_3[]: float = cos v_0;
+    v_4[]: float = mul v_3 v_1;
+    v_5[]: float = neg v_2;
     v_6[]: float = neg v_4;
-    ( v_6, v_5 )
+    ( v_5, v_6 )
     |}];
   let expr =
     build_expr'
@@ -97,9 +97,9 @@ let%expect_test "linearize" =
   [%expect
     {|
     v_0[]: float ->
-    v_1[]: float = cos v_0;
-    v_2[]: float = sin v_0;
-    v_3[]: float = neg v_2;
+    v_1[]: float = sin v_0;
+    v_2[]: float = cos v_0;
+    v_3[]: float = neg v_1;
     ( v_3 )
     |}];
   let _y, f_lin = eval ~f:(fun () -> linearize' ~f ~primals:(Value.of_float 0.)) in
