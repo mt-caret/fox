@@ -66,10 +66,14 @@ let extremum_tangent ~input ~primal ~dims ~keep_dims tangent =
     let mask = Value.eq input (Value.broadcast kept ~dims:input_dims) in
     let fill x = Value.broadcast (Value.of_float x) ~dims:input_dims in
     let zero = fill 0. in
-    let sum_selected on_true =
-      Value.select ~mask ~on_true ~on_false:zero |> Value.sum ~dims ~keep_dims
+    let selected on_true = Value.select ~mask ~on_true ~on_false:zero in
+    (* Divide before summing so large finite tied tangents need not overflow. *)
+    let count =
+      selected (fill 1.)
+      |> Value.sum ~dims ~keep_dims:true
+      |> Value.broadcast ~dims:input_dims
     in
-    Value.div (sum_selected tangent) (sum_selected (fill 1.)))
+    Value.div (selected tangent) count |> Value.sum ~dims ~keep_dims)
 ;;
 
 let handle t ~f =
@@ -163,7 +167,7 @@ let handle t ~f =
             (masked_tangent a.tangent b.tangent ~f:(fun da db ->
                Value.select
                  ~mask:(Value.eq a.primal b.primal)
-                 ~on_true:(Value.scale (Value.add da db) 0.5)
+                 ~on_true:(Value.add (Value.scale da 0.5) (Value.scale db 0.5))
                  ~on_false:
                    (Value.select
                       ~mask:(Value.eq primal a.primal)

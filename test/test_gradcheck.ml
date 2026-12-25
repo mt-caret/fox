@@ -262,6 +262,20 @@ let%expect_test "finite differences for a non-self-inverse permutation" =
   [%expect {| (permute (ok true)) |}]
 ;;
 
+let%expect_test "finite differences through batched attention with repeated keys" =
+  let rng = Splittable_random.of_int 1 in
+  let sample () = Tensor.normal ~dims:[: 2; 3; 2 :] ~rng () |> Value.of_tensor in
+  let weights = sample () in
+  let f x =
+    let keys = Value.gather x ~dim:1 ~indices:[: 2; 0; 2 :] in
+    let scores = Value.matmul x (Value.transpose keys) in
+    let attended = Value.matmul (Value.softmax scores ~dim:2) keys in
+    sum Value.O.(attended * weights)
+  in
+  check ~name:"attention" ~f (sample ());
+  [%expect {| (attention (ok true)) |}]
+;;
+
 let%expect_test "finite differences for both matmul operands" =
   let rng = Splittable_random.of_int 0 in
   let sample dims = Tensor.normal ~dims ~rng () |> Value.of_tensor in

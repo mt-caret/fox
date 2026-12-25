@@ -656,6 +656,19 @@ let%expect_test "extrema share derivatives equally across ties" =
   [%expect {| ((0 0 2) (0 3 3)) |}]
 ;;
 
+let%test_unit "averaging tied extrema keeps large finite tangents finite" =
+  let x = Value.of_tensor (Tensor.of_list Float [ 1.; 1. ]) in
+  let tangent = Value.of_tensor (Tensor.of_list Float [ 1e308; 1e308 ]) in
+  let check f expected =
+    let actual = compare_backends x ~f:(fun primal -> jvp' ~f ~primal ~tangent |> snd) in
+    [%test_result: bool]
+      (Tensor.allclose actual (Value.to_tensor_exn expected))
+      ~expect:true
+  in
+  check (fun x -> Value.maximum x x) tangent;
+  check (fun x -> Value.min x) (Value.of_float 1e308)
+;;
+
 let%expect_test "extrema of empty slices have constant identities" =
   let x = Value.of_tensor (Tensor.of_list2_exn Float [ []; [] ]) in
   check_backends x ~f:(fun x -> Value.min x ~dims:(`Just [ -1 ]) ~keep_dims:true);
