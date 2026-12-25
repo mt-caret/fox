@@ -7,6 +7,33 @@ let check value ~expected =
   then raise_s [%message "CUDA result mismatch" (expected : Tensor.t) (actual : Tensor.t)]
 ;;
 
+let check_attention client x =
+  (* Two batches of scalar queries. Reusing a key exercises accumulation in the gather
+     transpose, and a large common shift tests stable softmax. *)
+  let loss x =
+    let q = Value.reshape x ~dims:[: 2; 3; 1 :] in
+    let kv = Value.gather q ~dim:1 ~indices:[: 0; 1; 0 :] in
+    let scores = Value.matmul q (Value.permute kv ~axes:[: 0; 2; 1 :]) in
+    let offset = Value.broadcast (Value.of_float 1000.) ~dims:(Value.dims scores) in
+    let weights = Value.softmax ~dim:2 (Value.add scores offset) in
+    let context = Value.matmul weights kv in
+    let first = Value.slice context ~dim:1 ~start:0 ~stop:1 in
+    let last = Value.slice context ~dim:1 ~start:2 ~stop:3 in
+    Value.concat [ first; last ] ~dim:1 |> Value.sum
+  in
+  let f x = grad_and_value' ~f:loss ~x in
+  let reference, reference_grad = eval ~f:(fun () -> f x) in
+  let run =
+    Staged.unstage (Fox_jit.jit (module Value) (module Value.Tuple2) ~client ~f ())
+  in
+  let result, gradient = run x in
+  assert (Float.is_finite (Value.to_float_exn result));
+  Tensor.Typed.iter (Value.to_typed_tensor_exn Float gradient) ~f:(fun x ->
+    assert (Float.is_finite x));
+  check result ~expected:(Value.to_tensor_exn reference);
+  check gradient ~expected:(Value.to_tensor_exn reference_grad)
+;;
+
 let () =
   let client = Openxla.Client.gpu ~memory_fraction:0.1 () in
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
@@ -29,6 +56,7 @@ let () =
     Tensor.of_list2_exn Float [ [ 1.; -1. ]; [ 0.; 2. ]; [ -1.; 1. ] ] |> Value.of_tensor
   in
   let y, positive = predict (x, w) in
+  check_attention client x;
   check y ~expected:(Tensor.of_list2_exn Float [ [ -2.; 6. ]; [ 3.; -3. ] ]);
   check positive ~expected:(Tensor.of_list2_exn Bool [ [ false; true ]; [ true; false ] ]);
   let gradient =
