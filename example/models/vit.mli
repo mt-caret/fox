@@ -4,4 +4,4 @@
 open! Core
 open! Fox_core
 
-val example : Model.t
+val example : Value.t Model.t

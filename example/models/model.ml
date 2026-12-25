@@ -1,9 +1,9 @@
 open! Core
 open! Fox_core
 
-type t =
+type 'a t =
   { summary : string
-  ; input : Value.t
-  ; forward : Value.t -> Value.t
+  ; input : 'a
+  ; forward : 'a -> Value.t
   ; expected : Tensor.t
   }
