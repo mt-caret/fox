@@ -21,17 +21,116 @@ let tensor_of_buffer (buffer @ local) ~shape =
     |> Tensor.of_typed
 ;;
 
-let buffer_of_tensor (scope @ local) client (Tensor.T tensor) = exclave_
+let buffer_of_tensor client (Tensor.T tensor) : Openxla.Buffer.t @ unique =
   match Tensor.Typed.type_ tensor with
-  | Float ->
-    Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_bigarray tensor)
+  | Float -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_bigarray tensor)
   | Float32 ->
-    Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_float32_bigarray tensor)
-  | Bool ->
-    Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_char_bigarray tensor)
-  | Int64 ->
-    Openxla.Buffer.of_bigarray_in scope client (Tensor.Private.to_int64_bigarray tensor)
+    Openxla.Buffer.of_bigarray client (Tensor.Private.to_float32_bigarray tensor)
+  | Bool -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_char_bigarray tensor)
+  | Int64 -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_int64_bigarray tensor)
 ;;
+
+module Transfers = struct
+  type t =
+    { mutable uploads : int
+    ; mutable downloads : int
+    ; mutable uploaded_elements : int
+    ; mutable downloaded_elements : int
+    ; mutable donations : int
+    }
+  [@@deriving fields ~getters, sexp_of]
+
+  let create () =
+    { uploads = 0
+    ; downloads = 0
+    ; uploaded_elements = 0
+    ; downloaded_elements = 0
+    ; donations = 0
+    }
+  ;;
+
+  let elements shape = Iarray.fold (Shape.dims shape) ~init:1 ~f:( * )
+
+  let upload t shape =
+    t.uploads <- t.uploads + 1;
+    t.uploaded_elements <- t.uploaded_elements + elements shape
+  ;;
+
+  let download t ~shape (buffer @ local) =
+    let tensor = tensor_of_buffer buffer ~shape in
+    t.downloads <- t.downloads + 1;
+    t.downloaded_elements <- t.downloaded_elements + elements shape;
+    tensor
+  ;;
+end
+
+module Device = struct
+  type state =
+    | Live of Openxla.Buffer.t @@ many
+    | Donated
+    | Released
+
+  type t =
+    { client : Openxla.Client.t
+    ; state : state Unique.Ref.t
+    }
+
+  type Value.Private.buffer += Xla of t
+
+  let get value =
+    match Value.Private.buffer value with
+    | None -> None
+    | Some (Xla t) -> Some t
+    | Some _ -> invalid_arg "Fox: incompatible device backend"
+  ;;
+
+  let unavailable = function
+    | Released -> invalid_arg "Fox: device value has been released"
+    | Donated -> invalid_arg "Fox: device value has been donated"
+    | Live _ -> assert false
+  ;;
+
+  let retain t : Openxla.Buffer.t @ unique =
+    match Unique.Ref.exchange t.state Released with
+    | Live b ->
+      (match Openxla.Buffer.retain (borrow_ b) with
+       | borrowed ->
+         Unique.Ref.set t.state (Live b);
+         borrowed
+       | exception exn ->
+         Unique.Ref.set t.state (Live b);
+         raise exn)
+    | Donated ->
+      Unique.Ref.set t.state Donated;
+      unavailable Donated
+    | Released -> unavailable Released
+  ;;
+
+  let consume t ~donate =
+    let state =
+      match donate with
+      | true -> Donated
+      | false -> Released
+    in
+    match Unique.Ref.exchange t.state state with
+    | Live b -> Openxla.Buffer.release b
+    | Donated ->
+      Unique.Ref.set t.state Donated;
+      if donate then unavailable Donated
+    | Released ->
+      Unique.Ref.set t.state Released;
+      if donate then unavailable Released
+  ;;
+
+  let create client ~shape ~transfers (buffer @ unique) =
+    let state = Unique.Ref.make (Live buffer) in
+    let t = { client; state } in
+    let download () =
+      Openxla.Buffer.with_release (retain t) (Transfers.download transfers ~shape)
+    in
+    Value.Private.of_buffer ~shape ~buffer:(Xla t) ~download
+  ;;
+end
 
 let constant builder (Tensor.T tensor) =
   match Tensor.Typed.type_ tensor with
@@ -121,22 +220,10 @@ let index_bounds (expr : Value.t Expr.t) =
       Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
       bounds
   in
-  let bounds =
-    List.fold expr.equations ~init:Expr.Var.Map.empty ~f:(fun bounds { op; var = _ } ->
-      match Op.index_bound op ~dims:Expr.Atom.dims with
-      | Some (indices, size) -> add bounds indices size
-      | None -> bounds)
-  in
-  let host = expr.parameters @ Map.keys expr.consts in
-  let device = List.fold host ~init:bounds ~f:Map.remove in
-  let checks = List.map host ~f:(Map.find bounds) in
-  let check inputs consts =
-    if Map.length bounds > Map.length device
-    then
-      List.iter2_exn checks (inputs @ consts) ~f:(fun bound tensor ->
-        Option.iter bound ~f:(fun size -> Tensor.check_indices_exn tensor ~size))
-  in
-  check, device
+  List.fold expr.equations ~init:Expr.Var.Map.empty ~f:(fun bounds { op; var = _ } ->
+    match Op.index_bound op ~dims:Expr.Atom.dims with
+    | Some (indices, size) -> add bounds indices size
+    | None -> bounds)
 ;;
 
 let index_vector (indices, shape) =
@@ -337,7 +424,164 @@ let xla_subcomp
    compilation accumulates threads (thousands on a many-core host) between collections. *)
 let default_client = lazy (Openxla.Client.cpu ())
 
-let compile ?client ?(print_hlo = false) ~bounds (expr : Value.t Expr.t) =
+let client_or_default = function
+  | None -> Lazy.force default_client
+  | Some client -> client
+;;
+
+let release value = Option.iter (Device.get value) ~f:(Device.consume ~donate:false)
+let is_device value = Option.is_some (Device.get value)
+
+(* The binding charges native buffer sizes to the OCaml GC. Device allocators can still
+   run short before a major cycle finishes. Collect after 128 MiB of growth above the last
+   live set, so a large stable model does not force a GC per step. *)
+let pressure_check client =
+  match Openxla.Client.bytes_in_use client with
+  | None -> Fn.ignore
+  | Some _ ->
+    let live = ref 0L in
+    fun () ->
+      (match Openxla.Client.bytes_in_use client with
+       | None -> ()
+       | Some used ->
+         if Int64.(used - !live >= 134_217_728L)
+         then (
+           Gc.full_major ();
+           live := Option.value (Openxla.Client.bytes_in_use client) ~default:used)
+         else live := Int64.min used !live)
+;;
+
+let retry_allocation (f : unit -> 'a @ unique) : 'a @ unique =
+  match f () with
+  | exception Openxla.Error message
+    when String.is_prefix message ~prefix:"RESOURCE_EXHAUSTED:" ->
+    Gc.full_major ();
+    f ()
+  | x -> x
+;;
+
+let prepare client ~transfers value : Openxla.Buffer.t @ unique =
+  match Device.get value with
+  | Some device ->
+    if not (phys_equal client device.client)
+    then invalid_arg "Fox: device value belongs to a different OpenXLA client";
+    Device.retain device
+  | None ->
+    let tensor = Value.to_tensor_exn value in
+    let buffer = buffer_of_tensor client tensor in
+    Transfers.upload transfers (Value.shape value);
+    buffer
+;;
+
+let device_put ?client ?(transfers = Transfers.create ()) value =
+  let client = client_or_default client in
+  let buffer = retry_allocation (fun () -> prepare client ~transfers value) in
+  Device.create client ~shape:(Value.shape value) ~transfers buffer
+;;
+
+(* Prepare every argument before relinquishing any owner. Retaining an input keeps
+   ordinary values live. For donated values the remaining handle belongs to the execution,
+   so PJRT can reuse storage unless another owner still needs it. *)
+let arguments client ~transfers values ~donors =
+  let rec loop = function
+    | [] ->
+      List.iter donors ~f:(Device.consume ~donate:true);
+      ([] : Openxla.Executable.argument list @ unique)
+    | value :: rest ->
+      let buffer = prepare client ~transfers value in
+      (match loop rest with
+       | tail -> Openxla.Executable.Donate buffer :: tail
+       | exception exn ->
+         Openxla.Buffer.release buffer;
+         raise exn)
+  in
+  loop values
+;;
+
+let rec release_buffers (buffers @ unique) =
+  match buffers with
+  | [] -> ()
+  | b :: rest ->
+    Openxla.Buffer.release b;
+    release_buffers rest
+;;
+
+let results client ~transfers ~result ~shapes ~checked (buffers @ unique) =
+  let download shape (buffer @ unique) =
+    Openxla.Buffer.with_release buffer (Transfers.download transfers ~shape)
+  in
+  let rec loop i acc (buffers @ unique) =
+    match buffers with
+    | [] -> List.rev acc
+    | b :: rest ->
+      let shape = Iarray.get shapes i in
+      (match
+         if checked && i = Iarray.length shapes - 1
+         then (
+           if not (Tensor.item_exn Bool (download shape b))
+           then invalid_arg "Fox: index out of bounds";
+           acc)
+         else (
+           if Option.is_some (Openxla.Buffer.donated_parameter (borrow_ b))
+           then transfers.donations <- transfers.donations + 1;
+           let value =
+             match result with
+             | `Host -> Value.of_tensor (download shape b)
+             | `Device -> Device.create client ~shape ~transfers b
+           in
+           value :: acc)
+       with
+       | acc -> loop (i + 1) acc rest
+       | exception exn ->
+         release_buffers rest;
+         List.iter acc ~f:release;
+         raise exn)
+  in
+  loop 0 [] buffers
+;;
+
+(* An explicit weight update can reuse its input even when differentiation reads that
+   weight on several paths. The compiler decides when reuse is safe. *)
+let aliases_with_donors expr donors =
+  let inferred = donation_aliases expr in
+  let rec assign donors available =
+    match donors with
+    | [] -> []
+    | parameter :: rest ->
+      let input = List.nth_exn expr.Expr.parameters parameter in
+      (match
+         List.find available ~f:(fun (_, output) ->
+           Shape.equal (Expr.Var.shape input) (Expr.Atom.shape output))
+       with
+       | None -> assign rest available
+       | Some (output, _) ->
+         let available = List.filter available ~f:(fun (index, _) -> index <> output) in
+         { Openxla.Computation.parameter; output } :: assign rest available)
+  in
+  match donors with
+  | [] -> inferred
+  | _ ->
+    (* Prefer an existing single-use path over an arbitrary output of the same shape. *)
+    let selected, other =
+      List.partition_tf inferred ~f:(fun alias ->
+        List.mem donors alias.parameter ~equal:Int.equal)
+    in
+    let unpaired =
+      List.filter donors ~f:(fun i ->
+        not (List.exists selected ~f:(fun a -> a.parameter = i)))
+    in
+    let available =
+      List.filter_mapi (Nonempty_list.to_list expr.return_vals) ~f:(fun i output ->
+        if List.exists selected ~f:(fun a -> a.output = i) then None else Some (i, output))
+    in
+    let extra = assign unpaired available in
+    selected
+    @ extra
+    @ List.filter other ~f:(fun a ->
+      not (List.exists extra ~f:(fun paired -> paired.output = a.output)))
+;;
+
+let compile ?client ?(print_hlo = false) ~donors ~bounds (expr : Value.t Expr.t) =
   (* A fresh builder per compilation. An XLA builder records its first error and replays
      it from every subsequent [build], so a single process-global builder would let one
      failed compilation poison every later (even unrelated, valid) one. *)
@@ -362,59 +606,92 @@ let compile ?client ?(print_hlo = false) ~bounds (expr : Value.t Expr.t) =
           (Expr.Var.shape var) ))
     |> Expr.Var.Map.of_alist_exn
   in
-  let aliases = donation_aliases expr in
-  let donate_inputs = not (List.is_empty aliases) in
+  let aliases = aliases_with_donors expr donors in
   let computation, out_shapes =
     xla_subcomp ~aliases expr xla_params ~const_ops ~builder ~bounds
   in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
-  let client =
-    Option.value_or_thunk client ~default:(fun () -> Lazy.force default_client)
-  in
+  let client = client_or_default client in
   let executable = Openxla.Executable.compile client computation in
-  let out_shapes = Iarray.of_list out_shapes in
-  fun inputs const_values ->
-    (* Each call uploads fresh copies, including captured constants. Donation consumes
-       those device buffers and leaves all Fox host tensors usable. *)
-    Openxla.Executable.run_map
-      ~donate_inputs
-      executable
-      ~inputs:(fun scope -> exclave_
-        let upload tensors = exclave_
-          (List.map [@alloc stack]) tensors ~f:(buffer_of_tensor scope client)
-        in
-        let inputs = upload inputs in
-        let const_values = upload const_values in
-        (List.append [@alloc stack]) inputs const_values |> Iarray.Local.of_list)
-      ~f:(fun i buffer -> tensor_of_buffer buffer ~shape:out_shapes.:(i))
+  let shapes = Iarray.of_list out_shapes in
+  let checked = not (Map.is_empty bounds) in
+  let check_pressure = pressure_check client in
+  fun ~transfers ~result inputs consts ->
+    check_pressure ();
+    let donors =
+      List.map donors ~f:(fun i ->
+        match Device.get (List.nth_exn inputs i) with
+        | Some d -> d
+        | None -> invalid_arg "Fox: donation requires a device value")
+    in
+    let prepare () : Openxla.Executable.argument list @ unique =
+      arguments client ~transfers (inputs @ consts) ~donors
+    in
+    (* A failed execution may already have consumed its donors. With explicit donation
+       only preparation can be safely retried. *)
+    let buffers =
+      match donors with
+      | [] ->
+        retry_allocation (fun () ->
+          Openxla.Executable.run_donating executable (prepare ()))
+      | _ -> Openxla.Executable.run_donating executable (retry_allocation prepare)
+    in
+    results client ~transfers ~result ~shapes ~checked buffers
+;;
+
+(* Validate host IDs before any upload or donation. Only device variables need the extra
+   scalar result. The locations of those checks are part of the program key. *)
+let check_host_indices expr inputs consts =
+  let bounds = index_bounds expr in
+  if Map.is_empty bounds
+  then bounds
+  else (
+    let remove_checked bounds var value =
+      match Map.find bounds var with
+      | Some size when not (is_device value) ->
+        Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
+        Map.remove bounds var
+      | None | Some _ -> bounds
+    in
+    let bounds = List.fold2_exn expr.parameters inputs ~init:bounds ~f:remove_checked in
+    List.fold2_exn (Map.keys expr.consts) consts ~init:bounds ~f:remove_checked)
+;;
+
+let compile_for_host ?client ?print_hlo ~bounds expr =
+  let run = compile ?client ?print_hlo ~donors:[] ~bounds expr in
+  fun args consts ->
+    run
+      ~transfers:(Transfers.create ())
+      ~result:`Host
+      (List.map args ~f:Value.of_tensor)
+      (List.map consts ~f:Value.of_tensor)
+    |> List.map ~f:Value.to_tensor_exn
 ;;
 
 let xla_callable ?client ?print_hlo expr =
-  let check_indices, bounds = index_bounds expr in
-  let run = compile ?client ?print_hlo ~bounds expr in
-  Staged.stage (fun inputs const_values ->
-    check_indices inputs const_values;
-    let outputs = run inputs const_values in
-    let outputs =
-      match Map.is_empty bounds with
-      | true -> outputs
-      | false ->
-        if not (Tensor.item_exn Bool (Iarray.last_exn outputs))
-        then invalid_arg "Fox: index out of bounds";
-        Iarray.sub outputs ~pos:0 ~len:(Iarray.length outputs - 1)
-    in
-    Nonempty_list.of_iarray outputs |> Option.value_exn)
+  let run = compile_for_host ?client ?print_hlo ~bounds:(index_bounds expr) expr in
+  Staged.stage (fun args consts -> run args consts |> Nonempty_list.of_list_exn)
 ;;
 
 module For_testing = struct
-  let compile_unchecked ?client expr = compile ?client ~bounds:Expr.Var.Map.empty expr
+  let compile_unchecked ?client expr =
+    let run = compile_for_host ?client ~bounds:Expr.Var.Map.empty expr in
+    fun args consts -> run args consts |> Iarray.of_list
+  ;;
 end
 
 module Structure = struct
-  (* The value-free structure of a traced program - the compilation cache key. *)
-  type t = unit Expr.t [@@deriving compare, hash, sexp_of]
+  type t = unit Expr.t * int list * Expr.Var.t list [@@deriving compare, hash, sexp_of]
 end
+
+let donor_positions inputs selected =
+  List.map selected ~f:(fun value ->
+    match List.findi inputs ~f:(fun _ input -> phys_equal value input) with
+    | None -> invalid_arg "Fox: only inputs can be donated"
+    | Some (index, _) -> index)
+  |> List.dedup_and_sort ~compare:Int.compare
+;;
 
 (* [jit] returns a reusable function that traces [f] on every call and reuses a compiled
    executable cached by the program's [Structure.t] (the traced [expr] with all values
@@ -433,6 +710,9 @@ let jit
   (module Out : Treeable_intf.S with type t = out)
   ?client
   ?print_hlo
+  ?(result = `Device)
+  ?(donate = fun _ -> [])
+  ?(transfers = Transfers.create ())
   ~f
   ()
   : (in_ -> out) Staged.t
@@ -440,28 +720,28 @@ let jit
   let cache = Hashtbl.create (module Structure) in
   Staged.stage (fun input ->
     let input_tree = In.tree_of_t input in
-    let input_tree_def = Value_tree.to_def input_tree in
-    let flattened_input_tensors =
-      Value_tree.flatten input_tree |> List.map ~f:Value.to_tensor_exn
-    in
-    let expr = build_expr (module In) (module Out) ~f ~in_tree_def:input_tree_def in
+    let in_tree_def = Value_tree.to_def input_tree in
+    let inputs = Value_tree.flatten input_tree in
+    let donors = donor_positions inputs (donate input) in
+    let expr = build_expr (module In) (module Out) ~f ~in_tree_def in
+    let consts = Map.data expr.consts in
+    let bounds = check_host_indices expr inputs consts in
     let callable =
       Hashtbl.find_or_add
         cache
-        (Expr.map expr ~f:(fun _ -> ()))
-        ~default:(fun () -> xla_callable ?client ?print_hlo expr |> Staged.unstage)
+        (Expr.map expr ~f:(fun _ -> ()), donors, Map.keys bounds)
+        ~default:(fun () -> compile ?client ?print_hlo ~donors ~bounds expr)
     in
-    let const_values = Map.data expr.consts |> List.map ~f:Value.to_tensor_exn in
-    let output =
-      callable flattened_input_tensors const_values
-      |> Nonempty_list.to_list
-      |> List.map ~f:Value.of_tensor
-    in
-    Value_tree.unflatten output ~def:expr.out_tree_def |> Out.t_of_tree)
+    let outputs = callable ~transfers ~result inputs consts in
+    match Value_tree.unflatten outputs ~def:expr.out_tree_def |> Out.t_of_tree with
+    | result -> result
+    | exception exn ->
+      List.iter outputs ~f:release;
+      raise exn)
 ;;
 
-let jit' ?client ?print_hlo ~f () =
-  jit (module Value) (module Value) ?client ?print_hlo ~f ()
+let jit' ?client ?print_hlo ?result ?donate ?transfers ~f () =
+  jit (module Value) (module Value) ?client ?print_hlo ?result ?donate ?transfers ~f ()
 ;;
 
 let foo x = Value.O.(x * (x + Value.of_float 3.))

@@ -34,7 +34,8 @@ let check_attention client x =
   Tensor.Typed.iter (Value.to_typed_tensor_exn type_ gradient) ~f:(fun x ->
     assert (Float.is_finite x));
   check result ~expected:(Value.to_tensor_exn reference);
-  check gradient ~expected:(Value.to_tensor_exn reference_grad)
+  check gradient ~expected:(Value.to_tensor_exn reference_grad);
+  List.iter [ result; gradient ] ~f:Fox_jit.release
 ;;
 
 let check_indices client =
@@ -56,12 +57,14 @@ let check_indices client =
    | _ -> failwith "CUDA accepted an out-of-bounds index");
   let loss, gradient = run (batch false) in
   check loss ~expected:(Tensor.of_lit Float 10.);
-  check gradient ~expected:(Tensor.of_list Float [ 0.; 2. ])
+  check gradient ~expected:(Tensor.of_list Float [ 0.; 2. ]);
+  List.iter [ loss; gradient ] ~f:Fox_jit.release
 ;;
 
 let () =
   let client = Openxla.Client.gpu ~memory_fraction:0.1 () in
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
+  Device.run client;
   let module Pair = Treeable.Tuple2 (Value) (Value) in
   let predict =
     Staged.unstage
@@ -69,6 +72,7 @@ let () =
          (module Pair)
          (module Pair)
          ~client
+         ~result:`Host
          ~f:(fun (x, w) ->
            let y = Value.matmul x w in
            y, Value.O.(y > Value.neg y))
@@ -91,6 +95,7 @@ let () =
     Staged.unstage
       (Fox_jit.jit'
          ~client
+         ~result:`Host
          ~f:(fun x -> grad' ~x ~f:(fun v -> Value.sum Value.O.(v * v)))
          ())
   in
@@ -98,7 +103,9 @@ let () =
     (gradient x)
     ~expected:(Tensor.of_list2_exn Float [ [ 2.; 4.; 6. ]; [ 4.; 0.; -2. ] ]);
   (* Elementwise square can reuse the freshly uploaded device copy of [x]. *)
-  let square = Staged.unstage (Fox_jit.jit' ~client ~f:(fun x -> Value.O.(x * x)) ()) in
+  let square =
+    Staged.unstage (Fox_jit.jit' ~client ~result:`Host ~f:(fun x -> Value.O.(x * x)) ())
+  in
   let squares = Tensor.of_list2_exn Float [ [ 1.; 4.; 9. ]; [ 4.; 0.; 1. ] ] in
   check (square x) ~expected:squares;
   (* All three executables are warm. Reusing them should release the device buffers on

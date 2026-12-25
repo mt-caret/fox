@@ -27,7 +27,9 @@ val of_tensor : Tensor.t -> t
 (** Create a rank-one Int64 tensor of indices. *)
 val indices : int iarray -> t
 
+(** Reading a device value copies it to a fresh host tensor. *)
 val to_typed_tensor_exn : 'a Type.t -> t -> 'a Tensor.Typed.t
+
 val to_tensor_exn : t -> Tensor.t
 
 (** A floating-point scalar, defaulting to [Float] (float64). *)
@@ -48,3 +50,11 @@ module Tuple2 : sig
 end
 
 module On_id : Comparable.S_plain with type t := t
+
+(** Storage hooks for backends that keep values off the host. *)
+module Private : sig
+  type buffer = ..
+
+  val of_buffer : shape:Shape.t -> buffer:buffer -> download:(unit -> Tensor.t) -> t
+  val buffer : t -> buffer option
+end

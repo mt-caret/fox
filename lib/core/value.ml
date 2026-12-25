@@ -21,15 +21,35 @@ let of_typed_tensor (type a) (tensor : a Tensor.Typed.t) =
 let of_tensor (Tensor.T tensor) = of_typed_tensor tensor
 let indices values = of_tensor (Tensor.indices values)
 
-let to_typed_tensor_exn type_ t =
-  coerce_exn t ~type_id:(Type.type_equal_id type_ |> Tensor.Typed.type_equal_id)
-;;
+module Private = struct
+  type buffer = ..
+
+  type storage =
+    { buffer : buffer
+    ; download : unit -> Tensor.t
+    }
+
+  let device =
+    Type_equal.Id.create ~name:"Tensor" (fun t -> [%sexp_of: Tensor.t] (t.download ()))
+  ;;
+
+  let of_buffer ~shape ~buffer ~download =
+    create ~value:{ buffer; download } ~type_id:device ~shape
+  ;;
+
+  let buffer t = Option.map (coerce t ~type_id:device) ~f:(fun t -> t.buffer)
+end
 
 let to_tensor_exn t =
-  let (T type_) = shape t |> Shape.type_ in
-  Tensor.T
-    (coerce_exn t ~type_id:(Type.type_equal_id type_ |> Tensor.Typed.type_equal_id))
+  match coerce t ~type_id:Private.device with
+  | Some storage -> storage.download ()
+  | None ->
+    let (T type_) = type_ t in
+    Tensor.T
+      (coerce_exn t ~type_id:(Type.type_equal_id type_ |> Tensor.Typed.type_equal_id))
 ;;
+
+let to_typed_tensor_exn type_ t = to_tensor_exn t |> Tensor.to_typed_exn type_
 
 let of_float ?(type_ : float Type.t = Float) x =
   of_typed_tensor (Tensor.Typed.of_lit type_ x)

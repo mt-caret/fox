@@ -1,6 +1,6 @@
 (library
  (name fox_jit)
  (inline_tests)
- (libraries core fox_core openxla)
+ (libraries core fox_core openxla unique)
  (preprocess
   (pps ppx_jane)))

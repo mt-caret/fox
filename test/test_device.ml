@@ -1,0 +1,165 @@
+open! Core
+open! Fox_core
+module Transfers = Fox_jit.Transfers
+
+let vector xs = Value.of_tensor (Tensor.of_list Float xs)
+
+let check value expected =
+  let actual = Value.to_tensor_exn value in
+  let expected = Tensor.of_list Float expected in
+  if not (Tensor.allclose actual expected)
+  then raise_s [%message (expected : Tensor.t) (actual : Tensor.t)]
+;;
+
+let reject ~substring f =
+  match f () with
+  | exception Invalid_argument message -> assert (String.is_substring message ~substring)
+  | _ -> failwith "Expected an invalid device operation"
+;;
+
+let%test_unit "resident updates agree with host execution without any intermediate copies"
+  =
+  let transfers = Transfers.create () in
+  let f x = Value.O.(x * x) in
+  let host = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
+  let step = Staged.unstage (Fox_jit.jit' ~transfers ~donate:List.return ~f ()) in
+  let initial = vector [ 0.999999999999; 1.; -1. ] in
+  let rec train x y = function
+    | 0 -> x, y
+    | n ->
+      let y' = step y in
+      reject ~substring:"donated" (fun () -> Value.to_tensor_exn y);
+      reject ~substring:"donated" (fun () -> step y);
+      train (host x) y' (n - 1)
+  in
+  let expected, actual = train initial (Fox_jit.device_put ~transfers initial) 32 in
+  assert (Fox_jit.is_device actual && not (Fox_jit.is_device expected));
+  [%test_eq: int] (Transfers.uploads transfers) 1;
+  [%test_eq: int] (Transfers.downloads transfers) 0;
+  [%test_eq: int] (Transfers.donations transfers) 32;
+  assert (Tensor.allclose (Value.to_tensor_exn actual) (Value.to_tensor_exn expected));
+  [%test_eq: int] (Transfers.downloads transfers) 1;
+  Fox_jit.release actual;
+  Fox_jit.release actual;
+  reject ~substring:"released" (fun () -> Value.to_string actual)
+;;
+
+let%test_unit "mixed inputs, retained owners, captured weights and eager reads" =
+  let transfers = Transfers.create () in
+  let x = Fox_jit.device_put ~transfers (vector [ 1.; 2. ]) in
+  let other = Fox_jit.device_put ~transfers x in
+  let neg =
+    Staged.unstage (Fox_jit.jit' ~transfers ~donate:List.return ~f:Value.neg ())
+  in
+  let y = neg x in
+  [%test_eq: int] (Transfers.donations transfers) 0;
+  let add =
+    Staged.unstage (Fox_jit.jit' ~transfers ~result:`Host ~f:(Value.add other) ())
+  in
+  check (add y) [ 0.; 0. ];
+  check (add (vector [ 3.; 4. ])) [ 4.; 6. ];
+  [%test_eq: int] (Transfers.uploads transfers) 2;
+  [%test_eq: int] (Transfers.downloads transfers) 2;
+  check (eval ~f:(fun () -> Value.add other y)) [ 0.; 0. ];
+  [%test_eq: int] (Transfers.downloads transfers) 4;
+  ignore (Value.to_string y : string);
+  [%test_eq: int] (Transfers.downloads transfers) 5;
+  reject ~substring:"donated" (fun () -> eval ~f:(fun () -> Value.neg x));
+  Fox_jit.release other;
+  reject ~substring:"released" (fun () -> add y);
+  Fox_jit.release y
+;;
+
+let%test_unit "invalid calls preserve donors before execution" =
+  let other = Openxla.Client.cpu () in
+  let x = Fox_jit.device_put (vector [ 1.; 2. ]) in
+  let y = Fox_jit.device_put ~client:other (vector [ 1.; 2. ]) in
+  let run =
+    Staged.unstage
+      (Fox_jit.jit
+         (module Value.Tuple2)
+         (module Value)
+         ~donate:(fun (x, _) -> [ x ])
+         ~f:(fun (x, y) -> Value.add x y)
+         ())
+  in
+  reject ~substring:"different OpenXLA client" (fun () -> run (x, y));
+  reject ~substring:"different OpenXLA client" (fun () -> Fox_jit.device_put y);
+  reject ~substring:"device value" (fun () -> run (vector [ 3.; 4. ], x));
+  let bad = Staged.unstage (Fox_jit.jit' ~donate:(fun _ -> [ y ]) ~f:Fn.id ()) in
+  reject ~substring:"only inputs" (fun () -> bad x);
+  check x [ 1.; 2. ];
+  check y [ 1.; 2. ];
+  List.iter [ x; y ] ~f:Fox_jit.release
+;;
+
+let%test_unit "device indices stay on device, invalid outputs are discarded" =
+  let transfers = Transfers.create () in
+  let put = Fox_jit.device_put ~transfers in
+  let ids = put (Value.indices [: 0; 2; 2 :]) in
+  let bad = put (Value.indices [: 0; 3; 2 :]) in
+  let table = put (vector [ 1.; 2.; 3. ]) in
+  let lookup =
+    Staged.unstage
+      (Fox_jit.jit'
+         ~result:`Device
+         ~transfers
+         ~f:(fun indices -> Value.gather table ~dim:0 ~indices)
+         ())
+  in
+  reject ~substring:"index out of bounds" (fun () -> lookup bad);
+  let out = lookup ids in
+  [%test_eq: int] (Transfers.uploads transfers) 3;
+  (* Only the two scalar check results crossed back to the host. *)
+  [%test_eq: int] (Transfers.downloads transfers) 2;
+  check out [ 1.; 3.; 3. ];
+  List.iter [ ids; bad; table; out ] ~f:Fox_jit.release
+;;
+
+let%test_unit "donation decisions change aliases for multi-use inputs" =
+  let transfers = Transfers.create () in
+  let donate = ref false in
+  let run =
+    Staged.unstage
+      (Fox_jit.jit'
+         ~transfers
+         ~donate:(fun x ->
+           match !donate with
+           | true -> [ x ]
+           | false -> [])
+         ~f:(fun x -> Value.O.(x + (x * x)))
+         ())
+  in
+  let x = Fox_jit.device_put (vector [ 2.; 3. ]) in
+  check (run x) [ 6.; 12. ];
+  check x [ 2.; 3. ];
+  [%test_eq: int] (Transfers.donations transfers) 0;
+  donate := true;
+  check (run x) [ 6.; 12. ];
+  reject ~substring:"donated" (fun () -> Value.to_tensor_exn x);
+  [%test_eq: int] (Transfers.donations transfers) 1
+;;
+
+let%test_unit "host checks precede donation, device checks run after donation" =
+  let transfers = Transfers.create () in
+  let run =
+    Staged.unstage
+      (Fox_jit.jit
+         (module Value.Tuple2)
+         (module Value.Tuple2)
+         ~result:`Device
+         ~transfers
+         ~donate:(fun (x, _) -> [ x ])
+         ~f:(fun (x, indices) -> Value.neg x, Value.gather x ~dim:0 ~indices)
+         ())
+  in
+  let x = Fox_jit.device_put (vector [ 2.; 3. ]) in
+  let bad = Value.indices [: 2 :] in
+  reject ~substring:"out of bounds" (fun () -> run (x, bad));
+  check x [ 2.; 3. ];
+  [%test_eq: int] (Transfers.uploads transfers) 0;
+  let ids = Fox_jit.device_put bad in
+  reject ~substring:"out of bounds" (fun () -> run (x, ids));
+  reject ~substring:"donated" (fun () -> Value.to_tensor_exn x);
+  Fox_jit.release ids
+;;
