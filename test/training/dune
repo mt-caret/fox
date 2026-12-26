@@ -1,6 +1,18 @@
 (library
  (name fox_training_test)
  (inline_tests)
- (libraries core fox_core fox_jit fox_loss fox_nn fox_optim fox_random)
+ (libraries
+  core
+  core_unix
+  core_unix.filename_unix
+  fox_checkpoint
+  fox_core
+  fox_jit
+  fox_loss
+  fox_nn
+  fox_optim
+  fox_random
+  ox.kernel
+  unboxed.float32)
  (preprocess
   (pps ppx_jane)))
