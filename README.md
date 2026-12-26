@@ -459,23 +459,24 @@ Fox uses [OxCaml](https://oxcaml.org/) 5.4.0+ox on Linux x86-64. Its JIT uses
 [opam overlay](opam-overlay) supplies the pinned OCaml bindings and a
 [Torch package](lib/torch/README.md) patched for CPU libtorch 2.7.1.
 
-### One-time setup
+### Install Fox
 
-Install libtorch before creating the local switch. Torch needs its headers
-at build time and records the library path for later use.
+From the checkout, create the switch and install the libraries. This
+installs `fox.core` and `fox.jit` without requiring libtorch.
 
 ```bash
-wget "https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip" -O libtorch.zip
-unzip -q libtorch.zip   # -> ./libtorch
-export LIBTORCH=$PWD/libtorch
-
 opam switch create . 5.4.0+ox \
   --repos fox-overlay=$PWD/opam-overlay,ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default \
-  --deps-only --with-test --locked
+  --deps-only --locked
+opam install . --locked
 ```
 
-In an existing Fox switch, run `opam update fox-overlay` followed by
-`opam install . --deps-only --with-test --locked`.
+In another Dune project using that switch, add
+`(libraries core fox.core fox.jit)` to your executable and use the
+`Fox_core` and `Fox_jit` modules. The [standalone consumer](test/installed)
+computes a gradient eagerly and through the JIT.
+
+### OpenXLA runtime
 
 Build the CPU runtime once per OpenXLA revision. This step uses Git, Python
 3.9+, curl and Bazel to build from the same source pin as the bindings.
@@ -490,12 +491,30 @@ If you already built the [pinned revision](https://github.com/mt-caret/ocaml-ope
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader checks that the adapter ABI matches the bindings.
 
-### Build and test
+Set the absolute path before running a JIT program, including when
+running it from another project.
 
 ```bash
 export OPENXLA_LIBRARY="${OPENXLA_LIBRARY:-$PWD/_openxla/libopenxla.so}"
+```
+
+### Optional Torch backend and test suite
+
+The full tests compare Fox with Torch. Install CPU libtorch before the
+test dependencies. Keep the unpacked directory in place because the
+Torch bindings record its path at build time.
+
+```bash
+wget "https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip" -O libtorch.zip
+unzip -q libtorch.zip
+export LIBTORCH=$PWD/libtorch
+opam update fox-overlay
+opam install . --deps-only --with-test --locked
 opam exec -- dune build @default @runtest @fmt
 ```
+
+To use `fox.torch` outside the checkout after adding Torch, reinstall Fox
+with `opam reinstall . --locked`.
 
 ### Device values and CUDA
 

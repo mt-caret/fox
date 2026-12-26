@@ -45,7 +45,7 @@ depends: [
   "dune-configurator" {= "3.25.0"}
   "either" {= "1.0.0"}
   "expect_test_helpers_base" {= "v0.18~preview.133.03+642"}
-  "expect_test_helpers_core" {= "v0.18~preview.133.03+642" & with-test}
+  "expect_test_helpers_core" {= "v0.18~preview.133.03+642"}
   "fieldslib" {= "v0.18~preview.133.03+642"}
   "fix" {= "20261126"}
   "float_array" {= "v0.18~preview.133.03+642"}

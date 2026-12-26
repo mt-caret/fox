@@ -1,13 +1,14 @@
-# fox_torch — PyTorch (libtorch) backend
+# fox.torch — PyTorch (libtorch) backend
 
 `Pytorch` implements `Operators_intf.S` over `Torch.Tensor.t` and provides
 `Pytorch.handle ~f`, a handler analogous to `Handler.eval` that interprets each fox `Op`
 through libtorch. Its purpose is differential testing against the eager `Tensor` backend
 (see `test/test_eval_backends.ml`, "eval expr vs torch").
 
-fox is float64, so floats map to torch `Double` tensors; fox `Bool` tensors (stored as 0/1
-bytes) map to torch `Uint8`, and torch comparison results (`Bool` kind) are normalised back
-to fox `Bool`. Conversion goes through bigarrays (`Tensor.Private` ⟷ `Torch.Tensor`).
+Fox `Float`, `Float32` and `Int64` map to Torch `Double`, `Float` and `Int64`.
+Fox `Bool` tensors (stored as 0/1 bytes) map to Torch `Uint8`, and comparison
+results (`Bool` kind) are normalised back to Fox `Bool`.
+Conversion goes through bigarrays (`Tensor.Private` ⟷ `Torch.Tensor`).
 
 ## Building (CPU-only)
 
@@ -45,4 +46,4 @@ The patch is captured reproducibly, not as an ad-hoc local pin:
 The overlay must out-rank the OxCaml repository so its patched `torch` wins for the shared
 version. The repo-root [`README.md`](../../README.md) covers setting up a fresh switch; in
 an existing OxCaml switch, run `opam repo add fox-overlay ./opam-overlay --rank 1
---this-switch` and then `opam install . --deps-only --locked`.
+--this-switch` and then `opam install . --deps-only --with-test --locked`.

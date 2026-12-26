@@ -21,7 +21,7 @@
   core
   core_unix
   base_quickcheck
-  (expect_test_helpers_core :with-test)
+  expect_test_helpers_core
   ppx_jane
   ppxlib
   ppxlib_jane
