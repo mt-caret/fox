@@ -33,3 +33,9 @@ val%fox reshape
   :  dims:(int * int[@static? height, width])
   -> (Value.t[@shape [ height * width ]])
   -> (Value.t[@shape [ height; width ]])
+
+val%fox linear
+  :  h:(Value.t[@shape [ inputs; outputs ]])
+  -> b:(Value.t[@shape [ outputs ]])
+  -> (Value.t[@shape prefix @ [ inputs ]])
+  -> (Value.t[@shape prefix @ [ outputs ]])

@@ -101,20 +101,20 @@ module Model = struct
   let%fox linear
     ~(h : (Value.t[@shape [ inputs; outputs ]]))
     ~(b : (Value.t[@shape [ outputs ]]))
-    (x : (Value.t[@shape [ batch; inputs ]]))
-    : (Value.t[@shape [ batch; outputs ]])
+    (x : (Value.t[@shape prefix @ [ inputs ]]))
+    : (Value.t[@shape prefix @ [ outputs ]])
     =
     let y = Value.matmul x h in
     Value.add y (Value.broadcast b ~dims:(Value.dims y))
   ;;
 
-  let%fox run ({ h1; b1; h2; b2; h3; b3 } : t) ~(x : (Value.t[@shape [ batch; 784 ]]))
-    : (Value.t[@shape [ batch; 10 ]])
+  let%fox run ({ h1; b1; h2; b2; h3; b3 } : t) ~(x : (Value.t[@shape prefix @ [ 784 ]]))
+    : (Value.t[@shape prefix @ [ 10 ]])
     =
-    let hidden1 : (Value.t[@shape [ batch; 128 ]]) =
+    let hidden1 : (Value.t[@shape prefix @ [ 128 ]]) =
       (linear [@fox]) ~h:h1 ~b:b1 x |> Value.sigmoid
     in
-    let hidden2 : (Value.t[@shape [ batch; 64 ]]) =
+    let hidden2 : (Value.t[@shape prefix @ [ 64 ]]) =
       (linear [@fox]) ~h:h2 ~b:b2 hidden1 |> Value.sigmoid
     in
     (linear [@fox]) ~h:h3 ~b:b3 hidden2

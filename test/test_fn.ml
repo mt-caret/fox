@@ -600,3 +600,83 @@ let%test_unit "Fox JIT preserves Float32 gradients and the requested result loca
   expect_value host (Value.of_float32 6.0s);
   expect_value device host
 ;;
+
+let%test_unit "linear preserves zero or more leading axes across tracing and AD" =
+  let linear = Signature_model.linear in
+  let h = matrix [ [ 1.; 2.; 3. ]; [ 4.; 5.; 6. ] ] in
+  let b = vector [ 1.; 2.; 3. ] in
+  let run = Fox.jit linear ~h ~b in
+  let tensor dims data =
+    Tensor.of_list Float data |> Tensor.reshape ~dims |> Value.of_tensor
+  in
+  let x = vector [ 1.; 2. ] in
+  expect_value (run x) (vector [ 10.; 14.; 18. ]);
+  expect_value (run (matrix [ [ 1.; 2. ] ])) (matrix [ [ 10.; 14.; 18. ] ]);
+  let inputs = [ 1.; 2.; 3.; 4.; 5.; 6.; 7.; 8. ] in
+  let outputs = [ 10.; 14.; 18.; 20.; 28.; 36.; 30.; 42.; 54.; 40.; 56.; 72. ] in
+  let x = tensor [: 2; 2; 2 :] inputs in
+  let expected = tensor [: 2; 2; 3 :] outputs in
+  expect_value (eval ~f:(fun () -> (linear [@fox]) ~h ~b x)) expected;
+  expect_value (run x) expected;
+  expect_value (run (tensor [: 2; 1; 2; 2 :] inputs)) (tensor [: 2; 1; 2; 3 :] outputs);
+  let tangents = ~h, ~b, Value.of_tensor (Tensor.zeros ~dims:(Value.dims x)) in
+  let _, tangent = Fox.jit (Fox.jvp linear) ~h ~b x ~tangents in
+  expect_value tangent expected;
+  let cotangents = tensor [: 2; 2; 3 :] (List.init 12 ~f:(fun _ -> 1.)) in
+  let y, (~h:dh, ~b:db, dx) = Fox.jit (Fox.vjp linear) ~h ~b x ~cotangents in
+  expect_value y expected;
+  expect_value dh (matrix [ [ 16.; 16.; 16. ]; [ 20.; 20.; 20. ] ]);
+  expect_value db (vector [ 4.; 4.; 4. ]);
+  expect_value dx (tensor [: 2; 2; 2 :] [ 6.; 15.; 6.; 15.; 6.; 15.; 6.; 15. ]);
+  expect_error (fun () -> run (Value.of_float 1.)) [ "linear"; "path x"; "rank mismatch" ];
+  expect_error (fun () -> run expected) [ "linear"; "path x"; "axis 2"; "shape mismatch" ]
+;;
+
+let%test_unit "prefixes are shared across inputs and checked on intermediates and outputs"
+  =
+  let%fox same
+    (x : (Value.t[@shape leading @ [ n ]]))
+    (_ : (Value.t[@shape leading @ [ m ]]))
+    : (Value.t[@shape leading @ [ n ]])
+    =
+    x
+  in
+  let single_row = matrix [ [ 1.; 2. ] ] in
+  let matrix = matrix [ [ 1.; 2. ]; [ 3.; 4. ] ] in
+  let v = vector [ 1.; 2. ] in
+  let mismatch = [ "shape prefix mismatch"; "leading" ] in
+  expect_error (fun () -> Fox.Fn.call same (matrix, v)) ("arg2" :: mismatch);
+  expect_error (fun () -> Fox.Fn.call same (matrix, single_row)) ("arg2" :: mismatch);
+  let%fox wrong (x : (Value.t[@shape leading @ [ n ]]))
+    : (Value.t[@shape leading @ [ n ]])
+    =
+    Value.reshape x ~dims:[: 1; 2; 2 :]
+  in
+  expect_error (fun () -> Fox.jit wrong matrix) ("output" :: mismatch);
+  let%fox intermediate (x : (Value.t[@shape leading @ [ n ]])) : Value.t =
+    let flat : (Value.t[@shape leading @ [ n * 2 ]]) = Value.reshape x ~dims:[: -1 :] in
+    flat
+  in
+  expect_error (fun () -> Fox.jit intermediate matrix) ("path flat" :: mismatch);
+  let%fox unbound (x : Value.t) : (Value.t[@shape leading]) = x in
+  expect_error (fun () -> Fox.Fn.call unbound v) [ "Unbound shape prefix"; "leading" ]
+;;
+
+let%test_unit "whole shapes include scalars and can bind across record fields" =
+  let module Pair = struct
+    type t =
+      { x : Value.t [@shape axes]
+      ; y : Value.t [@shape axes @ [ n ]]
+      }
+    [@@deriving fox]
+  end
+  in
+  let%fox select ({ x; _ } : Pair.t) : (Value.t[@shape axes]) = x in
+  let scalar = Value.of_float 2. in
+  let v = vector [ 3.; 4. ] in
+  let m = matrix [ [ 1.; 2. ]; [ 3.; 4. ] ] in
+  let run = Fox.jit select in
+  expect_value (run { x = scalar; y = v }) scalar;
+  expect_value (run { x = v; y = m }) v;
+  expect_error (fun () -> run { x = scalar; y = m }) [ "arg1.y"; "shape prefix mismatch" ]
+;;

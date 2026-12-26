@@ -315,6 +315,36 @@ each variable on at least one bare input axis or supply it as a static
 integer. Fox evaluates expressions once the variables are known. It cannot
 infer `h` and `w` from a product `h * w` alone.
 
+### Matching any number of leading axes
+
+`[@shape prefix @ [inputs]]` binds the last axis to `inputs` and all the
+preceding axes to `prefix`. The prefix may be empty. For example, the
+[MNIST linear layer](example/mnist.ml) can project vectors, batches, or
+sequences with one declaration.
+
+```ocaml
+let%fox linear
+  ~(h : Value.t [@shape [inputs; outputs]])
+  ~(b : Value.t [@shape [outputs]])
+  (x : Value.t [@shape prefix @ [inputs]])
+  : (Value.t [@shape prefix @ [outputs]])
+  =
+  let y = Value.matmul x h in
+  Value.add y (Value.broadcast b ~dims:(Value.dims y))
+;;
+```
+
+With weights of shape `[64; 10]`, the same `Fox.jit linear ~h ~b` accepts
+`[64]`, `[32; 64]`, and `[32; 128; 64]`. The results have shapes `[10]`,
+`[32; 10]`, and `[32; 128; 10]` respectively. Matmul broadcasts batch axes.
+`Value.add` requires equal shapes, so the bias broadcast is explicit.
+
+Use `[@shape prefix]` to bind an entire shape, including a scalar's empty
+shape. Reusing a prefix requires exactly the same axes in the same order.
+The prefix must be bound by an input before it can be checked on an
+intermediate or result. Arithmetic applies to individual dimensions in
+the suffix. The manual equivalent is `Fox.Spec.tensor ~prefix:"prefix" [Var "inputs"]`.
+
 ### Fox functions in interfaces
 
 Use `val%fox` in an `.mli` or a module type to expose a `let%fox` binding.

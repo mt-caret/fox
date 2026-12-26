@@ -53,6 +53,22 @@ let rec dimensions expr =
   | _ -> error ~loc:expr.pexp_loc "expected a list of dimensions"
 ;;
 
+type tensor_shape =
+  { prefix : string option
+  ; suffix : dimension list
+  }
+
+let tensor_shape expr =
+  match expr.pexp_desc with
+  | Pexp_ident { txt = Lident prefix; _ } -> { prefix = Some prefix; suffix = [] }
+  | Pexp_apply
+      ( { pexp_desc = Pexp_ident { txt = Lident "@"; _ }; _ }
+      , [ (Nolabel, { pexp_desc = Pexp_ident { txt = Lident prefix; _ }; _ })
+        ; (Nolabel, suffix)
+        ] ) -> { prefix = Some prefix; suffix = dimensions suffix }
+  | _ -> { prefix = None; suffix = dimensions expr }
+;;
+
 let rec requirements e =
   match e.pexp_desc with
   | Pexp_apply
@@ -70,7 +86,7 @@ type t =
   }
 
 and desc =
-  | Tensor of dimension list option
+  | Tensor of tensor_shape option
   | Tree of Longident.t
   | Custom of expression
   | Product of (string option * t) list
@@ -100,7 +116,7 @@ let rec parse ?field ty =
                 Ldot (Lident "Value", "t") | Ldot (Ldot (Lident "Fox_core", "Value"), "t")
             ; _
             }
-          , [] ) ) -> Tensor (Option.map dimensions dims)
+          , [] ) ) -> Tensor (Option.map tensor_shape dims)
     | None, Some _, _ -> error ~loc "[@shape] requires Value.t"
     | None, None, Ptyp_constr ({ txt = Ldot (m, "t"); _ }, []) ->
       Tree (Ldot (m, "fox_spec"))
@@ -172,16 +188,21 @@ let custom_key expr =
 
 let encode ~loc ~bind statics =
   let variables = Hashtbl.create 8 in
+  let prefixes = Hashtbl.create 4 in
+  let register table kind name =
+    if not (Hashtbl.mem table name)
+    then Hashtbl.add table name (kind ^ string_of_int (Hashtbl.length table))
+  in
   let rec bind_input { desc; _ } =
     match desc with
-    | Tensor (Some dims) ->
+    | Tensor (Some { prefix; suffix }) ->
+      Option.iter (register prefixes "P") prefix;
       List.iter
         (function
-          | Var { txt; _ }
-            when not (List.mem_assoc txt statics || Hashtbl.mem variables txt) ->
-            Hashtbl.add variables txt ("V" ^ string_of_int (Hashtbl.length variables))
+          | Var { txt; _ } when not (List.mem_assoc txt statics) ->
+            register variables "V" txt
           | _ -> ())
-        dims
+        suffix
     | Product fields -> List.iter (fun (_, field) -> bind_input field) fields
     | Tensor None | Tree _ | Custom _ -> ()
   in
@@ -200,7 +221,12 @@ let encode ~loc ~bind statics =
   let rec spec { loc; desc } =
     match desc with
     | Tensor None -> tag ~loc "Unconstrained" []
-    | Tensor (Some ds) -> tag ~loc "Tensor" (List.map dim ds)
+    | Tensor (Some { prefix = None; suffix }) -> tag ~loc "Tensor" (List.map dim suffix)
+    | Tensor (Some { prefix = Some prefix; suffix }) ->
+      let key =
+        Option.value (Hashtbl.find_opt prefixes prefix) ~default:("Prefix_" ^ prefix)
+      in
+      tag ~loc "Prefixed" (tag ~loc key [] :: List.map dim suffix)
     | Product fields -> tag ~loc "Tuple" (List.map (fun (_, field) -> spec field) fields)
     | Tree _ -> tag ~loc "Tree" []
     | Custom expr -> tag ~loc (custom_key expr) []

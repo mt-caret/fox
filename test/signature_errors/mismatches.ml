@@ -77,3 +77,22 @@ let%fox custom (x : (Value.t[@fox.spec Fox.Spec.scalar])) : Value.t = x
 module type Wrong_custom = sig
   val%fox custom : (Value.t[@fox.spec Fox.Spec.value]) -> Value.t
 end
+
+let%fox prefix (x : (Value.t[@shape p @ [ n ]])) (_ : (Value.t[@shape q @ [ n ]]))
+  : (Value.t[@shape p @ [ n ]])
+  =
+  x
+;;
+
+module type Wrong_prefix = sig
+  val%fox prefix
+    :  (Value.t[@shape a @ [ n ]])
+    -> (Value.t[@shape b @ [ n ]])
+    -> (Value.t[@shape b @ [ n ]])
+end
+
+let%fox rank (x : (Value.t[@shape p @ [ n ]])) : Value.t = x
+
+module type Wrong_rank = sig
+  val%fox rank : (Value.t[@shape [ m; n ]]) -> Value.t
+end

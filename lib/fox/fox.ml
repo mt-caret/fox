@@ -112,8 +112,8 @@ module Fn = struct
       check (fun () ->
         let bindings = Spec.check_input fn.input x in
         List.iter fn.requires ~f:(fun (lhs, rhs) ->
-          let left = Dim.eval lhs ~bindings
-          and right = Dim.eval rhs ~bindings in
+          let left = Spec.eval_dim lhs ~bindings
+          and right = Spec.eval_dim rhs ~bindings in
           if left <> right
           then
             raise_s

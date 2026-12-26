@@ -5,6 +5,10 @@ module Schema : sig
   type t =
     | Any
     | Tensor of Dim.t list option
+    | Prefixed of
+        { prefix : string
+        ; suffix : Dim.t list
+        }
     | Node of (string * t) list
     | Named of string * t
   [@@deriving sexp_of]
@@ -18,7 +22,11 @@ val treeable : 'a t -> 'a treeable
 val named : string -> 'a t -> 'a t
 val tree : ?schema:Schema.t -> 'a treeable -> 'a t
 val value : Value.t t
-val tensor : Dim.t list -> Value.t t
+
+(** With [~prefix], the listed dimensions match the trailing axes and the name binds all
+    preceding axes, possibly none. *)
+val tensor : ?prefix:string -> Dim.t list -> Value.t t
+
 val scalar : Value.t t
 val pair : 'a t -> 'b t -> ('a * 'b) t
 val triple : 'a t -> 'b t -> 'c t -> ('a * 'b * 'c) t
@@ -33,5 +41,10 @@ val map : 'a t -> f:('a -> 'b) -> f_inverse:('b -> 'a) -> 'b t
 val node : (string * Value_tree.t) list -> Value_tree.t
 
 val field : 'a t -> Value_tree.t -> string -> 'a
-val check_input : 'a t -> 'a -> int String.Table.t
-val check_output : 'a t -> 'a -> bindings:int String.Table.t -> unit
+
+(** Input axes and shape prefixes are bound afresh for each call. *)
+type bindings
+
+val check_input : 'a t -> 'a -> bindings
+val eval_dim : Dim.t -> bindings:bindings -> int
+val check_output : 'a t -> 'a -> bindings:bindings -> unit

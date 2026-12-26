@@ -47,3 +47,13 @@ let%fox reshape ~dims:((h, w) : (int * int[@static])) (v : (Value.t[@shape [ h *
   =
   Value.reshape v ~dims:[: h; w :]
 ;;
+
+let%fox linear
+  ~(h : (Value.t[@shape [ k; n ]]))
+  ~(b : (Value.t[@shape [ n ]]))
+  (x : (Value.t[@shape axes @ [ k ]]))
+  : (Value.t[@shape axes @ [ n ]])
+  =
+  let y : (Value.t[@shape axes @ [ n ]]) = Value.matmul x h in
+  Value.add y (Value.broadcast b ~dims:(Value.dims y))
+;;

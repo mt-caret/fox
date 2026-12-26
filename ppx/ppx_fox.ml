@@ -59,8 +59,11 @@ let product ~loc labels specs =
 let rec spec statics { loc; desc } =
   match desc with
   | Tensor None -> [%expr Fox.Spec.value]
-  | Tensor (Some dims) ->
-    [%expr Fox.Spec.tensor [%e elist ~loc (List.map (runtime_dim ~loc statics) dims)]]
+  | Tensor (Some { prefix; suffix }) ->
+    let dims = elist ~loc (List.map (runtime_dim ~loc statics) suffix) in
+    (match prefix with
+     | None -> [%expr Fox.Spec.tensor [%e dims]]
+     | Some name -> [%expr Fox.Spec.tensor ~prefix:[%e estring ~loc name] [%e dims]])
   | Tree path -> pexp_ident ~loc (Located.mk ~loc path)
   | Custom expr -> expr
   | Product ts ->
