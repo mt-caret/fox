@@ -31,6 +31,56 @@ let%expect_test "eval unwinds failed operations at the call site" =
     |}]
 ;;
 
+let%expect_test "grad and linearize differentiate the fallback after an index error" =
+  let x = vec [ 1.; 2. ] in
+  let check op =
+    let f x =
+      Value.sum
+        (try op x 2 with
+         | Invalid_argument _ -> op x 1)
+    in
+    eval ~f:(fun () ->
+      let gradient = grad' ~f ~x |> Value.to_tensor_exn in
+      let _, pushforward = linearize' ~f ~primals:x in
+      let tangent = pushforward (vec [ 3.; 5. ]) |> Value.to_float_exn in
+      print_s [%message (gradient : Tensor.t) (tangent : float)])
+  in
+  check (fun x i -> Value.gather x ~dim:0 ~indices:(Value.indices [: i :]));
+  check (fun x i ->
+    Value.scatter_add x ~dim:0 ~indices:(Value.indices [: i; 0 :]) ~size:2);
+  [%expect
+    {|
+    ((gradient (0 1)) (tangent 5))
+    ((gradient (1 1)) (tangent 8))
+    |}]
+;;
+
+let%test_unit "grad skips an unused operation with a singular derivative" =
+  let f x =
+    let (_ : Value.t) = Value.log x in
+    x
+  in
+  let gradient = eval ~f:(fun () -> grad' ~f ~x:(Value.of_float 0.)) in
+  [%test_eq: float] (Value.to_float_exn gradient) 1.
+;;
+
+let%test_unit "grad still checks indices on a discarded forward result" =
+  let x = vec [ 1.; 2. ] in
+  let f x =
+    let (_ : Value.t) = Value.gather x ~dim:0 ~indices:(Value.indices [: 2 :]) in
+    Value.sum x
+  in
+  let gradient x = grad' ~f ~x in
+  let check run =
+    match run x with
+    | exception Invalid_argument message ->
+      assert (String.is_substring message ~substring:"out of bounds")
+    | value -> raise_s [%message "Accepted invalid gather" (value : Value.t)]
+  in
+  check (fun x -> eval ~f:(fun () -> gradient x));
+  check (Staged.unstage (Fox_jit.jit' ~f:gradient ()))
+;;
+
 let%test_unit "allclose only accepts matching NaNs when requested" =
   let nan = Tensor.of_list Float [ Float.nan ] in
   let finite = Tensor.of_list Float [ 1. ] in

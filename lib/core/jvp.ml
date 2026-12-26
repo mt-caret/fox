@@ -239,17 +239,15 @@ let handle t ~f =
              |> Nonempty_list.option_all
              |> Option.map ~f:(Value.concat ~dim))
       | Gather { value; dim; indices } ->
+        (* Run the primal bounds check before tracing either indexing operation's tangent.
+           A caught error must leave no invalid equation for [linearize]. *)
         let gather = Value.gather ~dim ~indices:indices.primal in
-        dual_number
-          t
-          ~primal:(gather value.primal)
-          ~tangent:(Option.map value.tangent ~f:gather)
+        let primal = gather value.primal in
+        dual_number t ~primal ~tangent:(Option.map value.tangent ~f:gather)
       | Scatter_add { value; dim; indices; size } ->
         let scatter_add = Value.scatter_add ~dim ~indices:indices.primal ~size in
-        dual_number
-          t
-          ~primal:(scatter_add value.primal)
-          ~tangent:(Option.map value.tangent ~f:scatter_add)
+        let primal = scatter_add value.primal in
+        dual_number t ~primal ~tangent:(Option.map value.tangent ~f:scatter_add)
     in
     Dual_number.to_value result)
 ;;

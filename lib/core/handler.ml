@@ -283,10 +283,6 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
       | None -> value
       | Some existing -> Value.O.(existing + value))
   in
-  let read_gradient ~ct_env var =
-    Map.find ct_env var
-    |> Option.value_or_thunk ~default:(fun () -> Jvp.zero_tangent (Expr.Var.shape var))
-  in
   let ct_env =
     List.zip_exn (Nonempty_list.to_list expr.return_vals) cotangents
     |> List.fold ~init:Expr.Var.Map.empty ~f:(fun ct_env (return_val, cotangent) ->
@@ -300,8 +296,9 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
   let ct_env =
     List.rev expr.equations
     |> List.fold ~init:ct_env ~f:(fun ct_env { var; op } ->
-      let cotangent = read_gradient ~ct_env var in
-      let ct_env =
+      (* An unused result has no path to the output. Transposing it with a numerical zero
+         could replay a failed operation or introduce a NaN. *)
+      Option.value_map (Map.find ct_env var) ~default:ct_env ~f:(fun cotangent ->
         match op with
         | Unary (Neg, Var var) -> accum_gradient ~ct_env var (Value.neg cotangent)
         | Binary (Add, Var var, Value _) | Binary (Add, Value _, Var var) ->
@@ -425,11 +422,11 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
             [%message
               "Invalid var/val op combination"
                 (op : Value.t Expr.Atom.t Op.t)
-                ~expr:(Expr.to_string_hum expr ~value_to_string:Value.to_string)]
-      in
-      ct_env)
+                ~expr:(Expr.to_string_hum expr ~value_to_string:Value.to_string)]))
   in
-  List.map args ~f:(read_gradient ~ct_env)
+  List.map args ~f:(fun var ->
+    Map.find ct_env var
+    |> Option.value_or_thunk ~default:(fun () -> Jvp.zero_tangent (Expr.Var.shape var)))
 ;;
 
 let vjp
