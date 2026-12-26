@@ -2,6 +2,7 @@
     its device values and transfer counters from one domain at a time. *)
 
 open! Core
+open! Ox_kernel
 open! Fox_core
 
 module Transfers : sig

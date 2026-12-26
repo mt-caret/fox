@@ -26,6 +26,7 @@
   ppx_typed_fields
   splittable_random
   openxla
+  ox
   unboxed
   unique
   torch

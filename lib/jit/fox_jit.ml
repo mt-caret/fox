@@ -1,4 +1,5 @@
 open! Core
+open! Ox_kernel
 open! Fox_core
 module Transfers = Runtime.Transfers
 
@@ -113,7 +114,7 @@ let index_vector (indices, shape) =
 
 let index_limit builder ~length n =
   Openxla.Op.broadcast_in_dim_iarray
-    (Openxla.Op.scalar_s64 builder (Int64.of_int n))
+    (Openxla.Op.scalar_s64 builder (I64.of_int n))
     ~dims:[: length :]
     ~axes:[::]
 ;;
@@ -162,12 +163,12 @@ let xla_subcomp
   let scalar var x =
     match Type.Packed.float_exn (Expr.Var.shape var).type_ with
     | Float -> Openxla.Op.scalar_f64 builder x
-    | Float32 -> Openxla.Op.scalar_f32 builder x
+    | Float32 -> Openxla.Op.scalar_f32 builder (F32.of_f64 x)
   in
   let propagate_nan var ~valid result =
     let nan =
       Openxla.Op.broadcast_in_dim_iarray
-        (scalar var Float.nan)
+        (scalar var F64.nan)
         ~dims:(Expr.Var.dims var)
         ~axes:[::]
     in
@@ -251,9 +252,8 @@ let xla_subcomp
           in
           Openxla.Op.slice_iarray value ~starts ~limits
         | Concat { values; dim } ->
-          Openxla.Op.concatenate
-            (Nonempty_list.map values ~f:fst |> Nonempty_list.to_array)
-            ~axis:dim
+          let operands = Iarray.Local.of_list_map (Nonempty_list.to_list values) ~f:fst in
+          Openxla.Op.concatenate_iarray operands ~axis:dim
         | Gather { value = value, _; dim; indices } ->
           let vector, _ = index_vector indices in
           let slices = Openxla.Op.index_select value ~axis:dim ~indices:vector in
@@ -273,7 +273,7 @@ let xla_subcomp
           in
           let updates = Openxla.Op.reshape_iarray updates (Iarray.set dims dim length) in
           let zeros =
-            Openxla.Op.broadcast_in_dim_iarray (scalar var 0.) ~dims ~axes:[::]
+            Openxla.Op.broadcast_in_dim_iarray (scalar var #0.0) ~dims ~axes:[::]
           in
           Openxla.Op.index_add zeros ~axis:dim ~indices:clamped ~updates
       in
@@ -290,7 +290,8 @@ let xla_subcomp
     | None -> ops, shapes
     | Some valid -> ops @ [ valid ], shapes @ [ { Shape.dims = [::]; type_ = T Bool } ]
   in
-  Openxla.Computation.tuple ~aliases (Array.of_list ops), shapes
+  let aliases = Iarray.Local.of_list aliases in
+  Openxla.Computation.tuple_iarray ~aliases (Iarray.Local.of_list ops), shapes
 ;;
 
 (* An explicit weight update can reuse its input even when differentiation reads that
