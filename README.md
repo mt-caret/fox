@@ -50,6 +50,31 @@ For example, `Tensor.of_list Float32 [ 1.0s; 2.0s ]` builds a vector and
 `Value.of_float32 1.0s` builds a scalar. Use `Value.scalar_like x 1.` to match
 the precision of `x`. Mixing precisions raises an error.
 
+`Tensor.Typed.F32`, `F64` and `I64` operate on the same tensors with unboxed
+scalars. For example, `Tensor.Typed.F32.of_iarray [: #1.0s; #2.0s :]` builds
+a vector and `Value.of_f32 #1.0s` builds a scalar.
+
+## JIT tracing
+
+Each compiled function traces the OCaml code once per input tree structure,
+shape and element type. Later calls reuse that trace, including its captured
+values. Pass changing weights, learning rates and random keys as inputs.
+If your function needs to read a reference on every call, use
+`~retrace:true`. Fox can still reuse compiled code for equivalent traces.
+
+To have OxCaml check captures, wrap your function with `Fox_jit.stateless`.
+Use the supplied module for tensor operations so Fox can trace them.
+
+```ocaml
+let square = Fox_jit.stateless (fun (module V) x -> V.O.(x * x))
+let run_square = Staged.unstage (Fox_jit.jit' ~f:square ())
+```
+
+The compiler rejects reading a captured reference or using a captured
+`Value.t` as an operand. The function can still use its inputs and allocate
+fresh mutable state. Use a compiled function and its device values from
+one domain at a time.
+
 ## Examples
 
 After [building](#building), train a small model from scratch. The first run
