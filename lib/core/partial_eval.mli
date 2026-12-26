@@ -24,3 +24,9 @@ val partially_apply_expr_flat
   :  Partial_value.t list
   -> f:(Value.t list -> Value.t list * Value.t list * Value_tree.Def.t)
   -> Value.t list * Value.t Expr.t
+
+val remat : f:('a -> 'b) -> 'a -> 'b
+
+(** Resolve deferred residuals on demand. Create once per invocation of the linear
+    function or its transpose so replays never escape their evaluation context. *)
+val materializer : unit -> Value.t -> Value.t

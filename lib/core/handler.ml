@@ -2,6 +2,7 @@ open! Core
 module Partial_value = Partial_eval.Partial_value
 
 let partially_apply_expr_flat = Partial_eval.partially_apply_expr_flat
+let remat = Partial_eval.remat
 
 let flatten_function
   (type in_ out)
@@ -132,10 +133,11 @@ let build_expr' ~f ~in_dims =
 ;;
 
 let eval_expr_flat (expr : Value.t Expr.t) (input : Value.t list) =
+  let materialize = Partial_eval.materializer () in
   let eval_atom (atom : Value.t Expr.Atom.t) ~env =
     match atom with
     | Var var -> Map.find_exn env var
-    | Value value -> value
+    | Value value -> materialize value
   in
   let env =
     List.map2_exn expr.parameters input ~f:(fun parameter value ->
@@ -278,6 +280,7 @@ let transpose_matmul ~side var v cotangent =
 ;;
 
 let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
+  let materialize = Partial_eval.materializer () in
   let accum_gradient ~ct_env var value =
     Map.update ct_env var ~f:(function
       | None -> value
@@ -299,6 +302,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
       (* An unused result has no path to the output. Transposing it with a numerical zero
          could replay a failed operation or introduce a NaN. *)
       Option.value_map (Map.find ct_env var) ~default:ct_env ~f:(fun cotangent ->
+        let op = Op.map op ~f:(Expr.Atom.map ~f:materialize) in
         match op with
         | Unary (Neg, Var var) -> accum_gradient ~ct_env var (Value.neg cotangent)
         | Binary (Add, Var var, Value _) | Binary (Add, Value _, Var var) ->

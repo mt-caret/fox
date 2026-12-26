@@ -24,19 +24,22 @@ let check_attention client input ~is_finite =
     let last = Value.slice context ~dim:1 ~start:2 ~stop:3 in
     Value.concat [ first; last ] ~dim:1 |> Value.sum
   in
-  let f x = grad_and_value' ~f:loss ~x in
-  let reference, reference_grad = eval ~f:(fun () -> f x) in
-  let run =
-    Staged.unstage (Fox_jit.jit (module Value) (module Value.Tuple2) ~client ~f ())
-  in
-  let result, gradient = run x in
-  assert (Float.is_finite (Value.to_float_exn result));
-  let type_ = Tensor.Typed.type_ input in
-  Tensor.Typed.iter (Value.to_typed_tensor_exn type_ gradient) ~f:(fun x ->
-    assert (is_finite x));
-  check result ~expected:(Value.to_tensor_exn reference);
-  check gradient ~expected:(Value.to_tensor_exn reference_grad);
-  List.iter [ result; gradient ] ~f:Fox_jit.release
+  let reference, reference_grad = eval ~f:(fun () -> grad_and_value' ~f:loss ~x) in
+  List.iter
+    [ loss; remat ~f:loss ]
+    ~f:(fun loss ->
+      let f x = grad_and_value' ~f:loss ~x in
+      let run =
+        Staged.unstage (Fox_jit.jit (module Value) (module Value.Tuple2) ~client ~f ())
+      in
+      let result, gradient = run x in
+      assert (Float.is_finite (Value.to_float_exn result));
+      let type_ = Tensor.Typed.type_ input in
+      Tensor.Typed.iter (Value.to_typed_tensor_exn type_ gradient) ~f:(fun x ->
+        assert (is_finite x));
+      check result ~expected:(Value.to_tensor_exn reference);
+      check gradient ~expected:(Value.to_tensor_exn reference_grad);
+      List.iter [ result; gradient ] ~f:Fox_jit.release)
 ;;
 
 let check_indices client =

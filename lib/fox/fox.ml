@@ -144,6 +144,10 @@ module Fn = struct
   ;;
 end
 
+let remat (type a b) (Fn.Fn fn : (a -> b, _, _, _) Fn.descriptor) =
+  Fn.Fn { fn with body = (fun ~check_shape -> Fox_core.remat ~f:(fn.body ~check_shape)) }
+;;
+
 let jit_uncurried
   (type a b)
   ?client

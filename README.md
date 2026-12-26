@@ -277,6 +277,20 @@ which is 3. A capture is fixed for the inner derivative. If the captured
 value is an input of an enclosing Fox function, differentiating that
 outer function can still propagate gradients through the capture.
 
+### Activation checkpointing
+
+Use `Fox.remat` on a block whose intermediate tensors would otherwise be
+kept for the backward pass. For example, `Fox.grad (Fox.remat loss)`
+has the same calling convention as `Fox.grad loss`. Plain OCaml functions
+use `Fox_core.remat ~f:block x`.
+
+Fox records tensor operations within the block. Each pullback recomputes
+the intermediate values it needs from the block inputs and captures.
+Keep those values unchanged until the pullback finishes. Nested checkpoints
+share the outer block. The JIT stages the replay operations, which XLA
+may combine with the originals. Measure peak memory on the target device
+before relying on a reduction.
+
 ### Shape contracts
 
 Each call binds dimension names from input axes in a fresh environment.
