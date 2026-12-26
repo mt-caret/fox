@@ -283,5 +283,15 @@ let%test_unit "bfloat16 casts, matmul and reverse mode keep stored precision" =
     ~expected:(Tensor.of_list Float32 [ 1.s; 1.015625s ]);
   let dot x = Value.matmul x x in
   check stored ~f:dot ~expected:(Tensor.of_lit Bfloat16 (Bfloat16.of_float 2.03125));
-  check stored ~f:(fun x -> grad' ~x ~f:dot) ~expected:(vector [ 2.; 2.03125 ])
+  check stored ~f:(fun x -> grad' ~x ~f:dot) ~expected:(vector [ 2.; 2.03125 ]);
+  (* The low bits would disappear if accumulation or output rounded to Bfloat16. *)
+  let wide_dot x = Value.matmul_bf16 x x in
+  check stored ~f:wide_dot ~expected:(Tensor.of_lit Float32 2.031494140625s);
+  check stored ~f:(fun x -> grad' ~x ~f:wide_dot) ~expected:(vector [ 2.; 2.03125 ]);
+  check
+    (Tensor.of_list Float32 [ 1.00390625s; 1.01171875s ])
+    ~f:(fun x -> grad' ~x ~f:(fun x -> wide_dot (Value.cast x Bfloat16)))
+    ~expected:(Tensor.of_list Float32 [ 2.s; 2.03125s ]);
+  assert (
+    Exn.does_raise (fun () -> Tensor.matmul_bf16 stored (Tensor.cast stored Float32)))
 ;;

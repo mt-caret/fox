@@ -437,6 +437,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~checkpointed 
         | Scatter_add_along_axis _
         | Select _
         | Matmul _
+        | Matmul_bf16 _
         | Transpose _
         | Permute _
         | Sum _

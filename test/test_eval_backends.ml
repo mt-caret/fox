@@ -186,6 +186,7 @@ module Op = struct
         ; on_false : 'value
         }
     | Matmul of 'value * 'value
+    | Matmul_bf16 of 'value * 'value
     | Transpose of 'value
     | Permute of
         { value : 'value
@@ -335,19 +336,24 @@ let op_generator ~values_by_shape =
         | _ -> choose values
       in
       Some (Op.Select { mask; on_true; on_false })
-    | Matmul ((), ()) ->
+    | (Matmul ((), ()) | Matmul_bf16 ((), ())) as op ->
+      let make lhs rhs =
+        match op with
+        | Matmul_bf16 _ -> Fox_core.Op.Matmul_bf16 (lhs, rhs)
+        | _ -> Fox_core.Op.Matmul (lhs, rhs)
+      in
       let shapes = Map.keys values_by_shape in
       (match
          List.cartesian_product shapes shapes
          |> List.filter ~f:(fun (lhs, rhs) ->
-           Fox_core.Op.infer_shape (Matmul (lhs, rhs)) |> Or_error.is_ok)
+           Fox_core.Op.infer_shape (make lhs rhs) |> Or_error.is_ok)
        with
        | [] -> return None
        | pairs ->
          let%bind lhs, rhs = choose pairs in
          let%map lhs = Map.find_exn values_by_shape lhs |> choose
          and rhs = Map.find_exn values_by_shape rhs |> choose in
-         Some (Op.Matmul (lhs, rhs)))
+         Some (make lhs rhs))
     | Transpose () ->
       (match
          Map.keys values_by_shape
@@ -514,14 +520,14 @@ let%expect_test "expr_generator" =
     arg[6]: float ->
     v_0[4]: float = scatter_add arg dim=0 indices=((dims(6))(type_ Int64)) size=4;
     v_1[4]: float = scatter_add_along_axis arg dim=0 indices=((dims(6))(type_ Int64)) size=4;
-    v_2[]: float = min arg dims=all keep_dims=false;
+    v_2[]: float = max arg dims=all keep_dims=false;
     ( v_2 )
     --------------------------------
     arg[5,1]: float ->
     v_0[5]: float = reshape arg dims=[5];
     v_1[1,1]: float = slice arg dim=-2 start=4 stop=5;
-    v_2[5]: int64 = argsort v_0 dim=0 descending=false;
-    v_3[1]: float = slice v_0 dim=-1 start=3 stop=4;
+    v_2[]: int64 = argmax v_0 dim=0 keep_dims=false;
+    v_3[1,1]: float = slice v_1 dim=-2 start=0 stop=1;
     ( v_3 )
     --------------------------------
     arg[2,3,1]: float ->

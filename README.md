@@ -53,7 +53,10 @@ the precision of `x`. Mixing precisions raises an error.
 Use `Value.cast x Bfloat16` to store weights in two bytes per element on the
 host and device. `Value.matmul` preserves that precision. Keep master weights
 and optimizer state in Float32 and cast inside the differentiable forward
-pass so the optimizer gets Float32 gradients.
+pass so the optimizer gets Float32 gradients. For a Float32 output, use
+`Value.matmul_bf16 a b` on two Bfloat16 tensors. It also accepts two Float32
+inputs and rounds them to Bfloat16 before the dot product. Under JIT it
+requests a Bfloat16 dot with a Float32 result from XLA.
 
 `Tensor.Typed.F32`, `F64` and `I64` operate on the same tensors with unboxed
 scalars. For example, `Tensor.Typed.F32.of_iarray [: #1.0s; #2.0s :]` builds

@@ -71,7 +71,10 @@ let check_bfloat16 client =
   let run f = Staged.unstage (Fox_jit.jit' ~client ~result:`Host ~f ()) x in
   let dot x = Value.matmul x x in
   check (run dot) ~expected:(Tensor.of_lit Bfloat16 (Bfloat16.of_float 2.03125));
-  check (run (fun x -> grad' ~x ~f:dot)) ~expected:(vector [ 2.; 2.03125 ])
+  check (run (fun x -> grad' ~x ~f:dot)) ~expected:(vector [ 2.; 2.03125 ]);
+  let wide_dot x = Value.matmul_bf16 x x in
+  check (run wide_dot) ~expected:(Tensor.of_lit Float32 2.031494140625s);
+  check (run (fun x -> grad' ~x ~f:wide_dot)) ~expected:(vector [ 2.; 2.03125 ])
 ;;
 
 let check_numeric client =

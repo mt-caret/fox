@@ -64,6 +64,7 @@ type 'value t =
       ; on_false : 'value
       }
   | Matmul of 'value * 'value
+  | Matmul_bf16 of 'value * 'value
   | Transpose of 'value
   | Permute of
       { value : 'value
@@ -130,6 +131,7 @@ let map t ~f =
   | Select { mask; on_true; on_false } ->
     Select { mask = f mask; on_true = f on_true; on_false = f on_false }
   | Matmul (a, b) -> Matmul (f a, f b)
+  | Matmul_bf16 (a, b) -> Matmul_bf16 (f a, f b)
   | Transpose a -> Transpose (f a)
   | Permute { value; axes } -> Permute { value = f value; axes }
   | Sum { value; dims; keep_dims } -> Sum { value = f value; dims; keep_dims }
@@ -154,7 +156,7 @@ let to_list = function
   | Scatter_add_along_axis { value; dim = _; indices; size = _ } -> [ value; indices ]
   | Binary (_, a, b) -> [ a; b ]
   | Select { mask; on_true; on_false } -> [ mask; on_true; on_false ]
-  | Matmul (a, b) -> [ a; b ]
+  | Matmul (a, b) | Matmul_bf16 (a, b) -> [ a; b ]
   | Transpose a -> [ a ]
   | Permute { value; axes = _ } -> [ value ]
   | Sum { value; dims = _; keep_dims = _ }
@@ -207,6 +209,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     M.scatter_add_along_axis value ~dim ~indices ~size
   | Select { mask; on_true; on_false } -> M.select ~mask ~on_true ~on_false
   | Matmul (a, b) -> M.matmul a b
+  | Matmul_bf16 (a, b) -> M.matmul_bf16 a b
   | Transpose a -> M.transpose a
   | Permute { value; axes } -> M.permute value ~axes
   | Sum { value; dims; keep_dims } -> M.sum value ~dims ~keep_dims
@@ -244,6 +247,7 @@ let to_string t ~f =
   | Select { mask; on_true; on_false } ->
     [%string "select %{f mask} %{f on_true} %{f on_false}"]
   | Matmul (a, b) -> [%string "matmul %{f a} %{f b}"]
+  | Matmul_bf16 (a, b) -> [%string "matmul_bf16 %{f a} %{f b}"]
   | Transpose a -> [%string "transpose %{f a}"]
   | Permute { value; axes } -> [%string "permute %{f value} axes=[%{ints axes}]"]
   | Sum { value; dims; keep_dims }
@@ -303,6 +307,7 @@ let index_bound t ~dims =
   | Binary _
   | Select _
   | Matmul _
+  | Matmul_bf16 _
   | Transpose _
   | Permute _
   | Sum _
@@ -455,11 +460,16 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     then Ok on_true
     else
       Or_error.error_s [%message "infer_dims: Select: mask mismatch" ~op:(t : Shape.t t)]
-  | Matmul ({ dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 }) ->
-    let%bind.Or_error () =
-      match type1, type2 with
-      | T Float, T Float | T Float32, T Float32 | T Bfloat16, T Bfloat16 -> Ok ()
-      | _, _ ->
+  | Matmul ({ dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 })
+  | Matmul_bf16 ({ dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 }) ->
+    let%bind.Or_error type_ =
+      match t, type1, type2 with
+      | Matmul _, T Float, T Float
+      | Matmul _, T Float32, T Float32
+      | Matmul _, T Bfloat16, T Bfloat16 -> Ok type1
+      | Matmul_bf16 _, T Float32, T Float32 | Matmul_bf16 _, T Bfloat16, T Bfloat16 ->
+        Ok (Type.Packed.T Float32)
+      | _ ->
         Or_error.error_s
           [%message "infer_shape: Matmul: type mismatch" ~op:(t : Shape.t t)]
     in
@@ -468,7 +478,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
       |> Result.map_error ~f:(fun message ->
         Error.create_s [%message message ~op:(t : Shape.t t)])
     in
-    { Shape.dims = shape.output; type_ = type1 }
+    { Shape.dims = shape.output; type_ }
   | Transpose { dims; type_ } ->
     let rank = Iarray.length dims in
     if rank < 2
@@ -673,7 +683,7 @@ module Make_operators (M : sig
   let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
   let matmul a b = eval (Matmul (a, b))
   let round_bf16 x = eval (Round_bf16 x)
-  let matmul_bf16 a b = matmul (round_bf16 a) (round_bf16 b)
+  let matmul_bf16 a b = eval (Matmul_bf16 (a, b))
   let transpose a = eval (Transpose a)
   let permute value ~axes = eval (Permute { value; axes })
 

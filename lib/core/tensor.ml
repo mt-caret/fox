@@ -1036,6 +1036,14 @@ let eval_unchecked (op : t Op.t) =
        init type_ ~dims:(Typed.dims on_true) ~f:(fun index ->
          Typed.get (if Typed.get mask index then on_true else on_false) index))
   | Matmul (T a, b) -> T (Typed.matmul a (to_typed_exn (Typed.type_ a) b))
+  | Matmul_bf16 (a, b) ->
+    let input t =
+      match type_ t with
+      | T Float32 -> Typed.map Float32 (to_typed_exn Float32 t) ~f:round_bf16
+      | T Bfloat16 -> Typed.map Float32 (to_typed_exn Bfloat16 t) ~f:Bfloat16.to_float32
+      | _ -> invalid_arg "matmul_bf16: expected Float32 or Bfloat16"
+    in
+    T (Typed.matmul (input a) (input b))
   | Transpose (T t) ->
     T (Typed.permute t ~axes:(Op.transpose_axes ~rank:(Typed.num_dims t)))
   | Permute { value = T t; axes } -> T (Typed.permute t ~axes)

@@ -63,6 +63,7 @@ type 'value t =
       ; on_false : 'value
       }
   | Matmul of 'value * 'value
+  | Matmul_bf16 of 'value * 'value
   | Transpose of 'value
   | Permute of
       { value : 'value

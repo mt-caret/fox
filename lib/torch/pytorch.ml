@@ -188,6 +188,11 @@ module Eval = struct
     | Select { mask; on_true; on_false } ->
       Tt.where_self ~condition:(Tt.to_type mask ~type_:Kind.(T Bool)) on_true on_false
     | Matmul (a, b) -> Tt.matmul a b
+    | Matmul_bf16 (a, b) ->
+      let input t =
+        Tt.to_type t ~type_:Kind.(T BFloat16) |> Tt.to_type ~type_:Kind.(T Float)
+      in
+      Tt.matmul (input a) (input b)
     | Transpose a -> Tt.transpose a ~dim0:(-2) ~dim1:(-1)
     | Permute { value; axes } -> Tt.permute value ~dims:(Iarray.to_list axes)
     | Sum { value; dims; keep_dims } ->

@@ -176,6 +176,17 @@ let handle t ~f =
       | Matmul (a, b) ->
         Option.map2 a.tangent b.tangent ~f:(fun da db ->
           Value.O.(Value.matmul da b.primal + Value.matmul a.primal db))
+      | Matmul_bf16 (a, b) ->
+        (* Keep the straight-through derivative for rounded Float32 operands. *)
+        let operand x =
+          match Value.type_ x with
+          | T Float32 -> Value.round_bf16 x
+          | _ -> Value.cast x Float32
+        in
+        Option.map2 a.tangent b.tangent ~f:(fun da db ->
+          Value.add
+            (Value.matmul (Value.cast da Float32) (operand b.primal))
+            (Value.matmul (operand a.primal) (Value.cast db Float32)))
       | Transpose a -> Option.map a.tangent ~f:Value.transpose
       | Permute { value; axes } -> Option.map value.tangent ~f:(Value.permute ~axes)
       | Sum { value; dims; keep_dims } ->

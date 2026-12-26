@@ -76,6 +76,7 @@ let donation_aliases (expr : _ Expr.t) =
     | Take_along_axis _
     | Scatter_add_along_axis _
     | Matmul _
+    | Matmul_bf16 _
     | Transpose _
     | Permute _
     | Sum _
@@ -331,6 +332,13 @@ let xla_subcomp
         | Select { mask = mask, _; on_true = on_true, _; on_false = on_false, _ } ->
           Openxla.Op.select ~mask ~on_true ~on_false
         | Matmul ((a, _), (b, _)) -> Openxla.Op.matmul a b
+        | Matmul_bf16 ((a, shape), (b, _)) ->
+          let operand x =
+            match Shape.type_ shape with
+            | T Bfloat16 -> x
+            | _ -> Openxla.Op.convert x BF16
+          in
+          Openxla.Op.matmul_f32 (operand a) (operand b)
         | Transpose (a, shape) ->
           let rank = Iarray.length (Shape.dims shape) in
           Openxla.Op.transpose_iarray a (Op.transpose_axes ~rank)

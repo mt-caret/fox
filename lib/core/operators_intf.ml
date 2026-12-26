@@ -70,8 +70,10 @@ module type S = sig
       are Float32. Differentiation treats rounding as the identity. *)
   val round_bf16 : t -> t
 
-  (** Round both inputs with [round_bf16] before a Float32 matmul. Accumulation and
-      results remain Float32. The backend chooses the physical dot kernel. *)
+  (** Multiply two Bfloat16 tensors with Float32 accumulation and output. Two Float32
+      tensors are also accepted and rounded as in [round_bf16] before multiplication. The
+      JIT emits a Bfloat16 dot with a Float32 result. The backend chooses the kernel.
+      Gradients have the same precision as the corresponding inputs. *)
   val matmul_bf16 : t -> t -> t
 
   (** Swaps the final two axes, preserving any leading batch axes. Requires rank >= 2. *)
