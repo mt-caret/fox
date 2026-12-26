@@ -1,0 +1,6 @@
+(library
+ (name fox_datasets)
+ (inline_tests)
+ (libraries core core_unix)
+ (preprocess
+  (pps ppx_jane)))
