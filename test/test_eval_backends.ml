@@ -840,7 +840,11 @@ let%expect_test "structural operations preserve Int64 values beyond float precis
 let%expect_test "JIT reads current values of captured index tensors" =
   let indices = ref (Value.indices [: 2; 0 :]) in
   let gather =
-    Staged.unstage (Fox_jit.jit' ~f:(fun x -> Value.gather x ~dim:0 ~indices:!indices) ())
+    Staged.unstage
+      (Fox_jit.jit'
+         ~retrace:true
+         ~f:(fun x -> Value.gather x ~dim:0 ~indices:!indices)
+         ())
   in
   let run () =
     gather (Value.of_tensor (Tensor.of_list Float [ 1.; 2.; 3. ]))

@@ -172,6 +172,7 @@ let%expect_test "jit: mixed outputs and a changing boolean constant" =
       (module Value)
       (module Treeable.Tuple2 (Value) (Value))
       ~client:(Openxla.Client.cpu ())
+      ~retrace:true
       ~f:(fun x -> Value.neg x, !current)
       ()
     |> Staged.unstage

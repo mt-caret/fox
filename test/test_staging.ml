@@ -213,3 +213,81 @@ let%test_unit "cache keys track captured index shapes across value changes" =
   [%test_eq: int] ([%hash: unit Expr.t] key) ([%hash: unit Expr.t] repeated);
   assert (not ([%compare.equal: unit Expr.t] key (structure [: 0 :])))
 ;;
+
+let%test_unit "a trace captures constants once per typed input tree" =
+  let traces = ref 0 in
+  let scale = ref 2. in
+  let f x =
+    Int.incr traces;
+    Value.scale x !scale
+  in
+  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
+  let check x expected = [%test_eq: float] (run x |> Value.to_float_exn) expected in
+  check (Value.of_float 3.) 6.;
+  scale := 5.;
+  check (Value.of_float 4.) 8.;
+  check (Value.of_float32 4.0s) 20.;
+  let vector = Value.of_tensor (Tensor.of_list Float [ 1.; 2. ]) in
+  assert (
+    Tensor.allclose (Value.to_tensor_exn (run vector)) (Tensor.of_list Float [ 5.; 10. ]));
+  check (Value.of_float 1.) 2.;
+  [%test_eq: int] !traces 3
+;;
+
+let%test_unit "failed traces can be retried and later calls use the new input data" =
+  let attempts = ref 0 in
+  let f (x, scale) =
+    Int.incr attempts;
+    if !attempts = 1 then invalid_arg "trace failed";
+    Value.mul x scale
+  in
+  let run =
+    Staged.unstage (Fox_jit.jit (module Value.Tuple2) (module Value) ~result:`Host ~f ())
+  in
+  let call scale = run (Value.of_float 2., Value.of_float scale) |> Value.to_float_exn in
+  (match call 3. with
+   | exception Invalid_argument _ -> ()
+   | _ -> failwith "Expected the first trace to fail");
+  [%test_eq: float] (call 3.) 6.;
+  [%test_eq: float] (call 10.) 20.;
+  [%test_eq: int] !attempts 2
+;;
+
+let%expect_test "one trace selects different executables for host and device bounds" =
+  let traces = ref 0 in
+  let table = Value.of_tensor (Tensor.of_list Float [ 2.; 3. ]) in
+  let f indices =
+    Int.incr traces;
+    Value.gather table ~dim:0 ~indices
+  in
+  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~print_hlo:true ~f ()) in
+  let check indices =
+    let output = Value.to_tensor_exn (run indices) in
+    assert (Tensor.allclose output (Tensor.of_list Float [ 3. ]));
+    [%expect.output]
+    |> String.split_lines
+    |> List.count ~f:(String.is_prefix ~prefix:"HloModule ")
+  in
+  let host = Value.indices [: 1 :] in
+  let device = Fox_jit.device_put host in
+  let compilations =
+    Exn.protect
+      ~f:(fun () -> List.map [ host; device; host; device ] ~f:check)
+      ~finally:(fun () -> Fox_jit.release device)
+  in
+  print_s [%sexp (!traces : int), (compilations : int list)];
+  [%expect {| (1 (1 1 0 0)) |}]
+;;
+
+let%test_unit "a trace does not keep a released device capture usable" =
+  let weight = Fox_jit.device_put (Value.of_float 3.) in
+  let f x = Value.mul x weight in
+  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
+  let x = Value.of_float 2. in
+  [%test_eq: float] (Value.to_float_exn (run x)) 6.;
+  Fox_jit.release weight;
+  match run x with
+  | exception Invalid_argument message ->
+    assert (String.is_substring message ~substring:"released")
+  | _ -> failwith "Read a released capture"
+;;

@@ -376,8 +376,7 @@ let compile ?client ?(print_hlo = false) ~donors ~bounds (expr : Value.t Expr.t)
 
 (* Validate host IDs before any upload or donation. Only device variables need the extra
    scalar result. The locations of those checks are part of the program key. *)
-let check_host_indices expr inputs consts =
-  let bounds = index_bounds expr in
+let check_host_indices (expr : Value.t Expr.t) ~bounds inputs =
   if Map.is_empty bounds
   then bounds
   else (
@@ -389,7 +388,8 @@ let check_host_indices expr inputs consts =
       | None | Some _ -> bounds
     in
     let bounds = List.fold2_exn expr.parameters inputs ~init:bounds ~f:remove_checked in
-    List.fold2_exn (Map.keys expr.consts) consts ~init:bounds ~f:remove_checked)
+    Map.fold expr.consts ~init:bounds ~f:(fun ~key ~data bounds ->
+      remove_checked bounds key data))
 ;;
 
 let compile_for_host ?client ?print_hlo ~bounds expr =
@@ -417,8 +417,7 @@ end
 
 module Cache_key = struct
   type t =
-    { expr : unit Expr.t
-    ; donor_positions : int list
+    { donor_positions : int list
     ; device_index_checks : Expr.Var.t list
     }
   [@@deriving compare, hash, sexp_of]
@@ -432,23 +431,34 @@ let donor_positions inputs selected =
   |> List.dedup_and_sort ~compare:Int.compare
 ;;
 
-(* [jit] returns a reusable function that traces [f] on every call and reuses a compiled
-   executable cached by the value-erased expression, donor positions and device index
-   checks. Because constants are fed as runtime parameters, one executable serves every
-   call that shares a structure, and each call supplies its own constants - so even a
-   closure whose captured constants change reuses the executable and still gets correct
-   results.
+(* A single trace may need several executables. Donation and the location of index tensors
+   can change without changing the function's typed inputs. *)
+let specialize ?client ?print_hlo ~transfers ~result cache (expr : Value.t Expr.t) =
+  let consts = Map.data expr.consts in
+  let bounds = index_bounds expr in
+  fun ~donors inputs ->
+    let bounds = check_host_indices expr ~bounds inputs in
+    let key : Cache_key.t =
+      { donor_positions = donors; device_index_checks = Map.keys bounds }
+    in
+    let callable =
+      Hashtbl.find_or_add cache key ~default:(fun () ->
+        compile ?client ?print_hlo ~donors ~bounds expr)
+    in
+    callable ~transfers ~result inputs consts, expr.out_tree_def
+;;
 
-   This is the autodidax model (re-trace every call, cache only the compilation), rather
-   than keying on input shapes to skip re-tracing (real JAX). The structure key stays
-   sound even if value-dependent control flow is ever added, since distinct programs get
-   distinct keys. *)
+module Program = struct
+  type t = unit Expr.t [@@deriving compare, hash, sexp_of]
+end
+
 let jit
   (type in_ out)
   (module In : Treeable_intf.S with type t = in_)
   (module Out : Treeable_intf.S with type t = out)
   ?client
   ?print_hlo
+  ?(retrace = false)
   ?(result = `Device)
   ?(donate = fun _ -> [])
   ?(transfers = Transfers.create ())
@@ -456,35 +466,50 @@ let jit
   ()
   : (in_ -> out) Staged.t
   =
-  let cache = Hashtbl.create (module Cache_key) in
+  let trace in_tree_def = build_expr (module In) (module Out) ~f ~in_tree_def in
+  let specialize = specialize ?client ?print_hlo ~transfers ~result in
+  let executables () = Hashtbl.create (module Cache_key) in
+  let lookup =
+    if retrace
+    then (
+      (* Read changing captures on each call, sharing only the compiled code. *)
+      let programs = Hashtbl.create (module Program) in
+      fun in_tree_def ->
+        let expr = trace in_tree_def in
+        let program = Expr.map expr ~f:(fun _ -> ()) in
+        let cache = Hashtbl.find_or_add programs program ~default:executables in
+        specialize cache expr)
+    else (
+      let traces = Hashtbl.create (module Value_tree.Def) in
+      fun in_tree_def ->
+        Hashtbl.find_or_add traces in_tree_def ~default:(fun () ->
+          specialize (executables ()) (trace in_tree_def)))
+  in
   Staged.stage (fun input ->
     let input_tree = In.tree_of_t input in
     let in_tree_def = Value_tree.to_def input_tree in
     let inputs = Value_tree.flatten input_tree in
     let donors = donor_positions inputs (donate input) in
-    let expr = build_expr (module In) (module Out) ~f ~in_tree_def in
-    let consts = Map.data expr.consts in
-    let bounds = check_host_indices expr inputs consts in
-    let key : Cache_key.t =
-      { expr = Expr.map expr ~f:(fun _ -> ())
-      ; donor_positions = donors
-      ; device_index_checks = Map.keys bounds
-      }
-    in
-    let callable =
-      Hashtbl.find_or_add cache key ~default:(fun () ->
-        compile ?client ?print_hlo ~donors ~bounds expr)
-    in
-    let outputs = callable ~transfers ~result inputs consts in
-    match Value_tree.unflatten outputs ~def:expr.out_tree_def |> Out.t_of_tree with
+    let outputs, def = lookup in_tree_def ~donors inputs in
+    match Value_tree.unflatten outputs ~def |> Out.t_of_tree with
     | result -> result
     | exception exn ->
       List.iter outputs ~f:release;
       raise exn)
 ;;
 
-let jit' ?client ?print_hlo ?result ?donate ?transfers ~f () =
-  jit (module Value) (module Value) ?client ?print_hlo ?result ?donate ?transfers ~f ()
+let jit' ?client ?print_hlo ?retrace ?result ?donate ?transfers ~f () =
+  jit
+    (module Value)
+    (module Value)
+    ?client
+    ?print_hlo
+    ?retrace
+    ?result
+    ?donate
+    ?transfers
+    ~f
+    ()
 ;;
 
 let foo x = Value.O.(x * (x + Value.of_float 3.))
@@ -673,10 +698,15 @@ let%expect_test "distinct constants are fed as separate runtime parameters" =
     |}]
 ;;
 
-let%expect_test "one executable serves a closure whose captured constant changes" =
+let%expect_test "explicit retracing reads a changing capture and reuses the executable" =
   let c = ref 3. in
   let jitted =
-    Staged.unstage (jit' ~print_hlo:true ~f:(fun x -> Value.O.(x * Value.of_float !c)) ())
+    Staged.unstage
+      (jit'
+         ~retrace:true
+         ~print_hlo:true
+         ~f:(fun x -> Value.O.(x * Value.of_float !c))
+         ())
   in
   (* The first call compiles (HLO printed), feeding the current constant as a parameter. *)
   let r1 = jitted (Value.of_float 2.) in
@@ -700,12 +730,15 @@ let%expect_test "one executable serves a closure whose captured constant changes
   [%expect {| ((r1 (Tensor 6 Float)) (r2 (Tensor 20 Float))) |}]
 ;;
 
-let%expect_test "a cache hit feeds the call's own (multiple) constants, in order" =
+let%expect_test "explicit retracing feeds each call's own constants in order" =
   let c1 = ref 3.
   and c2 = ref 5. in
   let jitted =
     Staged.unstage
-      (jit' ~f:(fun x -> Value.O.((x * Value.of_float !c1) + Value.of_float !c2)) ())
+      (jit'
+         ~retrace:true
+         ~f:(fun x -> Value.O.((x * Value.of_float !c1) + Value.of_float !c2))
+         ())
   in
   let r1 = jitted (Value.of_float 2.) in
   c1 := 10.;

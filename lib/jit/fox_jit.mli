@@ -30,10 +30,14 @@ val is_device : Value.t -> bool
     Reading a released or donated value raises [Invalid_argument]. *)
 val release : Value.t -> unit
 
-(** [jit] caches compiled programs by structure, input shapes, types, selected donor
-    positions and which index tensors require device checks. Both host and device inputs
-    are accepted. Device inputs and captured values must belong to the same client as the
-    program.
+(** [jit] traces [f] once per input tree structure, dimensions and element types. The
+    trace holds its captured values. Treat [f] as pure and pass changing values as inputs.
+    With [~retrace:true], Fox runs [f] on each call and reuses compiled code for
+    equivalent expressions.
+
+    Donation choices and device index checks can select a different executable for the
+    same trace. Both host and device inputs are accepted. Device inputs and captured
+    values must belong to the same client as the program.
 
     Results stay on the device by default on both CPU and CUDA. Unreachable buffers are
     automatically collected. Use [release] for immediate cleanup or [~result:`Host] for
@@ -48,6 +52,7 @@ val jit
   -> (module Treeable.S with type t = 'b)
   -> ?client:Openxla.Client.t
   -> ?print_hlo:bool
+  -> ?retrace:bool
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)
   -> ?transfers:Transfers.t
@@ -59,6 +64,7 @@ val jit
 val jit'
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
+  -> ?retrace:bool
   -> ?result:[ `Host | `Device ]
   -> ?donate:(Value.t -> Value.t list)
   -> ?transfers:Transfers.t
