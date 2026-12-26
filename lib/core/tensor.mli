@@ -1,6 +1,7 @@
 (** A multi-dimensional array of values *)
 
 open! Core
+open! Ox_kernel
 
 module Typed : sig
   type 'a t [@@deriving sexp_of]
@@ -42,6 +43,39 @@ module Typed : sig
   val iter : 'a t -> f:('a -> unit) -> unit
   val iteri : 'a t -> f:(int iarray -> 'a -> unit) -> unit
   val allclose : ?equal_nan:bool -> 'a t -> 'a t -> bool
+
+  (** These specializations operate directly on the same storage as the boxed API. For
+      example, [F32.get t index] returns an [f32] for a [float32 t]. Use [of_iarray] for
+      unboxed literals since ordinary lists hold boxed values. *)
+
+  [%%template:
+  module type Unboxed := sig
+    type t
+    type elt : k
+
+    val item : t -> elt [@@zero_alloc]
+    val get : t -> int iarray @ local -> elt [@@zero_alloc]
+    val set : t -> int iarray @ local -> elt -> unit [@@zero_alloc]
+    val fill : t -> elt -> unit [@@zero_alloc]
+    val of_lit : elt -> t
+    val create : dims:int iarray -> elt -> t
+    val init : dims:int iarray -> f:(int iarray -> elt) -> t
+    val of_iarray : elt iarray -> t
+
+    (** Copy all elements in row-major order, flattening the dimensions. *)
+    val to_iarray : t -> elt iarray
+
+    val map : t -> f:(elt -> elt) -> t
+    val mapi : t -> f:(int iarray -> elt -> elt) -> t
+    val map2 : t -> t -> f:(elt -> elt -> elt) -> t
+    val iter : t -> f:(elt -> unit) -> unit
+    val iteri : t -> f:(int iarray -> elt -> unit) -> unit
+  end
+  [@@kind k = (float32, float64, bits64)]
+
+  module F32 : Unboxed [@kind float32] with type t = float32 t and type elt = f32
+  module F64 : Unboxed [@kind float64] with type t = float t and type elt = f64
+  module I64 : Unboxed [@kind bits64] with type t = int64 t and type elt = i64]
 end
 
 type t = T : 'a Typed.t -> t [@@deriving sexp_of]

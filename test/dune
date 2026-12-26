@@ -8,6 +8,7 @@
   fox_jit
   fox_torch
   openxla
+  ox.kernel
   unboxed.float32)
  (preprocess
   (pps ppx_jane)))

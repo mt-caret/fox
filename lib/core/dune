@@ -4,9 +4,11 @@
  (libraries
   core
   core_unix
+  ox.kernel
   ppx_typed_fields.typed_fields_lib
   splittable_random
   stdlib_stable
-  unboxed.float32)
+  unboxed.float32
+  unboxed_indexing)
  (preprocess
   (pps ppx_jane ppx_typed_fields base_quickcheck.ppx_quickcheck)))

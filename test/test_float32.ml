@@ -28,7 +28,7 @@ let%test_unit "float32 storage rounds values without changing the float64 defaul
 
 let%test_unit "typed float32 accessors and arithmetic preserve adjacent values" =
   let x = Float32.one_ulp `Up 1.0s in
-  (* Exercise both the rank-specific Bigarray accessors and the generic path. *)
+  (* Exercise row-major offsets from scalar through higher-rank storage. *)
   for rank = 0 to 4 do
     let dims = Iarray.init rank ~f:(fun i -> i + 2) in
     let index = Iarray.map dims ~f:Int.pred in

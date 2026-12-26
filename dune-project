@@ -28,6 +28,7 @@
   openxla
   ox
   unboxed
+  unboxed_indexing
   unique
   torch
   (toplevel_expect_test :with-test)
