@@ -1,5 +1,7 @@
 (library
  (name fox_torch)
+ (public_name fox.torch)
+ (optional)
  (libraries core fox_core torch torch.core)
  (preprocess
   (pps ppx_jane)))

@@ -16,12 +16,12 @@
  (synopsis "Autodiff and XLA JIT compilation for OCaml, inspired by JAX")
  (description
   "Fox is an OCaml library for automatic differentiation and just-in-time XLA compilation of tensor computations, inspired by JAX.")
- (allow_empty)
+ (depopts torch)
  (depends
   core
   core_unix
   base_quickcheck
-  expect_test_helpers_core
+  (expect_test_helpers_core :with-test)
   ppx_jane
   ppxlib
   ppxlib_jane
@@ -32,7 +32,7 @@
   unboxed
   unboxed_indexing
   unique
-  torch
+  (torch :with-test)
   (toplevel_expect_test :with-test)
   (ocamlformat :with-dev-setup)
   (odoc

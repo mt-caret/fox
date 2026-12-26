@@ -45,7 +45,7 @@ depends: [
   "dune-configurator" {= "3.25.0"}
   "either" {= "1.0.0"}
   "expect_test_helpers_base" {= "v0.18~preview.133.03+642"}
-  "expect_test_helpers_core" {= "v0.18~preview.133.03+642"}
+  "expect_test_helpers_core" {= "v0.18~preview.133.03+642" & with-test}
   "fieldslib" {= "v0.18~preview.133.03+642"}
   "fix" {= "20261126"}
   "float_array" {= "v0.18~preview.133.03+642"}
@@ -234,7 +234,7 @@ depends: [
   "topkg" {= "1.1.1+ox"}
   "toplevel_backend" {= "v0.18~preview.133.03+642" & with-test}
   "toplevel_expect_test" {= "v0.18~preview.133.03+642" & with-test}
-  "torch" {= "v0.18~preview.133.03+642"}
+  "torch" {= "v0.18~preview.133.03+642" & with-test}
   "typerep" {= "v0.18~preview.133.03+642"}
   "unboxed" {= "v0.18~preview.133.03+642"}
   "unboxed_datatypes" {= "v0.18~preview.133.03+642"}
