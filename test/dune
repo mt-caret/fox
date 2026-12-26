@@ -1,6 +1,13 @@
 (library
  (name fox_test)
  (inline_tests)
- (libraries core expect_test_helpers_core fox_core fox_jit fox_torch openxla)
+ (libraries
+  core
+  expect_test_helpers_core
+  fox_core
+  fox_jit
+  fox_torch
+  openxla
+  unboxed.float32)
  (preprocess
   (pps ppx_jane)))

@@ -12,9 +12,10 @@ let%test_unit "float32 storage rounds values without changing the float64 defaul
   [%test_eq: float] (Value.to_float_exn single) 1.;
   [%test_eq: float] (Value.to_float_exn double) x;
   let t = Value.to_typed_tensor_exn Float32 single in
+  [%test_eq: Float32.t] (Tensor.Typed.item t) 1.0s;
   let storage = Tensor.Private.to_float32_bigarray t in
   [%test_eq: float] (Bigarray.Genarray.get storage [||]) 1.;
-  assert (Exn.does_raise (fun () -> Tensor.Private.to_bigarray t));
+  assert (Exn.does_raise (fun () -> Value.to_float32_exn double));
   assert (Exn.does_raise (fun () -> Value.to_typed_tensor_exn Float single));
   assert (Exn.does_raise (fun () -> Value.to_typed_tensor_exn Float32 double));
   let a = Value.to_tensor_exn single in
@@ -22,7 +23,41 @@ let%test_unit "float32 storage rounds values without changing the float64 defaul
   assert (Exn.does_raise (fun () -> Tensor.to_typed_exn Float a));
   assert (Exn.does_raise (fun () -> Tensor.item_exn Float32 b));
   assert (Exn.does_raise (fun () -> Tensor.get_exn Float a [::]));
-  assert (not (Tensor.allclose (scalar 1.) (Tensor.of_lit Float 1.)))
+  assert (not (Tensor.allclose (scalar 1.0s) (Tensor.of_lit Float 1.)))
+;;
+
+let%test_unit "typed float32 accessors and arithmetic preserve adjacent values" =
+  let x = Float32.one_ulp `Up 1.0s in
+  (* Exercise both the rank-specific Bigarray accessors and the generic path. *)
+  for rank = 0 to 4 do
+    let dims = Iarray.init rank ~f:(fun i -> i + 2) in
+    let index = Iarray.map dims ~f:Int.pred in
+    let values = Tensor.Typed.create Float32 ~dims 1.0s in
+    Tensor.Typed.set values index x;
+    [%test_eq: Float32.t] (Tensor.Typed.get values index) x;
+    [%test_eq: Float32.t] (Tensor.get_exn Float32 (Tensor.of_typed values) index) x;
+    let difference =
+      Tensor.Typed.map Float32 values ~f:(fun y -> Float32.sub y 1.0s)
+      |> Tensor.of_typed
+      |> Tensor.sum
+    in
+    [%test_eq: Float32.t] (Tensor.item_exn Float32 difference) Float32.epsilon_float
+  done;
+  let scalar = Value.of_float32 x in
+  [%test_eq: Float32.t] (Value.to_float32_exn scalar) x;
+  [%test_eq: float] (Value.to_float_exn scalar) (Float32.to_float x)
+;;
+
+let%test_unit "native float32 rounds (2^24 + 1) before subtraction on every backend" =
+  let x = Value.of_float32 16_777_216.0s in
+  let f x = Value.O.(x + Value.of_float32 1.0s - x) in
+  let check y = [%test_eq: Float32.t] (Value.to_float32_exn y) 0.0s in
+  check (eval ~f:(fun () -> f x));
+  check (Fox_torch.Pytorch.handle ~f:(fun () -> f x));
+  let run = Staged.unstage (Fox_jit.jit' ~f ()) in
+  let y = run x in
+  check y;
+  Fox_jit.release y
 ;;
 
 let%test_unit "float32 initializers and backend scalar constants preserve precision" =
@@ -32,36 +67,41 @@ let%test_unit "float32 initializers and backend scalar constants preserve precis
   let expected =
     sample Float
     |> Tensor.to_typed_exn Float
-    |> Tensor.Typed.map Float32 ~f:Fn.id
+    |> Tensor.Typed.map Float32 ~f:Float32.of_float
     |> Tensor.of_typed
   in
   assert (Tensor.allclose (sample Float32) expected);
-  let x = scalar 16_777_216. in
+  let x = scalar 16_777_216.0s in
   let eager = Tensor.add x (Tensor.scalar_like x 1.) in
   let module Torch = Fox_torch.Pytorch in
   let y = Torch.of_tensor x in
   let torch = Torch.Backend.(add y (scalar_like y 1.)) |> Torch.to_tensor in
-  [%test_eq: float] (Tensor.item_exn Float32 eager) 16_777_216.;
-  [%test_eq: float] (Tensor.item_exn Float32 torch) 16_777_216.
+  [%test_eq: Float32.t] (Tensor.item_exn Float32 eager) 16_777_216.0s;
+  [%test_eq: Float32.t] (Tensor.item_exn Float32 torch) 16_777_216.0s
 ;;
 
 let%test_unit "eager accumulators round intermediate sums to float32" =
   (* Adding one at 2^24 rounds back to 2^24. Accumulating in float64 and only rounding the
      final result would incorrectly produce one. *)
-  let x = vector [ 16_777_216.; 1.; -16_777_216. ] in
+  let x = vector [ 16_777_216.0s; 1.0s; -16_777_216.0s ] in
   let sum = Tensor.sum x in
-  let dot = Tensor.matmul x (vector [ 1.; 1.; 1. ]) in
+  let dot = Tensor.matmul x (vector [ 1.0s; 1.0s; 1.0s ]) in
   let scatter =
     Tensor.scatter_add x ~dim:0 ~indices:(Tensor.indices [: 0; 0; 0 :]) ~size:1
   in
-  [%test_eq: float] (Tensor.item_exn Float32 sum) 0.;
-  [%test_eq: float] (Tensor.item_exn Float32 dot) 0.;
-  [%test_eq: float] (Tensor.get_exn Float32 scatter [: 0 :]) 0.
+  [%test_eq: Float32.t] (Tensor.item_exn Float32 sum) 0.0s;
+  [%test_eq: Float32.t] (Tensor.item_exn Float32 dot) 0.0s;
+  [%test_eq: Float32.t] (Tensor.get_exn Float32 scatter [: 0 :]) 0.0s
 ;;
 
 let%test_unit "operations and tangents reject mixed precisions" =
-  let a = matrix [ [ 1. ] ] |> Value.of_tensor in
-  let b = Tensor.of_list2_exn Float [ [ 1. ] ] |> Value.of_tensor in
+  let single = Tensor.Typed.of_list2_exn Float32 [ [ 1.0s ] ] in
+  let double = Tensor.Typed.of_list2_exn Float [ [ 1. ] ] in
+  assert (
+    Exn.does_raise (fun () ->
+      Tensor.Typed.map2 Float single double ~f:(fun a b -> Float32.to_float a +. b)));
+  let a = Value.of_typed_tensor single in
+  let b = Value.of_typed_tensor double in
   let mask = Tensor.of_lit Bool true |> Value.of_tensor in
   List.iter
     [ Value.add
@@ -106,9 +146,9 @@ let check_pair ~f ~input (expected1, expected2) =
 
 let%test_unit "float32 extrema preserve the empty identities and propagate NaNs" =
   let f x = Value.min x, Value.max x in
-  check_pair ~f ~input:(vector []) (scalar Float.infinity, scalar Float.neg_infinity);
-  let nan = scalar Float.nan in
-  check_pair ~f ~input:(vector [ 1.; Float.nan ]) (nan, nan)
+  check_pair ~f ~input:(vector []) (scalar Float32.infinity, scalar Float32.neg_infinity);
+  let nan = scalar Float32.nan in
+  check_pair ~f ~input:(vector [ 1.0s; Float32.nan ]) (nan, nan)
 ;;
 
 let%test_unit "derivative and JVP keep unit tangents and captured constants in float32" =
@@ -117,21 +157,21 @@ let%test_unit "derivative and JVP keep unit tangents and captured constants in f
     Value.sigmoid Value.O.(Value.sqrt (x + one) - one)
   in
   let derivatives x =
-    let _, tangent = jvp' ~f ~primal:x ~tangent:(Value.of_float ~type_:Float32 2.) in
+    let _, tangent = jvp' ~f ~primal:x ~tangent:(Value.of_float32 2.0s) in
     derivative ~f ~x, tangent
   in
-  check_pair ~f:derivatives ~input:(scalar 0.) (scalar 0.125, scalar 0.25)
+  check_pair ~f:derivatives ~input:(scalar 0.0s) (scalar 0.125s, scalar 0.25s)
 ;;
 
 let%test_unit "division derivatives avoid overflow and underflow in squared divisors" =
   let check type_ exponent =
-    let input = Tensor.of_lit type_ (2. ** exponent) in
+    let input = Tensor.of_float ~type_ (2. ** exponent) in
     let b = Value.of_tensor input in
     let check_partial f sign =
       (* At x = b, the partials of x/b and b/x are 1/b and -1/b. Rescale before comparing
          so a tiny nonzero derivative cannot pass as zero. *)
       let derivatives x = Value.mul b (derivative ~f ~x), Value.mul b (grad' ~f ~x) in
-      let expected = Tensor.of_lit type_ sign in
+      let expected = Tensor.of_float ~type_ sign in
       check_pair ~f:derivatives ~input (expected, expected)
     in
     check_partial (fun x -> Value.div x b) 1.;
@@ -142,14 +182,15 @@ let%test_unit "division derivatives avoid overflow and underflow in squared divi
 ;;
 
 let%test_unit "unary derivatives preserve empty axes" =
-  List.iter [ Type.Float32; Float ] ~f:(fun type_ ->
-    let input = Tensor.Typed.create type_ ~dims:[: 2; 0 :] 0. |> Tensor.of_typed in
-    List.iter [ Value.sqrt; Value.sigmoid ] ~f:(fun f ->
-      let derivatives x =
-        let _, tangent = jvp' ~f ~primal:x ~tangent:x in
-        tangent, grad' ~x ~f:(fun x -> Value.sum (f x))
-      in
-      check_pair ~f:derivatives ~input (input, input)))
+  List.iter
+    [ matrix [ []; [] ]; Tensor.of_list2_exn Float [ []; [] ] ]
+    ~f:(fun input ->
+      List.iter [ Value.sqrt; Value.sigmoid ] ~f:(fun f ->
+        let derivatives x =
+          let _, tangent = jvp' ~f ~primal:x ~tangent:x in
+          tangent, grad' ~x ~f:(fun x -> Value.sum (f x))
+        in
+        check_pair ~f:derivatives ~input (input, input)))
 ;;
 
 let%test_unit "second derivatives of a quotient in forward and reverse mode" =
@@ -158,9 +199,9 @@ let%test_unit "second derivatives of a quotient in forward and reverse mode" =
     Value.O.(Value.exp x * Value.sigmoid x / Value.sqrt (one + x))
   in
   let second x = nth_order_derivative ~n:2 ~f ~x, grad' ~x ~f:(fun x -> grad' ~x ~f) in
-  List.iter [ Type.Float32; Float ] ~f:(fun type_ ->
-    let expected = Tensor.of_lit type_ 0.625 in
-    check_pair ~f:second ~input:(Tensor.of_lit type_ 0.) (expected, expected))
+  let check input expected = check_pair ~f:second ~input (expected, expected) in
+  check (scalar 0.0s) (scalar 0.625s);
+  check (Tensor.of_lit Float 0.) (Tensor.of_lit Float 0.625)
 ;;
 
 let check_gradient ~f ~input ~loss ~gradient =
@@ -168,8 +209,8 @@ let check_gradient ~f ~input ~loss ~gradient =
 ;;
 
 let%test_unit "float32 linearization and gradient agree with a central difference" =
-  let x = vector [ 0.125; -0.75; 1.25 ] |> Value.of_tensor in
-  let direction = vector [ 0.5; -1.; 0.25 ] |> Value.of_tensor in
+  let x = vector [ 0.125s; -0.75s; 1.25s ] |> Value.of_tensor in
+  let direction = vector [ 0.5s; -1.0s; 0.25s ] |> Value.of_tensor in
   let f x = Value.std ~correction:false (Value.sin x) in
   eval ~f:(fun () ->
     let _, linear = linearize' ~primals:x ~f in
@@ -187,7 +228,7 @@ let%test_unit "float32 linearization and gradient agree with a central differenc
 ;;
 
 let%test_unit "matmul and repeated gathers accumulate a float32 gradient" =
-  let weights = matrix [ [ 1.; 1. ]; [ 1.; -1. ] ] |> Value.of_tensor in
+  let weights = matrix [ [ 1.0s; 1.0s ]; [ 1.0s; -1.0s ] ] |> Value.of_tensor in
   let f x =
     let rows = Value.gather x ~dim:0 ~indices:(Value.indices [: 2; 0; 2 :]) in
     let scores = Value.matmul rows weights |> Value.max ~dims:(`Just [ 1 ]) in
@@ -195,37 +236,37 @@ let%test_unit "matmul and repeated gathers accumulate a float32 gradient" =
   in
   check_gradient
     ~f
-    ~input:(matrix [ [ 1.; 2. ]; [ 0.; 1. ]; [ 1.; -1. ] ])
-    ~loss:7.
-    ~gradient:(matrix [ [ 1.; 1. ]; [ 0.; 0. ]; [ 2.; -2. ] ])
+    ~input:(matrix [ [ 1.0s; 2.0s ]; [ 0.0s; 1.0s ]; [ 1.0s; -1.0s ] ])
+    ~loss:7.0s
+    ~gradient:(matrix [ [ 1.0s; 1.0s ]; [ 0.0s; 0.0s ]; [ 2.0s; -2.0s ] ])
 ;;
 
 let%test_unit "stable softmax with tied maxima pads the slice cotangent in float32" =
   let f x = Value.softmax x ~dim:0 |> Value.slice ~dim:0 ~start:0 ~stop:1 |> Value.sum in
   check_gradient
     ~f
-    ~input:(vector [ 1000.; 1000.; -1000. ])
-    ~loss:0.5
-    ~gradient:(vector [ 0.25; -0.25; 0. ])
+    ~input:(vector [ 1000.0s; 1000.0s; -1000.0s ])
+    ~loss:0.5s
+    ~gradient:(vector [ 0.25s; -0.25s; 0.0s ])
 ;;
 
 let%test_unit "float32 select, variance and constant pullbacks" =
-  let input = vector [ -1.; 3. ] in
+  let input = vector [ -1.0s; 3.0s ] in
   let f x =
     let neg = Value.neg x in
     Value.select ~mask:(Value.gt x neg) ~on_true:x ~on_false:neg
     |> Value.var ~correction:false
   in
-  check_gradient ~f ~input ~loss:1. ~gradient:(vector [ 1.; 1. ]);
+  check_gradient ~f ~input ~loss:1.0s ~gradient:(vector [ 1.0s; 1.0s ]);
   check_gradient
-    ~f:(fun _ -> Value.of_float ~type_:Float32 5.)
+    ~f:(fun _ -> Value.of_float32 5.0s)
     ~input
-    ~loss:5.
-    ~gradient:(vector [ 0.; 0. ]);
+    ~loss:5.0s
+    ~gradient:(vector [ 0.0s; 0.0s ]);
   check_gradient
     ~f:(fun x -> Value.sum (Value.maximum x x))
     ~input:(vector [])
-    ~loss:0.
+    ~loss:0.0s
     ~gradient:(vector [])
 ;;
 
@@ -233,8 +274,9 @@ let%expect_test "JIT reuses separate float32 and float64 executables" =
   let f x = Value.add x (Value.scalar_like x 1.) in
   let run = Staged.unstage (Fox_jit.jit' ~print_hlo:true ~f ()) in
   let step type_ x =
-    let y = run (Value.of_float ~type_ x) in
-    [%test_eq: Type.Packed.t] (Value.type_ y) (T type_);
+    let x = Value.of_float ~type_ x in
+    let y = run x in
+    [%test_eq: Type.Packed.t] (Value.type_ y) (Value.type_ x);
     let compilations =
       [%expect.output]
       |> String.split_lines

@@ -1,6 +1,6 @@
 (executable
  (name smoke)
- (libraries core fox_core fox_jit openxla)
+ (libraries core fox_core fox_jit openxla unboxed.float32)
  (preprocess
   (pps ppx_jane)))
 

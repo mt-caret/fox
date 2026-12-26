@@ -7,7 +7,8 @@ let check value ~expected =
   then raise_s [%message "CUDA result mismatch" (expected : Tensor.t) (actual : Tensor.t)]
 ;;
 
-let check_attention client x =
+let check_attention client input ~is_finite =
+  let x = Value.of_typed_tensor input in
   (* Two batches of scalar queries. Reusing a key exercises accumulation in the gather
      transpose, and a large common shift tests stable softmax. *)
   let loss x =
@@ -30,9 +31,9 @@ let check_attention client x =
   in
   let result, gradient = run x in
   assert (Float.is_finite (Value.to_float_exn result));
-  let type_ = Type.Packed.float_exn (Value.type_ x) in
+  let type_ = Tensor.Typed.type_ input in
   Tensor.Typed.iter (Value.to_typed_tensor_exn type_ gradient) ~f:(fun x ->
-    assert (Float.is_finite x));
+    assert (is_finite x));
   check result ~expected:(Value.to_tensor_exn reference);
   check gradient ~expected:(Value.to_tensor_exn reference_grad);
   List.iter [ result; gradient ] ~f:Fox_jit.release
@@ -78,16 +79,17 @@ let () =
            y, Value.O.(y > Value.neg y))
          ())
   in
-  let x type_ =
-    Tensor.of_list2_exn type_ [ [ 1.; 2.; 3. ]; [ 2.; 0.; -1. ] ] |> Value.of_tensor
-  in
-  check_attention client (x Float32);
-  let x = x Float in
+  let x = Tensor.Typed.of_list2_exn Float [ [ 1.; 2.; 3. ]; [ 2.; 0.; -1. ] ] in
+  check_attention
+    client
+    (Tensor.Typed.map Float32 x ~f:Float32.of_float)
+    ~is_finite:Float32.is_finite;
+  check_attention client x ~is_finite:Float.is_finite;
+  let x = Value.of_typed_tensor x in
   let w =
     Tensor.of_list2_exn Float [ [ 1.; -1. ]; [ 0.; 2. ]; [ -1.; 1. ] ] |> Value.of_tensor
   in
   let y, positive = predict (x, w) in
-  check_attention client x;
   check_indices client;
   check y ~expected:(Tensor.of_list2_exn Float [ [ -2.; 6. ]; [ 3.; -3. ] ]);
   check positive ~expected:(Tensor.of_list2_exn Bool [ [ false; true ]; [ true; false ] ]);

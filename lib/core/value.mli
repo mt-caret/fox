@@ -32,8 +32,14 @@ val to_typed_tensor_exn : 'a Type.t -> t -> 'a Tensor.Typed.t
 
 val to_tensor_exn : t -> Tensor.t
 
-(** A floating-point scalar, defaulting to [Float] (float64). *)
-val of_float : ?type_:float Type.t -> float -> t
+(** Create a scalar from an OCaml [float]. The default is [Float] (float64).
+    [~type_:Float32] rounds to single precision. *)
+val of_float : ?type_:Type.Precision.t -> float -> t
+
+val of_float32 : float32 -> t
+
+(** Read a [Float32] scalar. Other element types raise. *)
+val to_float32_exn : t -> float32
 
 (** Read a [Float] or [Float32] scalar as an OCaml float. *)
 val to_float_exn : t -> float

@@ -61,15 +61,22 @@ let to_typed_tensor_exn expected t =
   to_tensor_exn t |> Tensor.to_typed_exn expected
 ;;
 
-let of_float ?(type_ : float Type.t = Float) x =
-  of_typed_tensor (Tensor.Typed.of_lit type_ x)
+let of_float ?type_ x = Tensor.of_float ?type_ x |> of_tensor
+let of_float32 x = Tensor.of_lit Float32 x |> of_tensor
+
+let scalar_exn expected t =
+  let dims = dims t in
+  if not (Iarray.is_empty dims)
+  then raise_s [%message "Value: expected a scalar" (dims : int iarray)];
+  to_typed_tensor_exn expected t |> Tensor.Typed.item
 ;;
 
+let to_float32_exn t = scalar_exn Float32 t
+
 let to_float_exn t =
-  if not (Iarray.is_empty (dims t))
-  then
-    raise_s [%message "Value.to_float_exn: expected a scalar" ~dims:(dims t : int iarray)];
-  to_typed_tensor_exn (Type.Packed.float_exn (type_ t)) t |> Tensor.Typed.item
+  match Type.Packed.float_exn (type_ t) with
+  | Float -> scalar_exn Float t
+  | Float32 -> to_float32_exn t |> Float32.to_float
 ;;
 
 let to_string t = [%sexp_of: t] t |> Sexp.to_string

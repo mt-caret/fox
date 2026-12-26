@@ -26,6 +26,7 @@
   ppx_typed_fields
   splittable_random
   openxla
+  unboxed
   unique
   torch
   (ocamlformat :with-dev-setup)

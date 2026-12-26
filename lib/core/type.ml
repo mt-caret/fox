@@ -2,7 +2,7 @@ open! Core
 
 type _ t =
   | Float : float t
-  | Float32 : float t
+  | Float32 : float32 t
   | Bool : bool t
   | Int64 : int64 t
 
@@ -25,7 +25,7 @@ let sexp_of_t (type a) _sexp_of_a (t : a t) =
 
 let bool = Type_equal.Id.create ~name:"Bool" [%sexp_of: bool]
 let float = Type_equal.Id.create ~name:"Float" [%sexp_of: float]
-let float32 = Type_equal.Id.create ~name:"Float32" [%sexp_of: float]
+let float32 = Type_equal.Id.create ~name:"Float32" [%sexp_of: Float32.t]
 let int64 = Type_equal.Id.create ~name:"Int64" [%sexp_of: int64]
 
 let type_equal_id (type a) (t : a t) : a Type_equal.Id.t =
@@ -35,6 +35,12 @@ let type_equal_id (type a) (t : a t) : a Type_equal.Id.t =
   | Float32 -> float32
   | Int64 -> int64
 ;;
+
+module Precision = struct
+  type t =
+    | Float
+    | Float32
+end
 
 module Packed = struct
   type 'a typed = 'a t [@@deriving sexp_of]
@@ -56,7 +62,7 @@ module Packed = struct
 
   let all = [ T Bool; T Float; T Int64; T Float32 ]
 
-  let float_exn : t -> float typed = function
+  let float_exn : t -> Precision.t = function
     | T Float -> Float
     | T Float32 -> Float32
     | T Bool | T Int64 -> invalid_arg "Expected a floating-point tensor"

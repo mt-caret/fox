@@ -157,7 +157,7 @@ let train_embeddings client =
          ())
   in
   let table =
-    Tensor.of_list2_exn Float32 [ [ 1. ]; [ 2. ]; [ 3. ] ]
+    Tensor.of_list2_exn Float32 [ [ 1.0s ]; [ 2.0s ]; [ 3.0s ] ]
     |> Value.of_tensor
     |> Fox_jit.device_put ~client ~transfers
   in
@@ -168,12 +168,12 @@ let train_embeddings client =
   check_donated next;
   [%test_eq: int] (Transfers.downloads transfers) 0;
   [%test_eq: int] (Transfers.donations transfers) 2;
-  [%test_eq: float] (Value.to_float_exn l1) 9.;
-  [%test_eq: float] (Value.to_float_exn l2) 6.;
+  [%test_eq: Float32.t] (Value.to_float32_exn l1) 9.0s;
+  [%test_eq: Float32.t] (Value.to_float32_exn l2) 6.0s;
   assert (
     Tensor.allclose
       (Value.to_tensor_exn final)
-      (Tensor.of_list2_exn Float32 [ [ 0.5 ]; [ 1. ]; [ 2.5 ] ]));
+      (Tensor.of_list2_exn Float32 [ [ 0.5s ]; [ 1.0s ]; [ 2.5s ] ]));
   List.iter [ l1; l2; final ] ~f:Fox_jit.release
 ;;
 

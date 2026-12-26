@@ -58,7 +58,7 @@ module Eval = struct
 
   let sexp_of_t t = [%sexp_of: int list] (Torch.Tensor.shape t)
 
-  let of_float ~(type_ : float Type.t) f =
+  let of_float ~(type_ : Type.Precision.t) f =
     match type_ with
     | Float -> Torch.Tensor.of_double0 f
     | Float32 -> Torch.Tensor.of_float0 f

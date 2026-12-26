@@ -38,7 +38,7 @@ end
 module Tensor = struct
   include Tensor
 
-  let quickcheck_generator_with_dims ~(type_ : float Type.t) ~dims =
+  let quickcheck_generator_with_dims ~(type_ : Type.Precision.t) ~dims =
     let open Generator.Let_syntax in
     let total_elements = Iarray.fold dims ~init:1 ~f:( * ) in
     let limit =
@@ -51,7 +51,12 @@ module Tensor = struct
       List.init total_elements ~f:(fun _ -> Generator.float_inclusive (-.limit) limit)
       |> Generator.all
     in
-    Tensor.of_list type_ values |> Tensor.reshape ~dims
+    let tensor =
+      match type_ with
+      | Float -> Tensor.of_list Float values
+      | Float32 -> Tensor.of_list Float32 (List.map values ~f:Float32.of_float)
+    in
+    Tensor.reshape tensor ~dims
   ;;
 
   let quickcheck_generator =
@@ -71,18 +76,16 @@ module Tensor = struct
         else Sequence.empty
       in
       let smaller_tensors =
-        let shrink tensor =
+        let shrink tensor ~f =
           Sequence.unfold ~init:tensor ~f:(fun tensor ->
-            let tensor' =
-              Tensor.Typed.map (Tensor.Typed.type_ tensor) tensor ~f:(fun x -> x /. 2.)
-            in
+            let tensor' = Tensor.Typed.map (Tensor.Typed.type_ tensor) tensor ~f in
             if Tensor.Typed.allclose ~equal_nan:true tensor tensor'
             then None
             else Some (T tensor', tensor'))
         in
         match Tensor.Typed.type_ tensor with
-        | Float -> shrink tensor
-        | Float32 -> shrink tensor
+        | Float -> shrink tensor ~f:(fun x -> x /. 2.)
+        | Float32 -> shrink tensor ~f:(fun x -> Float32.div x 2.0s)
         | Bool | Int64 -> Sequence.empty
       in
       Sequence.interleave (Sequence.of_list [ sliced_tensors; smaller_tensors ]))
@@ -95,7 +98,7 @@ module Tensor = struct
         hash_state
         := match Tensor.Typed.type_ tensor with
            | Float -> Float.hash_fold_t !hash_state value
-           | Float32 -> Float.hash_fold_t !hash_state value
+           | Float32 -> Float32.hash_fold_t !hash_state value
            | Int64 -> Int64.hash_fold_t !hash_state value
            | Bool -> Bool.hash_fold_t !hash_state value);
       !hash_state)
@@ -376,10 +379,15 @@ let op_generator ~values_by_shape =
          Some (Fox_core.Op.map op ~f:(fun () -> value))))
 ;;
 
-let expr_generator ~type_ ~op_nums =
+let expr_generator ~(type_ : Type.Precision.t) ~op_nums =
   let open Generator.Let_syntax in
   let%bind dims = Dims.quickcheck_generator in
-  let arg : Expr.Var.t = { name = "arg"; shape = { dims; type_ = T type_ } } in
+  let type_ =
+    match type_ with
+    | Float -> Type.Packed.T Float
+    | Float32 -> T Float32
+  in
+  let arg : Expr.Var.t = { name = "arg"; shape = { dims; type_ } } in
   let%map _values_by_shape, equations =
     List.range 0 op_nums
     |> List.fold

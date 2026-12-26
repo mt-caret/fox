@@ -27,7 +27,7 @@ module Typed : sig
   val create : 'a Type.t -> dims:int iarray -> 'a -> 'a t
   val init : 'a Type.t -> dims:int iarray -> f:(int iarray -> 'a) -> 'a t
 
-  (** These constructors use [Float]. For example, use [create Float32 ~dims 0.] for a
+  (** These constructors use [Float]. For example, use [create Float32 ~dims 0.0s] for a
       float32 tensor of zeros. *)
   val zeros : dims:int iarray -> float t
 
@@ -61,7 +61,12 @@ val init : 'a Type.t -> dims:int iarray -> f:(int iarray -> 'a) -> t
 val of_list : 'a Type.t -> 'a list -> t
 val of_list2_exn : 'a Type.t -> 'a list list -> t
 val of_lit : 'a Type.t -> 'a -> t
+
+(** Convert an OCaml [float] to a scalar of the requested precision (default [Float]). *)
+val of_float : ?type_:Type.Precision.t -> float -> t
+
 val zeros : dims:int iarray -> t
+val zeros_of_shape : Shape.t -> t
 
 (** Compare tensors of the same shape and element type. Float32 comparisons have absolute
     tolerance [1e-6] and relative tolerance [1e-5]. *)
@@ -76,7 +81,7 @@ val check_indices_exn : t -> size:int -> unit
 include Operators_intf.S with type t := t
 
 val normal
-  :  ?type_:float Type.t
+  :  ?type_:Type.Precision.t
   -> ?mean:float
   -> ?std:float
   -> dims:int iarray
@@ -104,7 +109,7 @@ module Private : sig
     -> (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Genarray.t
 
   val to_float32_bigarray
-    :  float Typed.t
+    :  float32 Typed.t
     -> (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
 
   val to_char_bigarray
@@ -121,7 +126,7 @@ module Private : sig
 
   val of_float32_bigarray
     :  (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
-    -> float Typed.t
+    -> float32 Typed.t
 
   val of_char_bigarray
     :  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t

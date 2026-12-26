@@ -75,13 +75,19 @@ let%test_unit "type and shape errors need no download" =
   let x = Fox_jit.device_put ~transfers (vector [ 1.; 2. ]) in
   assert (Exn.does_raise (fun () -> Value.to_typed_tensor_exn Float32 x));
   assert (Exn.does_raise (fun () -> Value.to_float_exn x));
+  let scalar = Fox_jit.device_put ~transfers (Value.of_float 1.) in
+  let single =
+    Fox_jit.device_put ~transfers (Value.of_tensor (Tensor.of_list Float32 [ 1.0s ]))
+  in
+  assert (Exn.does_raise (fun () -> Value.to_float32_exn scalar));
+  assert (Exn.does_raise (fun () -> Value.to_float32_exn single));
   [%test_eq: int] (Transfers.downloads transfers) 0;
-  Fox_jit.release x
+  List.iter [ x; scalar; single ] ~f:Fox_jit.release
 ;;
 
 let%test_unit "the zero tangent of a captured device operand uploads only a scalar" =
   let transfers = Transfers.create () in
-  let input = Tensor.Typed.create Float32 ~dims:[: 128 :] 2. |> Tensor.of_typed in
+  let input = Tensor.Typed.create Float32 ~dims:[: 128 :] 2.0s |> Tensor.of_typed in
   let weights = Value.of_tensor input |> Fox_jit.device_put ~transfers in
   let f x = grad' ~x ~f:(fun x -> Value.sum (Value.mul x weights)) in
   let run = Staged.unstage (Fox_jit.jit' ~transfers ~f ()) in

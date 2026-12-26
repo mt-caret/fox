@@ -15,10 +15,7 @@ end
 type t = { id : Id.t }
 
 let create () = { id = Id.create () }
-
-let zero_tangent ({ dims; type_ } : Shape.t) =
-  Tensor.Typed.create (Type.Packed.float_exn type_) ~dims 0. |> Value.of_typed_tensor
-;;
+let zero_tangent shape = Tensor.zeros_of_shape shape |> Value.of_tensor
 
 let dual_number t ~primal ~tangent : Dual_number.t =
   Option.iter tangent ~f:(fun tangent ->

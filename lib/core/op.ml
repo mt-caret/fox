@@ -531,7 +531,7 @@ module Make_operators (M : sig
     type 'a op := 'a t
     type t [@@deriving sexp_of]
 
-    val of_float : type_:float Type.t -> float -> t
+    val of_float : type_:Type.Precision.t -> float -> t
     val eval : t op -> t
     val shape : t -> Shape.t
   end) : Operators_intf.S with type t := M.t = struct

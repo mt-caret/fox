@@ -45,8 +45,10 @@ by default. The underlying gather and scatter-add both clamp to the
 nearest endpoint, so the operations remain transposes.
 
 Fox supports `Float` (float64), `Float32`, `Bool` and `Int64`. Only floating-point
-values have tangents. Use `Value.of_float ~type_:Float32 1.` or
-`Value.scalar_like x 1.` for a matching scalar. Mixing precisions raises an error.
+values have tangents. Typed `Float32` tensors use OxCaml's native `float32` scalars.
+For example, `Tensor.of_list Float32 [ 1.0s; 2.0s ]` builds a vector and
+`Value.of_float32 1.0s` builds a scalar. Use `Value.scalar_like x 1.` to match
+the precision of `x`. Mixing precisions raises an error.
 
 ## Examples
 
