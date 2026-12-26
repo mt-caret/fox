@@ -10,6 +10,12 @@ let of_tensor (tensor : Tensor.t) : Torch.Tensor.t =
     Tensor.to_typed_exn Float tensor
     |> Tensor.Private.to_bigarray
     |> Torch.Tensor.of_bigarray
+  | T Bfloat16 ->
+    Tensor.to_typed_exn Bfloat16 tensor
+    |> Tensor.Typed.map Float32 ~f:Bfloat16.to_float32
+    |> Tensor.Private.to_float32_bigarray
+    |> Torch.Tensor.of_bigarray
+    |> Torch.Tensor.to_type ~type_:Kind.(T BFloat16)
   | T Float32 ->
     Tensor.to_typed_exn Float32 tensor
     |> Tensor.Private.to_float32_bigarray
@@ -35,6 +41,12 @@ let to_tensor (t : Torch.Tensor.t) : Tensor.t =
   | T Int64 ->
     Torch.Tensor.to_bigarray t ~kind:Bigarray.int64
     |> Tensor.Private.of_int64_bigarray
+    |> Tensor.of_typed
+  | T BFloat16 ->
+    Torch.Tensor.to_type t ~type_:(T Float)
+    |> Torch.Tensor.to_bigarray ~kind:Bigarray.float32
+    |> Tensor.Private.of_float32_bigarray
+    |> Tensor.Typed.map Bfloat16 ~f:Bfloat16.of_float32
     |> Tensor.of_typed
   | T Double ->
     Torch.Tensor.to_bigarray t ~kind:Bigarray.float64
@@ -62,6 +74,8 @@ module Eval = struct
     match type_ with
     | Float -> Torch.Tensor.of_double0 f
     | Float32 -> Torch.Tensor.of_float0 f
+    | Bfloat16 ->
+      Torch.Tensor.of_float0 f |> Torch.Tensor.to_type ~type_:Kind.(T BFloat16)
   ;;
 
   let indices values = of_tensor (Tensor.indices values)
@@ -73,6 +87,7 @@ module Eval = struct
     match Torch.Tensor.kind t with
     | T Double -> { dims; type_ = T Float }
     | T Float -> { dims; type_ = T Float32 }
+    | T BFloat16 -> { dims; type_ = T Bfloat16 }
     | T Int64 -> { dims; type_ = T Int64 }
     | T Bool | T Uint8 -> { dims; type_ = T Bool }
     | T _ ->
@@ -116,12 +131,13 @@ module Eval = struct
         match type_ with
         | T Float -> Kind.T Double
         | T Float32 -> Kind.T Float
+        | T Bfloat16 -> Kind.T BFloat16
         | T Bool -> Kind.T Bool
         | T Int64 -> Kind.T Int64
       in
       let converted = Tt.to_type value ~type_ in
       (match type_, (shape value).type_ with
-       | T Int64, (T Float | T Float32) ->
+       | T Int64, (T Float | T Float32 | T Bfloat16) ->
          (* Torch converts positive overflow and NaNs to the smallest int64. *)
          let fill x = of_tensor (Tensor.of_lit Int64 x) in
          Tt.where_self
@@ -172,6 +188,11 @@ module Eval = struct
     | Select { mask; on_true; on_false } ->
       Tt.where_self ~condition:(Tt.to_type mask ~type_:Kind.(T Bool)) on_true on_false
     | Matmul (a, b) -> Tt.matmul a b
+    | Matmul_bf16 (a, b) ->
+      let input t =
+        Tt.to_type t ~type_:Kind.(T BFloat16) |> Tt.to_type ~type_:Kind.(T Float)
+      in
+      Tt.matmul (input a) (input b)
     | Transpose a -> Tt.transpose a ~dim0:(-2) ~dim1:(-1)
     | Permute { value; axes } -> Tt.permute value ~dims:(Iarray.to_list axes)
     | Sum { value; dims; keep_dims } ->

@@ -242,7 +242,7 @@ let differentiate
         Fox_core.grad_and_value (Spec.treeable fn.input) ~x ~f:(fun x ->
           let y = Fn.call t x in
           (match Value.shape y with
-           | { dims = [::]; type_ = T Float | T Float32 } -> ()
+           | { dims = [::]; type_ = T Float | T Float32 | T Bfloat16 } -> ()
            | shape ->
              raise_s [%message "Fox gradient requires a float scalar" (shape : Shape.t)]);
           y)
@@ -266,4 +266,56 @@ let grad t =
     t
     ~output:Core.Fn.id
     ~result:(fun _ dy -> dy)
+;;
+
+let cond
+  (type a b c)
+  ?client
+  ?print_hlo
+  ?result
+  ?transfers
+  ~(on_true : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
+  ~(on_false : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
+  ()
+  =
+  let (Fn.Fn fn) = on_true in
+  let call =
+    Fox_jit.cond
+      (Spec.treeable fn.input)
+      (Spec.treeable fn.output)
+      ?client
+      ?print_hlo
+      ?result
+      ?transfers
+      ~on_true:(Fn.call on_true)
+      ~on_false:(Fn.call on_false)
+      ()
+    |> Staged.unstage
+  in
+  fun ~predicate -> fn.calls.curry (call ~predicate)
+;;
+
+let scan
+  (type a)
+  ?client
+  ?print_hlo
+  ?result
+  ?transfers
+  ~(state : a Spec.t)
+  (step : (a * Value.t -> a * Value.t, _, _, _) Fn.descriptor)
+  =
+  let call =
+    Fox_jit.scan
+      (Spec.treeable state)
+      ?client
+      ?print_hlo
+      ?result
+      ?transfers
+      ~f:(fun carry x -> Fn.call step (carry, x))
+      ()
+    |> Staged.unstage
+  in
+  fun ~init xs ->
+    ignore (Spec.check_input state init : Spec.bindings);
+    call ~init xs
 ;;

@@ -3,6 +3,7 @@ open! Core
 type t [@@deriving sexp_of]
 
 val node : t String.Map.t -> t
+val pair : t -> t -> t
 val of_option : t option -> t
 val to_option_exn : t -> t option
 val get_exn : t -> string -> t
@@ -19,6 +20,7 @@ module Def : sig
 
   val leaf_of_shape : Shape.t -> t
   val node : t String.Map.t -> t
+  val pair : t -> t -> t
   val length : t -> int
   val flatten : t -> Shape.t list
 end

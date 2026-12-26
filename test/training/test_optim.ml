@@ -59,3 +59,28 @@ let%test_unit "cosine decay reaches both endpoints and then stays constant" =
   assert (Exn.does_raise (fun () -> rate (-1)));
   assert (Exn.does_raise (fun () -> Fox_optim.corrections ~step:0 ()))
 ;;
+
+let%test_unit "an AdamW update below bfloat16 resolution survives in the master weights" =
+  let module Optim = Fox_optim.Make (Value) in
+  let initial = Value.of_tensor (Tensor.of_list Float32 [ 1.s ]) in
+  let learning_rate = Value.of_float32 0.0001s in
+  let corrections = Fox_optim.corrections ~type_:Float32 ~step:1 () in
+  let update ((weights, _) as state) =
+    let gradients =
+      grad' ~x:weights ~f:(fun x ->
+        let x = Value.cast x Bfloat16 in
+        Value.matmul_bf16 x x)
+    in
+    Optim.adamw ~learning_rate ~gradients ~corrections ~weight_decay:0. state
+  in
+  let run =
+    Staged.unstage
+      (Fox_jit.jit (module Optim.State) (module Optim.State) ~result:`Host ~f:update ())
+  in
+  let weights, (m, v) = run (Optim.init initial) in
+  List.iter [ weights; m; v ] ~f:(fun x ->
+    [%test_eq: Type.Packed.t] (Value.type_ x) (T Float32));
+  let weight = Tensor.Typed.get (Value.to_typed_tensor_exn Float32 weights) [: 0 :] in
+  assert (Float32.(abs (weight - 0.9999s) < 1e-6s));
+  [%test_eq: Float32.t] (Bfloat16.of_float32 weight |> Bfloat16.to_float32) 1.s
+;;

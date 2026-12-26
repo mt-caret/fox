@@ -44,11 +44,19 @@ Changing only the IDs reuses the compiled program. Invalid indices raise
 by default. The underlying gather and scatter-add both clamp to the
 nearest endpoint, so the operations remain transposes.
 
-Fox supports `Float` (float64), `Float32`, `Bool` and `Int64`. Only floating-point
+Fox supports `Float` (float64), `Float32`, `Bfloat16`, `Bool` and `Int64`. Only floating-point
 values have tangents. Typed `Float32` tensors use OxCaml's native `float32` scalars.
 For example, `Tensor.of_list Float32 [ 1.0s; 2.0s ]` builds a vector and
 `Value.of_float32 1.0s` builds a scalar. Use `Value.scalar_like x 1.` to match
 the precision of `x`. Mixing precisions raises an error.
+
+Use `Value.cast x Bfloat16` to store weights in two bytes per element on the
+host and device. `Value.matmul` preserves that precision. Keep master weights
+and optimizer state in Float32 and cast inside the differentiable forward
+pass so the optimizer gets Float32 gradients. For a Float32 output, use
+`Value.matmul_bf16 a b` on two Bfloat16 tensors. It also accepts two Float32
+inputs and rounds them to Bfloat16 before the dot product. Under JIT it
+requests a Bfloat16 dot with a Float32 result from XLA.
 
 `Tensor.Typed.F32`, `F64` and `I64` operate on the same tensors with unboxed
 scalars. For example, `Tensor.Typed.F32.of_iarray [: #1.0s; #2.0s :]` builds
@@ -65,6 +73,43 @@ values live for as long as the trace needs them.
 Pass changing weights, learning rates and random keys as inputs.
 If your function needs to read a reference on every call, use
 `~retrace:true`. Fox can still reuse compiled code for equivalent traces.
+
+### Compiled loops and branches
+
+`Fox.scan` takes a `let%fox` function over a running state and one slice of
+the input. It compiles a single XLA loop over the leading axis.
+
+```ocaml
+open! Core
+open! Fox_core
+
+let%fox prefix (carry : (Value.t[@shape []])) (x : (Value.t[@shape []]))
+  : (Value.t[@shape []]) * (Value.t[@shape []])
+  =
+  let y = Value.add carry x in
+  y, y
+;;
+
+let run = Fox.scan ~state:Fox.Spec.scalar prefix
+let xs = Value.of_tensor (Tensor.of_list Float [ 1.; 3.; 2. ])
+let total, sums = run ~init:(Value.of_float 0.) xs
+(* total is 6 and sums contains [1; 4; 6]. *)
+```
+
+The state can be a tree. Its structure, shapes and element types stay fixed
+throughout the loop. An empty input returns the initial state and an empty
+stack of outputs.
+
+`Fox.cond ~on_true ~on_false ()` accepts two `let%fox` functions with the
+same arguments and output structure. Pass the resulting function a scalar
+Bool via `~predicate` followed by the branch arguments. Fox traces both
+branches and checks their output shapes and types. Only the selected
+branch contributes runtime bounds checks.
+
+Use `scan` and `cond` as the outermost compilation step. You can compute a
+gradient inside a step or branch. Differentiating the compiled call and
+nesting it inside `jit` are unsupported. Rebuild the pinned OpenXLA adapter
+for these operations, checkpoint barriers and mixed-precision dots (ABI 7).
 
 ## Examples
 
@@ -292,9 +337,10 @@ use `Fox_core.remat ~f:block x`.
 Fox records tensor operations within the block. Each pullback recomputes
 the intermediate values it needs from the block inputs and captures.
 Keep those values unchanged until the pullback finishes. Nested checkpoints
-share the outer block. The JIT stages the replay operations, which XLA
-may combine with the originals. Measure peak memory on the target device
-before relying on a reduction.
+share the outer block. The JIT inserts an optimization barrier at each
+replay input to keep the forward and replay computations distinct. The
+compiler can still fuse operations within the block. Measure peak memory
+on the target device before relying on a reduction.
 
 ### Shape contracts
 
@@ -508,7 +554,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/cc80a6c94a73a50bfe2b4df8891d66a369ae112f)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/88e1caadd2583e933ae617f9155d7c499a7b102f)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader checks that the adapter ABI matches the bindings.
 
@@ -572,7 +618,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/cc80a6c94a73a50bfe2b4df8891d66a369ae112f/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/88e1caadd2583e933ae617f9155d7c499a7b102f/docs/building.md#cuda)
 at the pinned revision. With the toolkit on the runtime search paths,
 set `OPENXLA_GPU_PLUGIN` to the resulting `pjrt_c_api_gpu_plugin.so` and run
 `opam exec -- dune build @runtest-gpu --force`.

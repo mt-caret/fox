@@ -110,7 +110,7 @@ let%test_unit "unboxed constants and results retain their precision across jit" 
     | T Float32 -> Value.add x (Value.of_f32 #1.25s)
     | T Float -> Value.add x (Value.of_f64 #1.)
     | T Int64 -> Value.of_i64 #9_007_199_254_740_993L
-    | T Bool -> x
+    | T Bfloat16 | T Bool -> x
   in
   let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
   let single = run (Value.of_f32 #2.25s) in
@@ -120,4 +120,34 @@ let%test_unit "unboxed constants and results retain their precision across jit" 
   [%test_eq: float] (F64.box (Value.to_f64_exn double)) 16_777_217.;
   [%test_eq: int64] (I64.box (Value.to_i64_exn integer)) 9_007_199_254_740_993L;
   assert (Exn.does_raise (fun () -> F64.box (Value.to_f64_exn single)))
+;;
+
+let%test_unit "bfloat16 host storage uses two bytes and PJRT preserves every bit" =
+  let bits = [ 0; 0x8000; 0x3f80; 0x7fc1; 0x7f80; 0xffff ] in
+  let t = T.of_list Bfloat16 (List.map bits ~f:Bfloat16.of_bits_exn) in
+  let storage = Tensor.Private.to_bfloat16_bigarray t in
+  [%test_eq: int] (Bigarray.Genarray.size_in_bytes storage) (2 * List.length bits);
+  let device = Fox_jit.device_put (Value.of_typed_tensor t) in
+  Exn.protect
+    ~finally:(fun () -> Fox_jit.release device)
+    ~f:(fun () ->
+      let result = Value.to_typed_tensor_exn Bfloat16 device in
+      List.iteri bits ~f:(fun i bits ->
+        [%test_eq: int] (Bfloat16.to_bits (T.get result [: i :])) bits))
+;;
+
+let%expect_test "the JIT emits a Bfloat16 dot with Float32 output and no widening" =
+  let f x = Value.matmul_bf16 x x in
+  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~print_hlo:true ~f ()) in
+  let x = T.create Bfloat16 ~dims:[: 2; 2 :] (Bfloat16.of_float 1.) in
+  let output = run (Value.of_typed_tensor x) in
+  let hlo = [%expect.output] in
+  let dot =
+    String.split_lines hlo |> List.find_exn ~f:(String.is_substring ~substring:" dot(")
+  in
+  assert (String.is_substring hlo ~substring:"bf16[2,2]");
+  assert (String.is_substring dot ~substring:"f32[2,2]");
+  assert (not (String.is_substring hlo ~substring:"convert("));
+  print_s [%sexp (Value.type_ output : Type.Packed.t)];
+  [%expect {| Float32 |}]
 ;;

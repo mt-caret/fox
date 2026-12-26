@@ -15,6 +15,7 @@ let prepare ?ignore_index ~targets logits =
     match Type.Packed.float_exn (Value.type_ logits) with
     | Float -> Value.cast x Float
     | Float32 -> Value.cast x Float32
+    | Bfloat16 -> Value.cast x Bfloat16
   in
   match ignore_index with
   | None ->

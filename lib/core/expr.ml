@@ -80,6 +80,7 @@ type 'a t =
   { parameters : Var.t list
   ; consts : 'a Map.M(Var).t
   ; equations : 'a Eq.t list
+  ; replay_blocks : int Map.M(Var).t
   ; return_vals : 'a Atom.t Nonempty_list.t
   ; out_tree_def : Value_tree.Def.t
   }
@@ -94,7 +95,7 @@ let map t ~f =
 ;;
 
 let to_string_hum
-  { parameters; consts; equations; return_vals; out_tree_def = _ }
+  { parameters; consts; equations; return_vals; out_tree_def = _; replay_blocks = _ }
   ~value_to_string
   =
   let parameters = String.concat ~sep:" " (List.map parameters ~f:Var.to_string) in
@@ -121,7 +122,10 @@ let to_string_hum
   [%string "%{parameters#String} ->%{consts}\n%{equations#String}\n( %{return_vals} )"]
 ;;
 
-let validate ({ parameters; consts; equations; return_vals; out_tree_def = _ } as t) =
+let validate
+  ({ parameters; consts; equations; return_vals; out_tree_def = _; replay_blocks = _ } as
+   t)
+  =
   let env = Var.Set.of_list (parameters @ Map.keys consts) in
   let validate_atoms ~env (atoms : Value.t Atom.t list) =
     match
@@ -147,7 +151,19 @@ let validate ({ parameters; consts; equations; return_vals; out_tree_def = _ } a
 ;;
 
 let create ~parameters ~consts ~equations ~return_vals ~out_tree_def =
-  let t = { parameters; consts; equations; return_vals; out_tree_def } in
+  let t =
+    { parameters
+    ; consts
+    ; equations
+    ; return_vals
+    ; out_tree_def
+    ; replay_blocks = Var.Map.empty
+    }
+  in
   validate t;
   t
+;;
+
+let with_replay_blocks t replay_blocks =
+  if Map.is_empty replay_blocks then t else { t with replay_blocks }
 ;;

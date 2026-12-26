@@ -50,6 +50,12 @@ let transfer channel buf (Tensor.T tensor) =
         Binary.set_int32_le buf p (Float32.to_bits (F32.box (Array1.get_float32 a i))))
       ~decode:(fun i p ->
         Array1.set_float32 a i (F32.unbox (Float32.of_bits (Binary.get_int32_le buf p))))
+  | Bfloat16 ->
+    let a = flat (Tensor.Private.to_bfloat16_bigarray tensor) in
+    chunks
+      2
+      ~encode:(fun i p -> Binary.set_uint16_le buf p a.{i})
+      ~decode:(fun i p -> a.{i} <- Binary.get_uint16_le buf p)
   | Int64 ->
     let a = flat (Tensor.Private.to_int64_bigarray tensor) in
     chunks

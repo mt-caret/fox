@@ -5,6 +5,7 @@ module Typed = struct
   type ('physical_type, 'physical_layout, 'logical_type) mapping =
     | Float : (float, Bigarray.float64_elt, float) mapping
     | Float32 : (float, Bigarray.float32_elt, float32) mapping
+    | Bfloat16 : (int, Bigarray.int16_unsigned_elt, Bfloat16.t) mapping
     | Bool : (char, Bigarray.int8_unsigned_elt, bool) mapping
     | Int64 : (int64, Bigarray.int64_elt, int64) mapping
 
@@ -24,6 +25,7 @@ module Typed = struct
     match mapping with
     | Float -> Float
     | Float32 -> Float32
+    | Bfloat16 -> Bfloat16
     | Bool -> Bool
     | Int64 -> Int64
   ;;
@@ -67,6 +69,7 @@ module Typed = struct
     match type_ with
     | Float -> of_bigarray Float (create Bigarray.float64)
     | Float32 -> of_bigarray Float32 (create Bigarray.float32)
+    | Bfloat16 -> of_bigarray Bfloat16 (create Bigarray.int16_unsigned)
     | Int64 -> of_bigarray Int64 (create Bigarray.int64)
     | Bool -> of_bigarray Bool (create Bigarray.char)
   ;;
@@ -266,6 +269,7 @@ module Typed = struct
     | Float -> F64.get t index |> Ox_kernel.F64.box
     | Float32 -> F32.get t index |> Ox_kernel.F32.box
     | Int64 -> I64.get t index |> Ox_kernel.I64.box
+    | Bfloat16 -> Bfloat16.of_bits_exn flat.{offset t index}
     | Bool -> char_to_bool flat.{offset t index}
   ;;
 
@@ -284,6 +288,7 @@ module Typed = struct
     | Float -> F64.set t index (Ox_kernel.F64.unbox value)
     | Float32 -> F32.set t index (Ox_kernel.F32.unbox value)
     | Int64 -> I64.set t index (Ox_kernel.I64.unbox value)
+    | Bfloat16 -> flat.{offset t index} <- Bfloat16.to_bits value
     | Bool -> flat.{offset t index} <- char_of_bool value
   ;;
 
@@ -292,6 +297,11 @@ module Typed = struct
     | Float -> F64.init ~dims ~f:(fun index -> Ox_kernel.F64.unbox (f index))
     | Float32 -> F32.init ~dims ~f:(fun index -> Ox_kernel.F32.unbox (f index))
     | Int64 -> I64.init ~dims ~f:(fun index -> Ox_kernel.I64.unbox (f index))
+    | Bfloat16 ->
+      let t = create_uninitialized Bfloat16 (Iarray.to_array dims) in
+      let (T { dims = _; bigarray = _; mapping = Bfloat16; flat }) = t in
+      iter_indices dims ~f:(fun i index -> flat.{i} <- Bfloat16.to_bits (f index));
+      t
     | Bool ->
       let t = create_uninitialized Bool (Iarray.to_array dims) in
       let (T { dims = _; bigarray = _; mapping = Bool; flat }) = t in
@@ -304,6 +314,7 @@ module Typed = struct
     | Float -> Bigarray.Genarray.fill bigarray value
     | Float32 -> Bigarray.Genarray.fill bigarray (Float32.to_float value)
     | Int64 -> Bigarray.Genarray.fill bigarray value
+    | Bfloat16 -> Bigarray.Genarray.fill bigarray (Bfloat16.to_bits value)
     | Bool -> Bigarray.Genarray.fill bigarray (char_of_bool value)
   ;;
 
@@ -317,6 +328,7 @@ module Typed = struct
     match type_ t with
     | Float -> [%sexp_of: float]
     | Float32 -> [%sexp_of: Float32.t]
+    | Bfloat16 -> [%sexp_of: Bfloat16.t]
     | Bool -> [%sexp_of: bool]
     | Int64 -> [%sexp_of: int64]
   ;;
@@ -450,8 +462,10 @@ module Typed = struct
 
   let map2 out_type t1 t2 ~f =
     (match Type.Packed.T (type_ t1), Type.Packed.T (type_ t2) with
-     | T Float, T Float32 | T Float32, T Float ->
-       invalid_arg "Tensor.map2: precision mismatch"
+     | T (Float | Float32), T Bfloat16
+     | T Bfloat16, T (Float | Float32)
+     | T Float, T Float32
+     | T Float32, T Float -> invalid_arg "Tensor.map2: precision mismatch"
      | _ -> ());
     check_same_dims t1 t2;
     init out_type ~dims:(dims t1) ~f:(fun index -> f (get t1 index) (get t2 index))
@@ -483,6 +497,10 @@ module Typed = struct
                && Float32.(
                     abs (value1 - value2)
                     <= 1e-6s + (1e-5s * max (abs value1) (abs value2))))
+         | Bfloat16 ->
+           let a = Bfloat16.to_float32 value1
+           and b = Bfloat16.to_float32 value2 in
+           Float32.(a = b || (equal_nan && is_nan a && is_nan b))
          | Bool -> Bool.equal value1 value2
          | Int64 -> Int64.equal value1 value2);
     !is_equal
@@ -536,6 +554,18 @@ module Typed = struct
     match lhs, rhs with
     | Float, Float -> (matmul_arrays [@kind float64]) a b
     | Float32, Float32 -> (matmul_arrays [@kind float32]) a b
+    | Bfloat16, Bfloat16 ->
+      let promote data
+        : (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
+        =
+        let t = of_bigarray Bfloat16 data in
+        let (T { bigarray; mapping = Float32; dims = _; flat = _ }) =
+          map Float32 t ~f:Bfloat16.to_float32
+        in
+        bigarray
+      in
+      (matmul_arrays [@kind float32]) (promote a) (promote b)
+      |> map Bfloat16 ~f:Bfloat16.of_float32
     | Bool, Bool | Int64, Int64 ->
       invalid_arg "Tensor.matmul: expected floating-point inputs"
   ;;
@@ -635,6 +665,7 @@ let of_float ?(type_ : Type.Precision.t = Float) x =
   match type_ with
   | Float -> of_lit Float x
   | Float32 -> of_lit Float32 (Float32.of_float x)
+  | Bfloat16 -> of_lit Bfloat16 (Bfloat16.of_float x)
 ;;
 
 let zeros ~dims = T (Typed.zeros ~dims)
@@ -643,6 +674,7 @@ let zeros_of_shape { Shape.dims; type_ } =
   match type_ with
   | T Float -> zeros ~dims
   | T Float32 -> T (Typed.create Float32 ~dims 0.0s)
+  | T Bfloat16 -> T (Typed.create Bfloat16 ~dims (Bfloat16.of_bits_exn 0))
   | T Bool -> T (Typed.create Bool ~dims false)
   | T Int64 -> T (Typed.create Int64 ~dims 0L)
 ;;
@@ -738,6 +770,39 @@ let floating_point t : (module Floating_point) =
 
       let type_ = Type.Float32
     end)
+  | Bfloat16 ->
+    (module struct
+      type t = Bfloat16.t
+
+      let type_ = Type.Bfloat16
+      let zero = Bfloat16.of_float32 0.s
+      let one = Bfloat16.of_float32 1.s
+      let infinity = Bfloat16.of_float32 Float32.infinity
+      let neg_infinity = Bfloat16.of_float32 Float32.neg_infinity
+      let to_f = Bfloat16.to_float32
+      let unary f x = Bfloat16.of_float32 (f (to_f x))
+      let binary f x y = Bfloat16.of_float32 (f (to_f x) (to_f y))
+
+      module F = Stdlib_stable.Float32
+
+      let neg = unary F.neg
+      let sin = unary F.sin
+      let cos = unary F.cos
+      let tanh = unary F.tanh
+      let erf = unary F.erf
+      let sqrt = unary F.sqrt
+      let exp = unary F.exp
+      let log = unary F.log
+      let add = binary F.add
+      let sub = binary F.sub
+      let mul = binary F.mul
+      let div = binary F.div
+      let min = binary F.min
+      let max = binary F.max
+      let ( = ) a b = Float32.(to_f a = to_f b)
+      let ( > ) a b = Float32.(to_f a > to_f b)
+      let ( < ) a b = Float32.(to_f a < to_f b)
+    end)
 ;;
 
 let cast_float_to_int64 x =
@@ -754,6 +819,15 @@ let cast_scalar (type a b) (from : a Type.t) (to_ : b Type.t) : a -> b =
   match from, to_ with
   | Float, Float -> Fn.id
   | Float32, Float32 -> Fn.id
+  | Bfloat16, Bfloat16 -> Fn.id
+  | Bfloat16, Float -> Bfloat16.to_float
+  | Bfloat16, Float32 -> Bfloat16.to_float32
+  | Bfloat16, Int64 -> fun x -> cast_float_to_int64 (Bfloat16.to_float x)
+  | Bfloat16, Bool -> fun x -> Float32.(Bfloat16.to_float32 x <> 0.s)
+  | Float, Bfloat16 -> Bfloat16.of_float
+  | Float32, Bfloat16 -> Bfloat16.of_float32
+  | Int64, Bfloat16 -> fun x -> Bfloat16.of_float32 (Float32.of_int64 x)
+  | Bool, Bfloat16 -> fun x -> Bfloat16.of_float32 (if x then 1.s else 0.s)
   | Int64, Int64 -> Fn.id
   | Bool, Bool -> Fn.id
   | Float, Float32 -> fun x -> Float32.of_float x
@@ -792,19 +866,16 @@ let argmax (T t) ~dim ~keep_dims =
   | Float -> argmax t ~greater:(fun x y -> Float.(x > y || (is_nan x && not (is_nan y))))
   | Float32 ->
     argmax t ~greater:(fun x y -> Float32.(x > y || (is_nan x && not (is_nan y))))
+  | Bfloat16 ->
+    argmax t ~greater:(fun x y ->
+      let x = Bfloat16.to_float32 x
+      and y = Bfloat16.to_float32 y in
+      Float32.(x > y || (is_nan x && not (is_nan y))))
   | Int64 -> argmax t ~greater:Int64.( > )
   | Bool -> invalid_arg "argmax: expected a numeric tensor"
 ;;
 
-let round_bf16 x =
-  if Float32.is_nan x
-  then Float32.nan
-  else (
-    let bits = Float32.to_bits x in
-    (* At a halfway point add one only if the retained low bit is odd. *)
-    let odd = Int32.(bit_and (shift_right_logical bits 16) 1l) in
-    Float32.of_bits Int32.(bit_and (bits + 0x7fffl + odd) 0xffff0000l))
-;;
+let round_bf16 x = Bfloat16.of_float32 x |> Bfloat16.to_float32
 
 let argsort (T t) ~dim ~descending =
   let run (type a) (t : a Typed.t) ~compare =
@@ -829,6 +900,9 @@ let argsort (T t) ~dim ~descending =
   in
   match Typed.type_ t with
   | Int64 -> run t ~compare:(fun a b -> Int64.compare a b)
+  | Bfloat16 ->
+    let compare = nan_last ~is_nan:Float.is_nan ~compare:Float.compare in
+    run t ~compare:(fun x y -> compare (Bfloat16.to_float x) (Bfloat16.to_float y))
   | Float -> run t ~compare:(nan_last ~is_nan:Float.is_nan ~compare:Float.compare)
   | Float32 ->
     run
@@ -962,6 +1036,14 @@ let eval_unchecked (op : t Op.t) =
        init type_ ~dims:(Typed.dims on_true) ~f:(fun index ->
          Typed.get (if Typed.get mask index then on_true else on_false) index))
   | Matmul (T a, b) -> T (Typed.matmul a (to_typed_exn (Typed.type_ a) b))
+  | Matmul_bf16 (a, b) ->
+    let input t =
+      match type_ t with
+      | T Float32 -> Typed.map Float32 (to_typed_exn Float32 t) ~f:round_bf16
+      | T Bfloat16 -> Typed.map Float32 (to_typed_exn Bfloat16 t) ~f:Bfloat16.to_float32
+      | _ -> invalid_arg "matmul_bf16: expected Float32 or Bfloat16"
+    in
+    T (Typed.matmul (input a) (input b))
   | Transpose (T t) ->
     T (Typed.permute t ~axes:(Op.transpose_axes ~rank:(Typed.num_dims t)))
   | Permute { value = T t; axes } -> T (Typed.permute t ~axes)
@@ -1119,6 +1201,7 @@ let normal ?(type_ : Type.Precision.t = Float) ?(mean = 0.) ?(std = 1.) ~dims ~r
   match type_ with
   | Float -> init Float ~dims ~f:(fun _ -> sample ())
   | Float32 -> init Float32 ~dims ~f:(fun _ -> Float32.of_float (sample ()))
+  | Bfloat16 -> init Bfloat16 ~dims ~f:(fun _ -> Bfloat16.of_float (sample ()))
 ;;
 
 let%expect_test "normal" =
@@ -1165,6 +1248,15 @@ module Private = struct
     =
     bigarray
   ;;
+
+  let to_bfloat16_bigarray
+    (T { dims = _; bigarray; flat = _; mapping = Bfloat16 } : Bfloat16.t Typed.t)
+    : (int, Bigarray.int16_unsigned_elt, _) Bigarray.Genarray.t
+    =
+    bigarray
+  ;;
+
+  let of_bfloat16_bigarray bigarray = Typed.of_bigarray Bfloat16 bigarray
 
   let to_char_bigarray (T { dims = _; bigarray; flat = _; mapping = Bool } : bool Typed.t)
     : (char, Bigarray.int8_unsigned_elt, _) Bigarray.Genarray.t

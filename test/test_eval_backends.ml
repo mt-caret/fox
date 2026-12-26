@@ -45,7 +45,7 @@ module Tensor = struct
       match type_ with
       | Float -> 100.
       (* Keep exponentials well within the float32 range. *)
-      | Float32 -> 2.
+      | Float32 | Bfloat16 -> 2.
     in
     let%map values =
       List.init total_elements ~f:(fun _ -> Generator.float_inclusive (-.limit) limit)
@@ -54,6 +54,7 @@ module Tensor = struct
     let tensor =
       match type_ with
       | Float -> Tensor.of_list Float values
+      | Bfloat16 -> Tensor.of_list Bfloat16 (List.map values ~f:Bfloat16.of_float)
       | Float32 -> Tensor.of_list Float32 (List.map values ~f:Float32.of_float)
     in
     Tensor.reshape tensor ~dims
@@ -86,6 +87,8 @@ module Tensor = struct
         match Tensor.Typed.type_ tensor with
         | Float -> shrink tensor ~f:(fun x -> x /. 2.)
         | Float32 -> shrink tensor ~f:(fun x -> Float32.div x 2.0s)
+        | Bfloat16 ->
+          shrink tensor ~f:(fun x -> Bfloat16.of_float (Bfloat16.to_float x /. 2.))
         | Bool | Int64 -> Sequence.empty
       in
       Sequence.interleave (Sequence.of_list [ sliced_tensors; smaller_tensors ]))
@@ -98,6 +101,7 @@ module Tensor = struct
         hash_state
         := match Tensor.Typed.type_ tensor with
            | Float -> Float.hash_fold_t !hash_state value
+           | Bfloat16 -> Int.hash_fold_t !hash_state (Bfloat16.to_bits value)
            | Float32 -> Float32.hash_fold_t !hash_state value
            | Int64 -> Int64.hash_fold_t !hash_state value
            | Bool -> Bool.hash_fold_t !hash_state value);
@@ -182,6 +186,7 @@ module Op = struct
         ; on_false : 'value
         }
     | Matmul of 'value * 'value
+    | Matmul_bf16 of 'value * 'value
     | Transpose of 'value
     | Permute of
         { value : 'value
@@ -324,26 +329,31 @@ let op_generator ~values_by_shape =
       and on_true = choose values
       and on_false =
         match Shape.type_ shape, values with
-        | (T Float | T Float32), [ _ ] ->
+        | (T Float | T Float32 | T Bfloat16), [ _ ] ->
           let type_ = Type.Packed.float_exn shape.type_ in
           let%map tensor = Tensor.quickcheck_generator_with_dims ~type_ ~dims in
           Expr.Atom.Value (Value.of_tensor tensor)
         | _ -> choose values
       in
       Some (Op.Select { mask; on_true; on_false })
-    | Matmul ((), ()) ->
+    | (Matmul ((), ()) | Matmul_bf16 ((), ())) as op ->
+      let make lhs rhs =
+        match op with
+        | Matmul_bf16 _ -> Fox_core.Op.Matmul_bf16 (lhs, rhs)
+        | _ -> Fox_core.Op.Matmul (lhs, rhs)
+      in
       let shapes = Map.keys values_by_shape in
       (match
          List.cartesian_product shapes shapes
          |> List.filter ~f:(fun (lhs, rhs) ->
-           Fox_core.Op.infer_shape (Matmul (lhs, rhs)) |> Or_error.is_ok)
+           Fox_core.Op.infer_shape (make lhs rhs) |> Or_error.is_ok)
        with
        | [] -> return None
        | pairs ->
          let%bind lhs, rhs = choose pairs in
          let%map lhs = Map.find_exn values_by_shape lhs |> choose
          and rhs = Map.find_exn values_by_shape rhs |> choose in
-         Some (Op.Matmul (lhs, rhs)))
+         Some (make lhs rhs))
     | Transpose () ->
       (match
          Map.keys values_by_shape
@@ -411,7 +421,7 @@ let op_generator ~values_by_shape =
       with_axis (fun ~shape ~value ~dim ~size:_ ->
         match shape.type_ with
         | T Bool | T Int64 -> return None
-        | T Float | T Float32 ->
+        | T Float | T Float32 | T Bfloat16 ->
           let%bind size = Generator.int_inclusive 1 4 in
           let%map indices = index_tensor ~dims:shape.dims ~size in
           Some (Op.Scatter_add_along_axis { value; dim; indices; size }))
@@ -427,7 +437,7 @@ let op_generator ~values_by_shape =
       let%bind shape, values = choose (Map.to_alist values_by_shape) in
       (match Shape.type_ shape with
        | T Bool | T Int64 -> return None
-       | T Float | T Float32 ->
+       | T Float | T Float32 | T Bfloat16 ->
          let dims = Shape.dims shape in
          let rank = Iarray.length dims in
          let%bind length = Generator.int_inclusive 0 (Int.min rank 2)
@@ -459,6 +469,7 @@ let expr_generator ~(type_ : Type.Precision.t) ~op_nums =
     match type_ with
     | Float -> Type.Packed.T Float
     | Float32 -> T Float32
+    | Bfloat16 -> T Bfloat16
   in
   let arg : Expr.Var.t = { name = "arg"; shape = { dims; type_ } } in
   let%map _values_by_shape, equations =
@@ -509,14 +520,14 @@ let%expect_test "expr_generator" =
     arg[6]: float ->
     v_0[4]: float = scatter_add arg dim=0 indices=((dims(6))(type_ Int64)) size=4;
     v_1[4]: float = scatter_add_along_axis arg dim=0 indices=((dims(6))(type_ Int64)) size=4;
-    v_2[]: float = min arg dims=all keep_dims=false;
+    v_2[]: float = max arg dims=all keep_dims=false;
     ( v_2 )
     --------------------------------
     arg[5,1]: float ->
     v_0[5]: float = reshape arg dims=[5];
     v_1[1,1]: float = slice arg dim=-2 start=4 stop=5;
-    v_2[5]: int64 = argsort v_0 dim=0 descending=false;
-    v_3[1]: float = slice v_0 dim=-1 start=3 stop=4;
+    v_2[]: int64 = argmax v_0 dim=0 keep_dims=false;
+    v_3[1,1]: float = slice v_1 dim=-2 start=0 stop=1;
     ( v_3 )
     --------------------------------
     arg[2,3,1]: float ->
@@ -550,7 +561,7 @@ let tensors_close ?(atol = 1e-8) a b =
   &&
   match Tensor.type_ a, Tensor.type_ b with
   | T Bool, T Bool | T Int64, T Int64 -> Tensor.allclose a b
-  | T Float32, T Float32 -> Tensor.allclose ~equal_nan:true a b
+  | T Bfloat16, T Bfloat16 | T Float32, T Float32 -> Tensor.allclose ~equal_nan:true a b
   | T Float, T Float ->
     let flat t = Tensor.reshape t ~dims:[: Tensor.length t :] in
     let a = flat a
@@ -589,7 +600,7 @@ let test_programs ~type_ ~trials ~gradients =
           match
             Expr.return_vals expr |> Nonempty_list.hd |> Expr.Atom.shape |> Shape.type_
           with
-          | T Float | T Float32 -> true
+          | T Float | T Float32 | T Bfloat16 -> true
           | T Bool | T Int64 -> false)
     in
     Quickcheck.test

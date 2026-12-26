@@ -36,6 +36,6 @@ dev-repo: "git+https://github.com/mt-caret/ocaml-openxla.git"
 available: os = "linux" & arch = "x86_64"
 build-env: [[OPENXLA_BINDINGS_ONLY = "1"]]
 url {
-  src: "https://codeload.github.com/mt-caret/ocaml-openxla/tar.gz/cc80a6c94a73a50bfe2b4df8891d66a369ae112f"
-  checksum: "sha256=c53a8f2589ade25a2d38d48412ed4b761546ee4192d8ee3de35a87cd0a83a0a4"
+  src: "https://codeload.github.com/mt-caret/ocaml-openxla/tar.gz/88e1caadd2583e933ae617f9155d7c499a7b102f"
+  checksum: "sha256=ebf3e10df14e4c9fcaebbd0d6caf9e54d9e434b0940d8f120c25bc0e1c4314d5"
 }

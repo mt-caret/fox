@@ -10,6 +10,8 @@ let release = Runtime.release
 let constant builder (Tensor.T tensor) =
   match Tensor.Typed.type_ tensor with
   | Float -> Openxla.Op.constant builder (Tensor.Private.to_bigarray tensor)
+  | Bfloat16 ->
+    Openxla.Op.constant_bf16_bits builder (Tensor.Private.to_bfloat16_bigarray tensor)
   | Float32 -> Openxla.Op.constant builder (Tensor.Private.to_float32_bigarray tensor)
   | Bool -> Openxla.Op.constant builder (Tensor.Private.to_char_bigarray tensor)
   | Int64 -> Openxla.Op.constant builder (Tensor.Private.to_int64_bigarray tensor)
@@ -19,6 +21,7 @@ let element_type type_ : Openxla.Element_type.t =
   match (type_ : Type.Packed.t) with
   | T Float -> F64
   | T Float32 -> F32
+  | T Bfloat16 -> BF16
   | T Bool -> Pred
   | T Int64 -> S64
 ;;
@@ -73,6 +76,7 @@ let donation_aliases (expr : _ Expr.t) =
     | Take_along_axis _
     | Scatter_add_along_axis _
     | Matmul _
+    | Matmul_bf16 _
     | Transpose _
     | Permute _
     | Sum _
@@ -206,14 +210,7 @@ let xla_argmax builder (value, shape) ~dim ~keep_dims =
   |> X.reduce_min_iarray ~axes ~keep_dims
 ;;
 
-let xla_subcomp
-  ?(aliases = [])
-  (expr : Value.t Expr.t)
-  arguments
-  ~const_ops
-  ~builder
-  ~bounds
-  =
+let lower (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -238,6 +235,7 @@ let xla_subcomp
     match Type.Packed.float_exn (Expr.Var.shape var).type_ with
     | Float -> Openxla.Op.scalar_f64 builder x
     | Float32 -> Openxla.Op.scalar_f32 builder (F32.of_f64 x)
+    | Bfloat16 -> Openxla.Op.convert (Openxla.Op.scalar_f32 builder (F32.of_f64 x)) BF16
   in
   let propagate_nan var ~valid result =
     let nan =
@@ -261,9 +259,37 @@ let xla_subcomp
       let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
       propagate_nan var ~valid result
   in
+  (* Protect each input where it enters a rematerialized block. Operators inside the block
+     can still fuse, and repeated operands share a single barrier. *)
+  let read_operand =
+    if Map.is_empty expr.replay_blocks
+    then fun ~env _ -> read_atom ~env
+    else (
+      let blocks = Int.Table.create () in
+      fun ~env var ->
+        match Map.find expr.replay_blocks var with
+        | None -> read_atom ~env
+        | Some block ->
+          let inputs =
+            Hashtbl.find_or_add blocks block ~default:(fun () ->
+              Hashtbl.create (module Expr.Var))
+          in
+          fun atom ->
+            let value, shape = read_atom ~env atom in
+            let barrier () = Openxla.Op.optimization_barrier value in
+            let value =
+              match atom with
+              | Var input ->
+                (match Map.find expr.replay_blocks input with
+                 | Some origin when origin = block -> value
+                 | _ -> Hashtbl.find_or_add inputs input ~default:barrier)
+              | Value _ -> barrier ()
+            in
+            value, shape)
+  in
   let env =
     List.fold equations ~init:env ~f:(fun env { var; op } ->
-      let op = Op.map op ~f:(read_atom ~env) in
+      let op = Op.map op ~f:(read_operand ~env var) in
       let xla_op =
         match op with
         | Round_bf16 (value, _) -> Openxla.Op.convert (Openxla.Op.convert value BF16) F32
@@ -327,6 +353,13 @@ let xla_subcomp
         | Select { mask = mask, _; on_true = on_true, _; on_false = on_false, _ } ->
           Openxla.Op.select ~mask ~on_true ~on_false
         | Matmul ((a, _), (b, _)) -> Openxla.Op.matmul a b
+        | Matmul_bf16 ((a, shape), (b, _)) ->
+          let operand x =
+            match Shape.type_ shape with
+            | T Bfloat16 -> x
+            | _ -> Openxla.Op.convert x BF16
+          in
+          Openxla.Op.matmul_f32 (operand a) (operand b)
         | Transpose (a, shape) ->
           let rank = Iarray.length (Shape.dims shape) in
           Openxla.Op.transpose_iarray a (Op.transpose_axes ~rank)
@@ -394,8 +427,13 @@ let xla_subcomp
     |> Nonempty_list.to_list
     |> List.unzip
   in
+  ops, shapes, indices_valid ~builder ~env bounds
+;;
+
+let xla_subcomp ~aliases expr arguments ~const_ops ~builder ~bounds =
+  let ops, shapes, valid = lower expr arguments ~const_ops ~builder ~bounds in
   let ops, shapes =
-    match indices_valid ~builder ~env bounds with
+    match valid with
     | None -> ops, shapes
     | Some valid -> ops @ [ valid ], shapes @ [ { Shape.dims = [::]; type_ = T Bool } ]
   in
@@ -647,6 +685,27 @@ let jit' ?client ?print_hlo ?retrace ?result ?donate ?transfers ~f () =
     ~f
     ()
 ;;
+
+include Control.Make (struct
+    let parameter builder ~index shape =
+      fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
+    ;;
+
+    let snapshot = snapshot
+
+    let lower builder (expr : Value.t Expr.t) ~arguments ~captures =
+      let pair var op = op, Expr.Var.shape var in
+      let arguments = List.map2_exn expr.parameters arguments ~f:pair in
+      let const_ops =
+        List.map2_exn (Map.keys expr.consts) captures ~f:(fun var op -> var, pair var op)
+        |> Expr.Var.Map.of_alist_exn
+      in
+      let ops, _, valid =
+        lower expr arguments ~const_ops ~builder ~bounds:(index_bounds expr)
+      in
+      ops, valid
+    ;;
+  end)
 
 let foo x = Value.O.(x * (x + Value.of_float 3.))
 

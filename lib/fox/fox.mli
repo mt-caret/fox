@@ -146,3 +146,32 @@ val grad_and_value
 val grad
   :  ('a -> Value.t, _, 'grad, 'both) Fn.descriptor
   -> ('a -> 'a, 'grad, 'grad, 'both) Fn.descriptor
+
+(** Compile a data-dependent branch. Each branch receives the same arguments, with labels
+    and currying preserved. The scalar Bool predicate is a runtime input. Both contracts
+    are checked when tracing. Only the selected branch executes on the device. *)
+val cond
+  :  ?client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?result:[ `Host | `Device ]
+  -> ?transfers:Fox_jit.Transfers.t
+  -> on_true:('a -> 'b, ('a, 'b, 'call, _, _) Fn.calls, _, _) Fn.descriptor
+  -> on_false:('a -> 'b, ('a, 'b, 'call, _, _) Fn.calls, _, _) Fn.descriptor
+  -> unit
+  -> predicate:Value.t
+  -> 'call
+
+(** [scan ~state step] compiles a loop over the first tensor axis. [step] takes the carry
+    and one input slice. It returns the next carry and one output slice. The compiled
+    function returns the final carry and all stacked outputs. Like [jit] and [cond], this
+    runs at the outermost level. *)
+val scan
+  :  ?client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?result:[ `Host | `Device ]
+  -> ?transfers:Fox_jit.Transfers.t
+  -> state:'a Spec.t
+  -> ('a * Value.t -> 'a * Value.t, _, _, _) Fn.descriptor
+  -> init:'a
+  -> Value.t
+  -> 'a * Value.t

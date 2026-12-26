@@ -60,6 +60,7 @@ let audio_positions x =
     let dims = [: 1; dims.:(1); width :] in
     match Type.Packed.float_exn (Value.type_ x) with
     | Float -> Tensor.init Float ~dims ~f:position
+    | Bfloat16 -> Tensor.init Bfloat16 ~dims ~f:(fun i -> Bfloat16.of_float (position i))
     | Float32 -> Tensor.init Float32 ~dims ~f:(fun i -> Float32.of_float (position i))
   in
   positions |> Value.of_tensor |> Value.broadcast ~dims

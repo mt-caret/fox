@@ -66,3 +66,15 @@ let%test_unit "failed saves leave the previous file intact and invalid loads rai
         Out_channel.write_all path ~data;
         assert (Exn.does_raise (fun () -> load like))))
 ;;
+
+let%test_unit "bfloat16 checkpoints preserve NaN payloads, optimizer requires master \
+               weights"
+  =
+  let weight = Value.of_bfloat16 (Bfloat16.of_bits_exn 0xffc1) in
+  with_file (fun path ->
+    Fox_checkpoint.save (module Value) ~path ~step:0 ~seed:0 weight;
+    let _, _, result = Fox_checkpoint.load (module Value) ~path ~like:weight in
+    [%test_eq: int] (Bfloat16.to_bits (Value.to_bfloat16_exn result)) 0xffc1);
+  let module Optim = Fox_optim.Make (Value) in
+  assert (Exn.does_raise (fun () -> Optim.init weight))
+;;

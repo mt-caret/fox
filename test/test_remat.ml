@@ -119,3 +119,51 @@ let%test_unit "Fox.remat preserves labels, contracts and staged replay" =
   assert (Tensor.allclose (Value.to_tensor_exn dx) (Tensor.of_list Float32 [ 2.0s; 2.0s ]));
   assert (Exn.does_raise (fun () -> run ~x:(scalar 0.)))
 ;;
+
+let%expect_test "barriers protect replay inputs and allow executable reuse" =
+  let twice x =
+    let y = block x in
+    Value.mul y y
+  in
+  let check f ~value ~barriers =
+    let run =
+      Fox_jit.jit
+        (module Value)
+        (module Value.Tuple2)
+        ~f:(fun x -> grad_and_value' ~f ~x)
+        ~retrace:true
+        ~print_hlo:true
+        ~result:`Host
+        ()
+      |> Staged.unstage
+    in
+    let call () =
+      let y, dx = run (scalar 0.) in
+      [%test_eq: float] (as_float y) value;
+      [%test_eq: float] (as_float dx) (4. *. value);
+      [%expect.output]
+    in
+    let hlo = call () in
+    assert (String.is_substring hlo ~substring:"HloModule");
+    let count =
+      String.split_lines hlo
+      |> List.count ~f:(String.is_substring ~substring:" opt-barrier(")
+    in
+    [%test_eq: int] count barriers;
+    [%test_eq: string] (call ()) ""
+  in
+  check twice ~value:1. ~barriers:0;
+  check (remat ~f:twice) ~value:1. ~barriers:1;
+  check (fun x -> Value.add (remat ~f:twice x) (remat ~f:twice x)) ~value:2. ~barriers:2
+;;
+
+let%test_unit "re-staging preserves replay boundaries under higher-order differentiation" =
+  let first x = grad' ~x ~f:(remat ~f:block) in
+  let second x = derivative ~x ~f:first in
+  let trace = build_expr' ~in_dims:[::] ~f:second in
+  assert (not (Map.is_empty trace.replay_blocks));
+  let again = build_expr' ~in_dims:[::] ~f:(eval_expr' trace) in
+  [%test_eq: unit Expr.t] (Expr.map trace ~f:ignore) (Expr.map again ~f:ignore);
+  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f:(eval_expr' trace) ()) in
+  [%test_eq: float] (as_float (run (scalar 0.))) 4.
+;;
