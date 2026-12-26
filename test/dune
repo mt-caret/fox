@@ -11,3 +11,17 @@
   unboxed.float32)
  (preprocess
   (pps ppx_jane)))
+
+; Check the public interface without loading the native JIT at the toplevel.
+
+(rule
+ (action
+  (copy ../lib/jit/.fox_jit.objs/byte/fox_jit.cmi fox_jit.cmi)))
+
+(rule
+ (alias runtest)
+ (deps stateless.mlt fox_jit.cmi)
+ (action
+  (progn
+   (run %{bin:ocaml-expect} -diff-cmd - stateless.mlt)
+   (diff? stateless.mlt stateless.mlt.corrected))))
