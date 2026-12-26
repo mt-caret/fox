@@ -175,6 +175,17 @@ let%test_unit "the derivative of division can be finite when the quotient overfl
   check Float32 1e35
 ;;
 
+let%test_unit "the two terms of the derivative of x / x cancel at small inputs" =
+  let check type_ x =
+    let f x = Value.div x x in
+    let derivatives x = derivative ~f ~x, grad' ~f ~x in
+    let zero = Tensor.of_float ~type_ 0. in
+    check_pair ~f:derivatives ~input:(Tensor.of_float ~type_ x) (zero, zero)
+  in
+  check Float 1e-18;
+  check Float32 1e-7
+;;
+
 let%test_unit "division derivatives avoid overflow and underflow in squared divisors" =
   let check type_ exponent =
     let input = Tensor.of_float ~type_ (2. ** exponent) in

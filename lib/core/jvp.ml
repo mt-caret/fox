@@ -103,6 +103,19 @@ let extremum_tangent ~input ~primal ~dims ~keep_dims tangent =
     Value.div (selected tangent) count |> Value.sum ~dims ~keep_dims)
 ;;
 
+let division_tangent ~a ~b ~quotient da db =
+  (* Reuse [a / b] so that the terms cancel exactly for [x / x]. If it overflowed, scale
+     [db] first to avoid infinity times zero. Select the coefficients before multiplying
+     by the tangent so the transpose sees the same linear map. *)
+  let fill x = Value.broadcast (Value.scalar_like a x) ~dims:(Value.dims a) in
+  let finite =
+    Value.lt (Value.maximum quotient (Value.neg quotient)) (fill Float.infinity)
+  in
+  let numerator = Value.select ~mask:finite ~on_true:quotient ~on_false:a in
+  let denominator = Value.select ~mask:finite ~on_true:(fill 1.) ~on_false:b in
+  Value.O.((da - (numerator * (db / denominator))) / b)
+;;
+
 let handle t ~f =
   Fox_effect.handle ~f ~handle:(fun op ->
     let result =
@@ -135,16 +148,15 @@ let handle t ~f =
             (Option.map2 a.tangent b.tangent ~f:(fun a_tangent b_tangent ->
                Value.O.((a_tangent * b.primal) + (a.primal * b_tangent))))
       | Binary (Div, a, b) ->
-        (* Scale [db] first. Using [(a / b) * db] gives infinity times zero when the
-           quotient overflows and [b] is constant. Squaring [b] can also overflow or
-           underflow even when both partial derivatives are finite. *)
         let primal = Value.div a.primal b.primal in
         dual_number
           t
           ~primal
           ~tangent:
-            (Option.map2 a.tangent b.tangent ~f:(fun da db ->
-               Value.O.((da - (a.primal * (db / b.primal))) / b.primal)))
+            (Option.map2
+               a.tangent
+               b.tangent
+               ~f:(division_tangent ~a:a.primal ~b:b.primal ~quotient:primal))
       | Binary (((Maximum | Minimum) as kind), a, b) ->
         let primal = Op.eval (module Value) (Binary (kind, a.primal, b.primal)) in
         dual_number
