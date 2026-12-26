@@ -1,0 +1,449 @@
+#require "ppxlib_jane";;
+#load "../src/ppx_fox.cma";;
+#directory "../../lib/core/.fox_core.objs/byte";;
+#directory "../../lib/fox/.fox.objs/byte";;
+#reset_line_numbers_after_expect true;;
+open Fox_core
+[%%expect {| |}]
+
+(* [module type of] checks each ascription without executing the implementation. *)
+module type Output = module type of (
+struct
+  let%fox output (x : Value.t) : (Value.t[@shape [ 2 ]]) = x
+end :
+sig
+  val%fox output : Value.t -> (Value.t[@shape [ 3 ]])
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_output =
+             [ `Inputs of [ `Unconstrained ] ] *
+             [ `Output of [ `Tensor of [ `D2 ] ] ] * [ `Requires ]
+       is not included in
+         type _fox_shape_output =
+             [ `Inputs of [ `Unconstrained ] ] *
+             [ `Output of [ `Tensor of [ `D3 ] ] ] * [ `Requires ]
+       The type
+         [ `Inputs of [ `Unconstrained ] ] *
+         [ `Output of [ `Tensor of [ `D2 ] ] ] * [ `Requires ]
+       is not equal to the type
+         [ `Inputs of [ `Unconstrained ] ] *
+         [ `Output of [ `Tensor of [ `D3 ] ] ] * [ `Requires ]
+       The second variant type does not allow tag(s) `D2
+       File "signature_errors.mlt", line 6, characters 2-53:
+         Expected declaration
+       File "signature_errors.mlt", line 3, characters 2-60:
+         Actual declaration
+|}]
+
+module type Sharing = module type of (
+struct
+  let%fox sharing (x : (Value.t[@shape [ n ]])) (_ : (Value.t[@shape [ n ]])) : Value.t =
+    x
+  ;;
+end :
+sig
+  val%fox sharing : (Value.t[@shape [ n ]]) -> (Value.t[@shape [ m ]]) -> Value.t
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_sharing =
+             [ `Inputs of [ `Tensor of [ `V0 ] ] * [ `Tensor of [ `V0 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not included in
+         type _fox_shape_sharing =
+             [ `Inputs of [ `Tensor of [ `V0 ] ] * [ `Tensor of [ `V1 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The type
+         [ `Inputs of [ `Tensor of [ `V0 ] ] * [ `Tensor of [ `V0 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not equal to the type
+         [ `Inputs of [ `Tensor of [ `V0 ] ] * [ `Tensor of [ `V1 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The second variant type does not allow tag(s) `V0
+       File "signature_errors.mlt", line 8, characters 2-81:
+         Expected declaration
+       File "signature_errors.mlt", lines 3-4, characters 2-5:
+         Actual declaration
+|}]
+
+module type Axes = module type of (
+struct
+  let%fox axes (x : (Value.t[@shape [ n; m ]])) : (Value.t[@shape [ n; m ]]) = x
+end :
+sig
+  val%fox axes : (Value.t[@shape [ n; m ]]) -> (Value.t[@shape [ m; n ]])
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_axes =
+             [ `Inputs of [ `Tensor of [ `V0 ] * [ `V1 ] ] ] *
+             [ `Output of [ `Tensor of [ `V0 ] * [ `V1 ] ] ] * [ `Requires ]
+       is not included in
+         type _fox_shape_axes =
+             [ `Inputs of [ `Tensor of [ `V0 ] * [ `V1 ] ] ] *
+             [ `Output of [ `Tensor of [ `V1 ] * [ `V0 ] ] ] * [ `Requires ]
+       The type
+         [ `Inputs of [ `Tensor of [ `V0 ] * [ `V1 ] ] ] *
+         [ `Output of [ `Tensor of [ `V0 ] * [ `V1 ] ] ] * [ `Requires ]
+       is not equal to the type
+         [ `Inputs of [ `Tensor of [ `V0 ] * [ `V1 ] ] ] *
+         [ `Output of [ `Tensor of [ `V1 ] * [ `V0 ] ] ] * [ `Requires ]
+       The second variant type does not allow tag(s) `V0
+       File "signature_errors.mlt", line 6, characters 2-73:
+         Expected declaration
+       File "signature_errors.mlt", line 3, characters 2-80:
+         Actual declaration
+|}]
+
+module type Scalar = module type of (
+struct
+  let%fox scalar (x : (Value.t[@shape []])) : Value.t = x
+end :
+sig
+  val%fox scalar : Value.t -> Value.t
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_scalar =
+             [ `Inputs of [ `Tensor ] ] * [ `Output of [ `Unconstrained ] ] *
+             [ `Requires ]
+       is not included in
+         type _fox_shape_scalar =
+             [ `Inputs of [ `Unconstrained ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The type
+         [ `Inputs of [ `Tensor ] ] * [ `Output of [ `Unconstrained ] ] *
+         [ `Requires ]
+       is not equal to the type
+         [ `Inputs of [ `Unconstrained ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The second variant type does not allow tag(s) `Tensor
+       File "signature_errors.mlt", line 6, characters 2-37:
+         Expected declaration
+       File "signature_errors.mlt", line 3, characters 2-57:
+         Actual declaration
+|}]
+
+module type Requirement = module type of (
+struct
+  let%fox requirement (x : (Value.t[@shape [ n ]])) : Value.t = x [@@requires n mod 2 = 0]
+end :
+sig
+  val%fox requirement : (Value.t[@shape [ n ]]) -> Value.t [@@requires n mod 3 = 0]
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_requirement =
+             [ `Inputs of [ `Tensor of [ `V0 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] *
+             [ `Requires of
+                 [ `Equal of [ `Mod of [ `V0 ] * [ `D2 ] ] * [ `D0 ] ] ]
+       is not included in
+         type _fox_shape_requirement =
+             [ `Inputs of [ `Tensor of [ `V0 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] *
+             [ `Requires of
+                 [ `Equal of [ `Mod of [ `V0 ] * [ `D3 ] ] * [ `D0 ] ] ]
+       The type
+         [ `Inputs of [ `Tensor of [ `V0 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] *
+         [ `Requires of [ `Equal of [ `Mod of [ `V0 ] * [ `D2 ] ] * [ `D0 ] ]
+         ]
+       is not equal to the type
+         [ `Inputs of [ `Tensor of [ `V0 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] *
+         [ `Requires of [ `Equal of [ `Mod of [ `V0 ] * [ `D3 ] ] * [ `D0 ] ]
+         ]
+       The second variant type does not allow tag(s) `D2
+       File "signature_errors.mlt", line 6, characters 2-83:
+         Expected declaration
+       File "signature_errors.mlt", line 3, characters 2-90:
+         Actual declaration
+|}]
+
+module type Dimensions = module type of (
+struct
+  let%fox dimensions
+    ~(rows : (int[@static]))
+    ~(cols : (int[@static]))
+    (x : (Value.t[@shape [ rows; cols ]]))
+    : Value.t
+    =
+    x
+  ;;
+end :
+sig
+  val%fox dimensions
+    :  rows:(int[@static])
+    -> cols:(int[@static])
+    -> (Value.t[@shape [ cols; rows ]])
+    -> Value.t
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_dimensions =
+             [ `Inputs of [ `Tensor of [ `S0 ] * [ `S1 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not included in
+         type _fox_shape_dimensions =
+             [ `Inputs of [ `Tensor of [ `S1 ] * [ `S0 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The type
+         [ `Inputs of [ `Tensor of [ `S0 ] * [ `S1 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not equal to the type
+         [ `Inputs of [ `Tensor of [ `S1 ] * [ `S0 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The second variant type does not allow tag(s) `S0
+       File "signature_errors.mlt", lines 13-17, characters 2-14:
+         Expected declaration
+       File "signature_errors.mlt", lines 3-9, characters 2-5:
+         Actual declaration
+|}]
+
+module type Fields = module type of (
+struct
+  type t = { weights : Value.t [@shape [ features; 3 ]] } [@@deriving fox]
+end :
+sig
+  type t = { weights : Value.t [@shape [ features; 2 ]] } [@@deriving fox]
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_fields =
+             [ `Fields of [ `Tensor of [ `Dim_features ] * [ `D3 ] ] ]
+       is not included in
+         type _fox_fields =
+             [ `Fields of [ `Tensor of [ `Dim_features ] * [ `D2 ] ] ]
+       The type [ `Fields of [ `Tensor of [ `Dim_features ] * [ `D3 ] ] ]
+       is not equal to the type
+         [ `Fields of [ `Tensor of [ `Dim_features ] * [ `D2 ] ] ]
+       The second variant type does not allow tag(s) `D3
+       File "signature_errors.mlt", line 6, characters 2-74:
+         Expected declaration
+       File "signature_errors.mlt", line 3, characters 2-74:
+         Actual declaration
+|}]
+
+module type Features = module type of (
+struct
+  type t = { weights : Value.t [@shape [ features; 3 ]] } [@@deriving fox]
+
+  let%fox features (_ : t) (x : (Value.t[@shape [ features ]])) : Value.t = x
+end :
+sig
+  type t [@@deriving fox]
+
+  val%fox features : t -> (Value.t[@shape [ batch ]]) -> Value.t
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_features =
+             [ `Inputs of [ `Tree ] * [ `Tensor of [ `Dim_features ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not included in
+         type _fox_shape_features =
+             [ `Inputs of [ `Tree ] * [ `Tensor of [ `Dim_batch ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The type
+         [ `Inputs of [ `Tree ] * [ `Tensor of [ `Dim_features ] ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not equal to the type
+         [ `Inputs of [ `Tree ] * [ `Tensor of [ `Dim_batch ] ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The second variant type does not allow tag(s) `Dim_features
+       File "signature_errors.mlt", line 10, characters 2-64:
+         Expected declaration
+       File "signature_errors.mlt", line 5, characters 2-77:
+         Actual declaration
+|}]
+
+module type Projection = module type of (
+struct
+  let%fox projection ((_, width) : (int * int[@static])) (x : (Value.t[@shape [ width ]]))
+    : Value.t
+    =
+    x
+  ;;
+end :
+sig
+  val%fox projection
+    :  (int * int[@static? width, _])
+    -> (Value.t[@shape [ width ]])
+    -> Value.t
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_projection =
+             [ `Inputs of [ `Tensor of [ `S0_1 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not included in
+         type _fox_shape_projection =
+             [ `Inputs of [ `Tensor of [ `S0_0 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The type
+         [ `Inputs of [ `Tensor of [ `S0_1 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not equal to the type
+         [ `Inputs of [ `Tensor of [ `S0_0 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The second variant type does not allow tag(s) `S0_1
+       File "signature_errors.mlt", lines 10-13, characters 2-14:
+         Expected declaration
+       File "signature_errors.mlt", lines 3-6, characters 2-5:
+         Actual declaration
+|}]
+
+module type Custom = module type of (
+struct
+  let%fox custom (x : (Value.t[@fox.spec Fox.Spec.scalar])) : Value.t = x
+end :
+sig
+  val%fox custom : (Value.t[@fox.spec Fox.Spec.value]) -> Value.t
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_custom =
+             [ `Inputs of [ `Custom_Fox_2eSpec_2escalar ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not included in
+         type _fox_shape_custom =
+             [ `Inputs of [ `Custom_Fox_2eSpec_2evalue ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The type
+         [ `Inputs of [ `Custom_Fox_2eSpec_2escalar ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not equal to the type
+         [ `Inputs of [ `Custom_Fox_2eSpec_2evalue ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The second variant type does not allow tag(s)
+       `Custom_Fox_2eSpec_2escalar
+       File "signature_errors.mlt", line 6, characters 2-65:
+         Expected declaration
+       File "signature_errors.mlt", line 3, characters 2-73:
+         Actual declaration
+|}]
+
+module type Prefix = module type of (
+struct
+  let%fox prefix (x : (Value.t[@shape p @ [ n ]])) (_ : (Value.t[@shape q @ [ n ]]))
+    : (Value.t[@shape p @ [ n ]])
+    =
+    x
+  ;;
+end :
+sig
+  val%fox prefix
+    :  (Value.t[@shape a @ [ n ]])
+    -> (Value.t[@shape b @ [ n ]])
+    -> (Value.t[@shape b @ [ n ]])
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_prefix =
+             [ `Inputs of
+                 [ `Prefixed of [ `P0 ] * [ `V0 ] ] *
+                 [ `Prefixed of [ `P1 ] * [ `V0 ] ] ] *
+             [ `Output of [ `Prefixed of [ `P0 ] * [ `V0 ] ] ] *
+             [ `Requires ]
+       is not included in
+         type _fox_shape_prefix =
+             [ `Inputs of
+                 [ `Prefixed of [ `P0 ] * [ `V0 ] ] *
+                 [ `Prefixed of [ `P1 ] * [ `V0 ] ] ] *
+             [ `Output of [ `Prefixed of [ `P1 ] * [ `V0 ] ] ] *
+             [ `Requires ]
+       The type
+         [ `Inputs of
+             [ `Prefixed of [ `P0 ] * [ `V0 ] ] *
+             [ `Prefixed of [ `P1 ] * [ `V0 ] ] ] *
+         [ `Output of [ `Prefixed of [ `P0 ] * [ `V0 ] ] ] * [ `Requires ]
+       is not equal to the type
+         [ `Inputs of
+             [ `Prefixed of [ `P0 ] * [ `V0 ] ] *
+             [ `Prefixed of [ `P1 ] * [ `V0 ] ] ] *
+         [ `Output of [ `Prefixed of [ `P1 ] * [ `V0 ] ] ] * [ `Requires ]
+       The second variant type does not allow tag(s) `P0
+       File "signature_errors.mlt", lines 10-13, characters 2-34:
+         Expected declaration
+       File "signature_errors.mlt", lines 3-6, characters 2-5:
+         Actual declaration
+|}]
+
+module type Rank = module type of (
+struct
+  let%fox rank (x : (Value.t[@shape p @ [ n ]])) : Value.t = x
+end :
+sig
+  val%fox rank : (Value.t[@shape [ m; n ]]) -> Value.t
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_rank =
+             [ `Inputs of [ `Prefixed of [ `P0 ] * [ `V0 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not included in
+         type _fox_shape_rank =
+             [ `Inputs of [ `Tensor of [ `V0 ] * [ `V1 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The type
+         [ `Inputs of [ `Prefixed of [ `P0 ] * [ `V0 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not equal to the type
+         [ `Inputs of [ `Tensor of [ `V0 ] * [ `V1 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The second variant type does not allow tag(s) `Prefixed
+       File "signature_errors.mlt", line 6, characters 2-54:
+         Expected declaration
+       File "signature_errors.mlt", line 3, characters 2-62:
+         Actual declaration
+|}]
