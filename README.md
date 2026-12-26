@@ -124,10 +124,12 @@ on the host even when the JIT targets CUDA. Use ``~result:`Host`` to request hos
 results directly. To track copies, create a counter with `Fox_jit.Transfers.create ()`
 and pass it as `~transfers`.
 
-The bindings report buffer sizes to OxCaml's GC on both CPU and CUDA.
-The GC reclaims dropped buffers automatically. For predictable memory use,
-call `Fox_jit.release` for immediate cleanup or opt into donation to let
-OpenXLA reuse an input allocation.
+For training loops, donate the old weights and optimizer state when the next
+step replaces them. OpenXLA can reuse their allocations, which reduces both
+peak memory and GC work. Call `Fox_jit.release` for immediate cleanup of other
+buffers. The bindings also report buffer sizes to OxCaml's GC on CPU and CUDA.
+The GC reclaims dropped buffers automatically, with timing that depends on
+the runtime settings.
 
 ```ocaml
 let step =
