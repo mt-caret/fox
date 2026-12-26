@@ -1,0 +1,226 @@
+"""GPU training benchmark for the six-block Fox GPT, using PyTorch or JAX."""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import time
+
+import numpy as np
+
+
+BATCH, TIME, WIDTH, HEADS, BLOCKS, VOCAB = 8, 64, 384, 6, 6, 65
+BETA1, BETA2, EPS, DECAY = 0.9, 0.999, 1e-8, 0.1
+RATE, DROPOUT = 3e-4, 0.1
+
+
+def initial_state(rng):
+    shapes = [(VOCAB, WIDTH), (TIME, WIDTH)] + BLOCKS * [
+        (WIDTH, 3 * WIDTH),
+        (WIDTH, WIDTH),
+        (WIDTH, 4 * WIDTH),
+        (4 * WIDTH, WIDTH),
+    ]
+    params = tuple(rng.normal(0, 0.02, shape).astype(np.float32) for shape in shapes)
+    zeros = lambda: tuple(np.zeros_like(x) for x in params)
+    return params, zeros(), zeros()
+
+
+def load_tokens(path):
+    # Use the same cached text and sorted character IDs as the Fox example.
+    text = path.read_bytes()
+    alphabet = sorted(set(text))
+    if len(alphabet) != VOCAB:
+        raise ValueError("Expected Tiny Shakespeare with 65 distinct bytes")
+    lookup = np.zeros(256, np.int64)
+    lookup[alphabet] = np.arange(VOCAB)
+    return lookup[np.frombuffer(text[: len(text) * 9 // 10], dtype=np.uint8)]
+
+
+def batch(rng, tokens, step):
+    starts = rng.integers(len(tokens) - TIME, size=(BATCH, 1))
+    rows = tokens[starts + np.arange(TIME + 1)]
+    mask = rng.random((BATCH, TIME, WIDTH), dtype=np.float32) >= DROPOUT
+    return (
+        np.ascontiguousarray(rows[:, :-1]),
+        np.ascontiguousarray(rows[:, 1:]),
+        mask,
+        np.float32(RATE),
+        np.float32(1 / (1 - BETA1**step)),
+        np.float32(1 / (1 - BETA2**step)),
+    )
+
+
+def training_step(xp, value_and_grad, permute, gelu, softmax, loss_fn, causal):
+    """Share the model and AdamW equations while using each backend's AD and kernels."""
+    depth = WIDTH // HEADS
+
+    def project(x):
+        return permute(x.reshape(BATCH, TIME, HEADS, depth), (0, 2, 1, 3))
+
+    def normalize(x):
+        centered = x - x.mean(axis=-1, keepdims=True)
+        return centered / xp.sqrt((centered * centered).mean(axis=-1, keepdims=True) + 1e-5)
+
+    def loss(params, tokens, labels, mask):
+        embeddings, positions = params[:2]
+        x = (embeddings[tokens] + positions) * mask / (1 - DROPOUT)
+        for i in range(2, len(params), 4):
+            qkv, out, up, down = params[i : i + 4]
+            h = normalize(x) @ qkv
+            q, k, v = (project(h[..., j * WIDTH : (j + 1) * WIDTH]) for j in range(3))
+            scores = (q @ k.swapaxes(-2, -1)) / math.sqrt(depth)
+            weights = softmax(xp.where(causal, scores, -math.inf), -1)
+            context = permute(weights @ v, (0, 2, 1, 3)).reshape(BATCH, TIME, WIDTH)
+            x = x + context @ out
+            x = x + gelu(normalize(x) @ up) @ down
+        logits = normalize(x) @ embeddings.T
+        return loss_fn(logits, labels)
+
+    differentiate = value_and_grad(loss)
+
+    def step(state, inputs):
+        params, moment, variance = state
+        tokens, labels, mask, rate, correct_m, correct_v = inputs
+        loss_value, gradients = differentiate(params, tokens, labels, mask)
+        # Fox_optim rescales before squaring to avoid overflow in the norm.
+        scale = xp.stack([xp.abs(g).max() for g in gradients]).max()
+        scale = xp.maximum(scale, xp.ones_like(scale))
+        norm = xp.sqrt(sum(((g / scale) ** 2).sum() for g in gradients))
+        limit = 1.0 / scale
+        factor = limit / xp.maximum(limit, norm)
+        gradients = tuple(g * factor for g in gradients)
+        m = tuple(BETA1 * a + (1 - BETA1) * g for a, g in zip(moment, gradients))
+        v = tuple(BETA2 * b + (1 - BETA2) * (g * g) for b, g in zip(variance, gradients))
+        weights = tuple(
+            w - rate * ((a * correct_m) / (xp.sqrt(b * correct_v) + EPS) + DECAY * w)
+            for w, a, b in zip(params, m, v)
+        )
+        return (weights, m, v), loss_value
+
+    return step
+
+
+def benchmark(args, version, device, step, upload, synchronize, peak_bytes):
+    rng = np.random.default_rng(args.seed)
+    tokens = load_tokens(args.data)
+    host = initial_state(rng)
+    parameters = sum(w.size for w in host[0])
+    state = tuple(tuple(upload(x) for x in group) for group in host)
+    del host
+    synchronize(state)
+    times = []
+    losses = []
+    for i in range(1, args.steps + 1):
+        inputs = batch(rng, tokens, i)
+        start = time.perf_counter()
+        state, loss = step(state, tuple(upload(x) for x in inputs))
+        synchronize((state, loss))
+        times.append(1000 * (time.perf_counter() - start))
+        losses.append(float(loss))
+    if not all(math.isfinite(loss) for loss in losses):
+        raise RuntimeError("Non-finite loss")
+    warmed = statistics.median(times[args.warmup :])
+    print(
+        json.dumps(
+            dict(
+                backend=args.backend,
+                version=version,
+                device=device,
+                parameters=parameters,
+                steps=args.steps,
+                warmup=args.warmup,
+                first_ms=times[0],
+                median_ms=warmed,
+                tokens_per_second=1000 * BATCH * TIME / warmed,
+                peak_mib=peak_bytes() / 2**20,
+                first_loss=losses[0],
+                final_loss=losses[-1],
+            ),
+            indent=2,
+        )
+    )
+
+
+def run_jax(args):
+    import jax
+    import jax.numpy as jnp
+
+    jax.config.update("jax_enable_x64", True)  # retain int64 token IDs
+    jax.config.update("jax_default_matmul_precision", "highest")
+    device = jax.devices("gpu")[0]
+    causal = jnp.tri(TIME, dtype=bool)
+
+    def loss(logits, labels):
+        logp = jax.nn.log_softmax(logits, axis=-1)
+        return -jnp.take_along_axis(logp, labels[..., None], axis=-1).mean()
+
+    step = training_step(
+        jnp, jax.value_and_grad, jnp.transpose, jax.nn.gelu, jax.nn.softmax, loss, causal
+    )
+    benchmark(
+        args,
+        jax.__version__,
+        device.device_kind,
+        jax.jit(step, donate_argnums=(0,)),
+        lambda x: jax.device_put(x, device),
+        jax.block_until_ready,
+        lambda: device.memory_stats()["peak_bytes_in_use"],
+    )
+
+
+def run_torch(args):
+    import torch
+    import torch.nn.functional as F
+
+    torch.set_float32_matmul_precision("highest")
+    causal = torch.ones((TIME, TIME), dtype=torch.bool, device="cuda").tril()
+
+    def loss(logits, labels):
+        return F.cross_entropy(logits.reshape(-1, VOCAB), labels.reshape(-1))
+
+    def value_and_grad(f):
+        derivative = torch.func.grad_and_value(f)
+
+        def call(*inputs):
+            gradients, value = derivative(*inputs)
+            return value, gradients
+
+        return call
+
+    step = training_step(
+        torch,
+        value_and_grad,
+        torch.permute,
+        lambda x: F.gelu(x, approximate="tanh"),
+        F.softmax,
+        loss,
+        causal,
+    )
+    if args.backend == "torch":
+        step = torch.compile(step, fullgraph=True)
+    benchmark(
+        args,
+        torch.__version__,
+        torch.cuda.get_device_name(),
+        step,
+        lambda x: torch.as_tensor(x, device="cuda"),
+        lambda _: torch.cuda.synchronize(),
+        torch.cuda.max_memory_allocated,
+    )
+
+
+if __name__ == "__main__":
+    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("backend", choices=["jax", "torch", "torch-eager"])
+    parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--warmup", type=int, default=20)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--data", type=Path, default=cache / "fox" / "tinyshakespeare.txt")
+    args = parser.parse_args()
+    if not 0 <= args.warmup < args.steps:
+        parser.error("Require 0 <= warmup < steps")
+    (run_jax if args.backend == "jax" else run_torch)(args)
