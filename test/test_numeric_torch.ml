@@ -140,3 +140,76 @@ let%test_unit "smooth activations handle large magnitudes" =
   List.iter [ Value.tanh; Value.erf ] ~f:(fun f ->
     check input ~f ~expected:(Tensor.of_list Float [ -1.; 0.; 1. ]))
 ;;
+
+let shaped dims values = Tensor.of_list Float values |> Tensor.reshape ~dims
+
+let%test_unit "channels-last convolution and pooling in time" =
+  let signal = shaped [: 1; 5; 1 :] [ 1.; 2.; 3.; 4.; 5. ] in
+  let kernel = shaped [: 3; 1; 1 :] [ 1.; -2.; 3. ] |> Value.of_tensor in
+  check
+    signal
+    ~f:(fun x -> Value.conv1d ~padding:(2, 2) ~stride:2 ~dilation:2 x ~kernel)
+    ~expected:(shaped [: 1; 3; 1 :] [ 7.; 10.; -7. ]);
+  check
+    signal
+    ~f:(fun x -> Value.max_pool1d ~stride:2 x ~window:3)
+    ~expected:(shaped [: 1; 2; 1 :] [ 3.; 5. ]);
+  check
+    signal
+    ~f:(fun x -> Value.avg_pool1d ~stride:2 x ~window:3)
+    ~expected:(shaped [: 1; 2; 1 :] [ 2.; 4. ]);
+  check
+    signal
+    ~f:(fun x -> Value.max_pool1d x ~window:6)
+    ~expected:(Tensor.zeros ~dims:[: 1; 0; 1 :]);
+  assert (Exn.does_raise (fun () -> Tensor.avg_pool1d signal ~stride:0 ~window:2))
+;;
+
+let%test_unit "channels-last image operations preserve window order and overlap" =
+  let image = shaped [: 1; 3; 3; 1 :] [ 1.; 2.; 3.; 4.; 5.; 6.; 7.; 8.; 9. ] in
+  let out values = shaped [: 1; 2; 2; 1 :] values in
+  let kernel = shaped [: 2; 2; 1; 1 :] [ 1.; 2.; 3.; 4. ] |> Value.of_tensor in
+  let f x = Value.conv2d x ~kernel in
+  check image ~f ~expected:(out [ 37.; 47.; 67.; 77. ]);
+  check
+    image
+    ~f:(fun x -> grad' ~x ~f:(fun x -> Value.sum (f x)))
+    ~expected:(shaped [: 1; 3; 3; 1 :] [ 1.; 3.; 2.; 4.; 10.; 6.; 3.; 7.; 4. ]);
+  check
+    image
+    ~f:(fun x -> Value.max_pool2d x ~stride:(1, 1) ~window:(2, 2))
+    ~expected:(out [ 5.; 6.; 8.; 9. ]);
+  check
+    image
+    ~f:(fun x -> Value.avg_pool2d x ~stride:(1, 1) ~window:(2, 2))
+    ~expected:(out [ 3.; 4.; 6.; 7. ])
+;;
+
+let%test_unit "zero padding preserves dtype" =
+  check
+    (Tensor.indices [: 1; 2 :])
+    ~f:(fun x -> Value.pad x ~padding:[: 1, 2 :])
+    ~expected:(Tensor.indices [: 0; 1; 2; 0; 0 :]);
+  check
+    (Tensor.of_list Bool [ true ])
+    ~f:(fun x -> Value.pad x ~padding:[: 0, 1 :])
+    ~expected:(Tensor.of_list Bool [ true; false ]);
+  assert (
+    Exn.does_raise (fun () -> Tensor.pad (Tensor.indices [: 1 :]) ~padding:[: -1, 1 :]))
+;;
+
+let%test_unit "cumulative sums and their transposes handle non-power-of-two lengths" =
+  let input = Tensor.of_list Float [ 1.; 2.; 3.; 4.; 5. ] in
+  check
+    input
+    ~f:(Value.cumsum ~dim:(-1))
+    ~expected:(Tensor.of_list Float [ 1.; 3.; 6.; 10.; 15. ]);
+  check
+    input
+    ~f:(fun x -> grad' ~x ~f:(fun x -> Value.sum (Value.cumsum x ~dim:0)))
+    ~expected:(Tensor.of_list Float [ 5.; 4.; 3.; 2.; 1. ]);
+  check
+    (Tensor.indices [: 1; 2; 3 :])
+    ~f:(Value.cumsum ~dim:0)
+    ~expected:(Tensor.indices [: 1; 3; 6 :])
+;;

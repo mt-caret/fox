@@ -134,6 +134,7 @@ module Make_operators (M : sig
     type t [@@deriving sexp_of]
 
     val of_float : type_:Type.Precision.t -> float -> t
+    val indices : int iarray -> t
     val eval : t op -> t
     val shape : t -> Shape.t
   end) : Operators_intf.S with type t := M.t

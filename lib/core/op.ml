@@ -610,6 +610,7 @@ module Make_operators (M : sig
     type t [@@deriving sexp_of]
 
     val of_float : type_:Type.Precision.t -> float -> t
+    val indices : int iarray -> t
     val eval : t op -> t
     val shape : t -> Shape.t
   end) : Operators_intf.S with type t := M.t = struct
@@ -799,5 +800,136 @@ module Make_operators (M : sig
       let shifted = sub value (broadcast shift ~dims:shape.dims) in
       let total = log (sum (exp shifted) ~dims:axes ~keep_dims) in
       add total (if keep_dims then shift else reshape shift ~dims:(dims total)))
+  ;;
+
+  let cumsum x ~dim =
+    let dim = axis x dim in
+    if Type.Packed.equal (M.shape x).type_ (T Bool)
+    then invalid_arg "cumsum: expected a numeric tensor";
+    let size = (dims x).:(dim) in
+    (* After each round the accumulated width doubles. Keeping the prefix intact also
+       avoids introducing a synthetic zero of the wrong precision. *)
+    let rec loop x width =
+      if width >= size
+      then x
+      else (
+        let prefix = slice x ~dim ~start:0 ~stop:width in
+        let prev = slice x ~dim ~start:0 ~stop:(size - width) in
+        let tail = slice x ~dim ~start:width ~stop:size in
+        let x = concat [ prefix; add prev tail ] ~dim in
+        if width >= size - width then x else loop x (2 * width))
+    in
+    loop x 1
+  ;;
+
+  let pad x ~padding =
+    let shape = M.shape x in
+    if Iarray.length padding <> Iarray.length shape.dims
+    then invalid_arg "pad: expected one pair of widths per axis";
+    let zero =
+      lazy
+        (match shape.type_ with
+         | T (Float | Float32) -> scalar_like x 0.
+         | T type_ -> cast (M.of_float ~type_:Float 0.) type_)
+    in
+    Iarray.foldi padding ~init:x ~f:(fun dim x (before, after) ->
+      if before < 0 || after < 0 then invalid_arg "pad: negative width";
+      let fill n = broadcast (Lazy.force zero) ~dims:(Iarray.set (dims x) dim n) in
+      match before, after with
+      | 0, 0 -> x
+      | 0, n -> concat [ x; fill n ] ~dim
+      | n, 0 -> concat [ fill n; x ] ~dim
+      | n, m -> concat [ fill n; x; fill m ] ~dim)
+  ;;
+
+  (* A two-dimensional index tensor inserts the output and window axes together. Its
+     transpose automatically scatter-adds overlapping contributions. *)
+  let windows x ~dim ~window ~stride ~dilation =
+    if window <= 0 || stride <= 0 || dilation <= 0
+    then invalid_arg "windows: window, stride and dilation must be positive";
+    let size = (dims x).:(dim) in
+    let count =
+      if size = 0 || window - 1 > (size - 1) / dilation
+      then 0
+      else 1 + ((size - 1 - ((window - 1) * dilation)) / stride)
+    in
+    if count > Int.max_value / window then invalid_arg "windows: index count overflow";
+    let indices =
+      M.indices
+        (Iarray.init (count * window) ~f:(fun i ->
+           (i / window * stride) + (i % window * dilation)))
+      |> reshape ~dims:[: count; window :]
+    in
+    gather x ~dim ~indices
+  ;;
+
+  let spatial_shape x ~rank =
+    let shape = M.shape x in
+    if Iarray.length shape.dims <> rank
+    then invalid_arg "convolution or pooling: wrong rank";
+    let (_ : Type.Precision.t) = Type.Packed.float_exn shape.type_ in
+    shape.dims
+  ;;
+
+  let windows2d x ~window:(h, w) ~stride:(sh, sw) ~dilation:(dh, dw) =
+    x
+    |> windows ~dim:1 ~window:h ~stride:sh ~dilation:dh
+    |> windows ~dim:3 ~window:w ~stride:sw ~dilation:dw
+    |> permute ~axes:[: 0; 1; 3; 2; 4; 5 :]
+  ;;
+
+  let project windows kernel ~spatial_rank =
+    let kernel_shape = dims kernel in
+    let outputs = kernel_shape.:(spatial_rank + 1) in
+    let inputs =
+      Iarray.sub kernel_shape ~pos:0 ~len:(spatial_rank + 1)
+      |> Iarray.fold ~init:1 ~f:( * )
+    in
+    let rows = Iarray.sub (dims windows) ~pos:0 ~len:(spatial_rank + 1) in
+    let x = reshape windows ~dims:(Iarray.append rows [: inputs :]) in
+    matmul x (reshape kernel ~dims:[: inputs; outputs :])
+  ;;
+
+  let conv1d ?(stride = 1) ?(dilation = 1) ?(padding = 0, 0) x ~kernel =
+    let input = spatial_shape x ~rank:3 in
+    let k = spatial_shape kernel ~rank:3 in
+    if input.:(2) <> k.:(1) then invalid_arg "conv1d: input channels differ";
+    let x = pad x ~padding:[: 0, 0; padding; 0, 0 :] in
+    project (windows x ~dim:1 ~window:k.:(0) ~stride ~dilation) kernel ~spatial_rank:1
+  ;;
+
+  let conv2d
+    ?(stride = 1, 1)
+    ?(dilation = 1, 1)
+    ?padding:(vertical, horizontal = (0, 0), (0, 0))
+    x
+    ~kernel
+    =
+    let input = spatial_shape x ~rank:4 in
+    let k = spatial_shape kernel ~rank:4 in
+    if input.:(3) <> k.:(2) then invalid_arg "conv2d: input channels differ";
+    let x = pad x ~padding:[: 0, 0; vertical; horizontal; 0, 0 :] in
+    project
+      (windows2d x ~window:(k.:(0), k.:(1)) ~stride ~dilation)
+      kernel
+      ~spatial_rank:2
+  ;;
+
+  let pool1d ?stride x ~window =
+    let (_ : int iarray) = spatial_shape x ~rank:3 in
+    windows x ~dim:1 ~window ~stride:(Option.value stride ~default:window) ~dilation:1
+  ;;
+
+  let pool2d ?stride x ~window =
+    let (_ : int iarray) = spatial_shape x ~rank:4 in
+    windows2d x ~window ~stride:(Option.value stride ~default:window) ~dilation:(1, 1)
+  ;;
+
+  let max_pool1d ?stride x ~window = max (pool1d ?stride x ~window) ~dims:(`Just [ 2 ])
+  let avg_pool1d ?stride x ~window = mean (pool1d ?stride x ~window) ~dims:(`Just [ 2 ])
+  let max_pool2d ?stride x ~window = max (pool2d ?stride x ~window) ~dims:(`Just [ 3; 4 ])
+
+  let avg_pool2d ?stride x ~window =
+    mean (pool2d ?stride x ~window) ~dims:(`Just [ 3; 4 ])
   ;;
 end

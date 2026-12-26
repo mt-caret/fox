@@ -373,3 +373,32 @@ let%expect_test "finite-difference gradient checks for activations and log reduc
     (log_softmax (ok true))
   |}]
 ;;
+
+let%expect_test "convolution and pooling gradients" =
+  let image =
+    Tensor.reshape (Value.to_tensor_exn m23) ~dims:[: 1; 2; 3; 1 :] |> Value.of_tensor
+  in
+  let kernel =
+    Tensor.of_list Float [ 1.; -3.; 4.; 2. ]
+    |> Tensor.reshape ~dims:[: 2; 2; 1; 1 :]
+    |> Value.of_tensor
+  in
+  let conv x kernel = sum (Value.conv2d ~padding:((1, 0), (0, 1)) x ~kernel) in
+  check ~name:"image" ~f:(fun x -> conv x kernel) image;
+  check ~name:"kernel" ~f:(conv image) kernel;
+  check
+    ~name:"max_pool"
+    ~f:(fun x -> sum (Value.max_pool2d x ~window:(2, 2) ~stride:(1, 1)))
+    image;
+  check
+    ~name:"avg_pool"
+    ~f:(fun x -> sum (Value.avg_pool2d x ~window:(2, 2) ~stride:(1, 1)))
+    image;
+  [%expect
+    {|
+    (image (ok true))
+    (kernel (ok true))
+    (max_pool (ok true))
+    (avg_pool (ok true))
+  |}]
+;;
