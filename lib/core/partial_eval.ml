@@ -76,10 +76,16 @@ module Tracer = struct
     ; mutable name_counter : int
     ; mutable vars : Expr.Var.Set.t
     ; checkpoint : Checkpoint.t option ref
+    ; mutable checkpointed : bool
     }
 
   let create () =
-    { equations = []; name_counter = 0; vars = Expr.Var.Set.empty; checkpoint = ref None }
+    { equations = []
+    ; name_counter = 0
+    ; vars = Expr.Var.Set.empty
+    ; checkpoint = ref None
+    ; checkpointed = false
+    }
   ;;
 
   (* Scope this setting to the innermost partial evaluator. The user function remains
@@ -93,6 +99,7 @@ module Tracer = struct
       (match !(t.checkpoint) with
        | Some _ -> f x
        | None ->
+         t.checkpointed <- true;
          Ref.set_temporarily t.checkpoint (Some (Checkpoint.create ())) ~f:(fun () -> f x))
   ;;
 
@@ -163,10 +170,16 @@ end
 let remat = Tracer.remat
 let materializer = Checkpoint.materializer
 
+type linearization =
+  { primal_outputs : Value.t list
+  ; expr : Value.t Expr.t
+  ; checkpointed : bool
+  }
+
 let partially_apply_expr_flat
   (inputs : Partial_value.t list)
   ~(f : Value.t list -> Value.t list * Value.t list * Value_tree.Def.t)
-  : Value.t list * Value.t Expr.t
+  : linearization
   =
   let partial = Tracer.create () in
   let known_outputs, traced_outputs, out_tree_def =
@@ -195,8 +208,8 @@ let partially_apply_expr_flat
       | Known value -> Value value
       | Unknown var -> Var var)
   in
-  ( known_outputs
-  , match
+  let expr =
+    match
       Expr.create
         ~parameters:
           (List.filter_map inputs ~f:(function
@@ -210,5 +223,7 @@ let partially_apply_expr_flat
     | exception exn ->
       raise_s
         [%message "Failed to create expr" (exn : exn) (inputs : Partial_value.t list)]
-    | expr -> expr )
+    | expr -> expr
+  in
+  { primal_outputs = known_outputs; expr; checkpointed = partial.checkpointed }
 ;;
