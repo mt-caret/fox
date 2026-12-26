@@ -16,13 +16,12 @@
 ; Check the public interface without loading the native JIT at the toplevel.
 
 (rule
- (action
-  (copy ../lib/jit/.fox_jit.objs/byte/fox_jit.cmi fox_jit.cmi)))
-
-(rule
  (alias runtest)
- (deps stateless.mlt fox_jit.cmi)
+ (deps
+  modes.mlt
+  ../lib/jit/.fox_jit.objs/byte/fox_jit.cmi
+  (glob_files ../lib/core/.fox_core.objs/byte/*.cmi))
  (action
   (progn
-   (run %{bin:ocaml-expect} -diff-cmd - stateless.mlt)
-   (diff? stateless.mlt stateless.mlt.corrected))))
+   (run %{bin:ocaml-expect} -diff-cmd - modes.mlt)
+   (diff? modes.mlt modes.mlt.corrected))))
