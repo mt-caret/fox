@@ -37,9 +37,7 @@ let cache_dir () =
   Filename.concat dir "fox"
 ;;
 
-let sha256 path =
-  run "sha256sum" [ "--zero"; "--"; path ] |> fun line -> String.prefix line 64
-;;
+let sha256 path = run "sha256sum" [ "--zero"; "--"; path ] |> String.prefix _ 64
 
 let cached_file ~path ~digest ~write =
   let exists path = Result.is_ok (Core_unix.access path [ `Exists ]) in

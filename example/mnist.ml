@@ -162,7 +162,7 @@ let%fox train_step
   let means = Model.map grad ~f:(fun x -> Value.mean Value.O.(x * x)) |> Model.to_list in
   let mean_squared_gradient =
     List.reduce_exn means ~f:Value.add
-    |> fun x -> Value.scale x (1. /. Float.of_int (List.length means))
+    |> Value.scale _ (1. /. Float.of_int (List.length means))
   in
   update model grad, (loss, mean_squared_gradient)
 ;;
