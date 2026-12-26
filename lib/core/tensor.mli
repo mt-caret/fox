@@ -146,6 +146,15 @@ module Private : sig
     :  float32 Typed.t
     -> (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
 
+  (** Raw bfloat16 bits. No conversion or allocation of a Float32 tensor. *)
+  val to_bfloat16_bigarray
+    :  Bfloat16.t Typed.t
+    -> (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
+  val of_bfloat16_bigarray
+    :  (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
+    -> Bfloat16.t Typed.t
+
   val to_char_bigarray
     :  bool Typed.t
     -> (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t

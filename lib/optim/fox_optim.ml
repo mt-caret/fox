@@ -41,6 +41,10 @@ module Make (Params : Treeable.S) = struct
     let tree = Params.tree_of_t params in
     let values = Value_tree.flatten tree in
     let type_ = Value.type_ (List.hd_exn values) in
+    if Type.Packed.equal type_ (T Bfloat16)
+    then
+      invalid_arg
+        "Fox_optim: keep master parameters in Float32 and cast inside the forward pass";
     if not (List.for_all values ~f:(fun v -> Type.Packed.equal (Value.type_ v) type_))
     then invalid_arg "Fox_optim: mixed parameter types";
     Value_tree.to_def tree, Type.Packed.float_exn type_, values

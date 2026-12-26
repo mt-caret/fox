@@ -269,3 +269,19 @@ let%test_unit "bfloat16 rounds ties to even and matmul keeps Float32 gradients" 
     ~expected:rounded;
   assert (Exn.does_raise (fun () -> Tensor.round_bf16 (Tensor.of_lit Float 1.)))
 ;;
+
+let%test_unit "bfloat16 casts, matmul and reverse mode keep stored precision" =
+  let vector xs = Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float) in
+  let stored = vector [ 1.; 1.015625 ] in
+  check
+    (Tensor.of_list Float32 [ 1.00390625s; 1.01171875s ])
+    ~f:(fun x -> Value.cast x Bfloat16)
+    ~expected:stored;
+  check
+    stored
+    ~f:(fun x -> Value.cast x Float32)
+    ~expected:(Tensor.of_list Float32 [ 1.s; 1.015625s ]);
+  let dot x = Value.matmul x x in
+  check stored ~f:dot ~expected:(Tensor.of_lit Bfloat16 (Bfloat16.of_float 2.03125));
+  check stored ~f:(fun x -> grad' ~x ~f:dot) ~expected:(vector [ 2.; 2.03125 ])
+;;

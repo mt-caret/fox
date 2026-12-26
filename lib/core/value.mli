@@ -51,11 +51,13 @@ val to_i64_exn : t -> i64
 val of_float : ?type_:Type.Precision.t -> float -> t
 
 val of_float32 : float32 -> t
+val of_bfloat16 : Bfloat16.t -> t
+val to_bfloat16_exn : t -> Bfloat16.t
 
 (** Read a [Float32] scalar. Other element types raise. *)
 val to_float32_exn : t -> float32
 
-(** Read a [Float] or [Float32] scalar as an OCaml float. *)
+(** Read a [Float], [Float32] or [Bfloat16] scalar as an OCaml float. *)
 val to_float_exn : t -> float
 
 val to_string : t -> string

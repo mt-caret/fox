@@ -1,4 +1,5 @@
 open! Core
+module Bfloat16 = Bfloat16
 module Expr = Expr
 module Fox_effect = Fox_effect
 module Op = Op

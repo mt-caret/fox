@@ -344,7 +344,7 @@ let replace_dims dims ~dim ~length ~with_ =
 
 let check_indices ~indices ~size =
   match Shape.type_ indices with
-  | T Float | T Float32 | T Bool ->
+  | T Float | T Float32 | T Bfloat16 | T Bool ->
     Or_error.error_s [%message "expected Int64 indices" (indices : Shape.t)]
   | T Int64 ->
     if size = 0 && not (Iarray.mem (Shape.dims indices) 0 ~equal:Int.equal)
@@ -369,7 +369,7 @@ let inverse_permutation_exn axes =
 
 let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   let require_float = function
-    | Type.Packed.T Type.Float | T Float32 -> Ok ()
+    | Type.Packed.T Type.Float | T Float32 | T Bfloat16 -> Ok ()
     | (T Bool | T Int64) as type_ ->
       let name = Variants.to_name t in
       let dtype = [%sexp_of: Type.Packed.t] type_ |> Sexp.to_string in
@@ -426,7 +426,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
       else Or_error.error_s [%message "infer_dims: dims mismatch" ~op:(t : Shape.t t)]
     and () =
       match binary_op, type1, type2 with
-      | _, T Float, T Float | _, T Float32, T Float32 -> Ok ()
+      | _, T Float, T Float | _, T Float32, T Float32 | _, T Bfloat16, T Bfloat16 -> Ok ()
       | (Add | Sub | Mul | Maximum | Minimum | Eq | Gt | Lt), T Int64, T Int64
       | Eq, T Bool, T Bool -> Ok ()
       | _, _, _ ->
@@ -443,7 +443,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     let%bind.Or_error () =
       match Shape.type_ mask with
       | T Bool -> Ok ()
-      | T Float | T Float32 | T Int64 ->
+      | T Float | T Float32 | T Bfloat16 | T Int64 ->
         Or_error.error_s
           [%message "infer_shape: Select: expected a boolean mask" ~op:(t : Shape.t t)]
     in
@@ -458,7 +458,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   | Matmul ({ dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 }) ->
     let%bind.Or_error () =
       match type1, type2 with
-      | T Float, T Float | T Float32, T Float32 -> Ok ()
+      | T Float, T Float | T Float32, T Float32 | T Bfloat16, T Bfloat16 -> Ok ()
       | _, _ ->
         Or_error.error_s
           [%message "infer_shape: Matmul: type mismatch" ~op:(t : Shape.t t)]
@@ -873,7 +873,7 @@ module Make_operators (M : sig
     let zero =
       lazy
         (match shape.type_ with
-         | T (Float | Float32) -> scalar_like x 0.
+         | T (Float | Float32 | Bfloat16) -> scalar_like x 0.
          | T type_ -> cast (M.of_float ~type_:Float 0.) type_)
     in
     Iarray.foldi padding ~init:x ~f:(fun dim x (before, after) ->

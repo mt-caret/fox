@@ -1,5 +1,6 @@
-(** Optimizers on parameter trees. All leaves of a tree must use one floating-point
-    precision. Pass changing rates and corrections as scalar inputs to the JIT. *)
+(** Optimizers on parameter trees. All leaves must use the same precision, Float or
+    Float32. Cast to Bfloat16 only within the forward pass. Pass changing rates and
+    corrections as scalar inputs to the JIT. *)
 
 open! Core
 open! Fox_core

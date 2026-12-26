@@ -65,6 +65,15 @@ let check_indices client =
   List.iter [ loss; gradient ] ~f:Fox_jit.release
 ;;
 
+let check_bfloat16 client =
+  let vector xs = Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float) in
+  let x = Value.of_tensor (vector [ 1.; 1.015625 ]) in
+  let run f = Staged.unstage (Fox_jit.jit' ~client ~result:`Host ~f ()) x in
+  let dot x = Value.matmul x x in
+  check (run dot) ~expected:(Tensor.of_lit Bfloat16 (Bfloat16.of_float 2.03125));
+  check (run (fun x -> grad' ~x ~f:dot)) ~expected:(vector [ 2.; 2.03125 ])
+;;
+
 let check_numeric client =
   let f x =
     grad_and_value' ~x ~f:(fun x ->
@@ -97,6 +106,7 @@ let () =
   let client = Openxla.Client.gpu ~memory_fraction:0.1 () in
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
   Device.run client;
+  check_bfloat16 client;
   check_numeric client;
   let module Pair = Treeable.Tuple2 (Value) (Value) in
   let predict =

@@ -20,7 +20,7 @@ let zero_tangent shape = Tensor.zeros_of_shape shape |> Value.of_tensor
 let dual_number t ~primal ~tangent : Dual_number.t =
   Option.iter tangent ~f:(fun tangent ->
     match Value.type_ primal with
-    | T Float | T Float32 ->
+    | T Float | T Float32 | T Bfloat16 ->
       [%test_eq: Shape.t] (Value.shape primal) (Value.shape tangent)
     | T Bool | T Int64 -> invalid_arg "Fox.jvp: only float inputs have tangents");
   { primal; tangent; id = t.id }
@@ -44,7 +44,8 @@ let lift_value t ~operand value : Dual_number.t =
   | Some x when Id.equal t.id x.id -> x
   | Some _ | None ->
     (match Value.type_ value with
-     | T Float | T Float32 -> dual_number t ~primal:value ~tangent:(Some (zeros ()))
+     | T Float | T Float32 | T Bfloat16 ->
+       dual_number t ~primal:value ~tangent:(Some (zeros ()))
      | T Bool | T Int64 -> dual_number t ~primal:value ~tangent:None)
 ;;
 
@@ -137,7 +138,7 @@ let handle t ~f =
       | Cast (value, T type_) ->
         (match type_ with
          | Int64 | Bool -> None
-         | Float | Float32 ->
+         | Float | Float32 | Bfloat16 ->
            Some
              (match value.tangent with
               | Some tangent -> Value.cast tangent type_

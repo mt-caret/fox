@@ -7,6 +7,10 @@ let tensor_of_buffer (buffer @ local) ~shape =
     Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.float64
     |> Tensor.Private.of_float_bigarray
     |> Tensor.of_typed
+  | T Bfloat16 ->
+    Openxla.Buffer.to_bf16_bits buffer
+    |> Tensor.Private.of_bfloat16_bigarray
+    |> Tensor.of_typed
   | T Float32 ->
     Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.float32
     |> Tensor.Private.of_float32_bigarray
@@ -24,6 +28,8 @@ let tensor_of_buffer (buffer @ local) ~shape =
 let buffer_of_tensor client (Tensor.T tensor) : Openxla.Buffer.t @ unique =
   match Tensor.Typed.type_ tensor with
   | Float -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_bigarray tensor)
+  | Bfloat16 ->
+    Openxla.Buffer.of_bf16_bits client (Tensor.Private.to_bfloat16_bigarray tensor)
   | Float32 ->
     Openxla.Buffer.of_bigarray client (Tensor.Private.to_float32_bigarray tensor)
   | Bool -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_char_bigarray tensor)
