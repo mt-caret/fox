@@ -127,7 +127,7 @@ let%fox loss
   (y : (Value.t[@shape [ batch; 10 ]]))
   : (Value.t[@shape []])
   =
-  Training.cross_entropy ((Model.run [@fox]) model ~x) y
+  (Training.cross_entropy [@fox]) ((Model.run [@fox]) model ~x) y
 ;;
 
 let seed = 42
@@ -269,7 +269,7 @@ let train ~client ~download initial =
     : (Value.t[@shape []]) * (Value.t[@shape [ batch; 10 ]])
     =
     let logits = (Model.run [@fox]) model ~x in
-    Training.cross_entropy logits y, logits
+    (Training.cross_entropy [@fox]) logits y, logits
   in
   let evaluate = Fox.jit ~client ~result:`Host evaluate in
   let eval_x, eval_y = batch_values ~images:test.x ~labels:test.y in

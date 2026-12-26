@@ -56,7 +56,16 @@ let mask_future scores =
   Value.select ~mask ~on_true:scores ~on_false
 ;;
 
-let attention ~params ~seed ~heads ~key_bias ~causal ~context x =
+let%fox attention
+  ~(params : (params[@static]))
+  ~(seed : (int[@static]))
+  ~(heads : (int[@static]))
+  ~(key_bias : (bool[@static]))
+  ~(causal : (bool[@static]))
+  ~(context : (Value.t[@shape [ batch; source; context_width ]]))
+  (x : (Value.t[@shape [ batch; time; width ]]))
+  : (Value.t[@shape [ batch; time; width ]])
+  =
   let dims = Value.dims x in
   let batch = dims.:(0)
   and time = dims.:(1)
@@ -71,7 +80,9 @@ let attention ~params ~seed ~heads ~key_bias ~causal ~context x =
   let q = project seed x in
   let k = project ~bias:key_bias (seed + 2) context in
   let v = project (seed + 4) context in
-  let scores = Value.matmul q (Value.transpose k) in
+  let scores : (Value.t[@shape [ batch; heads; time; source ]]) =
+    Value.matmul q (Value.transpose k)
+  in
   let scores = Value.scale scores (1. /. Float.sqrt (Float.of_int depth)) in
   let scores =
     match causal with
@@ -82,17 +93,13 @@ let attention ~params ~seed ~heads ~key_bias ~causal ~context x =
   |> Value.permute ~axes:[: 0; 2; 1; 3 :]
   |> Value.reshape ~dims:[: batch; time; width :]
   |> linear ~params ~seed:(seed + 6) ~width
+[@@requires width mod heads = 0]
 ;;
 
 let block ?(causal = false) ?memory ?(key_bias = true) ~params ~seed ~heads x =
   let normalized = norm ~params ~seed x in
   let self =
-    attention
-      ~params
-      ~seed:(seed + 2)
-      ~heads
-      ~key_bias
-      ~causal
+    (attention ~params ~seed:(seed + 2) ~heads ~key_bias ~causal [@fox])
       ~context:normalized
       normalized
   in
@@ -102,7 +109,8 @@ let block ?(causal = false) ?memory ?(key_bias = true) ~params ~seed ~heads x =
     | None -> x
     | Some context ->
       norm ~params ~seed:(seed + 10) x
-      |> attention ~params ~seed:(seed + 12) ~heads ~key_bias ~causal:false ~context
+      |> (attention ~params ~seed:(seed + 12) ~heads ~key_bias ~causal:false [@fox])
+           ~context
       |> Value.add x
   in
   let width = width x in
@@ -111,4 +119,22 @@ let block ?(causal = false) ?memory ?(key_bias = true) ~params ~seed ~heads x =
   |> gelu
   |> linear ~params ~seed:(seed + 24) ~width
   |> Value.add x
+;;
+
+let%test_unit "attention validates head depth and shared batch before projection" =
+  let params ~seed:_ _ = failwith "unexpected parameter lookup" in
+  let x = weight ~seed:1 [: 2; 5; 8 :] in
+  let check ~heads ~context ~error =
+    match
+      Or_error.try_with (fun () ->
+        eval ~f:(fun () ->
+          (attention ~params ~seed:1 ~heads ~key_bias:true ~causal:false [@fox])
+            ~context
+            x))
+    with
+    | Ok _ -> failwith "accepted invalid attention shape"
+    | Error e -> assert (String.is_substring (Error.to_string_hum e) ~substring:error)
+  in
+  check ~heads:3 ~context:x ~error:"Fox requirement failed";
+  check ~heads:2 ~context:(weight ~seed:2 [: 1; 5; 8 :]) ~error:"Fox shape mismatch"
 ;;

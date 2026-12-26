@@ -2,25 +2,27 @@ open! Core
 open! Fox_core
 open! Fox_datasets
 
-let patchify ~size images =
-  match Value.dims images with
-  | [: batch; height; width; channels :] when height % size = 0 && width % size = 0 ->
-    (* Group the two patch coordinates before the two pixel coordinates. Each token then
-       contains one patch of pixels in row-major order. *)
-    let rows = height / size in
-    let cols = width / size in
-    Value.reshape images ~dims:[: batch; rows; size; cols; size; channels :]
-    |> Value.permute ~axes:[: 0; 1; 3; 2; 4; 5 :]
-    |> Value.reshape ~dims:[: batch; rows * cols; size * size * channels :]
-  | dims ->
-    raise_s
-      [%message
-        "ViT expects whole square patches in NHWC images" (dims : int iarray) (size : int)]
+let%fox patchify
+  ~(size : (int[@static]))
+  (images : (Value.t[@shape [ batch; height; width; channels ]]))
+  : (Value.t[@shape [ batch; height / size * (width / size); size * size * channels ]])
+  =
+  (* Group the two patch coordinates before the two pixel coordinates. Each token then
+     contains one patch of pixels in row-major order. *)
+  let dims = Value.dims images in
+  let batch = dims.:(0)
+  and channels = dims.:(3) in
+  let rows = dims.:(1) / size
+  and cols = dims.:(2) / size in
+  Value.reshape images ~dims:[: batch; rows; size; cols; size; channels :]
+  |> Value.permute ~axes:[: 0; 1; 3; 2; 4; 5 :]
+  |> Value.reshape ~dims:[: batch; rows * cols; size * size * channels :]
+[@@requires height mod size = 0 && width mod size = 0]
 ;;
 
 let classify ~patch_size ~width ~heads ~classes ~params images =
   let patches =
-    patchify ~size:patch_size images |> Layers.linear ~params ~seed:1 ~width
+    (patchify ~size:patch_size [@fox]) images |> Layers.linear ~params ~seed:1 ~width
   in
   let batch = (Value.dims patches).:(0) in
   let cls =
@@ -156,7 +158,9 @@ let%expect_test "patches and the RGB pixels within each patch are in row-major o
     |> Tensor.reshape ~dims:[: 1; 4; 4; 3 :]
     |> Value.of_tensor
   in
-  let patches = eval ~f:(fun () -> patchify ~size:2 image) |> Value.to_tensor_exn in
+  let patches =
+    eval ~f:(fun () -> (patchify ~size:2 [@fox]) image) |> Value.to_tensor_exn
+  in
   List.iter [ 0; 1; 2; 3 ] ~f:(fun i ->
     Tensor.left_slice patches ~indices:[: 0; i :] |> [%sexp_of: Tensor.t] |> print_s);
   [%expect
@@ -177,4 +181,18 @@ let%test_unit "classifying images together gives the same logits as separate cal
     let one = Tensor.sub_left ~pos ~len:1 in
     let image = Value.to_tensor_exn input |> one |> Value.of_tensor in
     assert (Tensor.allclose (classify image) (one logits)))
+;;
+
+let%test_unit "patchify rejects partial patches on either axis" =
+  List.iter
+    [ [: 1; 5; 4; 3 :]; [: 1; 4; 5; 3 :] ]
+    ~f:(fun dims ->
+      let image = Layers.weight ~seed:1 dims in
+      match
+        Or_error.try_with (fun () -> eval ~f:(fun () -> (patchify ~size:2 [@fox]) image))
+      with
+      | Ok _ -> failwith "accepted incomplete patches"
+      | Error e ->
+        assert (
+          String.is_substring (Error.to_string_hum e) ~substring:"Fox requirement failed"))
 ;;

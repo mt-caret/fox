@@ -121,7 +121,7 @@ let train_model
   let step (((weights, _) as state), ((inputs, targets), corrections)) =
     let loss, gradients =
       grad_and_value (module Params) ~x:weights ~f:(fun weights ->
-        Training.cross_entropy (predict weights inputs) targets)
+        (Training.cross_entropy [@fox]) (predict weights inputs) targets)
     in
     adam ~learning_rate state gradients corrections, loss
   in
@@ -144,7 +144,7 @@ let train_model
       ~result:`Host
       ~f:(fun (weights, (inputs, targets)) ->
         let logits = predict weights inputs in
-        Training.cross_entropy logits targets, logits)
+        (Training.cross_entropy [@fox]) logits targets, logits)
       ()
     |> Staged.unstage
   in
