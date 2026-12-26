@@ -85,14 +85,14 @@ separate MNIST classifier.
 
 ## First-class Fox functions
 
-In this workspace, add `fox` and `fox_core` to your Dune libraries and
-`ppx_fox` to your preprocessors. A training executable can use this stanza.
+Add `fox` and `fox.core` to your Dune libraries and `fox.ppx` to your
+preprocessors. A training executable can use this stanza.
 
 ```lisp
 (executable
  (name train)
- (libraries core fox_core fox)
- (preprocess (pps ppx_jane ppx_fox)))
+ (libraries core fox.core fox)
+ (preprocess (pps ppx_jane fox.ppx)))
 ```
 
 `let%fox` packages a function with its input and output descriptions.
@@ -464,7 +464,7 @@ Fox uses [OxCaml](https://oxcaml.org/) 5.4.0+ox on Linux x86-64. Its JIT uses
 ### Install Fox
 
 From the checkout, create the switch and install the libraries. This
-installs `fox.core` and `fox.jit` without requiring libtorch.
+installs `fox`, `fox.core`, `fox.jit` and `fox.ppx` without requiring libtorch.
 
 ```bash
 opam switch create . 5.4.0+ox \
@@ -473,9 +473,9 @@ opam switch create . 5.4.0+ox \
 opam install . --locked
 ```
 
-In another Dune project using that switch, add
-`(libraries core fox.core fox.jit)` to your executable and use the
-`Fox_core` and `Fox_jit` modules. The [standalone consumer](test/installed)
+In another Dune project using that switch, use the
+[function API](#first-class-fox-functions). Add `fox.jit` to the libraries
+for direct access to `Fox_jit`. The [standalone consumer](test/installed)
 computes a gradient eagerly and through the JIT.
 
 ### OpenXLA runtime
