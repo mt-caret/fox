@@ -70,6 +70,19 @@ let%test_unit "mixed inputs, retained owners, captured weights and eager reads" 
   Fox_jit.release y
 ;;
 
+let%test_unit "linearize does not replay a caught read of a released device value" =
+  let released = Fox_jit.device_put (Value.of_float 3.) in
+  Fox_jit.release released;
+  let f x =
+    try Value.mul x released with
+    | Invalid_argument _ -> Value.neg x
+  in
+  eval ~f:(fun () ->
+    let y, pushforward = linearize' ~f ~primals:(Value.of_float 2.) in
+    [%test_eq: float] (Value.to_float_exn y) (-2.);
+    [%test_eq: float] (Value.to_float_exn (pushforward (Value.of_float 4.))) (-4.))
+;;
+
 let%test_unit "type and shape errors need no download" =
   let transfers = Transfers.create () in
   let x = Fox_jit.device_put ~transfers (vector [ 1.; 2. ]) in

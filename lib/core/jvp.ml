@@ -118,136 +118,58 @@ let division_tangent ~a ~b ~quotient da db =
 
 let handle t ~f =
   Fox_effect.handle ~f ~handle:(fun op ->
-    let result =
-      match Op.map op ~f:(lift_value t ~operand:true) with
+    let op = Op.map op ~f:(lift_value t ~operand:true) in
+    (* Evaluate the primal first. If the caller catches an error, [linearize] must not
+       record a tangent equation that replays the failed operation. *)
+    let primal = Op.map op ~f:Dual_number.primal |> Op.eval (module Value) in
+    let tangent =
+      match op with
       | Unary (kind, a) ->
-        let primal = Op.eval (module Value) (Unary (kind, a.primal)) in
-        dual_number
-          t
-          ~primal
-          ~tangent:(Option.map a.tangent ~f:(unary_tangent kind ~input:a.primal ~primal))
-      | Binary (Add, a, b) ->
-        dual_number
-          t
-          ~primal:Value.O.(a.primal + b.primal)
-          ~tangent:
-            (Option.map2 a.tangent b.tangent ~f:(fun a_tangent b_tangent ->
-               Value.O.(a_tangent + b_tangent)))
-      | Binary (Sub, a, b) ->
-        dual_number
-          t
-          ~primal:Value.O.(a.primal - b.primal)
-          ~tangent:
-            (Option.map2 a.tangent b.tangent ~f:(fun a_tangent b_tangent ->
-               Value.O.(a_tangent - b_tangent)))
+        Option.map a.tangent ~f:(unary_tangent kind ~input:a.primal ~primal)
+      | Binary (Add, a, b) -> Option.map2 a.tangent b.tangent ~f:Value.add
+      | Binary (Sub, a, b) -> Option.map2 a.tangent b.tangent ~f:Value.sub
       | Binary (Mul, a, b) ->
-        dual_number
-          t
-          ~primal:Value.O.(a.primal * b.primal)
-          ~tangent:
-            (Option.map2 a.tangent b.tangent ~f:(fun a_tangent b_tangent ->
-               Value.O.((a_tangent * b.primal) + (a.primal * b_tangent))))
+        Option.map2 a.tangent b.tangent ~f:(fun da db ->
+          Value.O.((da * b.primal) + (a.primal * db)))
       | Binary (Div, a, b) ->
-        let primal = Value.div a.primal b.primal in
-        dual_number
-          t
-          ~primal
-          ~tangent:
-            (Option.map2
-               a.tangent
-               b.tangent
-               ~f:(division_tangent ~a:a.primal ~b:b.primal ~quotient:primal))
-      | Binary (((Maximum | Minimum) as kind), a, b) ->
-        let primal = Op.eval (module Value) (Binary (kind, a.primal, b.primal)) in
-        dual_number
-          t
-          ~primal
-          ~tangent:
-            (masked_tangent a.tangent b.tangent ~f:(fun da db ->
-               Value.select
-                 ~mask:(Value.eq a.primal b.primal)
-                 ~on_true:(Value.add (Value.scale da 0.5) (Value.scale db 0.5))
-                 ~on_false:
-                   (Value.select
-                      ~mask:(Value.eq primal a.primal)
-                      ~on_true:da
-                      ~on_false:db)))
-      | Binary (Eq, a, b) ->
-        dual_number t ~primal:Value.O.(a.primal = b.primal) ~tangent:None
-      | Binary (Gt, a, b) ->
-        dual_number t ~primal:Value.O.(a.primal > b.primal) ~tangent:None
-      | Binary (Lt, a, b) ->
-        dual_number t ~primal:Value.O.(a.primal < b.primal) ~tangent:None
+        Option.map2
+          a.tangent
+          b.tangent
+          ~f:(division_tangent ~a:a.primal ~b:b.primal ~quotient:primal)
+      | Binary ((Maximum | Minimum), a, b) ->
+        masked_tangent a.tangent b.tangent ~f:(fun da db ->
+          Value.select
+            ~mask:(Value.eq a.primal b.primal)
+            ~on_true:(Value.add (Value.scale da 0.5) (Value.scale db 0.5))
+            ~on_false:
+              (Value.select ~mask:(Value.eq primal a.primal) ~on_true:da ~on_false:db))
+      | Binary ((Eq | Gt | Lt), _, _) -> None
       | Select { mask; on_true; on_false } ->
-        let select on_true on_false = Value.select ~mask:mask.primal ~on_true ~on_false in
-        dual_number
-          t
-          ~primal:(select on_true.primal on_false.primal)
-          ~tangent:(masked_tangent on_true.tangent on_false.tangent ~f:select)
+        masked_tangent on_true.tangent on_false.tangent ~f:(fun on_true on_false ->
+          Value.select ~mask:mask.primal ~on_true ~on_false)
       | Matmul (a, b) ->
-        dual_number
-          t
-          ~primal:(Value.matmul a.primal b.primal)
-          ~tangent:
-            (Option.map2 a.tangent b.tangent ~f:(fun a_tangent b_tangent ->
-               Value.O.(Value.matmul a_tangent b.primal + Value.matmul a.primal b_tangent)))
-      | Transpose a ->
-        dual_number
-          t
-          ~primal:(Value.transpose a.primal)
-          ~tangent:(Option.map a.tangent ~f:Value.transpose)
-      | Permute { value; axes } ->
-        dual_number
-          t
-          ~primal:(Value.permute value.primal ~axes)
-          ~tangent:(Option.map value.tangent ~f:(Value.permute ~axes))
+        Option.map2 a.tangent b.tangent ~f:(fun da db ->
+          Value.O.(Value.matmul da b.primal + Value.matmul a.primal db))
+      | Transpose a -> Option.map a.tangent ~f:Value.transpose
+      | Permute { value; axes } -> Option.map value.tangent ~f:(Value.permute ~axes)
       | Sum { value; dims; keep_dims } ->
-        dual_number
-          t
-          ~primal:(Value.sum ~dims ~keep_dims value.primal)
-          ~tangent:(Option.map value.tangent ~f:(Value.sum ~dims ~keep_dims))
-      | (Max { value; dims; keep_dims } | Min { value; dims; keep_dims }) as op ->
-        let primal = Op.map op ~f:Dual_number.primal |> Op.eval (module Value) in
-        dual_number
-          t
-          ~primal
-          ~tangent:
-            (Option.map
-               value.tangent
-               ~f:(extremum_tangent ~input:value.primal ~primal ~dims ~keep_dims))
-      | Broadcast { value; dims } ->
-        dual_number
-          t
-          ~primal:(Value.broadcast ~dims value.primal)
-          ~tangent:(Option.map value.tangent ~f:(Value.broadcast ~dims))
-      | Reshape { value; dims } ->
-        dual_number
-          t
-          ~primal:(Value.reshape value.primal ~dims)
-          ~tangent:(Option.map value.tangent ~f:(Value.reshape ~dims))
+        Option.map value.tangent ~f:(Value.sum ~dims ~keep_dims)
+      | Max { value; dims; keep_dims } | Min { value; dims; keep_dims } ->
+        Option.map
+          value.tangent
+          ~f:(extremum_tangent ~input:value.primal ~primal ~dims ~keep_dims)
+      | Broadcast { value; dims } -> Option.map value.tangent ~f:(Value.broadcast ~dims)
+      | Reshape { value; dims } -> Option.map value.tangent ~f:(Value.reshape ~dims)
       | Slice { value; dim; start; stop } ->
-        dual_number
-          t
-          ~primal:(Value.slice value.primal ~dim ~start ~stop)
-          ~tangent:(Option.map value.tangent ~f:(Value.slice ~dim ~start ~stop))
+        Option.map value.tangent ~f:(Value.slice ~dim ~start ~stop)
       | Concat { values; dim } ->
-        dual_number
-          t
-          ~primal:(Value.concat (Nonempty_list.map values ~f:Dual_number.primal) ~dim)
-          ~tangent:
-            (Nonempty_list.map values ~f:Dual_number.tangent
-             |> Nonempty_list.option_all
-             |> Option.map ~f:(Value.concat ~dim))
+        Nonempty_list.map values ~f:Dual_number.tangent
+        |> Nonempty_list.option_all
+        |> Option.map ~f:(Value.concat ~dim)
       | Gather { value; dim; indices } ->
-        (* Run the primal bounds check before tracing either indexing operation's tangent.
-           A caught error must leave no invalid equation for [linearize]. *)
-        let gather = Value.gather ~dim ~indices:indices.primal in
-        let primal = gather value.primal in
-        dual_number t ~primal ~tangent:(Option.map value.tangent ~f:gather)
+        Option.map value.tangent ~f:(Value.gather ~dim ~indices:indices.primal)
       | Scatter_add { value; dim; indices; size } ->
-        let scatter_add = Value.scatter_add ~dim ~indices:indices.primal ~size in
-        let primal = scatter_add value.primal in
-        dual_number t ~primal ~tangent:(Option.map value.tangent ~f:scatter_add)
+        Option.map value.tangent ~f:(Value.scatter_add ~dim ~indices:indices.primal ~size)
     in
-    Dual_number.to_value result)
+    dual_number t ~primal ~tangent |> Dual_number.to_value)
 ;;

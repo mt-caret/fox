@@ -119,49 +119,49 @@ let%expect_test "nth_order_derivative build_expr" =
     {|
     v_0[]: float ->
     consts:
-      c_0[]: float = (Tensor 0 Float)
-      c_1[]: float = (Tensor 1 Float)
-      c_2[]: float = (Tensor 3 Float)
-    v_1[]: float = add c_1 c_0;
-    v_2[]: float = add v_0 c_2;
+      c_0[]: float = (Tensor 3 Float)
+      c_1[]: float = (Tensor 0 Float)
+      c_2[]: float = (Tensor 1 Float)
+    v_1[]: float = add v_0 c_0;
+    v_2[]: float = add c_2 c_1;
     v_3[]: float = mul v_0 v_1;
-    v_4[]: float = mul c_1 v_2;
-    v_5[]: float = add v_4 v_3;
-    v_6[]: float = mul v_0 v_2;
-    ( v_5 )
+    v_4[]: float = mul v_0 v_2;
+    v_5[]: float = mul c_2 v_1;
+    v_6[]: float = add v_5 v_4;
+    ( v_6 )
     |}];
   print ~n:2;
   [%expect
     {|
     v_0[]: float ->
     consts:
-      c_0[]: float = (Tensor 0 Float)
+      c_0[]: float = (Tensor 3 Float)
       c_1[]: float = (Tensor 0 Float)
-      c_2[]: float = (Tensor 0 Float)
-      c_3[]: float = (Tensor 1 Float)
-      c_4[]: float = (Tensor 0 Float)
-      c_5[]: float = (Tensor 1 Float)
-      c_6[]: float = (Tensor 3 Float)
+      c_2[]: float = (Tensor 1 Float)
+      c_3[]: float = (Tensor 0 Float)
+      c_4[]: float = (Tensor 1 Float)
+      c_5[]: float = (Tensor 0 Float)
+      c_6[]: float = (Tensor 0 Float)
       c_7[]: float = (Tensor 0 Float)
-    v_1[]: float = add c_1 c_0;
-    v_2[]: float = add c_3 c_2;
-    v_3[]: float = add c_5 c_4;
-    v_4[]: float = add v_0 c_6;
+    v_1[]: float = add v_0 c_0;
+    v_2[]: float = add c_2 c_1;
+    v_3[]: float = add c_4 c_3;
+    v_4[]: float = add c_6 c_5;
     v_5[]: float = mul v_0 v_1;
-    v_6[]: float = mul c_5 v_2;
-    v_7[]: float = add v_6 v_5;
-    v_8[]: float = mul v_0 v_2;
-    v_9[]: float = mul c_3 v_3;
-    v_10[]: float = mul c_7 v_4;
-    v_11[]: float = add v_10 v_9;
-    v_12[]: float = mul c_3 v_4;
-    v_13[]: float = add v_11 v_7;
-    v_14[]: float = add v_12 v_8;
-    v_15[]: float = mul v_0 v_3;
-    v_16[]: float = mul c_5 v_4;
-    v_17[]: float = add v_16 v_15;
-    v_18[]: float = mul v_0 v_4;
-    ( v_13 )
+    v_6[]: float = mul v_0 v_2;
+    v_7[]: float = mul c_2 v_1;
+    v_8[]: float = add v_7 v_6;
+    v_9[]: float = mul v_0 v_3;
+    v_10[]: float = mul v_0 v_4;
+    v_11[]: float = mul c_2 v_3;
+    v_12[]: float = add v_11 v_10;
+    v_13[]: float = mul c_4 v_1;
+    v_14[]: float = mul c_4 v_2;
+    v_15[]: float = mul c_7 v_1;
+    v_16[]: float = add v_15 v_14;
+    v_17[]: float = add v_13 v_9;
+    v_18[]: float = add v_16 v_12;
+    ( v_18 )
     |}]
 ;;
 
