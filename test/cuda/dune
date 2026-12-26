@@ -7,4 +7,8 @@
 (rule
  (alias runtest-gpu)
  (action
-  (run %{exe:smoke.exe})))
+  ; The peak-memory assertion assumes OxCaml's default minor heap size in words.
+  (setenv
+   OCAMLRUNPARAM
+   "%{env:OCAMLRUNPARAM=b},s=1M"
+   (run %{exe:smoke.exe}))))
