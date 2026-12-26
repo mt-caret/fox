@@ -14,3 +14,5 @@ val binary_cross_entropy : targets:Value.t -> Value.t -> Value.t
 
 (** Mean squared error over all elements. *)
 val mse : targets:Value.t -> Value.t -> Value.t
+
+module Sparse = Sparse

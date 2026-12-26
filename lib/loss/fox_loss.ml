@@ -26,3 +26,5 @@ let mse ~targets predictions =
   let error = Value.sub predictions targets in
   Value.mean (Value.mul error error)
 ;;
+
+module Sparse = Sparse
