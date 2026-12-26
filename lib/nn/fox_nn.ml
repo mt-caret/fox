@@ -57,7 +57,7 @@ let attention_dims x =
 let attention_weights ?(causal = false) ~query ~key () =
   let batch, queries, depth = attention_dims query in
   let k_batch, keys, k_depth = attention_dims key in
-  if not ([%equal: int iarray] batch k_batch)
+  if (not ([%equal: int iarray] batch k_batch))
      || depth <> k_depth
      || depth = 0
      || keys = 0
@@ -86,7 +86,7 @@ let attention_weights ?(causal = false) ~query ~key () =
 let scaled_dot_product_attention ?causal ~query ~key ~value () =
   let batch, keys, _ = attention_dims key in
   let v_batch, values, _ = attention_dims value in
-  if not ([%equal: int iarray] batch v_batch) || keys <> values
+  if (not ([%equal: int iarray] batch v_batch)) || keys <> values
   then invalid_arg "Fox_nn: incompatible value dimensions";
   Value.matmul (attention_weights ?causal ~query ~key ()) value
 ;;
