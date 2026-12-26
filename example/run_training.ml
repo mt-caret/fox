@@ -19,13 +19,12 @@ let initialize (type a) (module Input : Treeable.S with type t = a) ~forward inp
     | None ->
       let w =
         match dims with
-        | [: _ :] -> Tensor.zeros_of_shape { dims; type_ = T Float32 }
+        | [: _ :] -> Tensor.zeros_of_shape { dims; type_ = T Float32 } |> Value.of_tensor
         | _ ->
           let fan_in = dims.:(Iarray.length dims - 2) in
           let std = 1. /. Float.sqrt (Float.of_int fan_in) in
-          Tensor.normal ~type_:Float32 ~std ~dims ~rng:(Splittable_random.of_int seed) ()
+          Fox_random.normal ~type_:Float32 ~std ~dims (Fox_random.key seed)
       in
-      let w = Value.of_tensor w in
       weights := Map.set !weights ~key:seed ~data:w;
       w
   in

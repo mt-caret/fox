@@ -1,0 +1,62 @@
+open! Core
+open! Fox_core
+module Rng = Splittable_random
+
+type t = Rng.t
+
+let key = Rng.of_int
+
+let split t =
+  let rng = Rng.copy t in
+  let left = Rng.split rng in
+  let right = Rng.split rng in
+  left, right
+;;
+
+let fold_in t n =
+  let rng = Rng.copy t in
+  Rng.perturb rng n;
+  Rng.split rng
+;;
+
+let normal ?type_ ?mean ?(std = 1.) ~dims t =
+  if not (Float.is_finite std && Float.(std >= 0.))
+  then invalid_arg "Fox_random.normal: std must be nonnegative and finite";
+  Tensor.normal ?type_ ?mean ~std ~dims ~rng:(Rng.copy t) () |> Value.of_tensor
+;;
+
+let xavier_normal ?type_ ~fan_in ~fan_out t =
+  if fan_in <= 0 || fan_out <= 0
+  then invalid_arg "Fox_random.xavier_normal: expected positive widths";
+  let std = Float.sqrt (2. /. (Float.of_int fan_in +. Float.of_int fan_out)) in
+  normal ?type_ ~std ~dims:[: fan_in; fan_out :] t
+;;
+
+let check_rate rate =
+  if not Float.(rate >= 0. && rate < 1.)
+  then invalid_arg "Fox_random: dropout rate must be in [0, 1)"
+;;
+
+let dropout_mask ~rate ~dims t =
+  check_rate rate;
+  let rng = Rng.copy t in
+  (* Sample in row-major order without allocating an index vector per element. *)
+  let mask =
+    Bigarray.Genarray.create Bigarray.char Bigarray.c_layout (Iarray.to_array dims)
+  in
+  let flat = Bigarray.reshape_1 mask (Iarray.fold dims ~init:1 ~f:( * )) in
+  for i = 0 to Bigarray.Array1.dim flat - 1 do
+    flat.{i} <- (if Float.(Rng.unit_float rng < rate) then '\000' else '\001')
+  done;
+  Tensor.Private.of_char_bigarray mask |> Value.of_typed_tensor
+;;
+
+let dropout ~rate ~mask x =
+  check_rate rate;
+  let dims = Value.dims x in
+  if not ([%equal: int iarray] dims (Value.dims mask))
+  then invalid_arg "Fox_random.dropout: mask and input shapes differ";
+  let on_true = Value.scale x (1. /. (1. -. rate)) in
+  let on_false = Value.broadcast (Value.scalar_like x 0.) ~dims in
+  Value.select ~mask ~on_true ~on_false
+;;
