@@ -22,27 +22,60 @@ let of_tensor (Tensor.T tensor) = of_typed_tensor tensor
 let indices values = of_tensor (Tensor.indices values)
 
 module Private = struct
-  type buffer = ..
+  module Backend = struct
+    type 'a t =
+      { id : 'a Type_equal.Id.t
+      ; shape : 'a @ local -> Shape.t
+      ; download : 'a @ local -> Tensor.t
+      }
 
-  type storage =
-    { buffer : buffer
-    ; download : unit -> Tensor.t
-    }
+    let create ~shape ~download =
+      { id = Type_equal.Id.create ~name:"buffer" sexp_of_opaque; shape; download }
+    ;;
+  end
+
+  type storage = Storage : 'a Backend.t * 'a * Shape.t -> storage
+
+  let download (Storage (backend, buffer, shape)) =
+    let tensor = backend.download buffer in
+    if not (Shape.equal shape (Tensor.shape tensor))
+    then invalid_arg "Fox: downloaded tensor shape or element type mismatch";
+    tensor
+  ;;
 
   let device =
-    Type_equal.Id.create ~name:"Tensor" (fun t -> [%sexp_of: Tensor.t] (t.download ()))
+    Type_equal.Id.create ~name:"Tensor" (fun t -> [%sexp_of: Tensor.t] (download t))
   ;;
 
-  let of_buffer ~shape ~buffer ~download =
-    create ~value:{ buffer; download } ~type_id:device ~shape
+  let of_buffer (backend : _ Backend.t) buffer =
+    let shape = backend.shape buffer in
+    Value0.create ~value:(Storage (backend, buffer, shape)) ~type_id:device ~shape
   ;;
 
-  let buffer t = Option.map (coerce t ~type_id:device) ~f:(fun t -> t.buffer)
+  let storage t = coerce t ~type_id:device
+  let is_device t = Option.is_some (storage t)
+
+  let buffer (type a) (backend : a Backend.t) t : a option =
+    match storage t with
+    | None -> None
+    | Some (Storage (actual, buffer, _)) ->
+      (match Type_equal.Id.same_witness backend.id actual.id with
+       | Some T -> Some buffer
+       | None -> invalid_arg "Fox: incompatible device backend")
+  ;;
 end
 
+let create ~value ~type_id ~shape =
+  (* The existential [T] exposes its payload and type ID together. Repackaging a device
+     payload could give the same owner a new identity or a different shape. *)
+  if Type_equal.Id.same type_id Private.device
+  then invalid_arg "Fox: cannot repackage a device buffer";
+  Value0.create ~value ~type_id ~shape
+;;
+
 let to_tensor_exn t =
-  match coerce t ~type_id:Private.device with
-  | Some storage -> storage.download ()
+  match Private.storage t with
+  | Some storage -> Private.download storage
   | None ->
     let (T type_) = type_ t in
     Tensor.T

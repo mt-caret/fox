@@ -10,7 +10,10 @@ type t = Value0.t = private
       -> t
 [@@deriving sexp_of]
 
+(** Wrap a custom value. Device buffers must be created through [Private.of_buffer].
+    Passing the type ID extracted from a device value raises [Invalid_argument]. *)
 val create : value:'a -> type_id:'a Type_equal.Id.t -> shape:Shape.t -> t
+
 val dims : t -> int iarray
 val type_ : t -> Type.Packed.t
 val shape : t -> Shape.t
@@ -59,8 +62,22 @@ module On_id : Comparable.S_plain with type t := t
 
 (** Storage hooks for backends that keep values off the host. *)
 module Private : sig
-  type buffer = ..
+  module Backend : sig
+    type 'a t
 
-  val of_buffer : shape:Shape.t -> buffer:buffer -> download:(unit -> Tensor.t) -> t
-  val buffer : t -> buffer option
+    (** Create one descriptor per backend. Both callbacks borrow the payload. [shape] runs
+        when wrapping a buffer. [download] must return a fresh host tensor with the
+        declared shape and element type. *)
+    val create
+      :  shape:('a @ local -> Shape.t)
+      -> download:('a @ local -> Tensor.t)
+      -> 'a t
+  end
+
+  val of_buffer : 'a Backend.t -> 'a -> t
+  val is_device : t -> bool
+
+  (** Returns [None] for a host value. A different backend raises [Invalid_argument], even
+      when both descriptors use the same payload type. *)
+  val buffer : 'a Backend.t -> t -> 'a option
 end

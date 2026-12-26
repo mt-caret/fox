@@ -34,7 +34,7 @@ let lift_value t ~operand value : Dual_number.t =
     let dims = Value.dims value in
     let can_broadcast =
       Option.is_some (Value.coerce value ~type_id:Expr.Var.type_id)
-      || (operand && Option.is_some (Value.Private.buffer value))
+      || (operand && Value.Private.is_device value)
     in
     if can_broadcast && not (Iarray.mem dims 0 ~equal:Int.equal)
     then Value.broadcast (Value.scalar_like value 0.) ~dims

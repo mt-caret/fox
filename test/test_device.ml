@@ -17,6 +17,47 @@ let reject ~substring f =
   | _ -> failwith "Expected an invalid device operation"
 ;;
 
+let%test_unit "only the descriptor that wrapped a buffer can recover its payload" =
+  let shape = Value.shape (vector [ 0. ]) in
+  let backend () =
+    Value.Private.Backend.create
+      ~shape:(fun _ -> shape)
+      ~download:(fun x -> Tensor.of_list Float [ !x ])
+  in
+  let owner = backend () in
+  let buffer = ref 3. in
+  let device = Value.Private.of_buffer owner buffer in
+  assert (phys_equal buffer (Option.value_exn (Value.Private.buffer owner device)));
+  assert (Option.is_none (Value.Private.buffer owner (vector [ 1. ])));
+  reject ~substring:"incompatible device backend" (fun () ->
+    Value.Private.buffer (backend ()) device);
+  reject ~substring:"incompatible device backend" (fun () -> Fox_jit.device_put device);
+  check device [ 3. ]
+;;
+
+let%test_unit "device downloads must match the declared dimensions and element type" =
+  let shape = Value.shape (vector [ 0. ]) in
+  List.iter
+    [ Tensor.of_float 1.; Tensor.of_list Bool [ true ] ]
+    ~f:(fun tensor ->
+      let backend =
+        Value.Private.Backend.create ~shape:(fun () -> shape) ~download:(fun () -> tensor)
+      in
+      let device = Value.Private.of_buffer backend () in
+      let reject f = reject ~substring:"shape or element type mismatch" f in
+      reject (fun () -> Value.to_tensor_exn device);
+      reject (fun () -> Value.to_string device))
+;;
+
+let%test_unit "the existential cannot repackage a device owner with another shape" =
+  let x = Fox_jit.device_put (vector [ 1.; 2. ]) in
+  let (Value.T { value; type_id; shape = _; id = _ }) = x in
+  reject ~substring:"cannot repackage" (fun () ->
+    Value.create ~value ~type_id ~shape:(Value.shape (Value.of_float 0.)));
+  check x [ 1.; 2. ];
+  Fox_jit.release x
+;;
+
 let%test_unit "resident updates agree with host execution without any intermediate copies"
   =
   let transfers = Transfers.create () in

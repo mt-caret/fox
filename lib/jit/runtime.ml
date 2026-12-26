@@ -56,7 +56,7 @@ module Transfers = struct
     t.uploaded_elements <- t.uploaded_elements + elements shape
   ;;
 
-  let download t ~shape (buffer @ local) =
+  let download (t @ local) ~shape (buffer @ local) =
     let tensor = tensor_of_buffer buffer ~shape in
     t.downloads <- t.downloads + 1;
     t.downloaded_elements <- t.downloaded_elements + elements shape;
@@ -73,16 +73,9 @@ module Device = struct
   type t =
     { client : Openxla.Client.t
     ; state : state Unique.Ref.t
+    ; shape : Shape.t @@ global
+    ; transfers : Transfers.t
     }
-
-  type Value.Private.buffer += Xla of t
-
-  let get value =
-    match Value.Private.buffer value with
-    | None -> None
-    | Some (Xla t) -> Some t
-    | Some _ -> invalid_arg "Fox: incompatible device backend"
-  ;;
 
   let unavailable = function
     | Released -> invalid_arg "Fox: device value has been released"
@@ -90,7 +83,7 @@ module Device = struct
     | Live _ -> assert false
   ;;
 
-  let retain t : Openxla.Buffer.t @ unique =
+  let retain (t @ local) : Openxla.Buffer.t @ unique =
     match Unique.Ref.exchange t.state Released with
     | Live b ->
       (match Openxla.Buffer.retain (borrow_ b) with
@@ -122,13 +115,20 @@ module Device = struct
       if donate then unavailable Released
   ;;
 
+  let backend =
+    Value.Private.Backend.create
+      ~shape:(fun t -> t.shape)
+      ~download:(fun t ->
+        Openxla.Buffer.with_release
+          (retain t)
+          (Transfers.download t.transfers ~shape:t.shape) [@nontail])
+  ;;
+
+  let get = Value.Private.buffer backend
+
   let create client ~shape ~transfers (buffer @ unique) =
     let state = Unique.Ref.make (Live buffer) in
-    let t = { client; state } in
-    let download () =
-      Openxla.Buffer.with_release (retain t) (Transfers.download transfers ~shape)
-    in
-    Value.Private.of_buffer ~shape ~buffer:(Xla t) ~download
+    Value.Private.of_buffer backend { client; state; shape; transfers }
   ;;
 end
 
@@ -204,7 +204,7 @@ let rec release_buffers (buffers @ unique) =
 
 let results client ~transfers ~result ~shapes ~checked (buffers @ unique) =
   let download shape (buffer @ unique) =
-    Openxla.Buffer.with_release buffer (Transfers.download transfers ~shape)
+    Openxla.Buffer.with_release buffer (Transfers.download transfers ~shape) [@nontail]
   in
   let rec loop i acc (buffers @ unique) =
     match buffers with
