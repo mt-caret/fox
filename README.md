@@ -288,8 +288,10 @@ static parameters as the result contract. A nested `let%fox` gets a fresh
 environment. Local checks stay out of `Fox.Fn.signature`.
 
 All three checks run during eager evaluation and tracing. Under JIT they
-run before XLA compilation or execution. The existing XLA path accepts
-float inputs and retraces on every call to observe changing captures.
+run before OpenXLA compilation or execution. Fox retraces each call to
+observe changing captures. Both JIT forms forward the client, result location,
+transfer tracker and donation options to [Fox_jit.jit](lib/jit/fox_jit.mli).
+The donation callback receives the packed input in declaration order.
 
 Use leading `[@static]` parameters to construct a specialized function.
 Each integer bound by a static pattern can appear in shape expressions.

@@ -1,5 +1,5 @@
 (library
  (name fox)
- (libraries core fox_core fox_jit)
+ (libraries core fox_core fox_jit openxla)
  (preprocess
   (pps ppx_jane)))

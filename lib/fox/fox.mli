@@ -92,15 +92,29 @@ module Fn : sig
 end
 
 (** Compile with the labels and currying of the declaration. Contracts are checked on
-    every trace, and compiled XLA executables are cached. *)
+    every trace, and compiled OpenXLA executables are cached. As in [Fox_jit.jit], results
+    stay on the device unless [~result:`Host] is requested. [donate] receives the packed
+    input and consumes the selected device values, including aliases. *)
 val jit
-  :  ?print_hlo:bool
+  :  ?client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?result:[ `Host | `Device ]
+  -> ?donate:('a -> Value.t list)
+  -> ?transfers:Fox_jit.Transfers.t
   -> ('a -> 'b, ('a, 'b, 'call, _, _) Fn.calls, _, _) Fn.descriptor
   -> 'call
 
 (** Like [jit], taking one input in the same form as [Fn.call]. Multiple arguments form a
     tuple in declaration order, preserving labels. *)
-val jit_uncurried : ?print_hlo:bool -> ('a -> 'b, _, _, _) Fn.descriptor -> 'a -> 'b
+val jit_uncurried
+  :  ?client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?result:[ `Host | `Device ]
+  -> ?donate:('a -> Value.t list)
+  -> ?transfers:Fox_jit.Transfers.t
+  -> ('a -> 'b, _, _, _) Fn.descriptor
+  -> 'a
+  -> 'b
 
 (** The original arguments followed by [~tangents] with the input structure. *)
 val jvp

@@ -36,7 +36,9 @@ let%test_unit "function transformations retain the dictionaries and shape contra
     (fun () -> Fox.jit (Fox.jvp f) x ~tangents:(vector [ 1. ]))
     [ "Fox shape mismatch" ];
   let trace = Fox.Fn.trace f ~in_tree_def:(Value.tree_def ~dims:[: 7 :]) in
-  [%test_eq: int iarray list] (Value_tree.Def.flatten trace.out_tree_def) [ [::] ]
+  [%test_eq: Shape.t list]
+    (Value_tree.Def.flatten trace.out_tree_def)
+    [ { dims = [::]; type_ = T Float } ]
 ;;
 
 let%test_unit "later arguments bind dimensions before arithmetic is evaluated" =
@@ -585,4 +587,16 @@ let%test_unit "val%fox preserves statics, dimension renaming, and labelled tuple
   expect_value (Fox.jit (M.reshape ~dims:(1, 2)) left) (pairs left);
   expect_error (fun () -> pairs right) [ "requirement failed" ];
   expect_value (Fox.jit (M.scale 2) left) (vector [ 2.; 4. ])
+;;
+
+let%test_unit "Fox JIT preserves Float32 gradients and the requested result location" =
+  let%fox square (x : (Value.t[@shape []])) : (Value.t[@shape []]) = Value.mul x x in
+  let input = Value.of_float32 3.0s in
+  let grad = Fox.grad square in
+  let device = Fox.jit grad input in
+  let host = Fox.jit_uncurried ~result:`Host grad input in
+  assert (Fox_jit.is_device device);
+  assert (not (Fox_jit.is_device host));
+  expect_value host (Value.of_float32 6.0s);
+  expect_value device host
 ;;

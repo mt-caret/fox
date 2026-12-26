@@ -144,11 +144,23 @@ module Fn = struct
   ;;
 end
 
-let jit_uncurried (type a b) ?print_hlo (Fn.Fn fn as t : (a -> b, _, _, _) Fn.descriptor) =
+let jit_uncurried
+  (type a b)
+  ?client
+  ?print_hlo
+  ?result
+  ?donate
+  ?transfers
+  (Fn.Fn fn as t : (a -> b, _, _, _) Fn.descriptor)
+  =
   Fox_jit.jit
     (Spec.treeable fn.input)
     (Spec.treeable fn.output)
+    ?client
     ?print_hlo
+    ?result
+    ?donate
+    ?transfers
     ~f:(Fn.call t)
     ()
   |> Staged.unstage
@@ -156,10 +168,14 @@ let jit_uncurried (type a b) ?print_hlo (Fn.Fn fn as t : (a -> b, _, _, _) Fn.de
 
 let jit
   (type a b c)
+  ?client
   ?print_hlo
+  ?result
+  ?donate
+  ?transfers
   (Fn.Fn fn as t : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
   =
-  fn.calls.curry (jit_uncurried ?print_hlo t)
+  fn.calls.curry (jit_uncurried ?client ?print_hlo ?result ?donate ?transfers t)
 ;;
 
 let jvp (type a b) (Fn.Fn fn as t : (a -> b, _, _, _) Fn.descriptor) =
@@ -219,7 +235,7 @@ let differentiate
         Fox_core.grad_and_value (Spec.treeable fn.input) ~x ~f:(fun x ->
           let y = Fn.call t x in
           (match Value.shape y with
-           | { dims = [::]; type_ = T Float } -> ()
+           | { dims = [::]; type_ = T Float | T Float32 } -> ()
            | shape ->
              raise_s [%message "Fox gradient requires a float scalar" (shape : Shape.t)]);
           y)
