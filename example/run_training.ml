@@ -109,7 +109,9 @@ let train_model
   end
   in
   let module State = Treeable.Tuple2 (Params) (Treeable.Tuple2 (Params) (Params)) in
-  let module Batch = Treeable.Tuple2 (Input) (Value) in
+  let params_spec = Fox.Spec.tree (module Params) in
+  let state_spec = Fox.Spec.tree (module State) in
+  let input_spec = Fox.Spec.tree (module Input) in
   let predict weights inputs =
     let params ~seed dims =
       let w = Map.find_exn weights seed in
@@ -118,36 +120,31 @@ let train_model
     in
     forward ~params inputs
   in
-  let step (((weights, _) as state), ((inputs, targets), corrections)) =
-    let loss, gradients =
-      grad_and_value (module Params) ~x:weights ~f:(fun weights ->
-        (Training.cross_entropy [@fox]) (predict weights inputs) targets)
+  let%fox step
+    ((weights, _) as state : (State.t[@fox.spec state_spec]))
+    ((inputs, targets) : (a[@fox.spec input_spec]) * Value.t)
+    (corrections : (Value.t[@shape []]) * (Value.t[@shape []]))
+    : (State.t[@fox.spec state_spec]) * (Value.t[@shape []])
+    =
+    let%fox objective (weights : (Params.t[@fox.spec params_spec])) : (Value.t[@shape []])
+      =
+      (Training.cross_entropy [@fox]) (predict weights inputs) targets
     in
+    let loss, gradients = (Fox.grad_and_value objective [@fox]) weights in
     adam ~learning_rate state gradients corrections, loss
   in
+  let%fox evaluate
+    (weights : (Params.t[@fox.spec params_spec]))
+    ((inputs, targets) :
+      (a[@fox.spec input_spec]) * (Value.t[@shape prefix @ [ classes ]]))
+    : (Value.t[@shape []]) * (Value.t[@shape prefix @ [ classes ]])
+    =
+    let logits = predict weights inputs in
+    (Training.cross_entropy [@fox]) logits targets, logits
+  in
   let buffers state = State.tree_of_t state |> Value_tree.flatten in
-  let update =
-    Fox_jit.jit
-      (module Treeable.Tuple2 (State) (Treeable.Tuple2 (Batch) (Value.Tuple2)))
-      (module Treeable.Tuple2 (State) (Value))
-      ~client
-      ~donate:(fun (state, _) -> buffers state)
-      ~f:step
-      ()
-    |> Staged.unstage
-  in
-  let evaluate =
-    Fox_jit.jit
-      (module Treeable.Tuple2 (Params) (Batch))
-      (module Value.Tuple2)
-      ~client
-      ~result:`Host
-      ~f:(fun (weights, (inputs, targets)) ->
-        let logits = predict weights inputs in
-        (Training.cross_entropy [@fox]) logits targets, logits)
-      ()
-    |> Staged.unstage
-  in
+  let update = Fox.jit ~client ~donate:(fun (state, _, _) -> buffers state) step in
+  let evaluate = Fox.jit ~client ~result:`Host evaluate in
   let uploaded = ref [] in
   let upload w =
     let device = Fox_jit.device_put ~client w in
@@ -165,7 +162,7 @@ let train_model
       List.iter !uploaded ~f:Fox_jit.release;
       raise exn
   in
-  let measure ((_, targets) as batch) = metrics ~targets (evaluate (fst !state, batch)) in
+  let measure ((_, targets) as batch) = metrics ~targets (evaluate (fst !state) batch) in
   Exn.protect
     ~finally:(fun () -> List.iter (buffers !state) ~f:Fox_jit.release)
     ~f:(fun () ->
@@ -186,7 +183,7 @@ let train_model
           Value.of_float ~type_:Float32 (1. /. (1. -. (beta ** Float.of_int i)))
         in
         let batch = if i = 1 then first else train (i - 1) in
-        let next, loss = update (!state, (batch, (correct beta1, correct beta2))) in
+        let next, loss = update !state batch (correct beta1, correct beta2) in
         state := next;
         Exn.protect
           ~finally:(fun () -> Fox_jit.release loss)
