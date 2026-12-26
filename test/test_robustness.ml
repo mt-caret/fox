@@ -11,6 +11,89 @@ let jit f x =
 let vec l = Value.of_tensor (Tensor.of_list Float l)
 let mat l = Value.of_tensor (Tensor.of_list2_exn Float l)
 
+let%expect_test "eval unwinds failed operations at the call site" =
+  let x = vec [ 1.; 2. ] in
+  let gather i = Value.gather x ~dim:0 ~indices:(Value.indices [: i :]) in
+  let result =
+    eval ~f:(fun () ->
+      try
+        Exn.protect ~f:(fun () -> gather 2) ~finally:(fun () -> print_endline "cleanup")
+      with
+      | Invalid_argument message ->
+        print_endline message;
+        gather 1)
+  in
+  print_s [%sexp (Value.to_tensor_exn result : Tensor.t)];
+  [%expect {|
+    cleanup
+    index 2 out of bounds for size 2
+    (2)
+    |}]
+;;
+
+let%expect_test "grad and linearize differentiate the fallback after an index error" =
+  let x = vec [ 1.; 2. ] in
+  let check op =
+    let f x =
+      Value.sum
+        (try op x 2 with
+         | Invalid_argument _ -> op x 1)
+    in
+    eval ~f:(fun () ->
+      let gradient = grad' ~f ~x |> Value.to_tensor_exn in
+      let _, pushforward = linearize' ~f ~primals:x in
+      let tangent = pushforward (vec [ 3.; 5. ]) |> Value.to_float_exn in
+      print_s [%message (gradient : Tensor.t) (tangent : float)])
+  in
+  check (fun x i -> Value.gather x ~dim:0 ~indices:(Value.indices [: i :]));
+  check (fun x i ->
+    Value.scatter_add x ~dim:0 ~indices:(Value.indices [: i; 0 :]) ~size:2);
+  [%expect
+    {|
+    ((gradient (0 1)) (tangent 5))
+    ((gradient (1 1)) (tangent 8))
+    |}]
+;;
+
+let%test_unit "grad skips an unused operation with a singular derivative" =
+  let f x =
+    let (_ : Value.t) = Value.log x in
+    x
+  in
+  let gradient = eval ~f:(fun () -> grad' ~f ~x:(Value.of_float 0.)) in
+  [%test_eq: float] (Value.to_float_exn gradient) 1.
+;;
+
+let%test_unit "grad still checks indices on a discarded forward result" =
+  let x = vec [ 1.; 2. ] in
+  let f x =
+    let (_ : Value.t) = Value.gather x ~dim:0 ~indices:(Value.indices [: 2 :]) in
+    Value.sum x
+  in
+  let gradient x = grad' ~f ~x in
+  let check run =
+    match run x with
+    | exception Invalid_argument message ->
+      assert (String.is_substring message ~substring:"out of bounds")
+    | value -> raise_s [%message "Accepted invalid gather" (value : Value.t)]
+  in
+  check (fun x -> eval ~f:(fun () -> gradient x));
+  check (Staged.unstage (Fox_jit.jit' ~f:gradient ()))
+;;
+
+let%test_unit "allclose only accepts matching NaNs when requested" =
+  let nan = Tensor.of_list Float [ Float.nan ] in
+  let finite = Tensor.of_list Float [ 1. ] in
+  let infinity = Tensor.of_list Float [ Float.infinity ] in
+  assert (not (Tensor.allclose nan nan));
+  assert (Tensor.allclose ~equal_nan:true nan nan);
+  assert (not (Tensor.allclose ~equal_nan:true nan finite));
+  assert (not (Tensor.allclose ~equal_nan:true finite nan));
+  assert (not (Tensor.allclose ~equal_nan:true nan infinity));
+  assert (not (Tensor.allclose finite infinity));
+  assert (Tensor.allclose infinity infinity)
+;;
+
 let%expect_test "jit: reshape with -1 resolves (regression: previously aborted the \
                  process)"
   =
@@ -89,6 +172,7 @@ let%expect_test "jit: mixed outputs and a changing boolean constant" =
       (module Value)
       (module Treeable.Tuple2 (Value) (Value))
       ~client:(Openxla.Client.cpu ())
+      ~retrace:true
       ~f:(fun x -> Value.neg x, !current)
       ()
     |> Staged.unstage
@@ -156,6 +240,19 @@ let%test_unit "jit donation preserves host arguments, constants and earlier resu
   check (snd first) [ 1.; 4. ];
   check (snd second) [ 4.; 9. ];
   check (snd third) [ 1.; 4. ]
+;;
+
+let%expect_test "grad of a constant preserves the vector input shape under jit (#3)" =
+  let f x = grad' ~f:(fun _ -> Value.of_float 0.) ~x in
+  let x = vec [ 1.; 1. ] in
+  let eager = eval ~f:(fun () -> f x) in
+  let compiled = Staged.unstage (Fox_jit.jit' ~f ()) x in
+  print_s [%message (eager : Value.t) (compiled : Value.t)];
+  [%expect
+    {|
+    ((eager (Tensor (0 0) (dims (2)) (type_ Float)))
+     (compiled (Tensor (0 0) (dims (2)) (type_ Float))))
+    |}]
 ;;
 
 let%expect_test "gradients of outputs independent of the input are zero" =

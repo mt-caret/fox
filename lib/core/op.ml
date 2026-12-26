@@ -20,6 +20,8 @@ module Binary = struct
     | Sub
     | Mul
     | Div
+    | Maximum
+    | Minimum
     | Eq
     | Gt
     | Lt
@@ -31,9 +33,28 @@ end
 type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
+  | Select of
+      { mask : 'value
+      ; on_true : 'value
+      ; on_false : 'value
+      }
   | Matmul of 'value * 'value
   | Transpose of 'value
+  | Permute of
+      { value : 'value
+      ; axes : int iarray
+      }
   | Sum of
+      { value : 'value
+      ; dims : [ `Just of int Nonempty_list.t | `All ]
+      ; keep_dims : bool
+      }
+  | Max of
+      { value : 'value
+      ; dims : [ `Just of int Nonempty_list.t | `All ]
+      ; keep_dims : bool
+      }
+  | Min of
       { value : 'value
       ; dims : [ `Just of int Nonempty_list.t | `All ]
       ; keep_dims : bool
@@ -46,27 +67,66 @@ type 'value t =
       { value : 'value
       ; dims : int iarray
       }
+  | Slice of
+      { value : 'value
+      ; dim : int
+      ; start : int
+      ; stop : int
+      }
+  | Concat of
+      { values : 'value Nonempty_list.t
+      ; dim : int
+      }
+  | Gather of
+      { value : 'value
+      ; dim : int
+      ; indices : 'value
+      }
+  | Scatter_add of
+      { value : 'value
+      ; dim : int
+      ; indices : 'value
+      ; size : int
+      }
 [@@deriving sexp_of, compare, hash, variants]
 
 let map t ~f =
   match t with
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
+  | Select { mask; on_true; on_false } ->
+    Select { mask = f mask; on_true = f on_true; on_false = f on_false }
   | Matmul (a, b) -> Matmul (f a, f b)
   | Transpose a -> Transpose (f a)
+  | Permute { value; axes } -> Permute { value = f value; axes }
   | Sum { value; dims; keep_dims } -> Sum { value = f value; dims; keep_dims }
+  | Max { value; dims; keep_dims } -> Max { value = f value; dims; keep_dims }
+  | Min { value; dims; keep_dims } -> Min { value = f value; dims; keep_dims }
   | Broadcast { value; dims } -> Broadcast { value = f value; dims }
   | Reshape { value; dims } -> Reshape { value = f value; dims }
+  | Slice { value; dim; start; stop } -> Slice { value = f value; dim; start; stop }
+  | Concat { values; dim } -> Concat { values = Nonempty_list.map values ~f; dim }
+  | Gather { value; dim; indices } -> Gather { value = f value; dim; indices = f indices }
+  | Scatter_add { value; dim; indices; size } ->
+    Scatter_add { value = f value; dim; indices = f indices; size }
 ;;
 
 let to_list = function
   | Unary (_, a) -> [ a ]
   | Binary (_, a, b) -> [ a; b ]
+  | Select { mask; on_true; on_false } -> [ mask; on_true; on_false ]
   | Matmul (a, b) -> [ a; b ]
   | Transpose a -> [ a ]
-  | Sum { value; dims = _; keep_dims = _ } -> [ value ]
+  | Permute { value; axes = _ } -> [ value ]
+  | Sum { value; dims = _; keep_dims = _ }
+  | Max { value; dims = _; keep_dims = _ }
+  | Min { value; dims = _; keep_dims = _ } -> [ value ]
   | Broadcast { value; dims = _ } -> [ value ]
   | Reshape { value; dims = _ } -> [ value ]
+  | Slice { value; dim = _; start = _; stop = _ } -> [ value ]
+  | Gather { value; dim = _; indices } | Scatter_add { value; dim = _; indices; size = _ }
+    -> [ value; indices ]
+  | Concat { values; dim = _ } -> Nonempty_list.to_list values
 ;;
 
 let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
@@ -90,25 +150,44 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Sub -> M.sub
       | Mul -> M.mul
       | Div -> M.div
+      | Maximum -> M.maximum
+      | Minimum -> M.minimum
       | Eq -> M.eq
       | Gt -> M.gt
       | Lt -> M.lt
     in
     f a b
+  | Select { mask; on_true; on_false } -> M.select ~mask ~on_true ~on_false
   | Matmul (a, b) -> M.matmul a b
   | Transpose a -> M.transpose a
+  | Permute { value; axes } -> M.permute value ~axes
   | Sum { value; dims; keep_dims } -> M.sum value ~dims ~keep_dims
+  | Max { value; dims; keep_dims } -> M.max value ~dims ~keep_dims
+  | Min { value; dims; keep_dims } -> M.min value ~dims ~keep_dims
   | Broadcast { value; dims } -> M.broadcast value ~dims
   | Reshape { value; dims } -> M.reshape value ~dims
+  | Slice { value; dim; start; stop } -> M.slice value ~dim ~start ~stop
+  | Concat { values; dim } -> M.concat values ~dim
+  | Gather { value; dim; indices } -> M.gather value ~dim ~indices
+  | Scatter_add { value; dim; indices; size } -> M.scatter_add value ~dim ~indices ~size
 ;;
 
 let to_string t ~f =
+  let ints values =
+    Iarray.to_list values |> List.map ~f:Int.to_string |> String.concat ~sep:", "
+  in
   match t with
   | Unary (kind, a) -> [%string "%{kind#Unary} %{f a}"]
   | Binary (kind, a, b) -> [%string "%{kind#Binary} %{f a} %{f b}"]
+  | Select { mask; on_true; on_false } ->
+    [%string "select %{f mask} %{f on_true} %{f on_false}"]
   | Matmul (a, b) -> [%string "matmul %{f a} %{f b}"]
   | Transpose a -> [%string "transpose %{f a}"]
-  | Sum { value; dims; keep_dims } ->
+  | Permute { value; axes } -> [%string "permute %{f value} axes=[%{ints axes}]"]
+  | Sum { value; dims; keep_dims }
+  | Max { value; dims; keep_dims }
+  | Min { value; dims; keep_dims } ->
+    let name = String.lowercase (Variants.to_name t) in
     let dims =
       match dims with
       | `All -> "all"
@@ -120,38 +199,130 @@ let to_string t ~f =
         in
         [%string "[%{dims}]"]
     in
-    [%string "sum %{f value} dims=%{dims} keep_dims=%{keep_dims#Bool}"]
-  | Broadcast { value; dims } ->
-    let dims =
-      Iarray.to_list dims |> List.map ~f:Int.to_string |> String.concat ~sep:", "
-    in
-    [%string "broadcast %{f value} dims=[%{dims}]"]
-  | Reshape { value; dims } ->
-    let dims =
-      Iarray.to_list dims |> List.map ~f:Int.to_string |> String.concat ~sep:", "
-    in
-    [%string "reshape %{f value} dims=[%{dims}]"]
+    [%string "%{name} %{f value} dims=%{dims} keep_dims=%{keep_dims#Bool}"]
+  | Broadcast { value; dims } -> [%string "broadcast %{f value} dims=[%{ints dims}]"]
+  | Reshape { value; dims } -> [%string "reshape %{f value} dims=[%{ints dims}]"]
+  | Slice { value; dim; start; stop } ->
+    [%string "slice %{f value} dim=%{dim#Int} start=%{start#Int} stop=%{stop#Int}"]
+  | Concat { values; dim } ->
+    let values = Nonempty_list.to_list values |> List.map ~f |> String.concat ~sep:" " in
+    [%string "concat %{values} dim=%{dim#Int}"]
+  | Gather { value; dim; indices } ->
+    [%string "gather %{f value} dim=%{dim#Int} indices=%{f indices}"]
+  | Scatter_add { value; dim; indices; size } ->
+    [%string
+      "scatter_add %{f value} dim=%{dim#Int} indices=%{f indices} size=%{size#Int}"]
+;;
+
+let axis_of_rank ~rank dim =
+  if dim < -rank || dim >= rank then None else Some (if dim < 0 then dim + rank else dim)
+;;
+
+let normalize_dim dims dim =
+  match axis_of_rank ~rank:(Iarray.length dims) dim with
+  | Some axis -> Ok axis
+  | None ->
+    Or_error.error_s [%message "dimension out of bounds" (dim : int) (dims : int iarray)]
+;;
+
+let index_bound t ~dims =
+  match t with
+  | Gather { value; dim; indices } ->
+    let shape = dims value in
+    let dim = normalize_dim shape dim |> ok_exn in
+    Some (indices, shape.:(dim))
+  | Scatter_add { value = _; dim = _; indices; size } -> Some (indices, size)
+  | Unary _
+  | Binary _
+  | Select _
+  | Matmul _
+  | Transpose _
+  | Permute _
+  | Sum _
+  | Max _
+  | Min _
+  | Broadcast _
+  | Reshape _
+  | Slice _
+  | Concat _ -> None
+;;
+
+let normalize_scatter_dim ~updates ~indices dim =
+  let rank = Iarray.length updates - Iarray.length indices + 1 in
+  match axis_of_rank ~rank dim with
+  | Some axis -> Ok axis
+  | None ->
+    Or_error.error_s
+      [%message
+        "scatter dimension out of bounds"
+          (dim : int)
+          (updates : int iarray)
+          (indices : int iarray)]
+;;
+
+let replace_dims dims ~dim ~length ~with_ =
+  let rank = Iarray.length dims in
+  if dim < 0 || length < 0 || length > rank - dim
+  then invalid_arg "replace_dims: span out of bounds";
+  let inserted = Iarray.length with_ in
+  Iarray.init
+    (rank - length + inserted)
+    ~f:(fun i ->
+      if i < dim
+      then dims.:(i)
+      else if i < dim + inserted
+      then with_.:(i - dim)
+      else dims.:(i - inserted + length))
+;;
+
+let check_indices ~indices ~size =
+  match Shape.type_ indices with
+  | T Float | T Float32 | T Bool ->
+    Or_error.error_s [%message "expected Int64 indices" (indices : Shape.t)]
+  | T Int64 ->
+    if size = 0 && not (Iarray.mem (Shape.dims indices) 0 ~equal:Int.equal)
+    then Or_error.error_s [%message "cannot index an empty axis" (indices : Shape.t)]
+    else Ok ()
+;;
+
+let transpose_axes ~rank =
+  if rank < 2 then invalid_arg "transpose requires at least two axes";
+  Iarray.init rank ~f:(fun i ->
+    if i = rank - 2 then rank - 1 else if i = rank - 1 then rank - 2 else i)
+;;
+
+let inverse_permutation_exn axes =
+  Iarray.create ~len:(Iarray.length axes) (-1) ~mutate:(fun inverse ->
+    for i = 0 to Iarray.length axes - 1 do
+      let axis = axes.:(i) in
+      if inverse.(axis) <> -1 then invalid_arg "duplicate axis in permutation";
+      inverse.(axis) <- i
+    done)
 ;;
 
 let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
+  let require_float = function
+    | Type.Packed.T Type.Float | T Float32 -> Ok ()
+    | (T Bool | T Int64) as type_ ->
+      let name = Variants.to_name t in
+      let dtype = [%sexp_of: Type.Packed.t] type_ |> Sexp.to_string in
+      Or_error.error_s
+        [%message
+          [%string "infer_shape: %{name}: %{dtype} not supported"] ~op:(t : Shape.t t)]
+  in
   match t with
   | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), { dims; type_ }) ->
-    (match type_ with
-     | T Float -> Ok { dims; type_ }
-     | T Bool ->
-       Or_error.error_s
-         [%message "infer_shape: Unary: Bool not supported" ~op:(t : Shape.t t)])
-  | Binary
-      ( ((Add | Sub | Mul | Div | Eq | Gt | Lt) as binary_op)
-      , { dims = dims1; type_ = type1 }
-      , { dims = dims2; type_ = type2 } ) ->
+    let%map.Or_error () = require_float type_ in
+    { Shape.dims; type_ }
+  | Binary (binary_op, { dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 })
+    ->
     let%map.Or_error () =
       if [%equal: int iarray] dims1 dims2
       then Ok ()
       else Or_error.error_s [%message "infer_dims: dims mismatch" ~op:(t : Shape.t t)]
     and () =
       match binary_op, type1, type2 with
-      | (Add | Sub | Mul | Div | Eq | Gt | Lt), T Float, T Float -> Ok ()
+      | _, T Float, T Float | _, T Float32, T Float32 -> Ok ()
       | Eq, T Bool, T Bool -> Ok ()
       | _, _, _ ->
         Or_error.error_s
@@ -160,59 +331,70 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     { Shape.dims = dims1
     ; type_ =
         (match binary_op with
-         | Add | Sub | Mul | Div -> T Float
+         | Add | Sub | Mul | Div | Maximum | Minimum -> type1
          | Eq | Gt | Lt -> T Bool)
     }
+  | Select { mask; on_true; on_false } ->
+    let%bind.Or_error () =
+      match Shape.type_ mask with
+      | T Bool -> Ok ()
+      | T Float | T Float32 | T Int64 ->
+        Or_error.error_s
+          [%message "infer_shape: Select: expected a boolean mask" ~op:(t : Shape.t t)]
+    in
+    if not (Shape.equal on_true on_false)
+    then
+      Or_error.error_s
+        [%message "infer_shape: Select: branch mismatch" ~op:(t : Shape.t t)]
+    else if Iarray.is_empty mask.dims || [%equal: int iarray] mask.dims on_true.dims
+    then Ok on_true
+    else
+      Or_error.error_s [%message "infer_dims: Select: mask mismatch" ~op:(t : Shape.t t)]
   | Matmul ({ dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 }) ->
     let%bind.Or_error () =
       match type1, type2 with
-      | T Float, T Float -> Ok ()
+      | T Float, T Float | T Float32, T Float32 -> Ok ()
       | _, _ ->
         Or_error.error_s
           [%message "infer_shape: Matmul: type mismatch" ~op:(t : Shape.t t)]
     in
-    let dim_mismatch () =
-      Or_error.error_s [%message "infer_dims: Matmul: dims mismatch" ~op:(t : Shape.t t)]
+    let%map.Or_error shape =
+      Matmul_shape.create ~lhs:dims1 ~rhs:dims2
+      |> Result.map_error ~f:(fun message ->
+        Error.create_s [%message message ~op:(t : Shape.t t)])
     in
-    let%map.Or_error dims =
-      match dims1, dims2 with
-      | [: n; m :], [: m' :] -> if m <> m' then dim_mismatch () else Ok [: n :]
-      | [: n; m :], [: m'; k :] -> if m <> m' then dim_mismatch () else Ok [: n; k :]
-      | _ ->
-        Or_error.error_s
-          [%message
-            "infer_dims: Matmul: unsupported matmul dimensions" ~op:(t : Shape.t t)]
-    in
-    { Shape.dims; type_ = T Float }
+    { Shape.dims = shape.output; type_ = type1 }
   | Transpose { dims; type_ } ->
+    let rank = Iarray.length dims in
+    if rank < 2
+    then
+      Or_error.error_s
+        [%message
+          "infer_dims: Transpose: unsupported transpose dimensions" ~op:(t : Shape.t t)]
+    else Ok { dims = Iarray.map (transpose_axes ~rank) ~f:(Iarray.get dims); type_ }
+  | Permute { value = { dims; type_ }; axes } ->
+    if [%equal: int iarray]
+         (Iarray.sort axes ~compare:Int.compare)
+         (Iarray.init (Iarray.length dims) ~f:Fn.id)
+    then Ok { dims = Iarray.map axes ~f:(Iarray.get dims); type_ }
+    else
+      Or_error.error_s
+        [%message "infer_dims: Permute: invalid permutation" ~op:(t : Shape.t t)]
+  | Sum { value = { dims; type_ }; dims = axes; keep_dims }
+  | Max { value = { dims; type_ }; dims = axes; keep_dims }
+  | Min { value = { dims; type_ }; dims = axes; keep_dims } ->
+    let%bind.Or_error () = require_float type_ in
     let%map.Or_error dims =
-      match dims with
-      | [: n; k :] -> Ok [: k; n :]
-      | _ ->
-        Or_error.error_s
-          [%message
-            "infer_dims: Transpose: unsupported transpose dimensions" ~op:(t : Shape.t t)]
-    in
-    { Shape.dims; type_ }
-  | Sum { value = { dims; type_ }; dims = dims_to_sum; keep_dims } ->
-    let%bind.Or_error () =
-      match type_ with
-      | T Float -> Ok ()
-      | T Bool ->
-        Or_error.error_s
-          [%message "infer_shape: Sum: Bool not supported" ~op:(t : Shape.t t)]
-    in
-    let%map.Or_error dims =
-      match dims_to_sum with
+      match axes with
       | `All -> Ok (if keep_dims then Iarray.map dims ~f:(fun _ -> 1) else [::])
-      | `Just dims_to_sum ->
+      | `Just axes ->
         let dims_length = Iarray.length dims in
         (* Validate bounds, then normalize negative dims, then reject duplicates - the
            duplicate check must run *after* normalization so that sign-aliased dims (e.g.
            0 and -rank on the same axis) are caught, not just literal repeats. *)
         let%bind.Or_error () =
           match
-            Nonempty_list.for_all dims_to_sum ~f:(fun dim ->
+            Nonempty_list.for_all axes ~f:(fun dim ->
               dim < dims_length && dims_length + dim >= 0)
           with
           | true -> Ok ()
@@ -221,7 +403,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
               [%message "infer_dims: dims out of bounds" ~op:(t : Shape.t t)]
         in
         let normalized_dims =
-          Nonempty_list.map dims_to_sum ~f:(fun dim ->
+          Nonempty_list.map axes ~f:(fun dim ->
             if dim < 0 then dims_length + dim else dim)
         in
         let%map.Or_error () =
@@ -230,24 +412,24 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
           then
             Or_error.error_s
               [%message
-                "infer_dims: Sum: duplicate reduction dimension" ~op:(t : Shape.t t)]
+                [%string
+                  "infer_dims: %{Variants.to_name t}: duplicate reduction dimension"]
+                  ~op:(t : Shape.t t)]
           else Ok ()
         in
-        let dims_to_sum = Nonempty_list.to_list normalized_dims |> Int.Set.of_list in
+        let axes = Nonempty_list.to_list normalized_dims |> Int.Set.of_list in
         if keep_dims
-        then
-          Iarray.mapi dims ~f:(fun index dim ->
-            if Set.mem dims_to_sum index then 1 else dim)
-        else Iarray.filteri dims ~f:(fun index _dim -> not (Set.mem dims_to_sum index))
+        then Iarray.mapi dims ~f:(fun index dim -> if Set.mem axes index then 1 else dim)
+        else Iarray.filteri dims ~f:(fun index _dim -> not (Set.mem axes index))
     in
-    { Shape.dims; type_ = T Float }
+    { Shape.dims; type_ }
   | Broadcast { value = { dims = from_dims; type_ }; dims = to_dims } ->
     let%bind.Or_error () =
-      if Iarray.for_all to_dims ~f:Int.is_positive
+      if Iarray.for_all to_dims ~f:Int.is_non_negative
       then Ok ()
       else
         Or_error.error_s
-          [%message "infer_dims: dims must be positive" ~op:(t : Shape.t t)]
+          [%message "infer_dims: dims must be nonnegative" ~op:(t : Shape.t t)]
     in
     let%bind.Or_error () =
       if Iarray.length to_dims >= Iarray.length from_dims
@@ -295,6 +477,52 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
           [%message "infer_dims: more than one -1 in dims" ~op:(t : Shape.t t)]
     in
     { Shape.dims; type_ }
+  | Slice { value = { dims; type_ }; dim; start; stop } ->
+    let%bind.Or_error dim = normalize_dim dims dim in
+    if start < 0 || stop < start || stop > dims.:(dim)
+    then
+      Or_error.error_s
+        [%message "infer_shape: Slice: invalid interval" ~op:(t : Shape.t t)]
+    else Ok { Shape.dims = Iarray.set dims dim (stop - start); type_ }
+  | Concat { values = { dims; type_ } :: rest; dim } ->
+    let%bind.Or_error dim = normalize_dim dims dim in
+    let%map.Or_error size =
+      List.fold_result rest ~init:dims.:(dim) ~f:(fun size shape ->
+        let other = Shape.dims shape in
+        if (not (Type.Packed.equal type_ (Shape.type_ shape)))
+           || Iarray.length other <> Iarray.length dims
+           || not (Iarray.for_alli other ~f:(fun i n -> i = dim || n = dims.:(i)))
+        then
+          Or_error.error_s
+            [%message "infer_shape: Concat: incompatible shapes" ~op:(t : Shape.t t)]
+        else if other.:(dim) > Int.max_value - size
+        then
+          Or_error.error_s
+            [%message "infer_shape: Concat: dimension overflow" ~op:(t : Shape.t t)]
+        else Ok (size + other.:(dim)))
+    in
+    { Shape.dims = Iarray.set dims dim size; type_ }
+  | Gather { value = { dims; type_ }; dim; indices } ->
+    let%bind.Or_error dim = normalize_dim dims dim in
+    let%map.Or_error () = check_indices ~indices ~size:dims.:(dim) in
+    { Shape.dims = replace_dims dims ~dim ~length:1 ~with_:indices.dims; type_ }
+  | Scatter_add { value = { dims; type_ }; dim; indices; size } ->
+    let%bind.Or_error dim =
+      normalize_scatter_dim ~updates:dims ~indices:indices.dims dim
+    in
+    let length = Iarray.length indices.dims in
+    let%bind.Or_error () = require_float type_ in
+    let%bind.Or_error () =
+      if size < 0
+         || not ([%equal: int iarray] (Iarray.sub dims ~pos:dim ~len:length) indices.dims)
+      then
+        Or_error.error_s
+          [%message
+            "infer_shape: Scatter_add: invalid updates or size" ~op:(t : Shape.t t)]
+      else Ok ()
+    in
+    let%map.Or_error () = check_indices ~indices ~size in
+    { Shape.dims = replace_dims dims ~dim ~length ~with_:[: size :]; type_ }
 ;;
 
 let infer_shape_exn t = infer_shape t |> ok_exn
@@ -303,7 +531,7 @@ module Make_operators (M : sig
     type 'a op := 'a t
     type t [@@deriving sexp_of]
 
-    val of_float : float -> t
+    val of_float : type_:Type.Precision.t -> float -> t
     val eval : t op -> t
     val shape : t -> Shape.t
   end) : Operators_intf.S with type t := M.t = struct
@@ -328,18 +556,51 @@ module Make_operators (M : sig
   let sub a b = eval (Binary (Sub, a, b))
   let mul a b = eval (Binary (Mul, a, b))
   let div a b = eval (Binary (Div, a, b))
+  let maximum a b = eval (Binary (Maximum, a, b))
+  let minimum a b = eval (Binary (Minimum, a, b))
   let eq a b = eval (Binary (Eq, a, b))
   let gt a b = eval (Binary (Gt, a, b))
   let lt a b = eval (Binary (Lt, a, b))
+  let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
   let matmul a b = eval (Matmul (a, b))
   let transpose a = eval (Transpose a)
+  let permute value ~axes = eval (Permute { value; axes })
 
   let sum ?(dims = `All) ?(keep_dims = false) value =
     eval (Sum { value; dims; keep_dims })
   ;;
 
+  let max ?(dims = `All) ?(keep_dims = false) value =
+    eval (Max { value; dims; keep_dims })
+  ;;
+
+  let min ?(dims = `All) ?(keep_dims = false) value =
+    eval (Min { value; dims; keep_dims })
+  ;;
+
   let broadcast value ~dims = eval (Broadcast { value; dims })
   let reshape value ~dims = eval (Reshape { value; dims })
+  let dims value = M.shape value |> Shape.dims
+
+  (* Canonical axes let all backends and transformations index dimensions directly. *)
+  let axis value dim = normalize_dim (dims value) dim |> ok_exn
+
+  let slice value ~dim ~start ~stop =
+    eval (Slice { value; dim = axis value dim; start; stop })
+  ;;
+
+  let concat values ~dim =
+    eval (Concat { values; dim = axis (Nonempty_list.hd values) dim })
+  ;;
+
+  let gather value ~dim ~indices = eval (Gather { value; dim = axis value dim; indices })
+
+  let scatter_add value ~dim ~indices ~size =
+    let dim =
+      normalize_scatter_dim ~updates:(dims value) ~indices:(dims indices) dim |> ok_exn
+    in
+    eval (Scatter_add { value; dim; indices; size })
+  ;;
 
   module O = struct
     let ( ~- ) = neg
@@ -352,42 +613,64 @@ module Make_operators (M : sig
     let ( < ) = lt
   end
 
-  let dims value = M.shape value |> Shape.dims
-  let scale value float = O.(value * broadcast (M.of_float float) ~dims:(dims value))
-  let length value = Iarray.fold (dims value) ~init:1 ~f:( * )
-
-  let mean ?dims:over_dims ?keep_dims value =
-    let sum = sum ?dims:over_dims ?keep_dims value in
-    let reduction_factor = length value / length sum |> Int.to_float |> M.of_float in
-    O.(sum / broadcast reduction_factor ~dims:(dims sum))
+  let scalar_like value x =
+    let type_ = Type.Packed.float_exn (M.shape value).type_ in
+    M.of_float ~type_ x
   ;;
 
-  let var ?dims:over_dims ?keep_dims ?(correction = true) value =
-    let mean =
-      mean ?dims:over_dims ~keep_dims:true value |> broadcast ~dims:(dims value)
+  let scale value float =
+    O.(value * broadcast (scalar_like value float) ~dims:(dims value))
+  ;;
+
+  let divide_by_count sum ~input ~axes ~correction =
+    (* An empty batch can make the input and output lengths both zero. Count elements in
+       one reduction slice directly, after [sum] validates the axes. *)
+    let shape = dims input in
+    let count =
+      match axes with
+      | `All -> Iarray.fold shape ~init:1 ~f:( * )
+      | `Just axes ->
+        Nonempty_list.fold axes ~init:1 ~f:(fun n i -> n * shape.:(axis input i))
     in
+    let divisor =
+      match correction with
+      | true -> Int.max 0 (count - 1)
+      | false -> count
+    in
+    let divisor = scalar_like sum (Int.to_float divisor) in
+    O.(sum / broadcast divisor ~dims:(dims sum))
+  ;;
+
+  let mean ?dims:(axes = `All) ?keep_dims value =
+    sum ~dims:axes ?keep_dims value
+    |> divide_by_count ~input:value ~axes ~correction:false
+  ;;
+
+  let var ?dims:(axes = `All) ?keep_dims ?(correction = true) value =
+    let mean = mean ~dims:axes ~keep_dims:true value |> broadcast ~dims:(dims value) in
     let diff = O.(value - mean) in
-    let diff_squared = O.(diff * diff) in
-    let sum = sum ?dims:over_dims ?keep_dims diff_squared in
-    let reduction_factor = length value / length sum in
-    let reduction_factor =
-      (if correction then reduction_factor - 1 else reduction_factor)
-      |> Int.to_float
-      |> M.of_float
-    in
-    O.(sum / broadcast reduction_factor ~dims:(dims sum))
+    sum ~dims:axes ?keep_dims O.(diff * diff)
+    |> divide_by_count ~input:value ~axes ~correction
   ;;
 
   let std ?dims ?keep_dims ?correction value =
     var ?dims ?keep_dims ?correction value |> sqrt
   ;;
 
-  (* TODO: subtract max to avoid overflow *)
   let softmax ~dim value =
-    let exp_value = exp value in
-    let sum_exp_value =
-      sum exp_value ~dims:(`Just [ dim ]) ~keep_dims:true |> broadcast ~dims:(dims value)
-    in
-    O.(exp_value / sum_exp_value)
+    let shape = M.shape value in
+    let dims = `Just (Nonempty_list.singleton dim) in
+    match Iarray.mem shape.dims 0 ~equal:Int.equal with
+    | true ->
+      (* Check the axis and element type without materializing a reduction or broadcasting
+         into an empty dimension. *)
+      ignore (infer_shape_exn (Max { value = shape; dims; keep_dims = true }) : Shape.t);
+      value
+    | false ->
+      let expand x = broadcast x ~dims:shape.dims in
+      let peak = max value ~dims ~keep_dims:true |> expand in
+      let weights = exp O.(value - peak) in
+      let total = sum weights ~dims ~keep_dims:true |> expand in
+      O.(weights / total)
   ;;
 end

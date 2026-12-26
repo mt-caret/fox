@@ -1,0 +1,17 @@
+#reset_line_numbers_after_expect true;;
+#directory "../lib/core/.fox_core.objs/byte";;
+
+let retain_borrowed_payload () =
+  let saved = ref None in
+  Fox_core.Value.Private.Backend.create
+    ~shape:(fun _ -> assert false)
+    ~download:(fun (payload : string ref) ->
+      saved := Some payload;
+      assert false)
+[%%expect {|
+Line _, characters _-_:
+Error: This value is local to the parent region
+       but is expected to be global
+         because it is contained (via constructor Some) in the value at file "modes.mlt", line 6, characters 15-27
+         which is expected to be global.
+|}]

@@ -1,20 +1,85 @@
-# Fox - Functional OCaml + XLA
+# Fox
 
-Fox is an OCaml library for automatic differentiation and numerical computing,
-inspired heavily by Jax. It provides a flexible framework for automatically
-differentiating and XLA-jit-compiling tensor-based computations.
+Fox is an experimental OCaml library for tensor operations, forward and reverse
+automatic differentiation, and JIT compilation with OpenXLA. Programs can run
+eagerly, through Torch, or compiled for CPU or CUDA.
 
-Please note that this library is still under active development and lacks
-many features.
+## Batched attention
 
-## Available features
+For an input of shape `[batch; tokens; features]`, gather a subset of keys
+and differentiate the sum of the context vectors. Repeated keys receive
+all their gradient contributions.
 
-- **Automatic Differentiation**: Support for forward-mode and reverse-mode automatic differentiation
-- **Higher-Order Derivatives**: Compute nth-order derivatives of functions
-- **JIT Compilation**: Just-in-time compilation to XLA
-- **Tree-based Value Representation**: Efficient handling of complex data structures through tree-based representations
+```ocaml
+open! Core
+open! Fox_core
 
-<!-- TODO: add usage example -->
+let attention ~indices x =
+  let keys = Value.gather x ~dim:1 ~indices in
+  let scores = Value.matmul x (Value.transpose keys) in
+  Value.matmul (Value.softmax scores ~dim:(-1)) keys
+;;
+
+let gradient (x, indices) =
+  grad' ~x ~f:(fun x -> Value.sum (attention ~indices x))
+;;
+
+let run =
+  Staged.unstage
+    (Fox_jit.jit (module Value.Tuple2) (module Value) ~f:gradient ())
+;;
+
+let x =
+  Tensor.normal ~dims:[: 2; 4; 8 :] ~rng:(Splittable_random.of_int 42) ()
+  |> Value.of_tensor
+;;
+
+let dx = run (x, Value.indices [: 2; 0; 2 :])
+```
+
+`Value.indices` creates an Int64 vector. An index tensor of any rank replaces
+the selected axis with its own dimensions. For example, gathering rows of an
+embedding table with `[batch; time]` token IDs produces `[batch; time; width]`.
+Changing only the IDs reuses the compiled program. Invalid indices raise
+by default. The underlying gather and scatter-add both clamp to the
+nearest endpoint, so the operations remain transposes.
+
+Fox supports `Float` (float64), `Float32`, `Bool` and `Int64`. Only floating-point
+values have tangents. Typed `Float32` tensors use OxCaml's native `float32` scalars.
+For example, `Tensor.of_list Float32 [ 1.0s; 2.0s ]` builds a vector and
+`Value.of_float32 1.0s` builds a scalar. Use `Value.scalar_like x 1.` to match
+the precision of `x`. Mixing precisions raises an error.
+
+`Tensor.Typed.F32`, `F64` and `I64` operate on the same tensors with unboxed
+scalars. For example, `Tensor.Typed.F32.of_iarray [: #1.0s; #2.0s :]` builds
+a vector and `Value.of_f32 #1.0s` builds a scalar.
+
+## JIT tracing
+
+Fox traces the OCaml function once per input tree structure, shape and
+element type. Later calls reuse that trace and its captured values, so
+side effects in the function run only when Fox traces it.
+
+Pass changing weights, learning rates and random keys as inputs.
+If your function needs to read a reference on every call, use
+`~retrace:true`. Fox can still reuse compiled code for equivalent traces.
+
+## Examples
+
+After [building](#building), train a small model from scratch. The first run
+downloads and verifies the selected dataset. Append `-cuda` to run on the GPU.
+
+```bash
+opam exec -- dune exec example/fox_examples.exe -- nanogpt -train  # Tiny Shakespeare
+opam exec -- dune exec example/fox_examples.exe -- whisper -train  # spoken digits
+opam exec -- dune exec example/fox_examples.exe -- vit -train      # MNIST
+opam exec -- dune exec example/fox_examples.exe -- gcn -train      # Cora
+```
+
+For an offline run, replace `-train` with `-check-training` to fit a synthetic
+task, or omit it to check inference and gradients across backends.
+See [training examples](example/README.md) for datasets, results, and the
+separate MNIST classifier.
 
 ## Building
 
@@ -50,7 +115,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/2cc5d741b7afab83ef30c91ac981af167df35c0b)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/cc80a6c94a73a50bfe2b4df8891d66a369ae112f)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader checks that the adapter ABI matches the bindings.
 
@@ -61,17 +126,42 @@ export OPENXLA_LIBRARY="${OPENXLA_LIBRARY:-$PWD/_openxla/libopenxla.so}"
 opam exec -- dune build @default @runtest @fmt
 ```
 
-### Optional CUDA execution
+### Device values and CUDA
 
 `Fox_jit.jit` and `Fox_jit.jit'` default to a shared CPU client. Pass
 `~client:(Openxla.Client.gpu ())` to compile and run on an NVIDIA GPU.
-JIT inputs are floats. Constants and results can also be boolean.
-Each invocation releases its temporary device buffers as the results are
-copied back to the host. For compatible elementwise updates, the JIT lets
-OpenXLA reuse a temporary input allocation for the result. Host tensors
-remain usable. Compiled executables stay cached across calls.
+Use a compiled function and its device values from one domain at a time.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/2cc5d741b7afab83ef30c91ac981af167df35c0b/docs/building.md#cuda)
+JIT results stay on the device by default, including on CPU. Pass them directly
+to another JIT call on the same client. Printing, `Value.to_tensor_exn` and
+ordinary eager operations copy data back on demand. Fox runs eager operations
+on the host even when the JIT targets CUDA. Use ``~result:`Host`` to request host
+results directly. To track copies, create a counter with `Fox_jit.Transfers.create ()`
+and pass it as `~transfers`.
+
+For training loops, donate the old weights and optimizer state when the next
+step replaces them. OpenXLA can reuse their allocations, which reduces both
+peak memory and GC work. Call `Fox_jit.release` for immediate cleanup of other
+buffers. The bindings also report buffer sizes to OxCaml's GC on CPU and CUDA.
+The GC reclaims dropped buffers automatically, with timing that depends on
+the runtime settings.
+
+```ocaml
+let step =
+  Staged.unstage
+    (Fox_jit.jit' ~donate:List.return ~f:(fun x -> Value.neg x) ())
+;;
+
+let next = step dx
+let () = Fox_jit.release next
+```
+
+Donation consumes the chosen device values, including any OCaml aliases.
+Reading `dx` after this step raises, even if a device-side check fails.
+Host inputs remain usable. To upload weights once before training, use
+`Fox_jit.device_put`.
+
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/cc80a6c94a73a50bfe2b4df8891d66a369ae112f/docs/building.md#cuda)
 at the pinned revision. With the toolkit on the runtime search paths,
 set `OPENXLA_GPU_PLUGIN` to the resulting `pjrt_c_api_gpu_plugin.so` and run
 `opam exec -- dune build @runtest-gpu --force`.
@@ -92,23 +182,3 @@ LIBTORCH=$PWD/libtorch opam install . --deps-only --with-test
 opam install ocamlformat
 opam lock .
 ```
-
-## TODO
-
-- [x] Support non-singleton tensors in vjp
-- [x] Better shape and type story
-- [x] Basic tensor operations for simple neural network example
-  - [x] 2d matmuls
-  - [x] sum
-  - [x] random other things
-- [x] Print XLA HLO module
-- [ ] Add JIT caching story
-- [ ] Pytorch backend
-- [x] Testing framework for diffing op backends (XLA, Pytorch, OCaml)
-  - [x] Quickcheck generators
-  - [x] Diff XLA backend and OCaml
-  - [ ] Diff OCaml/XLA vjp and Pytorch
-- [ ] Support various types (ints, bools, etc.)
-- [ ] Shape inference?
-- [ ] Mixed-precision support
-- [ ] Custom operator support

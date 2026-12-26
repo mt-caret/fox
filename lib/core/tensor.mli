@@ -1,6 +1,7 @@
 (** A multi-dimensional array of values *)
 
 open! Core
+open! Ox_kernel
 
 module Typed : sig
   type 'a t [@@deriving sexp_of]
@@ -26,15 +27,55 @@ module Typed : sig
 
   val create : 'a Type.t -> dims:int iarray -> 'a -> 'a t
   val init : 'a Type.t -> dims:int iarray -> f:(int iarray -> 'a) -> 'a t
+
+  (** These constructors use [Float]. For example, use [create Float32 ~dims 0.0s] for a
+      float32 tensor of zeros. *)
   val zeros : dims:int iarray -> float t
+
   val ones : dims:int iarray -> float t
   val arange : int -> float t
   val map : 'b Type.t -> 'a t -> f:('a -> 'b) -> 'b t
   val mapi : 'b Type.t -> 'a t -> f:(int iarray -> 'a -> 'b) -> 'b t
+
+  (** When both inputs are floating-point tensors, their precision must match. *)
   val map2 : 'c Type.t -> 'a t -> 'b t -> f:('a -> 'b -> 'c) -> 'c t
+
   val iter : 'a t -> f:('a -> unit) -> unit
   val iteri : 'a t -> f:(int iarray -> 'a -> unit) -> unit
   val allclose : ?equal_nan:bool -> 'a t -> 'a t -> bool
+
+  (** These specializations operate directly on the same storage as the boxed API. For
+      example, [F32.get t index] returns an [f32] for a [float32 t]. Use [of_iarray] for
+      unboxed literals since ordinary lists hold boxed values. *)
+
+  [%%template:
+  module type Unboxed := sig
+    type t
+    type elt : k
+
+    val item : t -> elt [@@zero_alloc]
+    val get : t -> int iarray @ local -> elt [@@zero_alloc]
+    val set : t -> int iarray @ local -> elt -> unit [@@zero_alloc]
+    val fill : t -> elt -> unit [@@zero_alloc]
+    val of_lit : elt -> t
+    val create : dims:int iarray -> elt -> t
+    val init : dims:int iarray -> f:(int iarray -> elt) -> t
+    val of_iarray : elt iarray -> t
+
+    (** Copy all elements in row-major order, flattening the dimensions. *)
+    val to_iarray : t -> elt iarray
+
+    val map : t -> f:(elt -> elt) -> t
+    val mapi : t -> f:(int iarray -> elt -> elt) -> t
+    val map2 : t -> t -> f:(elt -> elt -> elt) -> t
+    val iter : t -> f:(elt -> unit) -> unit
+    val iteri : t -> f:(int iarray -> elt -> unit) -> unit
+  end
+  [@@kind k = (float32, float64, bits64)]
+
+  module F32 : Unboxed [@kind float32] with type t = float32 t and type elt = f32
+  module F64 : Unboxed [@kind float64] with type t = float t and type elt = f64
+  module I64 : Unboxed [@kind bits64] with type t = int64 t and type elt = i64]
 end
 
 type t = T : 'a Typed.t -> t [@@deriving sexp_of]
@@ -54,13 +95,28 @@ val init : 'a Type.t -> dims:int iarray -> f:(int iarray -> 'a) -> t
 val of_list : 'a Type.t -> 'a list -> t
 val of_list2_exn : 'a Type.t -> 'a list list -> t
 val of_lit : 'a Type.t -> 'a -> t
+
+(** Convert an OCaml [float] to a scalar of the requested precision (default [Float]). *)
+val of_float : ?type_:Type.Precision.t -> float -> t
+
 val zeros : dims:int iarray -> t
+val zeros_of_shape : Shape.t -> t
+
+(** Compare tensors of the same shape and element type. Float32 comparisons have absolute
+    tolerance [1e-6] and relative tolerance [1e-5]. *)
 val allclose : ?equal_nan:bool -> t -> t -> bool
+
+(** A rank-one int64 tensor for indexing. *)
+val indices : int iarray -> t
+
+(** Raise [Invalid_argument] if an index is outside the interval [0 <= i < size]. *)
+val check_indices_exn : t -> size:int -> unit
 
 include Operators_intf.S with type t := t
 
 val normal
-  :  ?mean:float
+  :  ?type_:Type.Precision.t
+  -> ?mean:float
   -> ?std:float
   -> dims:int iarray
   -> rng:Splittable_random.t
@@ -75,20 +131,42 @@ module Just_shape : sig
   type nonrec t = t [@@deriving sexp_of]
 end
 
+module For_testing : sig
+  (** Evaluate a raw operation with valid shapes and normalized axes. Out-of-bounds
+      indices are clamped to the nearest endpoint. *)
+  val eval_unchecked : t Op.t -> t
+end
+
 module Private : sig
   val to_bigarray
     :  float Typed.t
     -> (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Genarray.t
 
+  val to_float32_bigarray
+    :  float32 Typed.t
+    -> (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
   val to_char_bigarray
     :  bool Typed.t
     -> (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
+  val to_int64_bigarray
+    :  int64 Typed.t
+    -> (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Genarray.t
 
   val of_float_bigarray
     :  (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Genarray.t
     -> float Typed.t
 
+  val of_float32_bigarray
+    :  (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
+    -> float32 Typed.t
+
   val of_char_bigarray
     :  (char, Bigarray.int8_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
     -> bool Typed.t
+
+  val of_int64_bigarray
+    :  (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Genarray.t
+    -> int64 Typed.t
 end

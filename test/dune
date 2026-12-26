@@ -1,6 +1,26 @@
 (library
  (name fox_test)
  (inline_tests)
- (libraries core expect_test_helpers_core fox_core fox_jit fox_torch openxla)
+ (libraries
+  core
+  expect_test_helpers_core
+  fox_core
+  fox_jit
+  fox_torch
+  openxla
+  ox.kernel
+  unboxed.float32)
  (preprocess
   (pps ppx_jane)))
+
+; Check that backend callbacks cannot retain borrowed payloads.
+
+(rule
+ (alias runtest)
+ (deps
+  modes.mlt
+  (glob_files ../lib/core/.fox_core.objs/byte/*.cmi))
+ (action
+  (progn
+   (run %{bin:ocaml-expect} -diff-cmd - modes.mlt)
+   (diff? modes.mlt modes.mlt.corrected))))

@@ -26,7 +26,12 @@
   ppx_typed_fields
   splittable_random
   openxla
+  ox
+  unboxed
+  unboxed_indexing
+  unique
   torch
+  (toplevel_expect_test :with-test)
   (ocamlformat :with-dev-setup)
   (odoc
    (or :with-doc :with-dev-setup))

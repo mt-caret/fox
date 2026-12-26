@@ -1,0 +1,33 @@
+(** Shared layers for the examples. *)
+
+open! Core
+open! Fox_core
+
+(** Each seed identifies one trainable tensor with a fixed shape. *)
+type params = seed:int -> int iarray -> Value.t
+
+(** Deterministic parameters for the float64 reference checks. *)
+val weight : params
+
+(** Project the last dimension, adding a bias by default. *)
+val linear : ?bias:bool -> params:params -> seed:int -> width:int -> Value.t -> Value.t
+
+(** Affine layer normalization over the last dimension. *)
+val norm : params:params -> seed:int -> Value.t -> Value.t
+
+(** Tanh approximation to GELU. *)
+val gelu : Value.t -> Value.t
+
+(** Pre-normalized multi-head attention and a feed-forward network, both with residual
+    connections. With [memory], also attend to the encoder output between self-attention
+    and the feed-forward network. Inputs have shape [batch, time, width]. Only
+    self-attention uses the optional causal mask. *)
+val block
+  :  ?causal:bool
+  -> ?memory:Value.t
+  -> ?key_bias:bool
+  -> params:params
+  -> seed:int
+  -> heads:int
+  -> Value.t
+  -> Value.t

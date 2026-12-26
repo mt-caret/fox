@@ -12,11 +12,13 @@ module Def : sig
 
   include Hashable.S with type t := t
 
-  (* TODO: change [dims] to [shape] *)
+  (** [leaf ~dims] describes a float tensor. *)
   val leaf : dims:int iarray -> t
+
+  val leaf_of_shape : Shape.t -> t
   val node : t String.Map.t -> t
   val length : t -> int
-  val flatten : t -> int iarray list
+  val flatten : t -> Shape.t list
 end
 
 val to_def : t -> Def.t

@@ -7,6 +7,7 @@ module Shape = Shape
 module Tensor = Tensor
 module Treeable = Treeable
 module Treeable_intf = Treeable_intf
+module Type = Type
 module Value = Value
 module Value_tree = Value_tree
 include Handler

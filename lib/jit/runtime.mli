@@ -1,0 +1,33 @@
+(** Owns the OpenXLA clients, device buffers and transfers for blocking execution. *)
+
+open! Core
+open! Fox_core
+
+module Transfers : sig
+  type t [@@deriving sexp_of]
+
+  val create : unit -> t
+  val uploads : t -> int
+  val downloads : t -> int
+  val uploaded_elements : t -> int
+  val downloaded_elements : t -> int
+  val donations : t -> int
+end
+
+val device_put : ?client:Openxla.Client.t -> ?transfers:Transfers.t -> Value.t -> Value.t
+val is_device : Value.t -> bool
+val release : Value.t -> unit
+
+(** [donors] are parameter positions. If [checked], the last output is the bounds
+    predicate. It is read by the runtime and never returned to the caller. *)
+val compile
+  :  ?client:Openxla.Client.t
+  -> out_shapes:Shape.t list
+  -> checked:bool
+  -> donors:int list
+  -> Openxla.Computation.t
+  -> transfers:Transfers.t
+  -> result:[ `Device | `Host ]
+  -> Value.t list
+  -> Value.t list
+  -> Value.t list

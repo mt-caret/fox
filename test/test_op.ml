@@ -7,6 +7,14 @@ open! Fox_core
 let infer op = Op.infer_shape op |> [%sexp_of: Shape.t Or_error.t] |> print_s
 let f dims : Shape.t = { dims; type_ = T Float }
 let b dims : Shape.t = { dims; type_ = T Bool }
+let ids dims : Shape.t = { dims; type_ = T Int64 }
+
+let reject op =
+  match Op.infer_shape op with
+  | Error _ -> ()
+  | Ok shape ->
+    raise_s [%message "invalid shape accepted" (op : Shape.t Op.t) (shape : Shape.t)]
+;;
 
 let%expect_test "sum: reduction-dim bounds (regression: bounds check was a no-op)" =
   (* Out-of-bounds positive and negative reduction dims must be rejected, not silently
@@ -86,6 +94,34 @@ let%expect_test "sum: dims, keep_dims, duplicates" =
     |}]
 ;;
 
+let%expect_test "select and extrema shape inference" =
+  let dims = [: 2; 3 :] in
+  infer (Select { mask = b [::]; on_true = b dims; on_false = b dims });
+  [%expect {| (Ok ((dims (2 3)) (type_ Bool))) |}];
+  infer (Select { mask = b dims; on_true = f dims; on_false = f dims });
+  [%expect {| (Ok ((dims (2 3)) (type_ Float))) |}];
+  infer (Max { value = f dims; dims = `Just [ -1 ]; keep_dims = true });
+  [%expect {| (Ok ((dims (2 1)) (type_ Float))) |}];
+  infer (Min { value = f dims; dims = `All; keep_dims = false });
+  [%expect {| (Ok ((dims ()) (type_ Float))) |}]
+;;
+
+let%test_unit "select and extrema reject invalid types and dimensions" =
+  let dims = [: 2; 3 :] in
+  List.iter
+    [ Op.Select { mask = f dims; on_true = f dims; on_false = f dims }
+    ; Select { mask = b [: 3 :]; on_true = f dims; on_false = f dims }
+    ; Select { mask = b dims; on_true = f dims; on_false = b dims }
+    ; Select { mask = b dims; on_true = f dims; on_false = f [::] }
+    ; Binary (Maximum, f dims, f [: 3 :])
+    ; Binary (Minimum, b dims, b dims)
+    ; Max { value = f dims; dims = `Just [ 1; -1 ]; keep_dims = false }
+    ; Min { value = f dims; dims = `Just [ -3 ]; keep_dims = true }
+    ; Min { value = b dims; dims = `All; keep_dims = true }
+    ]
+    ~f:reject
+;;
+
 let%expect_test "broadcast: rank padding and dim stretching" =
   infer (Broadcast { value = f [: 3 :]; dims = [: 2; 3 :] });
   [%expect {| (Ok ((dims (2 3)) (type_ Float))) |}];
@@ -109,13 +145,16 @@ let%expect_test "broadcast: rank padding and dim stretching" =
      ("infer_dims: can't broadcast to a larger rank"
       (op (Broadcast (value ((dims (2 3)) (type_ Float))) (dims (3))))))
     |}];
-  (* Target dims must be positive. *)
   infer (Broadcast { value = f [: 3 :]; dims = [: 0; 3 :] });
+  [%expect {| (Ok ((dims (0 3)) (type_ Float))) |}];
+  infer (Broadcast { value = f [: 1; 3 :]; dims = [: 0; 3 :] });
+  [%expect {| (Ok ((dims (0 3)) (type_ Float))) |}];
+  infer (Broadcast { value = f [: 3 :]; dims = [: -1; 3 :] });
   [%expect
     {|
     (Error
-     ("infer_dims: dims must be positive"
-      (op (Broadcast (value ((dims (3)) (type_ Float))) (dims (0 3))))))
+     ("infer_dims: dims must be nonnegative"
+      (op (Broadcast (value ((dims (3)) (type_ Float))) (dims (-1 3))))))
     |}]
 ;;
 
@@ -152,6 +191,133 @@ let%expect_test "reshape: explicit and inferred (-1) dims" =
     |}]
 ;;
 
+let%expect_test "indexing: shape inference and bounds" =
+  let matrix = f [: 2; 3 :] in
+  let slice ~dim ~start ~stop = infer (Slice { value = matrix; dim; start; stop }) in
+  slice ~dim:(-1) ~start:1 ~stop:3;
+  slice ~dim:0 ~start:2 ~stop:2;
+  infer (Concat { values = [ matrix; f [: 2; 1 :]; matrix ]; dim = -1 });
+  infer (Gather { value = b [: 2; 3; 4 :]; dim = 1; indices = ids [: 2 :] });
+  infer (Scatter_add { value = matrix; dim = 0; indices = ids [: 2 :]; size = 4 });
+  [%expect
+    {|
+    (Ok ((dims (2 2)) (type_ Float)))
+    (Ok ((dims (0 3)) (type_ Float)))
+    (Ok ((dims (2 7)) (type_ Float)))
+    (Ok ((dims (2 2 4)) (type_ Bool)))
+    (Ok ((dims (4 3)) (type_ Float)))
+    |}];
+  slice ~dim:2 ~start:0 ~stop:1;
+  slice ~dim:(-3) ~start:0 ~stop:1;
+  slice ~dim:1 ~start:(-1) ~stop:1;
+  slice ~dim:1 ~start:2 ~stop:1;
+  slice ~dim:1 ~start:0 ~stop:4;
+  [%expect
+    {|
+    (Error ("dimension out of bounds" (dim 2) (dims (2 3))))
+    (Error ("dimension out of bounds" (dim -3) (dims (2 3))))
+    (Error
+     ("infer_shape: Slice: invalid interval"
+      (op
+       (Slice (value ((dims (2 3)) (type_ Float))) (dim 1) (start -1) (stop 1)))))
+    (Error
+     ("infer_shape: Slice: invalid interval"
+      (op
+       (Slice (value ((dims (2 3)) (type_ Float))) (dim 1) (start 2) (stop 1)))))
+    (Error
+     ("infer_shape: Slice: invalid interval"
+      (op
+       (Slice (value ((dims (2 3)) (type_ Float))) (dim 1) (start 0) (stop 4)))))
+    |}];
+  List.iter
+    [ f [: 2 :]; f [: 3; 3 :]; b [: 2; 3 :] ]
+    ~f:(fun other -> infer (Concat { values = [ matrix; other ]; dim = 1 }));
+  [%expect
+    {|
+    (Error
+     ("infer_shape: Concat: incompatible shapes"
+      (op
+       (Concat (values (((dims (2 3)) (type_ Float)) ((dims (2)) (type_ Float))))
+        (dim 1)))))
+    (Error
+     ("infer_shape: Concat: incompatible shapes"
+      (op
+       (Concat
+        (values (((dims (2 3)) (type_ Float)) ((dims (3 3)) (type_ Float))))
+        (dim 1)))))
+    (Error
+     ("infer_shape: Concat: incompatible shapes"
+      (op
+       (Concat
+        (values (((dims (2 3)) (type_ Float)) ((dims (2 3)) (type_ Bool))))
+        (dim 1)))))
+    |}]
+;;
+
+let%expect_test "gather and scatter-add replace matching spans of dimensions" =
+  let indices = ids [: 5; 6 :] in
+  infer (Gather { value = f [: 2; 3; 4 :]; dim = -2; indices });
+  infer (Scatter_add { value = f [: 2; 5; 6; 4 :]; dim = -2; indices; size = 3 });
+  infer (Gather { value = ids [: 3 :]; dim = 0; indices = ids [::] });
+  infer (Scatter_add { value = f [::]; dim = -1; indices = ids [::]; size = 3 });
+  let indices = ids [: 0; 5 :] in
+  infer (Gather { value = f [: 2; 0; 3 :]; dim = 1; indices });
+  infer (Scatter_add { value = f [: 2; 0; 5; 3 :]; dim = 1; indices; size = 0 });
+  [%expect
+    {|
+    (Ok ((dims (2 5 6 4)) (type_ Float)))
+    (Ok ((dims (2 3 4)) (type_ Float)))
+    (Ok ((dims ()) (type_ Int64)))
+    (Ok ((dims (3)) (type_ Float)))
+    (Ok ((dims (2 0 5 3)) (type_ Float)))
+    (Ok ((dims (2 0 3)) (type_ Float)))
+    |}]
+;;
+
+let%test_unit "indexing rejects invalid axes, mismatched updates and non-integer indices" =
+  let value = f [: 2; 3 :] in
+  let indices = ids [: 2; 3 :] in
+  List.iter
+    [ Op.Gather { value = f [::]; dim = 0; indices }
+    ; Gather { value; dim = 0; indices = f [::] }
+    ; Gather { value; dim = 1; indices = b [: 2 :] }
+    ; Gather { value = f [: 0 :]; dim = 0; indices = ids [::] }
+    ; Scatter_add { value; dim = 0; indices = f [: 2 :]; size = 2 }
+    ; Scatter_add { value; dim = 0; indices = ids [: 3; 2 :]; size = 1 }
+    ; Scatter_add { value = f [: 6 :]; dim = 0; indices; size = 1 }
+    ; Scatter_add { value; dim = -2; indices; size = 1 }
+    ; Scatter_add { value; dim = 0; indices; size = -1 }
+    ; Scatter_add { value; dim = 0; indices; size = 0 }
+    ]
+    ~f:reject
+;;
+
+let%test_unit "gather and its transpose report the same exclusive index bound" =
+  let value = f [: 2; 7; 4 :] in
+  let indices = ids [: 5; 6 :] in
+  let gather = Op.Gather { value; dim = -2; indices } in
+  let updates = Op.infer_shape_exn gather in
+  let scatter = Op.Scatter_add { value = updates; dim = -2; indices; size = 7 } in
+  let bound op = Op.index_bound op ~dims:Shape.dims in
+  [%test_eq: (Shape.t * int) option] (bound gather) (Some (indices, 7));
+  [%test_eq: (Shape.t * int) option] (bound scatter) (bound gather);
+  [%test_eq: (Shape.t * int) option] (bound (Transpose value)) None
+;;
+
+let%test_unit "integer tensors cannot serve as masks or arithmetic operands" =
+  let value = ids [: 2; 2 :] in
+  List.iter
+    [ Op.Unary (Neg, value)
+    ; Binary (Add, value, value)
+    ; Matmul (value, value)
+    ; Select { mask = value; on_true = value; on_false = value }
+    ; Sum { value; dims = `All; keep_dims = false }
+    ; Max { value; dims = `All; keep_dims = false }
+    ; Scatter_add { value; dim = 0; indices = ids [: 2 :]; size = 2 }
+    ]
+    ~f:reject
+;;
+
 let%expect_test "matmul: rank and contraction-dim checks" =
   infer (Matmul (f [: 2; 3 :], f [: 3; 4 :]));
   [%expect {| (Ok ((dims (2 4)) (type_ Float))) |}];
@@ -172,21 +338,42 @@ let%expect_test "matmul: rank and contraction-dim checks" =
      ("infer_dims: Matmul: dims mismatch"
       (op (Matmul ((dims (2 3)) (type_ Float)) ((dims (4 5)) (type_ Float))))))
     |}];
-  (* A rank-1 left operand is unsupported. *)
   infer (Matmul (f [: 3 :], f [: 3 :]));
-  [%expect
-    {|
-    (Error
-     ("infer_dims: Matmul: unsupported matmul dimensions"
-      (op (Matmul ((dims (3)) (type_ Float)) ((dims (3)) (type_ Float))))))
-    |}];
-  (* Rank-3 is unsupported (no batching). *)
+  infer (Matmul (f [: 3 :], f [: 3; 4 :]));
   infer (Matmul (f [: 2; 3; 4 :], f [: 4; 5 :]));
+  infer (Matmul (f [: 2; 3; 4 :], f [: 4 :]));
+  infer (Matmul (f [: 3 :], f [: 2; 3; 4 :]));
+  infer (Matmul (f [: 2; 1; 3; 4 :], f [: 1; 5; 4; 6 :]));
+  infer (Matmul (f [: 2; 5; 3; 4 :], f [: 5; 4; 6 :]));
+  [%expect
+    {|
+    (Ok ((dims ()) (type_ Float)))
+    (Ok ((dims (4)) (type_ Float)))
+    (Ok ((dims (2 3 5)) (type_ Float)))
+    (Ok ((dims (2 3)) (type_ Float)))
+    (Ok ((dims (2 4)) (type_ Float)))
+    (Ok ((dims (2 5 3 6)) (type_ Float)))
+    (Ok ((dims (2 5 3 6)) (type_ Float)))
+    |}];
+  infer (Matmul (f [::], f [: 3 :]));
+  infer (Matmul (f [: 3 :], f [::]));
+  infer (Matmul (f [: 2; 3; 4 :], f [: 2; 1; 5 :]));
+  infer (Matmul (f [: 2; 5; 3; 4 :], f [: 2; 4; 6 :]));
   [%expect
     {|
     (Error
-     ("infer_dims: Matmul: unsupported matmul dimensions"
-      (op (Matmul ((dims (2 3 4)) (type_ Float)) ((dims (4 5)) (type_ Float))))))
+     ("infer_dims: Matmul: scalar operand"
+      (op (Matmul ((dims ()) (type_ Float)) ((dims (3)) (type_ Float))))))
+    (Error
+     ("infer_dims: Matmul: scalar operand"
+      (op (Matmul ((dims (3)) (type_ Float)) ((dims ()) (type_ Float))))))
+    (Error
+     ("infer_dims: Matmul: dims mismatch"
+      (op (Matmul ((dims (2 3 4)) (type_ Float)) ((dims (2 1 5)) (type_ Float))))))
+    (Error
+     ("infer_dims: Matmul: incompatible batch dimensions"
+      (op
+       (Matmul ((dims (2 5 3 4)) (type_ Float)) ((dims (2 4 6)) (type_ Float))))))
     |}];
   (* Bool operands are unsupported. *)
   infer (Matmul (b [: 2; 3 :], f [: 3; 4 :]));
@@ -198,7 +385,7 @@ let%expect_test "matmul: rank and contraction-dim checks" =
     |}]
 ;;
 
-let%expect_test "transpose: rank-2 only" =
+let%expect_test "transpose: swaps the final two axes" =
   infer (Transpose (f [: 2; 3 :]));
   [%expect {| (Ok ((dims (3 2)) (type_ Float))) |}];
   infer (Transpose (f [: 3 :]));
@@ -216,11 +403,32 @@ let%expect_test "transpose: rank-2 only" =
       (op (Transpose ((dims ()) (type_ Float))))))
     |}];
   infer (Transpose (f [: 2; 3; 4 :]));
+  [%expect {| (Ok ((dims (2 4 3)) (type_ Float))) |}]
+;;
+
+let%expect_test "permute: axes must be a permutation of the input axes" =
+  infer (Permute { value = b [: 2; 3; 4 :]; axes = [: 1; 2; 0 :] });
+  infer (Permute { value = f [::]; axes = [::] });
+  infer (Permute { value = f [: 2; 3 :]; axes = [: 1 :] });
+  infer (Permute { value = f [: 2; 3 :]; axes = [: 1; 1 :] });
+  infer (Permute { value = f [: 2; 3 :]; axes = [: 2; 0 :] });
+  infer (Permute { value = f [: 2; 3 :]; axes = [: 0; -1 :] });
   [%expect
     {|
+    (Ok ((dims (3 4 2)) (type_ Bool)))
+    (Ok ((dims ()) (type_ Float)))
     (Error
-     ("infer_dims: Transpose: unsupported transpose dimensions"
-      (op (Transpose ((dims (2 3 4)) (type_ Float))))))
+     ("infer_dims: Permute: invalid permutation"
+      (op (Permute (value ((dims (2 3)) (type_ Float))) (axes (1))))))
+    (Error
+     ("infer_dims: Permute: invalid permutation"
+      (op (Permute (value ((dims (2 3)) (type_ Float))) (axes (1 1))))))
+    (Error
+     ("infer_dims: Permute: invalid permutation"
+      (op (Permute (value ((dims (2 3)) (type_ Float))) (axes (2 0))))))
+    (Error
+     ("infer_dims: Permute: invalid permutation"
+      (op (Permute (value ((dims (2 3)) (type_ Float))) (axes (0 -1))))))
     |}]
 ;;
 

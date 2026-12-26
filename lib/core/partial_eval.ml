@@ -46,21 +46,21 @@ module Tracer = struct
 
   let value_to_atom t value = Partial_value.to_atom value ~vars:t.vars
 
+  let known_operands op =
+    With_return.with_return (fun r ->
+      Some
+        (Op.map op ~f:(function
+          | Partial_value.Known value -> value
+          | Unknown _ -> r.return None)))
+  ;;
+
   let handle t ~f =
     Fox_effect.handle ~f ~handle:(fun op ->
+      let op = Op.map op ~f:lift in
       let result : Partial_value.t =
-        match Op.map op ~f:lift with
-        | Unary (kind, Known a) -> Known (Op.eval (module Value) (Unary (kind, a)))
-        | Binary (kind, Known a, Known b) ->
-          Known (Op.eval (module Value) (Binary (kind, a, b)))
-        | Matmul (Known a, Known b) -> Known (Value.matmul a b)
-        | Transpose (Known a) -> Known (Value.transpose a)
-        | Sum { value = Known a; dims; keep_dims } -> Known (Value.sum a ~dims ~keep_dims)
-        | Broadcast { value = Known a; dims } -> Known (Value.broadcast a ~dims)
-        | Reshape { value = Known a; dims } -> Known (Value.reshape a ~dims)
-        | ( Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), _)
-          | Binary ((Add | Sub | Mul | Div | Eq | Gt | Lt), _, _)
-          | Matmul _ | Transpose _ | Sum _ | Broadcast _ | Reshape _ ) as op ->
+        match known_operands op with
+        | Some known -> Known (Op.eval (module Value) known)
+        | None ->
           let shape = Op.map op ~f:Partial_value.shape |> Op.infer_shape_exn in
           let binder = fresh_var t ~shape in
           t.equations

@@ -3,8 +3,9 @@ open! Core
 (** Runs [f], evaluating each tensor op eagerly on the [Tensor] backend. *)
 val eval : f:(unit -> 'a) -> 'a
 
-(** Forward-mode AD: evaluates [f] at [primals] and its directional derivative along
-    [tangents], returning both the primal and tangent outputs. *)
+(** Forward-mode AD evaluates [f] at [primals] and its directional derivative along
+    [tangents], returning both the primal and tangent outputs. Differentiated inputs and
+    outputs must be floats. A function can close over boolean and integer tensors. *)
 val jvp
   :  (module Treeable_intf.S with type t = 'in_)
   -> (module Treeable_intf.S with type t = 'out)
@@ -24,7 +25,8 @@ val derivative : f:(Value.t -> Value.t) -> x:Value.t -> Value.t
 
 val nth_order_derivative : n:int -> f:(Value.t -> Value.t) -> x:Value.t -> Value.t
 
-(** Traces [f] into an [Expr.t]; constants it closes over are hoisted into [consts]. *)
+(** Traces [f] with the dimensions and element types in [in_tree_def]. Captured constants
+    are hoisted into [consts]. *)
 val build_expr
   :  (module Treeable_intf.S with type t = 'in_)
   -> (module Treeable_intf.S with type t = 'out)
@@ -32,6 +34,7 @@ val build_expr
   -> in_tree_def:Value_tree.Def.t
   -> Value.t Expr.t
 
+(** Trace a function of one float tensor. *)
 val build_expr' : f:(Value.t -> Value.t) -> in_dims:int iarray -> Value.t Expr.t
 
 (** Evaluates a traced [Expr.t] on the surrounding effect handler. *)
@@ -57,8 +60,8 @@ val linearize'
   -> primals:Value.t
   -> Value.t * (Value.t -> Value.t)
 
-(** Reverse-mode AD: returns the primal output and a function mapping an output cotangent
-    to the corresponding input cotangent. *)
+(** Reverse-mode AD returns the primal output and a function mapping an output cotangent
+    to the corresponding input cotangent. As with [jvp], only floats have tangents. *)
 val vjp
   :  (module Treeable_intf.S with type t = 'in_)
   -> (module Treeable_intf.S with type t = 'out)

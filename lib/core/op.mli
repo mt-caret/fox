@@ -18,18 +18,42 @@ module Binary : sig
     | Sub
     | Mul
     | Div
+    | Maximum
+    | Minimum
     | Eq
     | Gt
     | Lt
   [@@deriving sexp, enumerate, compare, hash]
 end
 
+(** On a nonempty axis, the raw [Gather] and [Scatter_add] primitives clamp negative
+    indices to zero and indices at or above the axis size to its last position. Public
+    indexing operations check bounds before applying these primitives. *)
 type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
+  | Select of
+      { mask : 'value
+      ; on_true : 'value
+      ; on_false : 'value
+      }
   | Matmul of 'value * 'value
   | Transpose of 'value
+  | Permute of
+      { value : 'value
+      ; axes : int iarray
+      }
   | Sum of
+      { value : 'value
+      ; dims : [ `Just of int Nonempty_list.t | `All ]
+      ; keep_dims : bool
+      }
+  | Max of
+      { value : 'value
+      ; dims : [ `Just of int Nonempty_list.t | `All ]
+      ; keep_dims : bool
+      }
+  | Min of
       { value : 'value
       ; dims : [ `Just of int Nonempty_list.t | `All ]
       ; keep_dims : bool
@@ -42,12 +66,47 @@ type 'value t =
       { value : 'value
       ; dims : int iarray
       }
+  | Slice of
+      { value : 'value
+      ; dim : int
+      ; start : int
+      ; stop : int
+      }
+  | Concat of
+      { values : 'value Nonempty_list.t
+      ; dim : int
+      }
+  | Gather of
+      { value : 'value
+      ; dim : int
+      ; indices : 'value
+      }
+  | Scatter_add of
+      { value : 'value
+      ; dim : int
+      ; indices : 'value
+      ; size : int
+      }
 [@@deriving sexp_of, compare, hash]
 
 val map : 'a t -> f:('a -> 'b) -> 'b t
 val to_list : 'a t -> 'a list
 val eval : (module Operators_intf.S with type t = 'a) -> 'a t -> 'a
 val to_string : 'a t -> f:('a -> string) -> string
+val transpose_axes : rank:int -> int iarray
+val inverse_permutation_exn : int iarray -> int iarray
+
+(** Check an axis against the rank of [dims] and resolve a negative axis. *)
+val normalize_dim : int iarray -> int -> int Or_error.t
+
+(** The index tensor and its exclusive upper bound for [Gather] and [Scatter_add]. Raises
+    if the gather axis is invalid. Other operations return [None]. *)
+val index_bound : 'a t -> dims:('a -> int iarray) -> ('a * int) option
+
+(** Replace [length] consecutive dimensions starting at the nonnegative [dim] with
+    [with_]. A length of zero inserts dimensions, including at the end. *)
+val replace_dims : int iarray -> dim:int -> length:int -> with_:int iarray -> int iarray
+
 val infer_shape : Shape.t t -> Shape.t Or_error.t
 val infer_shape_exn : Shape.t t -> Shape.t
 
@@ -55,7 +114,7 @@ module Make_operators (M : sig
     type 'a op := 'a t
     type t [@@deriving sexp_of]
 
-    val of_float : float -> t
+    val of_float : type_:Type.Precision.t -> float -> t
     val eval : t op -> t
     val shape : t -> Shape.t
   end) : Operators_intf.S with type t := M.t

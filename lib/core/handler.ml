@@ -41,7 +41,8 @@ let jvp
   let primals_tree_def, tangents_tree_def =
     Value_tree.to_def primals_tree, Value_tree.to_def tangents_tree
   in
-  [%test_eq: Value_tree.Def.t] primals_tree_def tangents_tree_def;
+  if not ([%compare.equal: Value_tree.Def.t] primals_tree_def tangents_tree_def)
+  then invalid_arg "Fox.jvp: primals and tangents must have matching shapes and types";
   let inputs =
     List.zip_exn (Value_tree.flatten primals_tree) (Value_tree.flatten tangents_tree)
     |> List.map ~f:(fun (primal, tangent) ->
@@ -60,10 +61,9 @@ let jvp
     Jvp.handle jvp ~f:(fun () -> f inputs)
     |> List.map ~f:(Jvp.lift jvp)
     |> List.map ~f:(fun dual_number ->
-      ( Jvp.Dual_number.primal dual_number
-      , Option.value_exn
-          ~message:"None tangent not supported in jvp"
-          (Jvp.Dual_number.tangent dual_number) ))
+      match Jvp.Dual_number.tangent dual_number with
+      | Some tangent -> Jvp.Dual_number.primal dual_number, tangent
+      | None -> invalid_arg "Fox.jvp: only float outputs have tangents")
     |> List.unzip
   in
   let out_tree_def = Set_once.get_exn out_tree_def in
@@ -76,7 +76,9 @@ let jvp' ~f ~primal ~tangent =
 ;;
 
 let derivative ~f ~x =
-  let (_primal : Value.t), tangent = jvp' ~f ~primal:x ~tangent:(Value.of_float 1.) in
+  let (_primal : Value.t), tangent =
+    jvp' ~f ~primal:x ~tangent:(Value.scalar_like x 1.)
+  in
   tangent
 ;;
 
@@ -98,9 +100,7 @@ let build_expr
   let staging = Staging.create () in
   let parameters =
     Value_tree.Def.flatten in_tree_def
-    |> List.map ~f:(fun dims ->
-      (* TODO: support arbitrary types here. *)
-      Staging.fresh_var staging ~shape:{ dims; type_ = T Float })
+    |> List.map ~f:(fun shape -> Staging.fresh_var staging ~shape)
   in
   let f, out_tree_def =
     flatten_function (module In) (module Out) ~f ~in_tree_def ~here:[%here]
@@ -138,7 +138,13 @@ let eval_expr_flat (expr : Value.t Expr.t) (input : Value.t list) =
     | Value value -> value
   in
   let env =
-    List.zip_exn expr.parameters input
+    List.map2_exn expr.parameters input ~f:(fun parameter value ->
+      if not (Shape.equal (Expr.Var.shape parameter) (Value.shape value))
+      then
+        invalid_arg
+          [%string
+            "Fox.eval_expr: input shape or type mismatch for %{Expr.Var.name parameter}"];
+      parameter, value)
     |> Expr.Var.Map.of_alist_exn
     |> Map.merge_disjoint_exn expr.consts
   in
@@ -222,17 +228,60 @@ let linearize
 
 let linearize' ~f ~primals = linearize (module Value) (module Value) ~f ~primals
 
+let reshape_if_needed value ~dims =
+  if [%equal: int iarray] (Value.dims value) dims
+  then value
+  else Value.reshape value ~dims
+;;
+
+(* A broadcast repeats an input along new leading axes and stretched singleton axes. Its
+   transpose sums the contributions from all of those positions. *)
+let sum_to_dims cotangent ~dims =
+  let expanded = Value.dims cotangent in
+  let padding = Iarray.length expanded - Iarray.length dims in
+  let axes =
+    Iarray.filter_mapi expanded ~f:(fun i size ->
+      Option.some_if (i < padding || size <> dims.:(i - padding)) i)
+    |> Iarray.to_list
+    |> Nonempty_list.of_list
+  in
+  match axes with
+  | None -> cotangent
+  | Some axes ->
+    Value.sum cotangent ~dims:(`Just axes) ~keep_dims:true |> reshape_if_needed ~dims
+;;
+
+let transpose_matmul ~side var v cotangent =
+  let dims = Expr.Var.dims var in
+  let lhs, rhs =
+    match side with
+    | `Left -> dims, Value.dims v
+    | `Right -> Value.dims v, dims
+  in
+  match side, lhs, rhs with
+  (* A single matrix acting on a vector needs no temporary axes. *)
+  | `Left, [: _ :], [: _; _ :] -> Value.matmul cotangent (Value.transpose v)
+  | `Right, [: _; _ :], [: _ :] -> Value.matmul (Value.transpose v) cotangent
+  | _ ->
+    (* Restore the row and column axes of vector operands before applying dA = dY @ B^T or
+       dB = A^T @ dY over the broadcast batch. *)
+    let shape = Matmul_shape.create_exn ~lhs ~rhs in
+    let dy = reshape_if_needed cotangent ~dims:shape.matrix_output in
+    (match side with
+     | `Left ->
+       let b = reshape_if_needed v ~dims:shape.rhs in
+       Value.matmul dy (Value.transpose b) |> sum_to_dims ~dims:shape.lhs
+     | `Right ->
+       let a = reshape_if_needed v ~dims:shape.lhs in
+       Value.matmul (Value.transpose a) dy |> sum_to_dims ~dims:shape.rhs)
+    |> reshape_if_needed ~dims
+;;
+
 let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
   let accum_gradient ~ct_env var value =
     Map.update ct_env var ~f:(function
       | None -> value
       | Some existing -> Value.O.(existing + value))
-  in
-  let read_gradient ~ct_env var =
-    (* TODO: some sort of type inference / add a new variant for "zero"? *)
-    Map.find ct_env var
-    |> Option.value_or_thunk ~default:(fun () ->
-      Tensor.Typed.zeros ~dims:(Expr.Var.dims var) |> Value.of_typed_tensor)
   in
   let ct_env =
     List.zip_exn (Nonempty_list.to_list expr.return_vals) cotangents
@@ -247,14 +296,11 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
   let ct_env =
     List.rev expr.equations
     |> List.fold ~init:ct_env ~f:(fun ct_env { var; op } ->
-      let cotangent = read_gradient ~ct_env var in
-      let ct_env =
+      (* An unused result has no path to the output. Transposing it with a numerical zero
+         could replay a failed operation or introduce a NaN. *)
+      Option.value_map (Map.find ct_env var) ~default:ct_env ~f:(fun cotangent ->
         match op with
         | Unary (Neg, Var var) -> accum_gradient ~ct_env var (Value.neg cotangent)
-        | Unary (Sin, Var var) -> accum_gradient ~ct_env var (Value.cos cotangent)
-        | Unary (Cos, Var var) ->
-          accum_gradient ~ct_env var (Value.neg (Value.sin cotangent))
-        | Unary (Exp, Var var) -> accum_gradient ~ct_env var (Value.exp cotangent)
         | Binary (Add, Var var, Value _) | Binary (Add, Value _, Var var) ->
           accum_gradient ~ct_env var cotangent
         | Binary (Add, Var v1, Var v2) ->
@@ -270,24 +316,40 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
           accum_gradient ~ct_env var (Value.mul v cotangent)
         | Binary (Div, Var var, Value v) ->
           accum_gradient ~ct_env var (Value.div cotangent v)
-        | Matmul (Var var, Value v) ->
-          (* [y = x @ v]. For a matrix [v] this is [x_ct = y_ct @ v^T]. When [v] is a
-             vector [m] the forward op is [x[n,m] @ v[m] = y[n]], whose transpose is the
-             outer product [x_ct[n,m] = y_ct[n] (x) v[m]]; [transpose] only handles rank
-             2, so express it as [y_ct[n,1] @ v[1,m]] instead. *)
-          let grad =
-            match Value.dims v with
-            | [: m :] ->
-              let n = (Value.dims cotangent).:(0) in
-              Value.matmul
-                (Value.reshape cotangent ~dims:[: n; 1 :])
-                (Value.reshape v ~dims:[: 1; m :])
-            | _ -> Value.matmul cotangent (Value.transpose v)
+        | Select { mask = Value mask; on_true; on_false } ->
+          (* The mask depends only on the primals. Each branch receives its selected
+             entries of the cotangent, even if both branches refer to the same var. *)
+          let zero =
+            Value.scalar_like cotangent 0. |> Value.broadcast ~dims:(Value.dims cotangent)
           in
-          accum_gradient ~ct_env var grad
+          let ct_env =
+            match on_true with
+            | Value _ -> ct_env
+            | Var var ->
+              accum_gradient
+                ~ct_env
+                var
+                (Value.select ~mask ~on_true:cotangent ~on_false:zero)
+          in
+          (match on_false with
+           | Value _ -> ct_env
+           | Var var ->
+             accum_gradient
+               ~ct_env
+               var
+               (Value.select ~mask ~on_true:zero ~on_false:cotangent))
+        | Matmul (Var var, Value v) ->
+          accum_gradient ~ct_env var (transpose_matmul ~side:`Left var v cotangent)
         | Matmul (Value v, Var var) ->
-          accum_gradient ~ct_env var (Value.matmul (Value.transpose v) cotangent)
+          accum_gradient ~ct_env var (transpose_matmul ~side:`Right var v cotangent)
         | Transpose (Var var) -> accum_gradient ~ct_env var (Value.transpose cotangent)
+        | Permute { value = Var var; axes } ->
+          Value.permute cotangent ~axes:(Op.inverse_permutation_exn axes)
+          |> accum_gradient ~ct_env var
+        | Sum { value = Var var; dims = _; keep_dims = _ }
+          when Iarray.mem (Expr.Var.dims var) 0 ~equal:Int.equal ->
+          (* An empty slice or gather contributes nothing. *)
+          ct_env
         | Sum { value = Var var; dims; keep_dims } ->
           let var_shape = Expr.Var.shape var in
           (match keep_dims with
@@ -301,47 +363,70 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
              Value.reshape cotangent ~dims:(Shape.dims shape_if_dims_were_kept))
           |> Value.broadcast ~dims:(Shape.dims var_shape)
           |> accum_gradient ~ct_env var
-        | Broadcast { value = Var var; dims = to_dims } ->
-          let from_dims = Expr.Var.dims var in
-          let padding_length = Iarray.length to_dims - Iarray.length from_dims in
-          let non_padded_broadcasts =
-            Iarray.sub to_dims ~pos:padding_length ~len:(Iarray.length from_dims)
-            |> Iarray.zip_exn from_dims
-            |> Iarray.to_list
-            |> List.filter_mapi ~f:(fun i (from, to_) ->
-              if from <> to_ then Some i else None)
-          in
-          let unpadded_cotangent =
-            match padding_length with
-            | 0 -> cotangent
-            | _ ->
-              Value.sum
-                cotangent
-                ~dims:(`Just (Nonempty_list.init padding_length ~f:Fn.id))
-                ~keep_dims:false
-          in
-          (match Nonempty_list.of_list non_padded_broadcasts with
-           | None -> unpadded_cotangent
-           | Some non_padded_broadcasts ->
-             Value.sum
-               unpadded_cotangent
-               ~dims:(`Just non_padded_broadcasts)
-               ~keep_dims:true)
-          |> accum_gradient ~ct_env var
+        | Broadcast { value = Var var; dims = _ } ->
+          sum_to_dims cotangent ~dims:(Expr.Var.dims var) |> accum_gradient ~ct_env var
         | Reshape { value = Var var; dims = _ } ->
           Value.reshape cotangent ~dims:(Expr.Var.dims var) |> accum_gradient ~ct_env var
+        | Slice { value = Var var; dim; start; stop } ->
+          let dims = Expr.Var.dims var in
+          let pad size =
+            Value.broadcast
+              (Value.scalar_like cotangent 0.)
+              ~dims:(Iarray.set dims dim size)
+          in
+          if Iarray.mem (Value.dims cotangent) 0 ~equal:Int.equal
+          then ct_env
+          else (
+            let padded =
+              match start, dims.:(dim) - stop with
+              | 0, 0 -> cotangent
+              | 0, after -> Value.concat [ cotangent; pad after ] ~dim
+              | before, 0 -> Value.concat [ pad before; cotangent ] ~dim
+              | before, after -> Value.concat [ pad before; cotangent; pad after ] ~dim
+            in
+            accum_gradient ~ct_env var padded)
+        | Concat { values; dim } ->
+          (* Even a constant operand consumes its segment of the cotangent. *)
+          Nonempty_list.fold values ~init:(ct_env, 0) ~f:(fun (ct_env, start) atom ->
+            let stop = start + (Expr.Atom.dims atom).:(dim) in
+            let ct_env =
+              match atom with
+              | Value _ -> ct_env
+              | Var var ->
+                Value.slice cotangent ~dim ~start ~stop |> accum_gradient ~ct_env var
+            in
+            ct_env, stop)
+          |> fst
+        | Gather { value = Var var; dim; indices = Value indices } ->
+          Value.scatter_add cotangent ~dim ~indices ~size:(Expr.Var.dims var).:(dim)
+          |> accum_gradient ~ct_env var
+        | Scatter_add { value = Var var; dim; indices = Value indices; size = _ } ->
+          Value.gather cotangent ~dim ~indices |> accum_gradient ~ct_env var
+        (* Nonlinear primitives are differentiated by JVP before this pass. Only their
+           linear tangent equations have a transpose. *)
         | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), _)
-        | Binary ((Add | Sub | Mul | Div | Eq | Gt | Lt), _, _)
-        | Matmul _ | Transpose _ | Sum _ | Broadcast _ | Reshape _ ->
+        | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
+        | Select _
+        | Matmul _
+        | Transpose _
+        | Permute _
+        | Sum _
+        | Max _
+        | Min _
+        | Broadcast _
+        | Reshape _
+        | Slice _
+        | Gather _
+        | Scatter_add _ ->
           raise_s
             [%message
               "Invalid var/val op combination"
                 (op : Value.t Expr.Atom.t Op.t)
-                ~expr:(Expr.to_string_hum expr ~value_to_string:Value.to_string)]
-      in
-      ct_env)
+                ~expr:(Expr.to_string_hum expr ~value_to_string:Value.to_string)]))
   in
-  List.map args ~f:(read_gradient ~ct_env)
+  List.map args ~f:(fun var ->
+    Map.find ct_env var
+    |> Option.value_or_thunk ~default:(fun () -> Jvp.zero_tangent (Expr.Var.shape var)))
 ;;
 
 let vjp
@@ -388,11 +473,13 @@ let vjp
     Value_tree.unflatten primal_outputs ~def:expr.out_tree_def |> Out.t_of_tree
   in
   let f_vjp (cotangents : out) =
+    let cotangents_tree = Out.tree_of_t cotangents in
+    if not
+         ([%compare.equal: Value_tree.Def.t]
+            (Value_tree.to_def cotangents_tree)
+            expr.out_tree_def)
+    then invalid_arg "Fox.vjp: cotangents must match the output shapes and types";
     match
-      let cotangents_tree = Out.tree_of_t cotangents in
-      [%test_result: Value_tree.Def.t]
-        (Value_tree.to_def cotangents_tree)
-        ~expect:expr.out_tree_def;
       eval_expr_transposed
         expr
         tangent_vars
@@ -420,7 +507,7 @@ let grad_and_value
   ~x
   =
   let y, f_vjp = vjp (module In) (module Value) ~f ~primals:x in
-  y, f_vjp (Value.of_float 1.)
+  y, f_vjp (Value.scalar_like y 1.)
 ;;
 
 let grad_and_value' ~f ~x = grad_and_value (module Value) ~f ~x

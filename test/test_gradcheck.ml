@@ -74,6 +74,64 @@ let m32 = mat [ [ 0.5; -0.3 ]; [ 1.2; 0.7 ]; [ 0.9; -0.4 ] ]
 let v3 = vec [ 0.5; -0.3; 1.2 ]
 let sum = Value.sum ~keep_dims:false
 
+let%expect_test "finite-difference gradient checks: indexing" =
+  check
+    ~name:"interior slice"
+    ~f:(fun x ->
+      let y = Value.slice x ~dim:(-1) ~start:1 ~stop:2 in
+      sum Value.O.(y * y))
+    m23;
+  check
+    ~name:"concat with repeated input and constant"
+    ~f:(fun x ->
+      let y = Value.concat [ x; vec [ 0.4 ]; x ] ~dim:0 in
+      sum Value.O.(y * vec [ 1.; 2.; 3.; 4.; 5.; 6.; 7. ]))
+    v3;
+  check
+    ~name:"reordered and repeated gather"
+    ~f:(fun x ->
+      sum Value.O.(Value.gather x ~dim:1 ~indices:(Value.indices [: 2; 0; 2 :]) * m23))
+    m23;
+  check
+    ~name:"scatter-add"
+    ~f:(fun x ->
+      let y = Value.scatter_add x ~dim:0 ~indices:(Value.indices [: 1; 0; 1 :]) ~size:2 in
+      sum Value.O.(y * y))
+    m32;
+  let scalar = Value.of_tensor (Tensor.of_lit Int64 1L) in
+  check
+    ~name:"scalar gather"
+    ~f:(fun x -> sum Value.O.(Value.gather x ~dim:(-2) ~indices:scalar * v3))
+    m23;
+  check
+    ~name:"scalar scatter-add"
+    ~f:(fun x ->
+      sum Value.O.(Value.scatter_add x ~dim:(-2) ~indices:scalar ~size:2 * m23))
+    v3;
+  let indices =
+    Tensor.of_list2_exn Int64 [ [ 2L; 0L; 2L ]; [ 2L; 1L; 0L ] ] |> Value.of_tensor
+  in
+  check
+    ~name:"matrix gather"
+    ~f:(fun x -> sum Value.O.(Value.gather x ~dim:(-1) ~indices * m23))
+    v3;
+  check
+    ~name:"matrix scatter-add"
+    ~f:(fun x -> sum Value.O.(Value.scatter_add x ~dim:(-1) ~indices ~size:3 * v3))
+    m23;
+  [%expect
+    {|
+    ("interior slice" (ok true))
+    ("concat with repeated input and constant" (ok true))
+    ("reordered and repeated gather" (ok true))
+    (scatter-add (ok true))
+    ("scalar gather" (ok true))
+    ("scalar scatter-add" (ok true))
+    ("matrix gather" (ok true))
+    ("matrix scatter-add" (ok true))
+    |}]
+;;
+
 let%expect_test "finite-difference gradient checks: unary ops" =
   check ~name:"neg" ~f:(fun x -> sum (Value.neg x)) v3;
   check ~name:"sin" ~f:(fun x -> sum (Value.sin x)) v3;
@@ -113,6 +171,38 @@ let%expect_test "finite-difference gradient checks: binary ops with constants" =
     ("c / x" (ok true))
     ("x * x" (ok true))
     ("x / x" (ok true))
+    |}]
+;;
+
+let%expect_test "finite-difference gradients of select, extrema and softmax" =
+  let other = vec [ 0.; 0.; 2. ] in
+  check
+    ~name:"select"
+    ~f:(fun x ->
+      sum (Value.select ~mask:(Value.gt x other) ~on_true:x ~on_false:Value.O.(x * x)))
+    v3;
+  check ~name:"maximum" ~f:(fun x -> sum (Value.maximum x other)) v3;
+  check ~name:"minimum" ~f:(fun x -> sum (Value.minimum other x)) v3;
+  check ~name:"max" ~f:(fun x -> Value.max x) m23;
+  check ~name:"min axis -1" ~f:(fun x -> sum (Value.min x ~dims:(`Just [ -1 ]))) m23;
+  check
+    ~name:"max keep dims"
+    ~f:(fun x -> sum (Value.max x ~dims:(`Just [ 0 ]) ~keep_dims:true))
+    m23;
+  (* A weighted sum has a nonzero gradient, unlike the sum of probabilities. *)
+  check
+    ~name:"weighted softmax"
+    ~f:(fun x -> sum Value.O.(Value.softmax ~dim:(-1) x * m23))
+    (mat [ [ 1000.; 1001.; 999. ]; [ -1000.; -1000.; -1001. ] ]);
+  [%expect
+    {|
+    (select (ok true))
+    (maximum (ok true))
+    (minimum (ok true))
+    (max (ok true))
+    ("min axis -1" (ok true))
+    ("max keep dims" (ok true))
+    ("weighted softmax" (ok true))
     |}]
 ;;
 
@@ -184,5 +274,70 @@ let%expect_test "finite-difference gradient checks: structural ops" =
     ("matmul x[2,3]@vec[3] (matrix var)" (ok true))
     ("matmul c[2,3]@v[3] (vector var)" (ok true))
     (mean (ok true))
+    |}]
+;;
+
+let%expect_test "finite differences for a non-self-inverse permutation" =
+  let rng = Splittable_random.of_int 0 in
+  let sample dims = Tensor.normal ~dims ~rng () |> Value.of_tensor in
+  let weights = sample [: 3; 4; 2 :] in
+  check
+    ~name:"permute"
+    ~f:(fun x -> sum Value.O.(Value.permute x ~axes:[: 1; 2; 0 :] * weights))
+    (sample [: 2; 3; 4 :]);
+  [%expect {| (permute (ok true)) |}]
+;;
+
+let%expect_test "finite differences through batched attention with repeated keys" =
+  let rng = Splittable_random.of_int 1 in
+  let sample () = Tensor.normal ~dims:[: 2; 3; 2 :] ~rng () |> Value.of_tensor in
+  let weights = sample () in
+  let f x =
+    let keys = Value.gather x ~dim:1 ~indices:(Value.indices [: 2; 0; 2 :]) in
+    let scores = Value.matmul x (Value.transpose keys) in
+    let attended = Value.matmul (Value.softmax scores ~dim:2) keys in
+    sum Value.O.(attended * weights)
+  in
+  check ~name:"attention" ~f (sample ());
+  [%expect {| (attention (ok true)) |}]
+;;
+
+let%expect_test "finite differences for both matmul operands" =
+  let rng = Splittable_random.of_int 0 in
+  let sample dims = Tensor.normal ~dims ~rng () |> Value.of_tensor in
+  let test name lhs rhs output =
+    let a = sample lhs
+    and b = sample rhs
+    and weights = sample output in
+    let loss a b = sum Value.O.(Value.matmul a b * weights) in
+    check ~name:[%string "%{name} lhs"] ~f:(fun x -> loss x b) a;
+    check ~name:[%string "%{name} rhs"] ~f:(loss a) b
+  in
+  test "dot" [: 3 :] [: 3 :] [::];
+  test "vector-matrix" [: 3 :] [: 3; 2 :] [: 2 :];
+  test "batched-vector" [: 2; 3; 4 :] [: 4 :] [: 2; 3 :];
+  test "vector-batched" [: 3 :] [: 2; 3; 4 :] [: 2; 4 :];
+  test "matching" [: 2; 3; 4 :] [: 2; 4; 2 :] [: 2; 3; 2 :];
+  test "missing batch" [: 3; 4 :] [: 2; 4; 2 :] [: 2; 3; 2 :];
+  test "padded singleton" [: 2; 3; 2; 4 :] [: 1; 4; 2 :] [: 2; 3; 2; 2 :];
+  test "crossed" [: 2; 1; 2; 3 :] [: 1; 3; 3; 2 :] [: 2; 3; 2; 2 :];
+  [%expect
+    {|
+    ("dot lhs" (ok true))
+    ("dot rhs" (ok true))
+    ("vector-matrix lhs" (ok true))
+    ("vector-matrix rhs" (ok true))
+    ("batched-vector lhs" (ok true))
+    ("batched-vector rhs" (ok true))
+    ("vector-batched lhs" (ok true))
+    ("vector-batched rhs" (ok true))
+    ("matching lhs" (ok true))
+    ("matching rhs" (ok true))
+    ("missing batch lhs" (ok true))
+    ("missing batch rhs" (ok true))
+    ("padded singleton lhs" (ok true))
+    ("padded singleton rhs" (ok true))
+    ("crossed lhs" (ok true))
+    ("crossed rhs" (ok true))
     |}]
 ;;

@@ -7,9 +7,65 @@ let check value ~expected =
   then raise_s [%message "CUDA result mismatch" (expected : Tensor.t) (actual : Tensor.t)]
 ;;
 
+let check_attention client input ~is_finite =
+  let x = Value.of_typed_tensor input in
+  (* Two batches of scalar queries. Reusing a key exercises accumulation in the gather
+     transpose, and a large common shift tests stable softmax. *)
+  let loss x =
+    let q = Value.reshape x ~dims:[: 2; 3; 1 :] in
+    let kv = Value.gather q ~dim:1 ~indices:(Value.indices [: 0; 1; 0 :]) in
+    let scores = Value.matmul q (Value.permute kv ~axes:[: 0; 2; 1 :]) in
+    let offset =
+      Value.broadcast (Value.scalar_like scores 1000.) ~dims:(Value.dims scores)
+    in
+    let weights = Value.softmax ~dim:2 (Value.add scores offset) in
+    let context = Value.matmul weights kv in
+    let first = Value.slice context ~dim:1 ~start:0 ~stop:1 in
+    let last = Value.slice context ~dim:1 ~start:2 ~stop:3 in
+    Value.concat [ first; last ] ~dim:1 |> Value.sum
+  in
+  let f x = grad_and_value' ~f:loss ~x in
+  let reference, reference_grad = eval ~f:(fun () -> f x) in
+  let run =
+    Staged.unstage (Fox_jit.jit (module Value) (module Value.Tuple2) ~client ~f ())
+  in
+  let result, gradient = run x in
+  assert (Float.is_finite (Value.to_float_exn result));
+  let type_ = Tensor.Typed.type_ input in
+  Tensor.Typed.iter (Value.to_typed_tensor_exn type_ gradient) ~f:(fun x ->
+    assert (is_finite x));
+  check result ~expected:(Value.to_tensor_exn reference);
+  check gradient ~expected:(Value.to_tensor_exn reference_grad);
+  List.iter [ result; gradient ] ~f:Fox_jit.release
+;;
+
+let check_indices client =
+  let module Input = Treeable.Tuple2 (Value) (Value.Tuple2) in
+  let f (table, (mask, ids)) =
+    let indices = Value.select ~mask ~on_true:ids ~on_false:(Value.indices [: 1; 0 :]) in
+    grad_and_value' ~x:table ~f:(fun x -> Value.gather x ~dim:0 ~indices |> Value.sum)
+  in
+  let run =
+    Staged.unstage (Fox_jit.jit (module Input) (module Value.Tuple2) ~client ~f ())
+  in
+  let batch bit =
+    ( Value.of_tensor (Tensor.of_list Float [ 3.; 5. ])
+    , ( Value.of_tensor (Tensor.of_list Bool [ bit; true ])
+      , Value.of_tensor (Tensor.of_list Int64 [ Int64.max_value; 1L ]) ) )
+  in
+  (match run (batch true) with
+   | exception Invalid_argument _ -> ()
+   | _ -> failwith "CUDA accepted an out-of-bounds index");
+  let loss, gradient = run (batch false) in
+  check loss ~expected:(Tensor.of_lit Float 10.);
+  check gradient ~expected:(Tensor.of_list Float [ 0.; 2. ]);
+  List.iter [ loss; gradient ] ~f:Fox_jit.release
+;;
+
 let () =
   let client = Openxla.Client.gpu ~memory_fraction:0.1 () in
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
+  Device.run client;
   let module Pair = Treeable.Tuple2 (Value) (Value) in
   let predict =
     Staged.unstage
@@ -17,24 +73,31 @@ let () =
          (module Pair)
          (module Pair)
          ~client
+         ~result:`Host
          ~f:(fun (x, w) ->
            let y = Value.matmul x w in
            y, Value.O.(y > Value.neg y))
          ())
   in
-  let x =
-    Tensor.of_list2_exn Float [ [ 1.; 2.; 3. ]; [ 2.; 0.; -1. ] ] |> Value.of_tensor
-  in
+  let x = Tensor.Typed.of_list2_exn Float [ [ 1.; 2.; 3. ]; [ 2.; 0.; -1. ] ] in
+  check_attention
+    client
+    (Tensor.Typed.map Float32 x ~f:Float32.of_float)
+    ~is_finite:Float32.is_finite;
+  check_attention client x ~is_finite:Float.is_finite;
+  let x = Value.of_typed_tensor x in
   let w =
     Tensor.of_list2_exn Float [ [ 1.; -1. ]; [ 0.; 2. ]; [ -1.; 1. ] ] |> Value.of_tensor
   in
   let y, positive = predict (x, w) in
+  check_indices client;
   check y ~expected:(Tensor.of_list2_exn Float [ [ -2.; 6. ]; [ 3.; -3. ] ]);
   check positive ~expected:(Tensor.of_list2_exn Bool [ [ false; true ]; [ true; false ] ]);
   let gradient =
     Staged.unstage
       (Fox_jit.jit'
          ~client
+         ~result:`Host
          ~f:(fun x -> grad' ~x ~f:(fun v -> Value.sum Value.O.(v * v)))
          ())
   in
@@ -42,7 +105,9 @@ let () =
     (gradient x)
     ~expected:(Tensor.of_list2_exn Float [ [ 2.; 4.; 6. ]; [ 4.; 0.; -2. ] ]);
   (* Elementwise square can reuse the freshly uploaded device copy of [x]. *)
-  let square = Staged.unstage (Fox_jit.jit' ~client ~f:(fun x -> Value.O.(x * x)) ()) in
+  let square =
+    Staged.unstage (Fox_jit.jit' ~client ~result:`Host ~f:(fun x -> Value.O.(x * x)) ())
+  in
   let squares = Tensor.of_list2_exn Float [ [ 1.; 4.; 9. ]; [ 4.; 0.; 1. ] ] in
   check (square x) ~expected:squares;
   (* All three executables are warm. Reusing them should release the device buffers on
