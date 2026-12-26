@@ -30,6 +30,7 @@
   unboxed
   unique
   torch
+  (toplevel_expect_test :with-test)
   (ocamlformat :with-dev-setup)
   (odoc
    (or :with-doc :with-dev-setup))

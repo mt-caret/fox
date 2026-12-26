@@ -21,6 +21,7 @@ depends: [
   "unboxed"
   "unique"
   "torch"
+  "toplevel_expect_test" {with-test}
   "ocamlformat" {with-dev-setup}
   "odoc" {with-doc | with-dev-setup}
   "utop" {with-dev-setup}

@@ -60,6 +60,7 @@ depends: [
   "menhirGLR" {= "20260209"}
   "menhirLib" {= "20260209"}
   "menhirSdk" {= "20260209"}
+  "mlt_parser" {= "v0.18~preview.133.03+642" & with-test}
   "native_witness" {= "v0.18~preview.133.03+642"}
   "nonempty_list_type" {= "v0.18~preview.133.03+642"}
   "num" {= "1.6"}
@@ -231,6 +232,8 @@ depends: [
   "string_dict" {= "v0.18~preview.133.03+642"}
   "time_now" {= "v0.18~preview.133.03+642"}
   "topkg" {= "1.1.1+ox"}
+  "toplevel_backend" {= "v0.18~preview.133.03+642" & with-test}
+  "toplevel_expect_test" {= "v0.18~preview.133.03+642" & with-test}
   "torch" {= "v0.18~preview.133.03+642"}
   "typerep" {= "v0.18~preview.133.03+642"}
   "unboxed" {= "v0.18~preview.133.03+642"}
