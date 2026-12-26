@@ -17,7 +17,15 @@ let audio =
 
 (* Each row contains three adjacent frames in time-major order. Projecting all rows with
    the same weights implements a width-three convolution. *)
-let conv1d ~params ~width ~seed ~stride x =
+let%fox conv1d
+  ~(width : (int[@static]))
+  ~(seed : (int[@static]))
+  ~(stride : (int[@static]))
+  (params : (Layers.params[@static]))
+  (x : (Value.t[@shape [ batch; frames; channels ]]))
+  : (Value.t[@shape [ batch; (frames + stride - 1) / stride; width ]])
+  =
+  if stride <= 0 then invalid_arg "Whisper.conv1d: stride must be positive";
   let dims = Value.dims x in
   let batch = dims.:(0)
   and frames = dims.:(1)
@@ -28,11 +36,12 @@ let conv1d ~params ~width ~seed ~stride x =
   in
   let steps = Int.round_up frames ~to_multiple_of:stride / stride in
   let indices = Iarray.init (3 * steps) ~f:(fun i -> (i / 3 * stride) + (i % 3)) in
-  Value.concat [ pad; x; pad ] ~dim:1
-  |> Value.gather ~dim:1 ~indices:(Value.indices indices)
-  |> Value.reshape ~dims:[: batch; steps; 3 * channels :]
-  |> (Layers.linear ~seed ~width params [@fox])
-  |> Layers.gelu
+  let windows : (Value.t[@shape [ batch; (frames + stride - 1) / stride; 3 * channels ]]) =
+    Value.concat [ pad; x; pad ] ~dim:1
+    |> Value.gather ~dim:1 ~indices:(Value.indices indices)
+    |> Value.reshape ~dims:[: batch; steps; 3 * channels :]
+  in
+  (Layers.linear ~seed ~width params [@fox]) windows |> Layers.gelu
 ;;
 
 let audio_positions x =
@@ -59,8 +68,8 @@ let audio_positions x =
 let encode ~params ~width ~heads features =
   let x =
     features
-    |> conv1d ~params ~width ~seed:1 ~stride:1
-    |> conv1d ~params ~width ~seed:3 ~stride:2
+    |> (conv1d ~width ~seed:1 ~stride:1 params [@fox])
+    |> (conv1d ~width ~seed:3 ~stride:2 params [@fox])
   in
   Value.add x (audio_positions x)
   |> (Layers.block ~key_bias:false ~seed:5 ~heads params [@fox])
@@ -207,6 +216,18 @@ let dataset () : (Value.t * Value.t) Training.t =
   ; steps = 300
   ; learning_rate = 0.003
   }
+;;
+
+let%test_unit "striding an odd number of frames keeps the last padded window" =
+  let x = Layers.weight ~seed:23 [: 2; 5; 3 :] in
+  let run stride =
+    let conv = conv1d ~width:4 ~seed:1 ~stride Layers.weight in
+    eval ~f:(fun () -> (conv [@fox]) x) |> Value.to_tensor_exn
+  in
+  let expected = Tensor.gather (run 1) ~dim:1 ~indices:(Tensor.indices [: 0; 2; 4 :]) in
+  let actual = run 2 in
+  [%test_eq: int iarray] (Tensor.dims actual) [: 2; 3; 4 :];
+  assert (Tensor.allclose actual expected)
 ;;
 
 let%test_unit "changing the last prompt token preserves all earlier predictions" =
