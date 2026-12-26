@@ -12,7 +12,6 @@ let weight ~seed dims =
 ;;
 
 let width x = Iarray.last_exn (Value.dims x)
-let expand ~like x = Value.broadcast x ~dims:(Value.dims like)
 
 let%fox linear
   ?(bias : (bool[@static]) = true)
@@ -22,46 +21,25 @@ let%fox linear
   (x : (Value.t[@shape prefix @ [ inputs ]]))
   : (Value.t[@shape prefix @ [ out ]])
   =
-  let projected = Value.matmul x (params ~seed [: width x; out :]) in
-  match bias with
-  | false -> projected
-  | true ->
-    let bias = params ~seed:(seed + 1) [: out :] |> expand ~like:projected in
-    Value.add projected bias
+  let weight = params ~seed [: width x; out :] in
+  let bias =
+    match bias with
+    | true -> Some (params ~seed:(seed + 1) [: out :])
+    | false -> None
+  in
+  Fox_nn.linear ?bias ~weight x
 ;;
 
 let norm ~params ~seed x =
-  let broadcast = expand ~like:x in
-  let mean v = Value.mean v ~dims:(`Just [ -1 ]) ~keep_dims:true in
-  let centered = Value.sub x (broadcast (mean x)) in
-  let variance = mean (Value.mul centered centered) in
-  let epsilon = Value.scalar_like x 1e-5 |> expand ~like:variance in
-  let stdev = Value.sqrt (Value.add variance epsilon) in
-  let normalized = Value.div centered (broadcast stdev) in
-  let gain =
-    Value.add
-      (broadcast (Value.scalar_like x 1.))
-      (broadcast (params ~seed [: width x :]))
+  let dims = [: width x :] in
+  let weight =
+    Value.add (Value.broadcast (Value.scalar_like x 1.) ~dims) (params ~seed dims)
   in
-  let bias = params ~seed:(seed + 1) [: width x :] |> broadcast in
-  Value.O.((normalized * gain) + bias)
+  let bias = params ~seed:(seed + 1) dims in
+  Fox_nn.layer_norm ~weight ~bias x
 ;;
 
-let gelu x =
-  (* (1 + tanh z) / 2 = sigmoid (2z). *)
-  let cube = Value.O.(x * x * x) in
-  let z = Value.add x (Value.scale cube 0.044715) in
-  Value.mul x (Value.sigmoid (Value.scale z (Float.sqrt (8. /. Float.pi))))
-;;
-
-let mask_future scores =
-  let dims = Value.dims scores in
-  let mask =
-    Tensor.init Bool ~dims ~f:(fun index -> index.:(3) <= index.:(2)) |> Value.of_tensor
-  in
-  let on_false = Value.broadcast (Value.scalar_like scores Float.neg_infinity) ~dims in
-  Value.select ~mask ~on_true:scores ~on_false
-;;
+let gelu = Fox_nn.gelu
 
 let%fox attention
   ~(params : (params[@static]))
@@ -88,15 +66,9 @@ let%fox attention
   let k = project ~bias:key_bias (seed + 2) context in
   let v = project (seed + 4) context in
   let scores : (Value.t[@shape [ batch; heads; time; source ]]) =
-    Value.matmul q (Value.transpose k)
+    Fox_nn.attention_weights ~causal ~query:q ~key:k ()
   in
-  let scores = Value.scale scores (1. /. Float.sqrt (Float.of_int depth)) in
-  let scores =
-    match causal with
-    | true -> mask_future scores
-    | false -> scores
-  in
-  Value.matmul (Value.softmax scores ~dim:(-1)) v
+  Value.matmul scores v
   |> Value.permute ~axes:[: 0; 2; 1; 3 :]
   |> Value.reshape ~dims:[: batch; time; width :]
   |> (linear ~seed:(seed + 6) ~width params [@fox])

@@ -1,6 +1,6 @@
 (library
  (name fox_models)
  (inline_tests)
- (libraries core fox fox_core fox_datasets fox_loss unboxed.float32)
+ (libraries core fox fox_core fox_datasets fox_loss fox_nn unboxed.float32)
  (preprocess
   (pps ppx_jane ppx_fox)))
