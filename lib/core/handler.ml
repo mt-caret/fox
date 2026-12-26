@@ -397,6 +397,19 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
             in
             ct_env, stop)
           |> fst
+        | Cast (Var var, _) ->
+          let (T type_) = (Expr.Var.shape var).type_ in
+          Value.cast cotangent type_ |> accum_gradient ~ct_env var
+        | Take_along_axis { value = Var var; dim; indices = Value indices } ->
+          Value.scatter_add_along_axis
+            cotangent
+            ~dim
+            ~indices
+            ~size:(Expr.Var.dims var).:(dim)
+          |> accum_gradient ~ct_env var
+        | Scatter_add_along_axis
+            { value = Var var; dim; indices = Value indices; size = _ } ->
+          Value.take_along_axis cotangent ~dim ~indices |> accum_gradient ~ct_env var
         | Gather { value = Var var; dim; indices = Value indices } ->
           Value.scatter_add cotangent ~dim ~indices ~size:(Expr.Var.dims var).:(dim)
           |> accum_gradient ~ct_env var
@@ -406,6 +419,10 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
            linear tangent equations have a transpose. *)
         | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), _)
         | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
+        | Cast _
+        | Argmax _
+        | Take_along_axis _
+        | Scatter_add_along_axis _
         | Select _
         | Matmul _
         | Transpose _

@@ -33,6 +33,23 @@ end
 type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
+  | Cast of 'value * Type.Packed.t
+  | Argmax of
+      { value : 'value
+      ; dim : int
+      ; keep_dims : bool
+      }
+  | Take_along_axis of
+      { value : 'value
+      ; dim : int
+      ; indices : 'value
+      }
+  | Scatter_add_along_axis of
+      { value : 'value
+      ; dim : int
+      ; indices : 'value
+      ; size : int
+      }
   | Select of
       { mask : 'value
       ; on_true : 'value
@@ -94,6 +111,12 @@ let map t ~f =
   match t with
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
+  | Cast (a, type_) -> Cast (f a, type_)
+  | Argmax { value; dim; keep_dims } -> Argmax { value = f value; dim; keep_dims }
+  | Take_along_axis { value; dim; indices } ->
+    Take_along_axis { value = f value; dim; indices = f indices }
+  | Scatter_add_along_axis { value; dim; indices; size } ->
+    Scatter_add_along_axis { value = f value; dim; indices = f indices; size }
   | Select { mask; on_true; on_false } ->
     Select { mask = f mask; on_true = f on_true; on_false = f on_false }
   | Matmul (a, b) -> Matmul (f a, f b)
@@ -112,7 +135,9 @@ let map t ~f =
 ;;
 
 let to_list = function
-  | Unary (_, a) -> [ a ]
+  | Cast (a, _) | Argmax { value = a; dim = _; keep_dims = _ } | Unary (_, a) -> [ a ]
+  | Take_along_axis { value; dim = _; indices }
+  | Scatter_add_along_axis { value; dim = _; indices; size = _ } -> [ value; indices ]
   | Binary (_, a, b) -> [ a; b ]
   | Select { mask; on_true; on_false } -> [ mask; on_true; on_false ]
   | Matmul (a, b) -> [ a; b ]
@@ -157,6 +182,11 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Lt -> M.lt
     in
     f a b
+  | Cast (value, T type_) -> M.cast value type_
+  | Argmax { value; dim; keep_dims } -> M.argmax value ~dim ~keep_dims
+  | Take_along_axis { value; dim; indices } -> M.take_along_axis value ~dim ~indices
+  | Scatter_add_along_axis { value; dim; indices; size } ->
+    M.scatter_add_along_axis value ~dim ~indices ~size
   | Select { mask; on_true; on_false } -> M.select ~mask ~on_true ~on_false
   | Matmul (a, b) -> M.matmul a b
   | Transpose a -> M.transpose a
@@ -177,6 +207,17 @@ let to_string t ~f =
     Iarray.to_list values |> List.map ~f:Int.to_string |> String.concat ~sep:", "
   in
   match t with
+  | Cast (value, type_) ->
+    let type_ = [%sexp_of: Type.Packed.t] type_ |> Sexp.to_string in
+    [%string "cast %{f value} %{type_}"]
+  | Argmax { value; dim; keep_dims } ->
+    [%string "argmax %{f value} dim=%{dim#Int} keep_dims=%{keep_dims#Bool}"]
+  | Take_along_axis { value; dim; indices } ->
+    [%string "take_along_axis %{f value} dim=%{dim#Int} indices=%{f indices}"]
+  | Scatter_add_along_axis { value; dim; indices; size } ->
+    [%string
+      "scatter_add_along_axis %{f value} dim=%{dim#Int} indices=%{f indices} \
+       size=%{size#Int}"]
   | Unary (kind, a) -> [%string "%{kind#Unary} %{f a}"]
   | Binary (kind, a, b) -> [%string "%{kind#Binary} %{f a} %{f b}"]
   | Select { mask; on_true; on_false } ->
@@ -227,11 +268,14 @@ let normalize_dim dims dim =
 
 let index_bound t ~dims =
   match t with
-  | Gather { value; dim; indices } ->
+  | Take_along_axis { value; dim; indices } | Gather { value; dim; indices } ->
     let shape = dims value in
     let dim = normalize_dim shape dim |> ok_exn in
     Some (indices, shape.:(dim))
+  | Scatter_add_along_axis { value = _; dim = _; indices; size }
   | Scatter_add { value = _; dim = _; indices; size } -> Some (indices, size)
+  | Cast _
+  | Argmax _
   | Unary _
   | Binary _
   | Select _
@@ -310,7 +354,35 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
         [%message
           [%string "infer_shape: %{name}: %{dtype} not supported"] ~op:(t : Shape.t t)]
   in
+  let require_numeric = function
+    | Type.Packed.T Type.Int64 -> Ok ()
+    | other -> require_float other
+  in
   match t with
+  | Cast ({ dims; type_ = _ }, type_) -> Ok { dims; type_ }
+  | Argmax { value = { dims; type_ }; dim; keep_dims } ->
+    let%bind.Or_error () = require_numeric type_ in
+    let%bind.Or_error dim = normalize_dim dims dim in
+    if dims.:(dim) = 0
+    then Or_error.error_string "argmax: empty axis"
+    else (
+      let with_ = if keep_dims then [: 1 :] else [::] in
+      Ok { Shape.dims = replace_dims dims ~dim ~length:1 ~with_; type_ = T Int64 })
+  | Take_along_axis { value = { dims; type_ }; dim; indices } ->
+    let%bind.Or_error dim = normalize_dim dims dim in
+    let%bind.Or_error () = check_indices ~indices ~size:dims.:(dim) in
+    if Iarray.length indices.dims <> Iarray.length dims
+       || not (Iarray.for_alli indices.dims ~f:(fun i n -> i = dim || n = dims.:(i)))
+    then Or_error.error_string "take_along_axis: incompatible index shape"
+    else Ok { Shape.dims = indices.dims; type_ }
+  | Scatter_add_along_axis { value = { dims; type_ }; dim; indices; size } ->
+    let%bind.Or_error () = require_float type_ in
+    let%bind.Or_error dim = normalize_dim dims dim in
+    let%bind.Or_error () = check_indices ~indices ~size in
+    if size < 0 || not ([%equal: int iarray] dims indices.dims)
+    then Or_error.error_string "scatter_add_along_axis: invalid updates or size"
+    else Ok { Shape.dims = Iarray.set dims dim size; type_ }
+  | Unary (Neg, ({ type_ = T Int64; dims = _ } as shape)) -> Ok shape
   | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), { dims; type_ }) ->
     let%map.Or_error () = require_float type_ in
     { Shape.dims; type_ }
@@ -323,6 +395,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     and () =
       match binary_op, type1, type2 with
       | _, T Float, T Float | _, T Float32, T Float32 -> Ok ()
+      | (Add | Sub | Mul | Maximum | Minimum | Eq | Gt | Lt), T Int64, T Int64
       | Eq, T Bool, T Bool -> Ok ()
       | _, _, _ ->
         Or_error.error_s
@@ -383,7 +456,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   | Sum { value = { dims; type_ }; dims = axes; keep_dims }
   | Max { value = { dims; type_ }; dims = axes; keep_dims }
   | Min { value = { dims; type_ }; dims = axes; keep_dims } ->
-    let%bind.Or_error () = require_float type_ in
+    let%bind.Or_error () = require_numeric type_ in
     let%map.Or_error dims =
       match axes with
       | `All -> Ok (if keep_dims then Iarray.map dims ~f:(fun _ -> 1) else [::])
@@ -545,6 +618,7 @@ module Make_operators (M : sig
     out
   ;;
 
+  let cast value type_ = eval (Cast (value, T type_))
   let neg a = eval (Unary (Neg, a))
   let sin a = eval (Unary (Sin, a))
   let cos a = eval (Unary (Cos, a))
@@ -584,6 +658,18 @@ module Make_operators (M : sig
 
   (* Canonical axes let all backends and transformations index dimensions directly. *)
   let axis value dim = normalize_dim (dims value) dim |> ok_exn
+
+  let argmax ?(keep_dims = false) value ~dim =
+    eval (Argmax { value; dim = axis value dim; keep_dims })
+  ;;
+
+  let take_along_axis value ~dim ~indices =
+    eval (Take_along_axis { value; dim = axis value dim; indices })
+  ;;
+
+  let scatter_add_along_axis value ~dim ~indices ~size =
+    eval (Scatter_add_along_axis { value; dim = axis value dim; indices; size })
+  ;;
 
   let slice value ~dim ~start ~stop =
     eval (Slice { value; dim = axis value dim; start; stop })

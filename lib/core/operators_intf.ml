@@ -7,7 +7,19 @@ module type S = sig
       comparisons, and matrix multiplication require matching precisions. *)
   val scalar_like : t -> float -> t
 
+  (** Explicit conversion preserves dimensions. Float-to-integer conversion truncates
+      toward zero, saturates on overflow and converts NaN to zero. Nonzero elements
+      convert to true. Only casts between floats propagate derivatives. *)
+  val cast : t -> 'a Type.t -> t
+
+  (** For numeric inputs, return the Int64 index of the first maximum on [dim]. If a slice
+      contains NaNs, return the first NaN's index. [dim] must be nonempty. *)
+  val argmax : ?keep_dims:bool -> t -> dim:int -> t
+
+  (** [neg], [add], [sub], [mul], comparisons, extrema and [sum] also accept Int64 inputs.
+      Integer arithmetic wraps modulo 2^64. *)
   val neg : t -> t
+
   val sin : t -> t
   val cos : t -> t
   val sqrt : t -> t
@@ -19,7 +31,7 @@ module type S = sig
   val mul : t -> t -> t
   val div : t -> t -> t
 
-  (** Elementwise extrema on equally shaped float tensors. Ties split the derivative
+  (** Elementwise extrema on equally shaped numeric tensors. Ties split the derivative
       equally between the two operands. *)
   val maximum : t -> t -> t
 
@@ -61,6 +73,15 @@ module type S = sig
       index to the nearest valid position on a nonempty axis. *)
   val gather : t -> dim:int -> indices:t -> t
 
+  (** Choose a different index for each output position. [indices] matches the input shape
+      except along [dim]. The output has the shape of [indices], with the same bounds
+      checks as [gather]. *)
+  val take_along_axis : t -> dim:int -> indices:t -> t
+
+  (** The transpose of [take_along_axis]. Sum repeated updates into a zero tensor of
+      length [size] on [dim]. Updates and indices must have identical shapes. *)
+  val scatter_add_along_axis : t -> dim:int -> indices:t -> size:int -> t
+
   (** The transpose of [gather]. Add float updates to a zero tensor of length [size] along
       output axis [dim], summing contributions at repeated indices. The update shape must
       be the result of gathering from that output with the same [Int64] indices. Negative
@@ -73,7 +94,8 @@ module type S = sig
 
   (** Reduce float tensors over the specified dimensions (all by default). Ties split the
       derivative equally among all occurrences of the extremum. On empty slices, [max]
-      returns negative infinity and [min] returns positive infinity. *)
+      returns negative infinity and [min] returns positive infinity for floats, or the
+      smallest and largest Int64 values for integers. *)
   val max : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
 
   val min : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t

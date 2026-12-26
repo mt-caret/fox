@@ -304,15 +304,19 @@ let%test_unit "gather and its transpose report the same exclusive index bound" =
   [%test_eq: (Shape.t * int) option] (bound (Transpose value)) None
 ;;
 
-let%test_unit "integer tensors cannot serve as masks or arithmetic operands" =
+let%test_unit "integer operations still reject masks, mixed types and floating-point \
+               operations"
+  =
   let value = ids [: 2; 2 :] in
   List.iter
-    [ Op.Unary (Neg, value)
-    ; Binary (Add, value, value)
+    [ Op.Unary (Exp, value)
+    ; Binary (Div, value, value)
+    ; Binary (Add, value, f [: 2; 2 :])
     ; Matmul (value, value)
     ; Select { mask = value; on_true = value; on_false = value }
-    ; Sum { value; dims = `All; keep_dims = false }
-    ; Max { value; dims = `All; keep_dims = false }
+    ; Argmax { value = ids [: 2; 0 :]; dim = 1; keep_dims = false }
+    ; Take_along_axis { value; dim = 1; indices = ids [: 1; 2 :] }
+    ; Scatter_add_along_axis { value = f [: 2; 2 :]; dim = 1; indices = value; size = -1 }
     ; Scatter_add { value; dim = 0; indices = ids [: 2 :]; size = 2 }
     ]
     ~f:reject

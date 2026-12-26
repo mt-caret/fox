@@ -112,6 +112,15 @@ let%expect_test "finite-difference gradient checks: indexing" =
     Tensor.of_list2_exn Int64 [ [ 2L; 0L; 2L ]; [ 2L; 1L; 0L ] ] |> Value.of_tensor
   in
   check
+    ~name:"take along axis"
+    ~f:(fun x -> sum Value.O.(Value.take_along_axis x ~dim:(-1) ~indices * m23))
+    m23;
+  check
+    ~name:"scatter-add along axis"
+    ~f:(fun x ->
+      sum Value.O.(Value.scatter_add_along_axis x ~dim:1 ~indices ~size:3 * m23))
+    m23;
+  check
     ~name:"matrix gather"
     ~f:(fun x -> sum Value.O.(Value.gather x ~dim:(-1) ~indices * m23))
     v3;
@@ -127,6 +136,8 @@ let%expect_test "finite-difference gradient checks: indexing" =
     (scatter-add (ok true))
     ("scalar gather" (ok true))
     ("scalar scatter-add" (ok true))
+    ("take along axis" (ok true))
+    ("scatter-add along axis" (ok true))
     ("matrix gather" (ok true))
     ("matrix scatter-add" (ok true))
     |}]

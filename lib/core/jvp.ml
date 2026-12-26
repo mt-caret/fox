@@ -126,6 +126,22 @@ let handle t ~f =
       match op with
       | Unary (kind, a) ->
         Option.map a.tangent ~f:(unary_tangent kind ~input:a.primal ~primal)
+      | Cast (value, T type_) ->
+        (match type_ with
+         | Int64 | Bool -> None
+         | Float | Float32 ->
+           Some
+             (match value.tangent with
+              | Some tangent -> Value.cast tangent type_
+              | None ->
+                Value.broadcast (Value.scalar_like primal 0.) ~dims:(Value.dims primal)))
+      | Argmax _ -> None
+      | Take_along_axis { value; dim; indices } ->
+        Option.map value.tangent ~f:(Value.take_along_axis ~dim ~indices:indices.primal)
+      | Scatter_add_along_axis { value; dim; indices; size } ->
+        Option.map
+          value.tangent
+          ~f:(Value.scatter_add_along_axis ~dim ~indices:indices.primal ~size)
       | Binary (Add, a, b) -> Option.map2 a.tangent b.tangent ~f:Value.add
       | Binary (Sub, a, b) -> Option.map2 a.tangent b.tangent ~f:Value.sub
       | Binary (Mul, a, b) ->
