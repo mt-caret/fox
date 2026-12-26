@@ -44,8 +44,7 @@ let default_results client ~before =
   [%test_eq: int] (Transfers.uploads transfers) 2;
   [%test_eq: int] (Transfers.downloads transfers) 0;
   [%test_eq: int] (Transfers.donations transfers) 0;
-  (* Allow room for the saved tensors and allocator overhead beyond the 128 MiB threshold
-     for collecting unreachable device buffers. *)
+  (* Allow room for saved tensors and unreachable buffers awaiting collection. *)
   if !peak - before >= 256 * 1024 * 1024
   then
     raise_s [%message "Excessive CUDA memory growth" (before : int) ~peak:(!peak : int)];

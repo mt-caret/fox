@@ -101,7 +101,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/c151ec520a41f3d5cacd4379d0b0e8c7be9029b6)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/1feee39d2a8019fd4530636e617e9685371de344)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader checks that the adapter ABI matches the bindings.
 
@@ -124,10 +124,10 @@ on the host even when the JIT targets CUDA. Use ``~result:`Host`` to request hos
 results directly. To track copies, create a counter with `Fox_jit.Transfers.create ()`
 and pass it as `~transfers`.
 
-The GC reclaims dropped buffers automatically. On backends with allocator
-statistics, Fox also requests a collection when live bytes grow by 128 MiB
-above the last measured live set. Use `Fox_jit.release` for immediate cleanup
-or opt into donation to let OpenXLA reuse an input allocation.
+The bindings report buffer sizes to OxCaml's GC on both CPU and CUDA.
+The GC reclaims dropped buffers automatically. For predictable memory use,
+call `Fox_jit.release` for immediate cleanup or opt into donation to let
+OpenXLA reuse an input allocation.
 
 ```ocaml
 let step =
@@ -144,7 +144,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/c151ec520a41f3d5cacd4379d0b0e8c7be9029b6/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/1feee39d2a8019fd4530636e617e9685371de344/docs/building.md#cuda)
 at the pinned revision. With the toolkit on the runtime search paths,
 set `OPENXLA_GPU_PLUGIN` to the resulting `pjrt_c_api_gpu_plugin.so` and run
 `opam exec -- dune build @runtest-gpu --force`.

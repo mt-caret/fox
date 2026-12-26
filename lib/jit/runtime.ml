@@ -145,25 +145,8 @@ let client_or_default = function
 let release value = Option.iter (Device.get value) ~f:(Device.consume ~donate:false)
 let is_device value = Option.is_some (Device.get value)
 
-(* The binding charges native buffer sizes to the OCaml GC. Device allocators can still
-   run short before a major cycle finishes. Collect after 128 MiB of growth above the last
-   live set, so a large stable model does not force a GC per step. *)
-let pressure_check client =
-  match Openxla.Client.bytes_in_use client with
-  | None -> Fn.ignore
-  | Some _ ->
-    let live = ref 0L in
-    fun () ->
-      (match Openxla.Client.bytes_in_use client with
-       | None -> ()
-       | Some used ->
-         if Int64.(used - !live >= 134_217_728L)
-         then (
-           Gc.full_major ();
-           live := Option.value (Openxla.Client.bytes_in_use client) ~default:used)
-         else live := Int64.min used !live)
-;;
-
+(* The bindings report buffer sizes to the GC. Reserve a forced collection for resource
+   exhaustion, and only retry operations that can safely be repeated. *)
 let retry_allocation (f : unit -> 'a @ unique) : 'a @ unique =
   match f () with
   | exception Openxla.Error message
@@ -257,9 +240,7 @@ let compile ?client ~out_shapes ~checked ~donors computation =
   let client = client_or_default client in
   let executable = Openxla.Executable.compile client computation in
   let shapes = Iarray.of_list out_shapes in
-  let check_pressure = pressure_check client in
   fun ~transfers ~result inputs consts ->
-    check_pressure ();
     let donors =
       List.map donors ~f:(fun i ->
         match Device.get (List.nth_exn inputs i) with
