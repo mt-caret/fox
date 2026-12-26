@@ -9,6 +9,7 @@ module Schema = struct
         { prefix : string
         ; suffix : Dim.t list
         }
+    | Optional of t
     | Node of (string * t) list
     | Named of string * t
   [@@deriving sexp_of]
@@ -37,6 +38,11 @@ let tensor ?prefix dims =
 ;;
 
 let scalar = tensor []
+
+let option (type a) (t : a t) : a option t =
+  let module T = (val t.treeable) in
+  tree ~schema:(Optional t.schema) (module Treeable.Option (T))
+;;
 
 let pair (type a b) (x : a t) (y : b t) : (a * b) t =
   let module X = (val x.treeable) in
@@ -137,6 +143,8 @@ let check t x ~bindings ~input =
     match schema with
     | Any -> ()
     | Named (name, schema) -> visit name schema tree
+    | Optional schema ->
+      Option.iter (Value_tree.to_option_exn tree) ~f:(visit path schema)
     | Node fields ->
       List.iter fields ~f:(fun (key, child) ->
         visit (path ^ "." ^ key) child (Value_tree.get_exn tree key))

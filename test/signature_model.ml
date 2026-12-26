@@ -57,3 +57,19 @@ let%fox linear
   let y : (Value.t[@shape axes @ [ n ]]) = Value.matmul x h in
   Value.add y (Value.broadcast b ~dims:(Value.dims y))
 ;;
+
+let%fox weighted_sum
+  ?(size : (int[@static]) = 2)
+  (factor : (int[@static]))
+  ?(weights : (Value.t[@shape [ n ]]) option)
+  (x : (Value.t[@shape [ n ]]))
+  : (Value.t[@shape []])
+  =
+  let y =
+    match weights with
+    | None -> x
+    | Some w -> Value.mul w x
+  in
+  Value.scale (Value.sum y) (float_of_int factor)
+[@@requires n = size]
+;;

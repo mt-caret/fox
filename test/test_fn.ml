@@ -680,3 +680,92 @@ let%test_unit "whole shapes include scalars and can bind across record fields" =
   expect_value (run { x = v; y = m }) v;
   expect_error (fun () -> run { x = scalar; y = m }) [ "arg1.y"; "shape prefix mismatch" ]
 ;;
+
+let%test_unit "optional trees preserve nested absence without allocating dummy tensors" =
+  let spec = Fox.Spec.option (Fox.Spec.option Fox.Spec.value) in
+  let round_trip input ~leaves =
+    let tree = Fox.Spec.tree_of_t spec input in
+    let def = Value_tree.to_def tree in
+    [%test_eq: int] (Value_tree.Def.length def) leaves;
+    Value_tree.unflatten (Value_tree.flatten tree) ~def |> Fox.Spec.t_of_tree spec
+  in
+  assert (Option.is_none (round_trip None ~leaves:0));
+  assert (Option.is_none (Option.value_exn (round_trip (Some None) ~leaves:0)));
+  let x = Value.of_float 1. in
+  let result = round_trip (Some (Some x)) ~leaves:1 in
+  expect_value (Option.value_exn (Option.value_exn result)) x
+;;
+
+let%test_unit "optional statics specialize once and optional tensors vary per call" =
+  let f = Signature_model.weighted_sum 2 in
+  let x = vector [ 2.; 3. ] in
+  let weights = vector [ 4.; 5. ] in
+  let run = Fox.jit f in
+  expect_value (run x) (Value.of_float 10.);
+  let weighted = run ~weights in
+  expect_value (weighted x) (Value.of_float 46.);
+  expect_value (run ?weights:None x) (Value.of_float 10.);
+  expect_value (run ~weights:x x) (Value.of_float 26.);
+  expect_value (Fox.jit_uncurried f (~weights:None, x)) (run x);
+  expect_value (Fox.jit_uncurried f (~weights:(Some weights), x)) (weighted x);
+  let short = vector [ 3. ] in
+  expect_error (fun () -> run short) [ "weighted_sum"; "requirement failed" ];
+  expect_error (fun () -> run ~weights:short x) [ "weighted_sum"; "shape mismatch" ];
+  let one = Fox.jit (Signature_model.weighted_sum ~size:1 2) in
+  expect_value (one short) (Value.of_float 6.)
+;;
+
+let%test_unit "optional defaults run once per specialization and can be forwarded" =
+  let defaults = ref 0 in
+  let default () =
+    Int.incr defaults;
+    true
+  in
+  let%fox offset
+    ?(enabled : (bool[@static]) = default ())
+    (amount : (int[@static]))
+    (x : Value.t)
+    : Value.t
+    =
+    if enabled then Value.add x (Value.of_float (Float.of_int amount)) else x
+  in
+  let make ?enabled amount = offset ?enabled amount in
+  let f = make 1 in
+  [%test_eq: int] !defaults 1;
+  let call f = eval ~f:(fun () -> (f [@fox]) (Value.of_float 2.)) in
+  expect_value (call f) (Value.of_float 3.);
+  expect_value (call f) (Value.of_float 3.);
+  expect_value (call (make ~enabled:false 1)) (Value.of_float 2.);
+  [%test_eq: int] !defaults 1
+;;
+
+let%test_unit "optional gradient leaves and tangent seeds follow the primal tree" =
+  let f = Signature_model.weighted_sum 2 in
+  let x = vector [ 2.; 3. ] in
+  let weights = vector [ 4.; 5. ] in
+  let ones = vector [ 1.; 1. ] in
+  let run = Fox.jit (Fox.grad_and_value f) in
+  let y, (~weights:dw, dx) = run x in
+  expect_value y (Value.of_float 10.);
+  assert (Option.is_none dw);
+  expect_value dx (vector [ 2.; 2. ]);
+  let y, (~weights:dw, dx) = run ~weights x in
+  expect_value y (Value.of_float 46.);
+  expect_value (Option.value_exn dw) (vector [ 4.; 6. ]);
+  expect_value dx (vector [ 8.; 10. ]);
+  let ~weights:dw', dx' = eval ~f:(fun () -> (Fox.grad f [@fox]) ~weights x) in
+  expect_value (Option.value_exn dw') (Option.value_exn dw);
+  expect_value dx' dx;
+  let push = Fox.jit (Fox.jvp f) in
+  let _, dy = push x ~tangents:(~weights:None, ones) in
+  expect_value dy (Value.of_float 4.);
+  let _, dy = push ~weights x ~tangents:(~weights:(Some ones), ones) in
+  expect_value dy (Value.of_float 28.);
+  expect_error
+    (fun () -> push ~weights x ~tangents:(~weights:None, ones))
+    [ "primals and tangents" ];
+  let pull = Fox.jit (Fox.vjp f) in
+  let _, (~weights:dw, dx) = pull ~weights x ~cotangents:(Value.of_float 2.) in
+  expect_value (Option.value_exn dw) (vector [ 8.; 12. ]);
+  expect_value dx (vector [ 16.; 20. ])
+;;

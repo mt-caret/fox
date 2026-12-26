@@ -39,3 +39,11 @@ val%fox linear
   -> b:(Value.t[@shape [ outputs ]])
   -> (Value.t[@shape prefix @ [ inputs ]])
   -> (Value.t[@shape prefix @ [ outputs ]])
+
+val%fox weighted_sum
+  :  ?size:(int[@static])
+  -> (int[@static])
+  -> ?weights:(Value.t[@shape [ length ]])
+  -> (Value.t[@shape [ length ]])
+  -> (Value.t[@shape []])
+[@@requires length = size]

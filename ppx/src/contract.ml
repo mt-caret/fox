@@ -89,6 +89,7 @@ and desc =
   | Tensor of tensor_shape option
   | Tree of Longident.t
   | Custom of expression
+  | Option of t
   | Product of (string option * t) list
 
 let rec parse ?field ty =
@@ -171,6 +172,7 @@ let rec has_external_dimensions { desc; _ } =
   match desc with
   | Tree _ | Custom _ -> true
   | Tensor _ -> false
+  | Option t -> has_external_dimensions t
   | Product fields -> List.exists (fun (_, field) -> has_external_dimensions field) fields
 ;;
 
@@ -203,6 +205,7 @@ let encode ~loc ~bind statics =
             register variables "V" txt
           | _ -> ())
         suffix
+    | Option t -> bind_input t
     | Product fields -> List.iter (fun (_, field) -> bind_input field) fields
     | Tensor None | Tree _ | Custom _ -> ()
   in
@@ -227,6 +230,7 @@ let encode ~loc ~bind statics =
         Option.value (Hashtbl.find_opt prefixes prefix) ~default:("Prefix_" ^ prefix)
       in
       tag ~loc "Prefixed" (tag ~loc key [] :: List.map dim suffix)
+    | Option t -> tag ~loc "Optional" [ spec t ]
     | Product fields -> tag ~loc "Tuple" (List.map (fun (_, field) -> spec field) fields)
     | Tree _ -> tag ~loc "Tree" []
     | Custom expr -> tag ~loc (custom_key expr) []

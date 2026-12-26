@@ -447,3 +447,60 @@ Error: Signature mismatch:
        File "signature_errors.mlt", line 3, characters 2-62:
          Actual declaration
 |}]
+
+module type Optional_memory = module type of (
+struct
+  let%fox read ?(memory : (Value.t[@shape [ n ]]) option) (x : (Value.t[@shape [ n ]]))
+    : Value.t
+    =
+    match memory with
+    | Some m -> m
+    | None -> x
+  ;;
+end :
+sig
+  val%fox read : ?memory:(Value.t[@shape [ m ]]) -> (Value.t[@shape [ n ]]) -> Value.t
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_read =
+             [ `Inputs of
+                 [ `Optional of [ `Tensor of [ `V0 ] ] ] *
+                 [ `Tensor of [ `V0 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not included in
+         type _fox_shape_read =
+             [ `Inputs of
+                 [ `Optional of [ `Tensor of [ `V0 ] ] ] *
+                 [ `Tensor of [ `V1 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The type
+         [ `Inputs of
+             [ `Optional of [ `Tensor of [ `V0 ] ] ] * [ `Tensor of [ `V0 ] ]
+         ] * [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       is not equal to the type
+         [ `Inputs of
+             [ `Optional of [ `Tensor of [ `V0 ] ] ] * [ `Tensor of [ `V1 ] ]
+         ] * [ `Output of [ `Unconstrained ] ] * [ `Requires ]
+       The second variant type does not allow tag(s) `V0
+       File "signature_errors.mlt", line 12, characters 2-86:
+         Expected declaration
+       File "signature_errors.mlt", lines 3-8, characters 2-15:
+         Actual declaration
+|}]
+
+let%fox missing_option ?(memory : Value.t) (x : Value.t) : Value.t = x
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: annotate an optional tensor argument with an option type
+|}]
+
+let%fox tensor_default ?(x : Value.t = Value.of_float 0.) (y : Value.t) : Value.t = y
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: only [@static] arguments can have default values
+|}]

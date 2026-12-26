@@ -9,6 +9,7 @@ module Schema : sig
         { prefix : string
         ; suffix : Dim.t list
         }
+    | Optional of t
     | Node of (string * t) list
     | Named of string * t
   [@@deriving sexp_of]
@@ -28,6 +29,11 @@ val value : Value.t t
 val tensor : ?prefix:string -> Dim.t list -> Value.t t
 
 val scalar : Value.t t
+
+(** [None] has no tensor leaves and binds no dimensions. [Some x] checks [x] using the
+    supplied spec in the surrounding call's dimension environment. *)
+val option : 'a t -> 'a option t
+
 val pair : 'a t -> 'b t -> ('a * 'b) t
 val triple : 'a t -> 'b t -> 'c t -> ('a * 'b * 'c) t
 val tree_of_t : 'a t -> 'a -> Value_tree.t

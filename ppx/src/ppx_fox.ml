@@ -66,6 +66,7 @@ let rec spec statics { loc; desc } =
      | Some name -> [%expr Fox.Spec.tensor ~prefix:[%e estring ~loc name] [%e dims]])
   | Tree path -> pexp_ident ~loc (Located.mk ~loc path)
   | Custom expr -> expr
+  | Option t -> [%expr Fox.Spec.option [%e spec statics t]]
   | Product ts ->
     let labels, specs =
       List.split
@@ -82,33 +83,53 @@ let rec spec statics { loc; desc } =
 ;;
 
 type argument =
-  { label : string option
+  { label : arg_label
+  ; default : expression option
   ; name : string option
   ; pat : pattern
   ; ty : core_type
   }
 
+let tuple_label = function
+  | Labelled l | Optional l -> Some l
+  | Nolabel -> None
+;;
+
+(* In an implementation [?x] binds an option, while an interface [?x:t] names its payload.
+   Keep the original pattern for unpacking the checked argument. *)
+let optional_payload ty =
+  match ty.ptyp_desc with
+  | Ptyp_constr ({ txt = Lident "option" | Ldot (Lident "Option", "t"); _ }, [ payload ])
+    ->
+    if Option.is_some (Attribute.get shape ty)
+       || Option.is_some (Attribute.get override ty)
+    then error ~loc:ty.ptyp_loc "put the tensor spec on the value inside the option";
+    payload
+  | _ -> error ~loc:ty.ptyp_loc "annotate an optional tensor argument with an option type"
+;;
+
 let argument param =
   match param.pparam_desc with
-  | Pparam_val (Optional _, _, _) ->
-    error ~loc:param.pparam_loc "optional arguments are not supported"
   | Pparam_val
-      (label, None, ({ ppat_desc = Ppat_constraint (inner, Some ty, []); _ } as pat)) ->
-    let label =
-      match label with
-      | Labelled label -> Some label
-      | _ -> None
+      (label, default, ({ ppat_desc = Ppat_constraint (inner, Some ty, []); _ } as pat))
+    ->
+    let ty =
+      match Attribute.get static ty, label, default with
+      | Some (PStr []), _, _ -> ty
+      | Some _, _, _ ->
+        error ~loc:ty.ptyp_loc "name static arguments in the parameter pattern"
+      | None, Optional _, Some _ ->
+        error ~loc:ty.ptyp_loc "only [@static] arguments can have default values"
+      | None, Optional _, None -> optional_payload ty
+      | None, _, _ -> ty
     in
-    (match Attribute.get static ty with
-     | None | Some (PStr []) -> ()
-     | Some _ -> error ~loc:ty.ptyp_loc "name static arguments in the parameter pattern");
     let name =
-      match label, inner.ppat_desc with
+      match tuple_label label, inner.ppat_desc with
       | Some label, _ -> Some label
       | None, (Ppat_var name | Ppat_alias (_, name)) -> Some name.txt
       | None, _ -> None
     in
-    { label; name; pat; ty }
+    { label; default; name; pat; ty }
   | _ ->
     error ~loc:param.pparam_loc "expected (pattern : type) or ~label:(pattern : type)"
 ;;
@@ -143,11 +164,6 @@ let rec static_bindings path pat =
   | _ -> []
 ;;
 
-let arg_label = function
-  | Some label -> Labelled label
-  | None -> Nolabel
-;;
-
 let rec split_static = function
   | arg :: rest when Option.is_some (Attribute.get static arg.ty) ->
     if Option.is_some (Attribute.get shape arg.ty)
@@ -166,8 +182,9 @@ let rec split_static = function
 
 (* Let OCaml handle label resolution and partial application. Only a full application
    constructs the input tuple and enters the checked function. *)
-let curry ~loc labels =
-  let args = List.mapi (fun i label -> arg_label label, "arg" ^ string_of_int i) labels in
+let curry ~loc dynamic =
+  let args = List.mapi (fun i arg -> arg.label, "arg" ^ string_of_int i) dynamic in
+  let labels = List.map (fun (label, _) -> tuple_label label) args in
   let tuple = tuple_expr ~loc labels (List.map (fun (_, name) -> evar ~loc name) args) in
   let body =
     List.fold_right
@@ -192,7 +209,15 @@ let contract ~loc ~name ~requires args result =
     |> List.rev
     |> List.concat
   in
-  let inputs = List.map (fun arg -> parse arg.ty) dynamic in
+  let inputs =
+    List.map
+      (fun arg ->
+        let t = parse arg.ty in
+        match arg.label with
+        | Optional _ -> { t with desc = Option t }
+        | Labelled _ | Nolabel -> t)
+      dynamic
+  in
   let output = parse result in
   let requires =
     match requires with
@@ -215,7 +240,7 @@ let rec expand_function ~loc ~name ~requires expr =
     contract ~loc ~name ~requires (List.map argument params) result
   in
   let statics = signature.statics in
-  let labels = List.map (fun arg -> arg.label) dynamic in
+  let labels = List.map (fun arg -> tuple_label arg.label) dynamic in
   let input =
     product
       ~loc
@@ -248,7 +273,7 @@ let rec expand_function ~loc ~name ~requires expr =
   let calls = gen_symbol ~prefix:"calls" () in
   let create =
     [%expr
-      let [%p pvar ~loc adapter] = [%e curry ~loc labels] in
+      let [%p pvar ~loc adapter] = [%e curry ~loc dynamic] in
       let [%p pvar ~loc calls] =
         { Fox.Fn.curry = [%e evar ~loc adapter]
         ; jvp = [%e evar ~loc adapter]
@@ -271,7 +296,7 @@ let rec expand_function ~loc ~name ~requires expr =
     | _ -> pexp_let ~loc Nonrecursive specs create
   in
   ( List.fold_right
-      (fun arg expr -> pexp_fun ~loc (arg_label arg.label) None arg.pat expr)
+      (fun arg expr -> pexp_fun ~loc arg.label arg.default arg.pat expr)
       fixed
       create
   , signature )
@@ -465,17 +490,12 @@ let derive_sig ~loc ~path:_ decl =
    need not expose its dictionary to clients of the function. *)
 let signature_arg label ty =
   let loc = ty.ptyp_loc in
-  let label =
-    match label with
-    | Optional _ -> error ~loc "optional arguments are not supported"
-    | Labelled l -> Some l
-    | Nolabel -> None
-  in
+  let name = tuple_label label in
   let pat =
     match Attribute.get static ty with
     | None -> ppat_any ~loc
     | Some (PStr []) ->
-      (match label with
+      (match name with
        | None -> ppat_any ~loc
        | Some l -> pvar ~loc l)
     | Some
@@ -488,7 +508,7 @@ let signature_arg label ty =
     | Some (PPat (p, None)) -> p
     | Some _ -> error ~loc "expected [@static], [@static name] or [@static? pattern]"
   in
-  { label; name = label; pat; ty }
+  { label; default = None; name; pat; ty }
 ;;
 
 let rec signature_args ty =
@@ -525,18 +545,20 @@ let descriptor_type ~loc fixed dynamic output =
   let dynamic = List.map erase dynamic in
   let output = erase_contract#core_type output in
   let arrows args result =
-    List.fold_right
-      (fun arg t -> ptyp_arrow ~loc (arg_label arg.label) arg.ty t)
-      args
-      result
+    List.fold_right (fun arg t -> ptyp_arrow ~loc arg.label arg.ty t) args result
+  in
+  let packed_type arg =
+    match arg.label with
+    | Optional _ -> [%type: [%t arg.ty] option]
+    | Labelled _ | Nolabel -> arg.ty
   in
   let input =
     match dynamic with
-    | [ arg ] -> arg.ty
+    | [ arg ] -> packed_type arg
     | args ->
       Ppxlib_jane.Ast_builder.Default.ptyp_tuple
         ~loc
-        (List.map (fun a -> a.label, a.ty) args)
+        (List.map (fun a -> tuple_label a.label, packed_type a) args)
   in
   let calls result =
     let call = arrows dynamic result in
