@@ -298,6 +298,8 @@ let xla_subcomp
             | Exp -> Openxla.Op.exp
             | Log -> Openxla.Op.log
             | Sigmoid -> Openxla.Op.sigmoid
+            | Tanh -> Openxla.Op.tanh
+            | Erf -> Openxla.Op.erf
           in
           f a
         | Binary (kind, (a, _), (b, _)) ->

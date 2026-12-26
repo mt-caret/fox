@@ -106,3 +106,37 @@ let%test_unit "only float casts contribute to a gradient" =
         Value.sum Value.O.((y * y) + disconnected)))
     ~expected:(Tensor.of_list Float [ 2.5; 5.5 ])
 ;;
+
+let%test_unit "stable logarithmic reductions handle large and infinite inputs" =
+  let logits = Tensor.of_list2_exn Float [ [ 1000.; 0. ]; [ 1000.; 1000. ] ] in
+  let log_two = Float.log 2. in
+  check
+    logits
+    ~f:(Value.log_softmax ~dim:(-1))
+    ~expected:(Tensor.of_list2_exn Float [ [ 0.; -1000. ]; [ -.log_two; -.log_two ] ]);
+  check
+    logits
+    ~f:(Value.logsumexp ~dim:1 ~keep_dims:true)
+    ~expected:(Tensor.of_list2_exn Float [ [ 1000. ]; [ 1000. +. log_two ] ]);
+  let infinite =
+    Tensor.of_list2_exn
+      Float
+      [ [ Float.infinity; 0. ]; [ Float.neg_infinity; Float.neg_infinity ] ]
+  in
+  check
+    infinite
+    ~f:(Value.logsumexp ~dim:1)
+    ~expected:(Tensor.of_list Float [ Float.infinity; Float.neg_infinity ]);
+  check
+    (Tensor.zeros ~dims:[: 2; 0 :])
+    ~f:(Value.logsumexp ~dim:1)
+    ~expected:(Tensor.of_list Float [ Float.neg_infinity; Float.neg_infinity ])
+;;
+
+let%test_unit "smooth activations handle large magnitudes" =
+  let input = Tensor.of_list Float [ -1000.; 0.; 1000. ] in
+  List.iter [ Value.gelu; Value.silu ] ~f:(fun f ->
+    check input ~f ~expected:(Tensor.of_list Float [ 0.; 0.; 1000. ]));
+  List.iter [ Value.tanh; Value.erf ] ~f:(fun f ->
+    check input ~f ~expected:(Tensor.of_list Float [ -1.; 0.; 1. ]))
+;;

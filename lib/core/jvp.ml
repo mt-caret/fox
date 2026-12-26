@@ -69,6 +69,14 @@ let unary_tangent kind ~input ~primal tangent =
     | Sqrt -> Value.div tangent (Value.scale primal 2.)
     | Exp -> Value.mul primal tangent
     | Log -> Value.div tangent input
+    | Tanh ->
+      let one = Value.broadcast (Value.scalar_like primal 1.) ~dims in
+      Value.O.((one - (primal * primal)) * tangent)
+    | Erf ->
+      let factor =
+        Value.scale (Value.exp Value.O.(-(input * input))) (2. /. Float.sqrt Float.pi)
+      in
+      Value.mul factor tangent
     | Sigmoid ->
       let one = Value.broadcast (Value.scalar_like primal 1.) ~dims in
       Value.O.(primal * (one - primal) * tangent))

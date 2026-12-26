@@ -9,6 +9,8 @@ module Unary = struct
     | Exp
     | Log
     | Sigmoid
+    | Tanh
+    | Erf
   [@@deriving sexp, enumerate, compare, hash]
 
   let to_string t = [%sexp_of: t] t |> Sexp.to_string |> String.lowercase
@@ -166,6 +168,8 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Exp -> M.exp
       | Log -> M.log
       | Sigmoid -> M.sigmoid
+      | Tanh -> M.tanh
+      | Erf -> M.erf
     in
     f a
   | Binary (kind, a, b) ->
@@ -383,7 +387,8 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     then Or_error.error_string "scatter_add_along_axis: invalid updates or size"
     else Ok { Shape.dims = Iarray.set dims dim size; type_ }
   | Unary (Neg, ({ type_ = T Int64; dims = _ } as shape)) -> Ok shape
-  | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), { dims; type_ }) ->
+  | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), { dims; type_ })
+    ->
     let%map.Or_error () = require_float type_ in
     { Shape.dims; type_ }
   | Binary (binary_op, { dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 })
@@ -626,6 +631,8 @@ module Make_operators (M : sig
   let exp a = eval (Unary (Exp, a))
   let log a = eval (Unary (Log, a))
   let sigmoid a = eval (Unary (Sigmoid, a))
+  let tanh a = eval (Unary (Tanh, a))
+  let erf a = eval (Unary (Erf, a))
   let add a b = eval (Binary (Add, a, b))
   let sub a b = eval (Binary (Sub, a, b))
   let mul a b = eval (Binary (Mul, a, b))
@@ -743,8 +750,17 @@ module Make_operators (M : sig
     var ?dims ?keep_dims ?correction value |> sqrt
   ;;
 
-  let softmax ~dim value =
+  let gelu x =
+    let one = broadcast (scalar_like x 1.) ~dims:(dims x) in
+    let cdf = scale (add one (erf (scale x (1. /. Float.sqrt 2.)))) 0.5 in
+    mul x cdf
+  ;;
+
+  let silu x = mul x (sigmoid x)
+
+  let normalize ~logarithmic ~dim value =
     let shape = M.shape value in
+    let (_ : Type.Precision.t) = Type.Packed.float_exn shape.type_ in
     let dims = `Just (Nonempty_list.singleton dim) in
     match Iarray.mem shape.dims 0 ~equal:Int.equal with
     | true ->
@@ -755,8 +771,33 @@ module Make_operators (M : sig
     | false ->
       let expand x = broadcast x ~dims:shape.dims in
       let peak = max value ~dims ~keep_dims:true |> expand in
-      let weights = exp O.(value - peak) in
-      let total = sum weights ~dims ~keep_dims:true |> expand in
-      O.(weights / total)
+      let shifted = sub value peak in
+      let weights = exp shifted in
+      let total = sum weights ~dims ~keep_dims:true in
+      (match logarithmic with
+       | false -> div weights (expand total)
+       | true -> sub shifted (expand (log total)))
+  ;;
+
+  let softmax ~dim value = normalize ~logarithmic:false ~dim value
+  let log_softmax value ~dim = normalize ~logarithmic:true ~dim value
+
+  let logsumexp ?(keep_dims = false) value ~dim =
+    let dim = axis value dim in
+    let axes = `Just (Nonempty_list.singleton dim) in
+    let shape = M.shape value in
+    let (_ : Type.Precision.t) = Type.Packed.float_exn shape.type_ in
+    if Iarray.mem shape.dims 0 ~equal:Int.equal
+    then log (sum (exp value) ~dims:axes ~keep_dims)
+    else (
+      (* A slice containing positive infinity or only negative infinities needs no shift.
+         Subtracting an infinite maximum would introduce a NaN. *)
+      let peak = max value ~dims:axes ~keep_dims:true in
+      let fill x = broadcast (scalar_like value x) ~dims:(dims peak) in
+      let finite = lt (maximum peak (neg peak)) (fill Float.infinity) in
+      let shift = select ~mask:finite ~on_true:peak ~on_false:(fill 0.) in
+      let shifted = sub value (broadcast shift ~dims:shape.dims) in
+      let total = log (sum (exp shifted) ~dims:axes ~keep_dims) in
+      add total (if keep_dims then shift else reshape shift ~dims:(dims total)))
   ;;
 end

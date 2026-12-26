@@ -417,7 +417,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
           Value.gather cotangent ~dim ~indices |> accum_gradient ~ct_env var
         (* Nonlinear primitives are differentiated by JVP before this pass. Only their
            linear tangent equations have a transpose. *)
-        | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), _)
+        | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), _)
         | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
         | Cast _
         | Argmax _

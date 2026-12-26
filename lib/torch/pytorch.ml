@@ -150,7 +150,9 @@ module Eval = struct
        | Sqrt -> Tt.sqrt a
        | Exp -> Tt.exp a
        | Log -> Tt.log a
-       | Sigmoid -> Tt.sigmoid a)
+       | Sigmoid -> Tt.sigmoid a
+       | Tanh -> Tt.tanh a
+       | Erf -> Tt.erf a)
     | Binary (kind, a, b) ->
       (match kind with
        | Add -> Tt.add a b

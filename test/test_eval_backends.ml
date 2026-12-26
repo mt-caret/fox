@@ -123,6 +123,8 @@ module Op = struct
       | Exp
       | Log
       | Sigmoid
+      | Tanh
+      | Erf
     [@@deriving quickcheck]
   end
 
