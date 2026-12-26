@@ -44,10 +44,10 @@ type metrics =
   }
 [@@deriving sexp_of]
 
-let metrics ~targets (loss, logits) =
+let metrics (loss, accuracy) =
   let loss = Value.to_float_exn loss in
   if not (Float.is_finite loss) then raise_s [%message "Non-finite loss" (loss : float)];
-  { loss; accuracy = Training.accuracy logits ~targets }
+  { loss; accuracy = Value.to_float_exn accuracy }
 ;;
 
 let train_model
@@ -98,7 +98,7 @@ let train_model
     =
     let%fox objective (weights : (Params.t[@fox.spec params_spec])) : (Value.t[@shape []])
       =
-      (Training.cross_entropy [@fox]) (predict weights inputs) targets
+      (Training.sparse_loss [@fox]) (predict weights inputs) targets
     in
     let loss, gradients = (Fox.grad_and_value objective [@fox]) weights in
     let learning_rate = Value.of_float ~type_:Float32 learning_rate in
@@ -106,12 +106,11 @@ let train_model
   in
   let%fox evaluate
     (weights : (Params.t[@fox.spec params_spec]))
-    ((inputs, targets) :
-      (a[@fox.spec input_spec]) * (Value.t[@shape prefix @ [ classes ]]))
-    : (Value.t[@shape []]) * (Value.t[@shape prefix @ [ classes ]])
+    ((inputs, targets) : (a[@fox.spec input_spec]) * (Value.t[@shape prefix]))
+    : (Value.t[@shape []]) * (Value.t[@shape []])
     =
     let logits = predict weights inputs in
-    (Training.cross_entropy [@fox]) logits targets, logits
+    (Training.sparse_loss [@fox]) logits targets, Training.sparse_accuracy logits ~targets
   in
   let buffers state = State.tree_of_t state |> Value_tree.flatten in
   let update = Fox.jit ~client ~donate:(fun (state, _, _) -> buffers state) step in
@@ -131,7 +130,7 @@ let train_model
       List.iter !uploaded ~f:Fox_jit.release;
       raise exn
   in
-  let measure ((_, targets) as batch) = metrics ~targets (evaluate (fst !state) batch) in
+  let measure batch = metrics (evaluate (fst !state) batch) in
   Exn.protect
     ~finally:(fun () -> List.iter (buffers !state) ~f:Fox_jit.release)
     ~f:(fun () ->

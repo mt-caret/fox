@@ -10,18 +10,26 @@ type 'a t =
   }
 
 let labels ~classes ids =
-  let dims = Iarray.append (Tensor.dims ids) [: classes :] in
-  let targets = Tensor.Typed.create Float32 ~dims 0.0s in
   let count = ref 0 in
-  Tensor.Typed.iteri (Tensor.to_typed_exn Int64 ids) ~f:(fun index id ->
+  Tensor.Typed.iter (Tensor.to_typed_exn Int64 ids) ~f:(fun id ->
     match Int64.to_int_exn id with
     | -1 -> ()
-    | i when i >= 0 && i < classes ->
-      Int.incr count;
-      Tensor.Typed.set targets (Iarray.append index [: i :]) 1.0s
+    | i when i >= 0 && i < classes -> Int.incr count
     | _ -> raise_s [%message "Invalid class ID" (id : int64) (classes : int)]);
   if !count = 0 then invalid_arg "A batch needs at least one unmasked label";
-  Value.of_typed_tensor targets
+  Value.of_tensor ids
+;;
+
+let%fox sparse_loss
+  (logits : (Value.t[@shape prefix @ [ classes ]]))
+  (targets : (Value.t[@shape prefix]))
+  : (Value.t[@shape []])
+  =
+  Fox_loss.Sparse.cross_entropy ~ignore_index:(-1) ~targets logits
+;;
+
+let sparse_accuracy logits ~targets =
+  Fox_loss.Sparse.accuracy ~ignore_index:(-1) ~targets logits
 ;;
 
 let%fox cross_entropy
@@ -63,12 +71,12 @@ let accuracy logits ~targets =
   | Float32 -> accuracy Float32 ~greater:Float32.( > ) ~is_one:Float32.(( = ) 1.0s)
 ;;
 
-let%expect_test "masked labels do not contribute a target" =
+let%expect_test "labels retain the integer mask" =
   labels ~classes:3 (Tensor.indices [: 1; -1; 0 :])
   |> Value.to_tensor_exn
   |> [%sexp_of: Tensor.t]
   |> print_s;
-  [%expect {| ((0 1 0) (0 0 0) (1 0 0)) |}]
+  [%expect {| (1 -1 0) |}]
 ;;
 
 let%test_unit "stable cross-entropy and accuracy ignore masked rows" =
@@ -81,10 +89,12 @@ let%test_unit "stable cross-entropy and accuracy ignore masked rows" =
   in
   let loss, gradient =
     eval ~f:(fun () ->
-      grad_and_value' ~f:(fun x -> (cross_entropy [@fox]) x targets) ~x:logits)
+      grad_and_value' ~f:(fun x -> (sparse_loss [@fox]) x targets) ~x:logits)
   in
   assert (Float.(abs (Value.to_float_exn loss - log 2.) < 1e-6));
-  [%test_eq: float] (accuracy logits ~targets) 0.5;
+  [%test_eq: float]
+    (eval ~f:(fun () -> sparse_accuracy logits ~targets) |> Value.to_float_exn)
+    0.5;
   let expected =
     Tensor.of_list2_exn Float32 [ [ -0.25s; 0.25s ]; [ 0.0s; 0.0s ]; [ 0.25s; -0.25s ] ]
   in
