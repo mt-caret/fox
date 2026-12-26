@@ -11,6 +11,26 @@ let jit f x =
 let vec l = Value.of_tensor (Tensor.of_list Float l)
 let mat l = Value.of_tensor (Tensor.of_list2_exn Float l)
 
+let%expect_test "eval unwinds failed operations at the call site" =
+  let x = vec [ 1.; 2. ] in
+  let gather i = Value.gather x ~dim:0 ~indices:(Value.indices [: i :]) in
+  let result =
+    eval ~f:(fun () ->
+      try
+        Exn.protect ~f:(fun () -> gather 2) ~finally:(fun () -> print_endline "cleanup")
+      with
+      | Invalid_argument message ->
+        print_endline message;
+        gather 1)
+  in
+  print_s [%sexp (Value.to_tensor_exn result : Tensor.t)];
+  [%expect {|
+    cleanup
+    index 2 out of bounds for size 2
+    (2)
+    |}]
+;;
+
 let%test_unit "allclose only accepts matching NaNs when requested" =
   let nan = Tensor.of_list Float [ Float.nan ] in
   let finite = Tensor.of_list Float [ 1. ] in
