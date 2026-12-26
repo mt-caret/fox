@@ -57,57 +57,71 @@ let check_direction ~forward ~features ~gradient =
   derivative, finite_difference
 ;;
 
-let make_command input_type ~split (model : _ Model.t) =
+let check_inference input_type ~split (model : _ Model.t) ~client =
+  let bind_indices input =
+    let features, pack = split input in
+    features, Fn.compose model.forward pack
+  in
+  let f input =
+    (* Bind the indices inside the trace so they remain runtime inputs to the JIT. Pulling
+       back ones differentiates the sum of all logits. *)
+    let primal, forward = bind_indices input in
+    let logits, pullback = vjp' ~primal ~f:forward in
+    let ones = Value.broadcast (Value.of_float 1.) ~dims:(Value.dims logits) in
+    logits, pullback ones
+  in
+  let logits, gradient = eval ~f:(fun () -> f model.input) in
+  let check_logits backend =
+    check_tensor ~backend ~name:"logits" ~expected:model.expected
+  in
+  check_logits "eager" logits;
+  let gradient = Value.to_tensor_exn gradient in
+  let check backend (logits, actual_gradient) =
+    check_logits backend logits;
+    check_tensor ~backend ~name:"gradient" ~expected:gradient actual_gradient
+  in
+  check "Torch" (Fox_torch.Pytorch.handle ~f:(fun () -> f model.input));
+  let jit = Staged.unstage (Fox_jit.jit input_type (module Value.Tuple2) ~client ~f ()) in
+  check "JIT" (jit model.input);
+  let features, forward = bind_indices model.input in
+  let derivative, finite_difference = check_direction ~features ~forward ~gradient in
+  let gradient_norm = Float.sqrt (dot gradient gradient) in
+  print_endline model.summary;
+  print_s
+    [%message
+      "Eager, Torch and JIT checks passed"
+        ~jit_device:(Openxla.Client.device_kind client : string)
+        ~logits:(Value.to_tensor_exn logits : Tensor.t)
+        (gradient_norm : float)
+        (derivative : float)
+        (finite_difference : float)]
+;;
+
+let make_command input_type ~split ~training (model : _ Model.t) =
   Command.basic ~summary:model.summary
   @@
   let%map_open.Command cuda =
     flag "-cuda" no_arg ~doc:" Run the XLA computation on CUDA (default CPU)"
+  and train =
+    flag "-train" no_arg ~doc:" Train on the real dataset (download on first use)"
+  and check = flag "-check-training" no_arg ~doc:" Check training on a small offline task"
+  and steps =
+    flag "-steps" (optional int) ~doc:"N Override the number of training steps"
   in
   fun () ->
+    if check && train then invalid_arg "Choose either -train or -check-training";
+    if Option.is_some steps && not train then invalid_arg "-steps requires -train";
+    Option.iter steps ~f:(fun n -> if n <= 0 then invalid_arg "-steps must be positive");
     let client =
       match cuda with
       | true -> Openxla.Client.gpu ~memory_fraction:0.1 ()
       | false -> Openxla.Client.cpu ()
     in
-    let bind_indices input =
-      let features, pack = split input in
-      features, Fn.compose model.forward pack
-    in
-    let f input =
-      (* Bind the indices inside the trace so they remain runtime inputs to the JIT.
-         Pulling back ones differentiates the sum of all logits. *)
-      let primal, forward = bind_indices input in
-      let logits, pullback = vjp' ~primal ~f:forward in
-      let ones = Value.broadcast (Value.of_float 1.) ~dims:(Value.dims logits) in
-      logits, pullback ones
-    in
-    let logits, gradient = eval ~f:(fun () -> f model.input) in
-    let check_logits backend =
-      check_tensor ~backend ~name:"logits" ~expected:model.expected
-    in
-    check_logits "eager" logits;
-    let gradient = Value.to_tensor_exn gradient in
-    let check backend (logits, actual_gradient) =
-      check_logits backend logits;
-      check_tensor ~backend ~name:"gradient" ~expected:gradient actual_gradient
-    in
-    check "Torch" (Fox_torch.Pytorch.handle ~f:(fun () -> f model.input));
-    let jit =
-      Staged.unstage (Fox_jit.jit input_type (module Value.Tuple2) ~client ~f ())
-    in
-    check "JIT" (jit model.input);
-    let features, forward = bind_indices model.input in
-    let derivative, finite_difference = check_direction ~features ~forward ~gradient in
-    let gradient_norm = Float.sqrt (dot gradient gradient) in
-    print_endline model.summary;
-    print_s
-      [%message
-        "Eager, Torch and JIT checks passed"
-          ~jit_device:(Openxla.Client.device_kind client : string)
-          ~logits:(Value.to_tensor_exn logits : Tensor.t)
-          (gradient_norm : float)
-          (derivative : float)
-          (finite_difference : float)]
+    if check || train
+    then (
+      print_endline model.summary;
+      Run_training.run training ~client ~steps ~check)
+    else check_inference input_type ~split model ~client
 ;;
 
 let command = make_command (module Value) ~split:(fun x -> x, Fn.id)

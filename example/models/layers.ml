@@ -1,6 +1,8 @@
 open! Core
 open! Fox_core
 
+type params = seed:int -> int iarray -> Value.t
+
 let weight ~seed dims =
   Tensor.init Float ~dims ~f:(fun index ->
     let i = Iarray.foldi index ~init:0 ~f:(fun d n j -> (n * dims.:(d)) + j) in
@@ -12,27 +14,29 @@ let weight ~seed dims =
 let width x = Iarray.last_exn (Value.dims x)
 let expand ~like x = Value.broadcast x ~dims:(Value.dims like)
 
-let linear ?(bias = true) ~seed ~width:out x =
-  let projected = Value.matmul x (weight ~seed [: width x; out :]) in
+let linear ?(bias = true) ~params ~seed ~width:out x =
+  let projected = Value.matmul x (params ~seed [: width x; out :]) in
   match bias with
   | false -> projected
   | true ->
-    let bias = weight ~seed:(seed + 1) [: out :] |> expand ~like:projected in
+    let bias = params ~seed:(seed + 1) [: out :] |> expand ~like:projected in
     Value.add projected bias
 ;;
 
-let norm ~seed x =
+let norm ~params ~seed x =
   let broadcast = expand ~like:x in
   let mean v = Value.mean v ~dims:(`Just [ -1 ]) ~keep_dims:true in
   let centered = Value.sub x (broadcast (mean x)) in
   let variance = mean (Value.mul centered centered) in
-  let epsilon = Value.of_float 1e-5 |> expand ~like:variance in
+  let epsilon = Value.scalar_like x 1e-5 |> expand ~like:variance in
   let stdev = Value.sqrt (Value.add variance epsilon) in
   let normalized = Value.div centered (broadcast stdev) in
   let gain =
-    Value.add (broadcast (Value.of_float 1.)) (broadcast (weight ~seed [: width x :]))
+    Value.add
+      (broadcast (Value.scalar_like x 1.))
+      (broadcast (params ~seed [: width x :]))
   in
-  let bias = weight ~seed:(seed + 1) [: width x :] |> broadcast in
+  let bias = params ~seed:(seed + 1) [: width x :] |> broadcast in
   Value.O.((normalized * gain) + bias)
 ;;
 
@@ -48,11 +52,11 @@ let mask_future scores =
   let mask =
     Tensor.init Bool ~dims ~f:(fun index -> index.:(3) <= index.:(2)) |> Value.of_tensor
   in
-  let on_false = Value.broadcast (Value.of_float Float.neg_infinity) ~dims in
+  let on_false = Value.broadcast (Value.scalar_like scores Float.neg_infinity) ~dims in
   Value.select ~mask ~on_true:scores ~on_false
 ;;
 
-let attention ~seed ~heads ~key_bias ~causal ~context x =
+let attention ~params ~seed ~heads ~key_bias ~causal ~context x =
   let dims = Value.dims x in
   let batch = dims.:(0)
   and time = dims.:(1)
@@ -60,7 +64,7 @@ let attention ~seed ~heads ~key_bias ~causal ~context x =
   let depth = width / heads in
   let project ?bias seed value =
     let length = (Value.dims value).:(1) in
-    linear ?bias ~seed ~width value
+    linear ?bias ~params ~seed ~width value
     |> Value.reshape ~dims:[: batch; length; heads; depth :]
     |> Value.permute ~axes:[: 0; 2; 1; 3 :]
   in
@@ -77,27 +81,34 @@ let attention ~seed ~heads ~key_bias ~causal ~context x =
   Value.matmul (Value.softmax scores ~dim:(-1)) v
   |> Value.permute ~axes:[: 0; 2; 1; 3 :]
   |> Value.reshape ~dims:[: batch; time; width :]
-  |> linear ~seed:(seed + 6) ~width
+  |> linear ~params ~seed:(seed + 6) ~width
 ;;
 
-let block ?(causal = false) ?memory ?(key_bias = true) ~seed ~heads x =
-  let normalized = norm ~seed x in
+let block ?(causal = false) ?memory ?(key_bias = true) ~params ~seed ~heads x =
+  let normalized = norm ~params ~seed x in
   let self =
-    attention ~seed:(seed + 2) ~heads ~key_bias ~causal ~context:normalized normalized
+    attention
+      ~params
+      ~seed:(seed + 2)
+      ~heads
+      ~key_bias
+      ~causal
+      ~context:normalized
+      normalized
   in
   let x = Value.add x self in
   let x =
     match memory with
     | None -> x
     | Some context ->
-      norm ~seed:(seed + 10) x
-      |> attention ~seed:(seed + 12) ~heads ~key_bias ~causal:false ~context
+      norm ~params ~seed:(seed + 10) x
+      |> attention ~params ~seed:(seed + 12) ~heads ~key_bias ~causal:false ~context
       |> Value.add x
   in
   let width = width x in
-  norm ~seed:(seed + 20) x
-  |> linear ~seed:(seed + 22) ~width:(4 * width)
+  norm ~params ~seed:(seed + 20) x
+  |> linear ~params ~seed:(seed + 22) ~width:(4 * width)
   |> gelu
-  |> linear ~seed:(seed + 24) ~width
+  |> linear ~params ~seed:(seed + 24) ~width
   |> Value.add x
 ;;

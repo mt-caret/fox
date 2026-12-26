@@ -1,5 +1,7 @@
 open! Core
 open! Fox_core
+open! Fox_datasets
+open! Fox_models
 
 module Dataset = struct
   type t =
@@ -10,27 +12,30 @@ module Dataset = struct
 
   let length t = Tensor.length t.y
 
-  let load ~header_length path =
-    let contents =
-      In_channel.with_file path ~f:(fun in_channel ->
-        let size = Int64.to_int_exn (In_channel.length in_channel) - header_length in
-        let bigstring = Bigstring.create size in
-        Bigstring_unix.really_pread
-          ~offset:header_length
-          (Core_unix.descr_of_in_channel in_channel)
-          bigstring;
-        bigstring)
+  let of_bytes ~images ~labels =
+    let tensor bytes =
+      Tensor.init
+        Float
+        ~dims:[: String.length bytes :]
+        ~f:(fun index -> Char.to_int bytes.[index.:(0)] |> Int.to_float)
     in
-    Tensor.init
-      Float
-      ~dims:[: Bigstring.length contents :]
-      ~f:(fun index -> Bigstring.get contents index.:(0) |> Char.to_int |> Int.to_float)
+    { x = tensor images |> Tensor.reshape ~dims:[: -1; 28; 28 :]; y = tensor labels }
   ;;
 
-  let load ~x ~y =
-    { x = load ~header_length:16 x |> Tensor.reshape ~dims:[: -1; 28; 28 :]
-    ; y = load ~header_length:8 y
-    }
+  let load ~download =
+    let data : Datasets.mnist =
+      match download with
+      | true -> Datasets.mnist ()
+      | false ->
+        let read path header = String.drop_prefix (In_channel.read_all path) header in
+        { train_images = read "mnist/train-images-idx3-ubyte" 16
+        ; train_labels = read "mnist/train-labels-idx1-ubyte" 8
+        ; test_images = read "mnist/t10k-images-idx3-ubyte" 16
+        ; test_labels = read "mnist/t10k-labels-idx1-ubyte" 8
+        }
+    in
+    ( of_bytes ~images:data.train_images ~labels:data.train_labels
+    , of_bytes ~images:data.test_images ~labels:data.test_labels )
   ;;
 
   let print { x; y } ~i =
@@ -78,11 +83,15 @@ module Model = struct
   include functor Treeable.Of_typed_fields
 
   let create ~rng =
-    { h1 = Tensor.normal ~dims:[: 784; 128 :] ~rng () |> Value.of_tensor
+    let weights inputs outputs =
+      let std = Float.sqrt (2. /. Float.of_int (inputs + outputs)) in
+      Tensor.normal ~dims:[: inputs; outputs :] ~std ~rng () |> Value.of_tensor
+    in
+    { h1 = weights 784 128
     ; b1 = Tensor.zeros ~dims:[: 128 :] |> Value.of_tensor
-    ; h2 = Tensor.normal ~dims:[: 128; 64 :] ~rng () |> Value.of_tensor
+    ; h2 = weights 128 64
     ; b2 = Tensor.zeros ~dims:[: 64 :] |> Value.of_tensor
-    ; h3 = Tensor.normal ~dims:[: 64; 10 :] ~rng () |> Value.of_tensor
+    ; h3 = weights 64 10
     ; b3 = Tensor.zeros ~dims:[: 10 :] |> Value.of_tensor
     }
   ;;
@@ -114,22 +123,16 @@ module Model = struct
     | [: bs; 784 :] ->
       let x (* bs x 128 *) = linear ~h:h1 ~b:b1 ~bs x |> Value.sigmoid in
       let x (* bs x 64 *) = linear ~h:h2 ~b:b2 ~bs x |> Value.sigmoid in
-      let x (* bs x 10 *) = linear ~h:h3 ~b:b3 ~bs x |> Value.softmax ~dim:1 in
-      x
+      linear ~h:h3 ~b:b3 ~bs x
     | _ -> raise_s [%message "Invalid input dimensions" ~dims:(Value.dims x : int iarray)]
   ;;
 
-  let cross_entropy_loss t ~x ~y =
-    let open Value.O in
-    let y_hat = run t x in
-    let eps = 1e-9 |> Value.of_float |> Value.broadcast ~dims:(Value.dims y) in
-    Value.sum ~dims:(`Just [ 1 ]) (-y * Value.log (y_hat + eps)) |> Value.mean
-  ;;
+  let cross_entropy_loss t ~x ~y = Training.cross_entropy (run t x) y
 end
 
 let seed = 42
 let batch_size = 128
-let learning_rate = 0.01
+let learning_rate = 1.
 
 module Input = Treeable.Tuple2 (Model) (Value.Tuple2)
 
@@ -239,14 +242,9 @@ let check_updates ~client initial =
           Tensor.allclose (Value.to_tensor_exn actual) (Value.to_tensor_exn expected))))
 ;;
 
-let train ~client initial =
-  let train =
-    Dataset.load ~x:"mnist/train-images-idx3-ubyte" ~y:"mnist/train-labels-idx1-ubyte"
-  in
+let train ~client ~download initial =
+  let train, test = Dataset.load ~download in
   print_s [%sexp (train : Dataset.t)];
-  let test =
-    Dataset.load ~x:"mnist/t10k-images-idx3-ubyte" ~y:"mnist/t10k-labels-idx1-ubyte"
-  in
   print_s [%sexp (test : Dataset.t)];
   Dataset.print train ~i:0;
   let batch_values ~images ~labels =
@@ -267,21 +265,25 @@ let train ~client initial =
     in
     x, y
   in
-  let dataset_loss =
+  let evaluate =
     Staged.unstage
       (Fox_jit.jit
          (module Input)
-         (module Value)
+         (module Value.Tuple2)
          ~client
          ~result:`Host
-         ~f:(fun (model, (x, y)) -> Model.cross_entropy_loss model ~x ~y)
+         ~f:(fun (model, (x, y)) ->
+           let logits = Model.run model x in
+           Training.cross_entropy logits y, logits)
          ())
   in
   let eval_batch = batch_values ~images:test.x ~labels:test.y in
   with_training ~client initial ~f:(fun ~model ~step ~transfers:_ ->
     let print_dataset_loss () =
-      let loss = dataset_loss (!model, eval_batch) in
-      print_s [%message "test dataset loss" (loss : Value.t)]
+      let loss, logits = evaluate (!model, eval_batch) in
+      let accuracy = Training.accuracy logits ~targets:(snd eval_batch) in
+      print_s
+        [%message "MNIST test" ~loss:(Value.to_float_exn loss : float) (accuracy : float)]
     in
     let n = Dataset.length train in
     for i = 0 to ((n + batch_size - 1) / batch_size) - 1 do
@@ -303,10 +305,13 @@ let command =
   Command.basic ~summary:"MNIST training with device-resident weights"
   @@
   let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Run on CUDA"
+  and download =
+    flag "-download" no_arg ~doc:" Use the cached MNIST dataset, downloading it if needed"
   and check =
     flag "-check" no_arg ~doc:" Compare three updates with host SGD using synthetic data"
   in
   fun () ->
+    if download && check then invalid_arg "Choose either -download or -check";
     let client =
       match cuda with
       | true -> Openxla.Client.gpu ~memory_fraction:0.1 ()
@@ -315,5 +320,5 @@ let command =
     let initial = Model.create ~rng:(Splittable_random.of_int seed) in
     match check with
     | true -> check_updates ~client initial
-    | false -> train ~client initial
+    | false -> train ~client ~download initial
 ;;

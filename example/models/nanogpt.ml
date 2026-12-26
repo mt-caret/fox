@@ -1,10 +1,10 @@
 open! Core
 open! Fox_core
+open! Fox_datasets
 
 let vocab_size = 6
 let width = 8
 let prompt = [: 1; 4; 1; 2 :]
-let positions = Layers.weight ~seed:2 [: 1; 8; width :]
 
 let token_ids tokens =
   Tensor.indices tokens
@@ -12,14 +12,18 @@ let token_ids tokens =
   |> Value.of_tensor
 ;;
 
-let forward (embedding, tokens) =
+let forward ~params ~context ~heads (embedding, tokens) =
   let time = (Value.dims tokens).:(1) in
   let words = Value.gather embedding ~dim:0 ~indices:tokens in
-  let positions = Value.slice positions ~dim:1 ~start:0 ~stop:time in
+  let positions =
+    params ~seed:2 [: 1; context; (Value.dims embedding).:(1) :]
+    |> Value.slice ~dim:1 ~start:0 ~stop:time
+    |> Value.broadcast ~dims:(Value.dims words)
+  in
   let hidden =
     Value.add words positions
-    |> Layers.block ~seed:10 ~heads:2 ~causal:true
-    |> Layers.norm ~seed:40
+    |> Layers.block ~params ~seed:10 ~heads ~causal:true
+    |> Layers.norm ~params ~seed:40
   in
   (* Tying the weights sends gradients through both the lookup and the readout. *)
   Value.matmul hidden (Value.transpose embedding)
@@ -65,8 +69,86 @@ let expected =
 let example : (Value.t * Value.t) Model.t =
   { summary = "nanoGPT with causal self-attention and tied token embeddings"
   ; input = Layers.weight ~seed:1 [: vocab_size; width :], token_ids prompt
-  ; forward
+  ; forward = forward ~params:Layers.weight ~context:8 ~heads:2
   ; expected
+  }
+;;
+
+let predict ~classes ~width ~context ~heads ~params tokens =
+  let embedding = params ~seed:1 [: classes; width :] in
+  forward ~params ~context ~heads (embedding, tokens)
+;;
+
+let batch ~classes ~context ~size ~prompt_length ~token =
+  let dims = [: size; context :] in
+  let tokens = Tensor.init Int64 ~dims ~f:(fun i -> Int64.of_int (token i.:(0) i.:(1))) in
+  let targets =
+    Tensor.init Int64 ~dims ~f:(fun i ->
+      let time = i.:(1) + 1 in
+      if time < prompt_length then -1L else Int64.of_int (token i.:(0) time))
+  in
+  Value.of_tensor tokens, Training.labels ~classes targets
+;;
+
+let training : Value.t Training.t =
+  (* After the first two tokens, the next counter value is determined by the penultimate
+     token. Reserve both phases of the held-out streams for validation. *)
+  let context = 8 in
+  let counters offsets =
+    batch
+      ~classes:vocab_size
+      ~context
+      ~prompt_length:2
+      ~size:(vocab_size * Iarray.length offsets)
+      ~token:(fun row time ->
+        let offset = if time % 2 = 0 then 0 else offsets.:(row / vocab_size) in
+        (row + offset + (time / 2)) % vocab_size)
+  in
+  let train = counters [: 0; 1; 2; 5 :] in
+  { forward = predict ~classes:vocab_size ~width:16 ~context ~heads:2
+  ; train = (fun _ -> train)
+  ; validation = counters [: 3; 4 :]
+  ; steps = 80
+  ; learning_rate = 0.01
+  }
+;;
+
+let dataset () : Value.t Training.t =
+  let text = Datasets.shakespeare () in
+  let length = String.length text in
+  let split = length * 9 / 10 in
+  let context = 32 in
+  let ids =
+    String.prefix text split
+    |> String.fold ~init:Char.Set.empty ~f:Set.add
+    |> Set.to_list
+    |> List.mapi ~f:(fun id c -> c, id)
+    |> Char.Map.of_alist_exn
+  in
+  let classes = Map.length ids in
+  let windows starts =
+    batch
+      ~classes
+      ~context
+      ~prompt_length:1
+      ~size:(Array.length starts)
+      ~token:(fun row time -> Map.find_exn ids text.[starts.(row) + time])
+  in
+  let train step =
+    let rng = Splittable_random.of_int step in
+    Array.init 32 ~f:(fun _ -> Splittable_random.int rng ~lo:0 ~hi:(split - context - 1))
+    |> windows
+  in
+  let validation =
+    let size = 128 in
+    Array.init size ~f:(fun row -> split + (row * (length - split - context) / size))
+    |> windows
+  in
+  { forward = predict ~classes ~width:32 ~context ~heads:4
+  ; train
+  ; validation
+  ; steps = 500
+  ; learning_rate = 0.003
   }
 ;;
 

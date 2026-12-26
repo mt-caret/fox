@@ -1,16 +1,19 @@
-(** Transformer layers for the small inference examples. *)
+(** Shared layers for the examples. *)
 
 open! Core
 open! Fox_core
 
-(** Deterministic values in [-0.25, 0.25], independent of any global RNG. *)
-val weight : seed:int -> int iarray -> Value.t
+(** Each seed identifies one trainable tensor with a fixed shape. *)
+type params = seed:int -> int iarray -> Value.t
+
+(** Deterministic parameters for the float64 reference checks. *)
+val weight : params
 
 (** Project the last dimension, adding a bias by default. *)
-val linear : ?bias:bool -> seed:int -> width:int -> Value.t -> Value.t
+val linear : ?bias:bool -> params:params -> seed:int -> width:int -> Value.t -> Value.t
 
 (** Affine layer normalization over the last dimension. *)
-val norm : seed:int -> Value.t -> Value.t
+val norm : params:params -> seed:int -> Value.t -> Value.t
 
 (** Tanh approximation to GELU. *)
 val gelu : Value.t -> Value.t
@@ -23,6 +26,7 @@ val block
   :  ?causal:bool
   -> ?memory:Value.t
   -> ?key_bias:bool
+  -> params:params
   -> seed:int
   -> heads:int
   -> Value.t

@@ -52,25 +52,20 @@ the precision of `x`. Mixing precisions raises an error.
 
 ## Examples
 
-After [building](#building), run any of these small, deterministic examples
-without downloading data or weights.
+After [building](#building), train a small model from scratch. The first run
+downloads and verifies the selected dataset. Append `-cuda` to run on the GPU.
 
 ```bash
-opam exec -- dune exec example/fox_examples.exe -- nanogpt
-opam exec -- dune exec example/fox_examples.exe -- whisper
-opam exec -- dune exec example/fox_examples.exe -- vit
-opam exec -- dune exec example/fox_examples.exe -- gcn
-opam exec -- dune exec example/fox_examples.exe -- mnist -check
+opam exec -- dune exec example/fox_examples.exe -- nanogpt -train  # Tiny Shakespeare
+opam exec -- dune exec example/fox_examples.exe -- whisper -train  # spoken digits
+opam exec -- dune exec example/fox_examples.exe -- vit -train      # MNIST
+opam exec -- dune exec example/fox_examples.exe -- gcn -train      # Cora
 ```
 
-The [models](example/models) demonstrate a tied-embedding language model,
-an encoder and decoder for synthetic log-mel features, a vision transformer
-and a graph convolutional network. Each checks its logits against a PyTorch
-reference, compares input gradients across backends and checks a directional
-derivative by finite differences. The [MNIST example](example/mnist.ml)
-compares three compiled training steps with host updates. Omit `-check` to
-train on the four uncompressed IDX files in `mnist/`. Append `-cuda` to any
-command to run its compiled computation on the GPU.
+For an offline run, replace `-train` with `-check-training` to fit a synthetic
+task, or omit it to check inference and gradients across backends.
+See [training examples](example/README.md) for datasets, results, and the
+separate MNIST classifier.
 
 ## Building
 

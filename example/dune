@@ -1,11 +1,11 @@
 (executable
  (name fox_examples)
  (libraries
-  core_unix.bigstring_unix
   core
   core_unix.command_unix
   expect_test_helpers_core
   fox_core
+  fox_datasets
   fox_jit
   fox_models
   fox_torch
@@ -23,7 +23,11 @@
     (run %{exe:fox_examples.exe} nanogpt)
     (run %{exe:fox_examples.exe} whisper)
     (run %{exe:fox_examples.exe} vit)
-    (run %{exe:fox_examples.exe} gcn)))))
+    (run %{exe:fox_examples.exe} gcn)
+    (run %{exe:fox_examples.exe} nanogpt -check-training)
+    (run %{exe:fox_examples.exe} whisper -check-training)
+    (run %{exe:fox_examples.exe} vit -check-training)
+    (run %{exe:fox_examples.exe} gcn -check-training)))))
 
 (rule
  (alias runtest-gpu)
@@ -35,4 +39,8 @@
     (run %{exe:fox_examples.exe} nanogpt -cuda)
     (run %{exe:fox_examples.exe} whisper -cuda)
     (run %{exe:fox_examples.exe} vit -cuda)
-    (run %{exe:fox_examples.exe} gcn -cuda)))))
+    (run %{exe:fox_examples.exe} gcn -cuda)
+    (run %{exe:fox_examples.exe} nanogpt -check-training -cuda)
+    (run %{exe:fox_examples.exe} whisper -check-training -cuda)
+    (run %{exe:fox_examples.exe} vit -check-training -cuda)
+    (run %{exe:fox_examples.exe} gcn -check-training -cuda)))))

@@ -1,4 +1,5 @@
 open! Core
+open! Fox_core
 open! Fox_models
 
 let () =
@@ -6,9 +7,21 @@ let () =
   @@ Command.group
        ~summary:"Fox examples"
        [ "mnist", Mnist.command
-       ; "nanogpt", Run_model.indexed_command Nanogpt.example
-       ; "whisper", Run_model.indexed_command Whisper.example
-       ; "vit", Run_model.command Vit.example
-       ; "gcn", Run_model.indexed_command Gcn.example
+       ; ( "nanogpt"
+         , Run_model.indexed_command
+             ~training:(Task ((module Value), Nanogpt.training, Nanogpt.dataset))
+             Nanogpt.example )
+       ; ( "whisper"
+         , Run_model.indexed_command
+             ~training:(Task ((module Value.Tuple2), Whisper.training, Whisper.dataset))
+             Whisper.example )
+       ; ( "vit"
+         , Run_model.command
+             ~training:(Task ((module Value), Vit.training, Vit.dataset))
+             Vit.example )
+       ; ( "gcn"
+         , Run_model.indexed_command
+             ~training:(Task ((module Value.Tuple2), Gcn.training, Gcn.dataset))
+             Gcn.example )
        ]
 ;;
