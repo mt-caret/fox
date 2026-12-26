@@ -8,6 +8,7 @@
   fox_datasets
   fox_jit
   fox_models
+  fox_optim
   fox_random
   (select
    check_torch.ml
