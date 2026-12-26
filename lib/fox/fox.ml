@@ -148,6 +148,7 @@ let jit_uncurried
   (type a b)
   ?client
   ?print_hlo
+  ?retrace
   ?result
   ?donate
   ?transfers
@@ -158,6 +159,7 @@ let jit_uncurried
     (Spec.treeable fn.output)
     ?client
     ?print_hlo
+    ?retrace
     ?result
     ?donate
     ?transfers
@@ -170,12 +172,13 @@ let jit
   (type a b c)
   ?client
   ?print_hlo
+  ?retrace
   ?result
   ?donate
   ?transfers
   (Fn.Fn fn as t : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
   =
-  fn.calls.curry (jit_uncurried ?client ?print_hlo ?result ?donate ?transfers t)
+  fn.calls.curry (jit_uncurried ?client ?print_hlo ?retrace ?result ?donate ?transfers t)
 ;;
 
 let jvp (type a b) (Fn.Fn fn as t : (a -> b, _, _, _) Fn.descriptor) =

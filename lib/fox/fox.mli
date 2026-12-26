@@ -91,13 +91,15 @@ module Fn : sig
     -> Value.t Expr.t
 end
 
-(** Compile with the labels and currying of the declaration. Contracts are checked on
-    every trace, and compiled OpenXLA executables are cached. As in [Fox_jit.jit], results
+(** Compile with the labels and currying of the declaration. By default each input tree,
+    shape and element type is traced once. Contracts are checked during tracing. Pass
+    [~retrace:true] to read changing captures on every call. As in [Fox_jit.jit], results
     stay on the device unless [~result:`Host] is requested. [donate] receives the packed
     input and consumes the selected device values, including aliases. *)
 val jit
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
+  -> ?retrace:bool
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)
   -> ?transfers:Fox_jit.Transfers.t
@@ -109,6 +111,7 @@ val jit
 val jit_uncurried
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
+  -> ?retrace:bool
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)
   -> ?transfers:Fox_jit.Transfers.t

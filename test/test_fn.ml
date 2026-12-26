@@ -236,18 +236,40 @@ let%test_unit "a local objective can differentiate two inputs and capture a thir
     expect_value dbias (Value.of_float 1.))
 ;;
 
-let%test_unit "a local Fox function can capture a changing value" =
+let%test_unit "local Fox captures are fixed per trace unless retracing is requested" =
   let scale = ref (Value.of_float 3.) in
   let%fox scaled (x : Value.t) : Value.t = Value.mul x !scale in
-  let run = Fox.jit (Fox.grad_and_value scaled) in
-  let check expected =
-    let y, dx = run (Value.of_float 2.) in
-    expect_value y (Value.of_float expected);
-    expect_value dx !scale
+  let f = Fox.grad_and_value scaled in
+  let cached = Fox.jit f in
+  let fresh = Fox.jit ~retrace:true f in
+  let packed = Fox.jit_uncurried ~retrace:true f in
+  let check run x factor =
+    let y, dx = run (Value.of_float x) in
+    expect_value y (Value.of_float (x *. factor));
+    expect_value dx (Value.of_float factor)
   in
-  check 6.;
+  List.iter [ cached; fresh; packed ] ~f:(fun run -> check run 2. 3.);
   scale := Value.of_float 5.;
-  check 10.
+  check cached 4. 3.;
+  check fresh 4. 5.;
+  check packed 4. 5.
+;;
+
+let%test_unit "absent and present optional arguments cache separate traces" =
+  let traces = ref 0 in
+  let%fox add ?(bias : Value.t option) (x : Value.t) : Value.t =
+    Int.incr traces;
+    match bias with
+    | None -> x
+    | Some bias -> Value.add x bias
+  in
+  let run = Fox.jit add in
+  let x = Value.of_float 2. in
+  expect_value (run x) x;
+  expect_value (run ~bias:x x) (Value.of_float 4.);
+  expect_value (run ~bias:(Value.of_float 5.) x) (Value.of_float 7.);
+  expect_value (run x) x;
+  [%test_eq: int] !traces 2
 ;;
 
 let%test_unit "a nested Fox function can capture an outer differentiation input" =

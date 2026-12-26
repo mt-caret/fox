@@ -287,10 +287,12 @@ as soon as the binding is evaluated, using the same input dimensions and
 static parameters as the result contract. A nested `let%fox` gets a fresh
 environment. Local checks stay out of `Fox.Fn.signature`.
 
-All three checks run during eager evaluation and tracing. Under JIT they
-run before OpenXLA compilation or execution. Fox retraces each call to
-observe changing captures. Both JIT forms forward the client, result location,
-transfer tracker and donation options to [Fox_jit.jit](lib/jit/fox_jit.mli).
+All three checks run during eager evaluation and tracing. By default,
+`Fox.jit` and `Fox.jit_uncurried` check each distinct typed input tree once.
+Supplying an optional tensor and omitting it produce separate traces.
+Use `~retrace:true` to [read changing captures](#jit-tracing) on each call.
+Both JIT forms forward the client, result location, transfer tracker and
+donation options to [Fox_jit.jit](lib/jit/fox_jit.mli).
 The donation callback receives the packed input in declaration order.
 
 Use leading `[@static]` parameters to construct a specialized function.
