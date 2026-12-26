@@ -126,6 +126,7 @@ let build_expr
     ~equations:(Staging.equations staging)
     ~return_vals
     ~out_tree_def:(Set_once.get_exn out_tree_def)
+  |> fun expr -> Expr.with_replay_blocks expr (Staging.replay_blocks staging)
 ;;
 
 let build_expr' ~f ~in_dims =
@@ -150,9 +151,24 @@ let eval_expr_flat ?(checkpointed = false) (expr : Value.t Expr.t) (input : Valu
     |> Expr.Var.Map.of_alist_exn
     |> Map.merge_disjoint_exn expr.consts
   in
+  let evaluate =
+    if Map.is_empty expr.replay_blocks
+    then fun _ op -> Op.eval (module Value) op
+    else (
+      (* Re-staging a saved expression allocates fresh block identities to avoid
+         conflating two independent evaluations of the same subexpression. *)
+      let replay = Staging.replayer () in
+      let ids = Int.Table.create () in
+      fun var op ->
+        match Map.find expr.replay_blocks var with
+        | None -> Op.eval (module Value) op
+        | Some index ->
+          let block = Hashtbl.find_or_add ids index ~default:Id.create in
+          replay ~block op)
+  in
   let env =
     List.fold expr.equations ~init:env ~f:(fun env eq ->
-      let result = Op.map eq.op ~f:(eval_atom ~env) |> Op.eval (module Value) in
+      let result = Op.map eq.op ~f:(eval_atom ~env) |> evaluate eq.var in
       Map.add_exn env ~key:eq.var ~data:result)
   in
   Nonempty_list.map expr.return_vals ~f:(eval_atom ~env) |> Nonempty_list.to_list

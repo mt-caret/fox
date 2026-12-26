@@ -45,6 +45,7 @@ module Checkpoint = struct
   (* Each pullback invocation gets a fresh cache. Drop the previous block on the first
      access to another so a chain of checkpoints needs one block at a time. *)
   let materializer () =
+    let replay = Staging.replayer () in
     let current = ref None in
     let cache = Int.Table.create () in
     let rec materialize value =
@@ -60,7 +61,7 @@ module Checkpoint = struct
         (match Hashtbl.find cache key with
          | Some result -> result
          | None ->
-           let result = Op.eval (module Value) (Op.map op ~f:materialize) in
+           let result = replay ~block (Op.map op ~f:materialize) in
            Hashtbl.set cache ~key ~data:result;
            result)
     in

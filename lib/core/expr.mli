@@ -37,6 +37,7 @@ type 'a t = private
   { parameters : Var.t list
   ; consts : 'a Map.M(Var).t
   ; equations : 'a Eq.t list
+  ; replay_blocks : int Map.M(Var).t
   ; return_vals : 'a Atom.t Nonempty_list.t
   ; out_tree_def : Value_tree.Def.t
   }
@@ -49,6 +50,10 @@ val create
   -> return_vals:Value.t Atom.t Nonempty_list.t
   -> out_tree_def:Value_tree.Def.t
   -> Value.t t
+
+(** Staged equations that recompute residuals are grouped by a trace-local block number.
+    Structural equality includes these boundaries. *)
+val with_replay_blocks : 'a t -> int Var.Map.t -> 'a t
 
 val map : 'a t -> f:('a -> 'b) -> 'b t
 val to_string_hum : 'a t -> value_to_string:('a -> string) -> string

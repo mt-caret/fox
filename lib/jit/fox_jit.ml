@@ -266,9 +266,37 @@ let xla_subcomp
       let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
       propagate_nan var ~valid result
   in
+  (* Protect each input where it enters a rematerialized block. Operators inside the block
+     can still fuse, and repeated operands share a single barrier. *)
+  let read_operand =
+    if Map.is_empty expr.replay_blocks
+    then fun ~env _ -> read_atom ~env
+    else (
+      let blocks = Int.Table.create () in
+      fun ~env var ->
+        match Map.find expr.replay_blocks var with
+        | None -> read_atom ~env
+        | Some block ->
+          let inputs =
+            Hashtbl.find_or_add blocks block ~default:(fun () ->
+              Hashtbl.create (module Expr.Var))
+          in
+          fun atom ->
+            let value, shape = read_atom ~env atom in
+            let barrier () = Openxla.Op.optimization_barrier value in
+            let value =
+              match atom with
+              | Var input ->
+                (match Map.find expr.replay_blocks input with
+                 | Some origin when origin = block -> value
+                 | _ -> Hashtbl.find_or_add inputs input ~default:barrier)
+              | Value _ -> barrier ()
+            in
+            value, shape)
+  in
   let env =
     List.fold equations ~init:env ~f:(fun env { var; op } ->
-      let op = Op.map op ~f:(read_atom ~env) in
+      let op = Op.map op ~f:(read_operand ~env var) in
       let xla_op =
         match op with
         | Round_bf16 (value, _) -> Openxla.Op.convert (Openxla.Op.convert value BF16) F32

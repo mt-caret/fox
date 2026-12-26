@@ -300,9 +300,10 @@ use `Fox_core.remat ~f:block x`.
 Fox records tensor operations within the block. Each pullback recomputes
 the intermediate values it needs from the block inputs and captures.
 Keep those values unchanged until the pullback finishes. Nested checkpoints
-share the outer block. The JIT stages the replay operations, which XLA
-may combine with the originals. Measure peak memory on the target device
-before relying on a reduction.
+share the outer block. The JIT inserts an optimization barrier at each
+replay input to keep the forward and replay computations distinct. The
+compiler can still fuse operations within the block. Measure peak memory
+on the target device before relying on a reduction.
 
 ### Shape contracts
 
