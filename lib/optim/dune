@@ -1,0 +1,6 @@
+(library
+ (name fox_optim)
+ (public_name fox.optim)
+ (libraries core fox_core)
+ (preprocess
+  (pps ppx_jane)))

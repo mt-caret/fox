@@ -1,0 +1,6 @@
+(library
+ (name fox_random)
+ (public_name fox.random)
+ (libraries core fox_core splittable_random)
+ (preprocess
+  (pps ppx_jane)))

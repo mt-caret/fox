@@ -23,12 +23,13 @@ depends: [
   "unboxed"
   "unboxed_indexing"
   "unique"
-  "torch"
+  "torch" {with-test}
   "toplevel_expect_test" {with-test}
   "ocamlformat" {with-dev-setup}
   "odoc" {with-doc | with-dev-setup}
   "utop" {with-dev-setup}
 ]
+depopts: ["torch"]
 build: [
   ["dune" "subst"] {dev}
   [

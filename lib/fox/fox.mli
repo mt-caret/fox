@@ -91,6 +91,12 @@ module Fn : sig
     -> Value.t Expr.t
 end
 
+(** Checkpoint the function body during reverse-mode differentiation. See [Fox_core.remat]
+    for recomputation and lifetime semantics. *)
+val remat
+  :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+  -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+
 (** Compile with the labels and currying of the declaration. By default each input tree,
     shape and element type is traced once. Contracts are checked during tracing. Pass
     [~retrace:true] to read changing captures on every call. As in [Fox_jit.jit], results

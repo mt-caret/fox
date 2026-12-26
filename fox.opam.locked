@@ -234,7 +234,7 @@ depends: [
   "topkg" {= "1.1.1+ox"}
   "toplevel_backend" {= "v0.18~preview.133.03+642" & with-test}
   "toplevel_expect_test" {= "v0.18~preview.133.03+642" & with-test}
-  "torch" {= "v0.18~preview.133.03+642"}
+  "torch" {= "v0.18~preview.133.03+642" & with-test}
   "typerep" {= "v0.18~preview.133.03+642"}
   "unboxed" {= "v0.18~preview.133.03+642"}
   "unboxed_datatypes" {= "v0.18~preview.133.03+642"}

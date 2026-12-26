@@ -19,6 +19,7 @@ module Atom : sig
     | Value of 'v
   [@@deriving sexp_of, compare, hash]
 
+  val map : 'a t -> f:('a -> 'b) -> 'b t
   val of_value : Value.t -> vars:Var.Set.t -> Value.t t
   val shape : Value.t t -> Shape.t
   val dims : Value.t t -> int iarray

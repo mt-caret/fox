@@ -9,6 +9,8 @@ module Unary : sig
     | Exp
     | Log
     | Sigmoid
+    | Tanh
+    | Erf
   [@@deriving sexp, enumerate, compare, hash]
 end
 
@@ -26,12 +28,35 @@ module Binary : sig
   [@@deriving sexp, enumerate, compare, hash]
 end
 
-(** On a nonempty axis, the raw [Gather] and [Scatter_add] primitives clamp negative
-    indices to zero and indices at or above the axis size to its last position. Public
-    indexing operations check bounds before applying these primitives. *)
+(** On a nonempty axis, the gather and scatter primitives clamp negative indices to zero
+    and indices at or above the axis size to its last position. Public indexing operations
+    check bounds before applying these primitives. *)
 type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
+  | Cast of 'value * Type.Packed.t
+  | Round_bf16 of 'value
+  | Argsort of
+      { value : 'value
+      ; dim : int
+      ; descending : bool
+      }
+  | Argmax of
+      { value : 'value
+      ; dim : int
+      ; keep_dims : bool
+      }
+  | Take_along_axis of
+      { value : 'value
+      ; dim : int
+      ; indices : 'value
+      }
+  | Scatter_add_along_axis of
+      { value : 'value
+      ; dim : int
+      ; indices : 'value
+      ; size : int
+      }
   | Select of
       { mask : 'value
       ; on_true : 'value
@@ -99,8 +124,8 @@ val inverse_permutation_exn : int iarray -> int iarray
 (** Check an axis against the rank of [dims] and resolve a negative axis. *)
 val normalize_dim : int iarray -> int -> int Or_error.t
 
-(** The index tensor and its exclusive upper bound for [Gather] and [Scatter_add]. Raises
-    if the gather axis is invalid. Other operations return [None]. *)
+(** The index tensor and its exclusive upper bound for gather and scatter. Raises if the
+    gather axis is invalid. Other operations return [None]. *)
 val index_bound : 'a t -> dims:('a -> int iarray) -> ('a * int) option
 
 (** Replace [length] consecutive dimensions starting at the nonnegative [dim] with
@@ -115,6 +140,7 @@ module Make_operators (M : sig
     type t [@@deriving sexp_of]
 
     val of_float : type_:Type.Precision.t -> float -> t
+    val indices : int iarray -> t
     val eval : t op -> t
     val shape : t -> Shape.t
   end) : Operators_intf.S with type t := M.t

@@ -3,13 +3,18 @@
  (libraries
   core
   core_unix.command_unix
-  expect_test_helpers_core
   fox
   fox_core
   fox_datasets
   fox_jit
   fox_models
-  fox_torch
+  fox_optim
+  fox_random
+  (select
+   check_torch.ml
+   from
+   (fox_torch -> check_torch.enabled.ml)
+   (-> check_torch.disabled.ml))
   openxla)
  (preprocess
   (pps ppx_jane ppx_fox)))

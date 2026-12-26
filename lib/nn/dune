@@ -1,0 +1,6 @@
+(library
+ (name fox_nn)
+ (public_name fox.nn)
+ (libraries core fox_core)
+ (preprocess
+  (pps ppx_jane)))

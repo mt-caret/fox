@@ -7,19 +7,48 @@ module type S = sig
       comparisons, and matrix multiplication require matching precisions. *)
   val scalar_like : t -> float -> t
 
+  (** Explicit conversion preserves dimensions. Float-to-integer conversion truncates
+      toward zero, saturates on overflow and converts NaN to zero. Nonzero elements
+      convert to true. Only casts between floats propagate derivatives. *)
+  val cast : t -> 'a Type.t -> t
+
+  (** For numeric inputs, return the Int64 index of the first maximum on [dim]. If a slice
+      contains NaNs, return the first NaN's index. [dim] must be nonempty. *)
+  val argmax : ?keep_dims:bool -> t -> dim:int -> t
+
+  (** Stable numeric sorting. NaNs sort after numbers in ascending order, before numbers
+      in descending order. [argsort] returns the Int64 permutation. *)
+  val argsort : ?descending:bool -> t -> dim:int -> t
+
+  val sort : ?descending:bool -> t -> dim:int -> t
+
+  (** The [k] largest values and their Int64 indices, in stable descending order. The
+      default axis is the last. *)
+  val top_k : ?dim:int -> t -> k:int -> t * t
+
+  (** [neg], [add], [sub], [mul], comparisons, extrema and [sum] also accept Int64 inputs.
+      Integer arithmetic wraps modulo 2^64. *)
   val neg : t -> t
+
   val sin : t -> t
   val cos : t -> t
   val sqrt : t -> t
   val exp : t -> t
   val log : t -> t
   val sigmoid : t -> t
+  val tanh : t -> t
+  val erf : t -> t
+
+  (** Exact Gaussian error linear unit. *)
+  val gelu : t -> t
+
+  val silu : t -> t
   val add : t -> t -> t
   val sub : t -> t -> t
   val mul : t -> t -> t
   val div : t -> t -> t
 
-  (** Elementwise extrema on equally shaped float tensors. Ties split the derivative
+  (** Elementwise extrema on equally shaped numeric tensors. Ties split the derivative
       equally between the two operands. *)
   val maximum : t -> t -> t
 
@@ -37,8 +66,41 @@ module type S = sig
       axes are removed from the result, so two vectors give a scalar. *)
   val matmul : t -> t -> t
 
+  (** Round Float32 to bfloat16 precision, nearest with ties to even. Storage and tangents
+      are Float32. Differentiation treats rounding as the identity. *)
+  val round_bf16 : t -> t
+
+  (** Round both inputs with [round_bf16] before a Float32 matmul. Accumulation and
+      results remain Float32. The backend chooses the physical dot kernel. *)
+  val matmul_bf16 : t -> t -> t
+
   (** Swaps the final two axes, preserving any leading batch axes. Requires rank >= 2. *)
   val transpose : t -> t
+
+  (** Zero-pad each axis by its explicit pair of (before, after) widths. *)
+  val pad : t -> padding:(int * int) iarray -> t
+
+  (** Channels-last cross-correlation. Input layouts are [batch, length, channels] and
+      [batch, height, width, channels]. Kernel layouts are [width, in, out] and
+      [height, width, in, out]. Padding is applied before and after each spatial axis. The
+      default performs valid convolution, with stride and dilation one. A kernel that does
+      not fit yields an empty output axis. *)
+  val conv1d : ?stride:int -> ?dilation:int -> ?padding:int * int -> t -> kernel:t -> t
+
+  val conv2d
+    :  ?stride:int * int
+    -> ?dilation:int * int
+    -> ?padding:(int * int) * (int * int)
+    -> t
+    -> kernel:t
+    -> t
+
+  (** Channels-last valid pooling. The default stride equals the window. *)
+  val max_pool1d : ?stride:int -> t -> window:int -> t
+
+  val avg_pool1d : ?stride:int -> t -> window:int -> t
+  val max_pool2d : ?stride:int * int -> t -> window:int * int -> t
+  val avg_pool2d : ?stride:int * int -> t -> window:int * int -> t
 
   (** [permute t ~axes] takes output axis [i] from input axis [axes.:(i)]. [axes] must
       list each zero-based input axis exactly once. *)
@@ -61,6 +123,15 @@ module type S = sig
       index to the nearest valid position on a nonempty axis. *)
   val gather : t -> dim:int -> indices:t -> t
 
+  (** Choose a different index for each output position. [indices] matches the input shape
+      except along [dim]. The output has the shape of [indices], with the same bounds
+      checks as [gather]. *)
+  val take_along_axis : t -> dim:int -> indices:t -> t
+
+  (** The transpose of [take_along_axis]. Sum repeated updates into a zero tensor of
+      length [size] on [dim]. Updates and indices must have identical shapes. *)
+  val scatter_add_along_axis : t -> dim:int -> indices:t -> size:int -> t
+
   (** The transpose of [gather]. Add float updates to a zero tensor of length [size] along
       output axis [dim], summing contributions at repeated indices. The update shape must
       be the result of gathering from that output with the same [Int64] indices. Negative
@@ -69,11 +140,17 @@ module type S = sig
       the nearest valid position on a nonempty axis. *)
   val scatter_add : t -> dim:int -> indices:t -> size:int -> t
 
+  (** Inclusive cumulative sums along one axis, preserving shape and dtype. Prefixes are
+      computed in parallel stages, so floating-point rounding can differ from a
+      left-to-right scan. *)
+  val cumsum : t -> dim:int -> t
+
   val sum : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
 
   (** Reduce float tensors over the specified dimensions (all by default). Ties split the
       derivative equally among all occurrences of the extremum. On empty slices, [max]
-      returns negative infinity and [min] returns positive infinity. *)
+      returns negative infinity and [min] returns positive infinity for floats, or the
+      smallest and largest Int64 values for integers. *)
   val max : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
 
   val min : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
@@ -97,6 +174,14 @@ module type S = sig
     -> t
 
   val softmax : dim:int -> t -> t
+
+  (** Compute log probabilities directly to avoid underflow. *)
+  val log_softmax : t -> dim:int -> t
+
+  (** Compute the log of the sum of exponentials along one axis, using a stable shift. The
+      result on an empty axis is negative infinity. *)
+  val logsumexp : ?keep_dims:bool -> t -> dim:int -> t
+
   val broadcast : t -> dims:int iarray -> t
   val scale : t -> float -> t
 

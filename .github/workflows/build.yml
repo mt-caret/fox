@@ -85,7 +85,7 @@ jobs:
       # Building `ox` (a dependency of torch) peaks at ~12 GB in a single compiler process
       # and ~23 GB at 4 parallel jobs, past the runner's 16 GB of RAM, and the step above
       # removes the default swap file; the job is then OOM-killed (exit 143). Add swap and
-      # cap opam's parallelism in "Install opam dependencies" so it builds slowly instead.
+      # cap opam's parallelism in "Install locked library dependencies" so it builds slowly instead.
       - name: Add swap
         run: |
           sudo fallocate -l 16G /swapfile-ci
@@ -144,14 +144,28 @@ jobs:
           opam repo remove fox-overlay 2>/dev/null || true
           opam repo add fox-overlay "$PWD/opam-overlay" --rank 1
 
-      - name: Install opam dependencies
+      - name: Install locked library dependencies
         env:
           OPAMJOBS: 2
         run: |
           # Disk cleanup can remove libffi even if conf-libffi is cached.
           sudo apt-get update
           sudo apt-get install -y libffi-dev
-          opam install . --deps-only --with-test --locked
+          opam install . --deps-only --locked
+
+      - name: Run an independent consumer against installed libraries
+        run: |
+          prefix="$RUNNER_TEMP/fox"
+          opam exec -- dune build @install
+          opam exec -- dune install --prefix "$prefix" fox
+          cp -r test/installed "$RUNNER_TEMP/consumer"
+          opam exec -- env OCAMLPATH="$prefix/lib" \
+            dune exec --root "$RUNNER_TEMP/consumer" ./main.exe
+
+      - name: Install locked test dependencies including Torch
+        env:
+          OPAMJOBS: 2
+        run: opam install . --deps-only --with-test --locked
 
       - name: Build
         run: opam exec -- dune build @default

@@ -16,5 +16,10 @@ include Handler
 module For_testing = struct
   module Partial_value = Partial_eval.Partial_value
 
-  let partially_apply_expr_flat = Partial_eval.partially_apply_expr_flat
+  let partially_apply_expr_flat inputs ~f =
+    let { Partial_eval.primal_outputs; expr; checkpointed = _ } =
+      Partial_eval.partially_apply_expr_flat inputs ~f
+    in
+    primal_outputs, expr
+  ;;
 end

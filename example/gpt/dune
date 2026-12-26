@@ -1,0 +1,18 @@
+(executable
+ (name train)
+ (libraries
+  core
+  core_unix.command_unix
+  core_unix
+  fox
+  fox_core
+  fox_jit
+  fox_nn
+  fox_optim
+  fox_loss
+  fox_random
+  fox_checkpoint
+  fox_datasets
+  openxla)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

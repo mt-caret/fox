@@ -11,6 +11,12 @@ module Partial_value : sig
   val shape : t -> Shape.t
 end
 
+type linearization =
+  { primal_outputs : Value.t list
+  ; expr : Value.t Expr.t
+  ; checkpointed : bool
+  }
+
 (** Partially evaluates [f] over [inputs]: [Known] inputs are computed through while
     [Unknown] inputs are traced, yielding an [Expr.t] capturing the traced
     (unknown-dependent) part of the computation.
@@ -23,4 +29,10 @@ end
 val partially_apply_expr_flat
   :  Partial_value.t list
   -> f:(Value.t list -> Value.t list * Value.t list * Value_tree.Def.t)
-  -> Value.t list * Value.t Expr.t
+  -> linearization
+
+val remat : f:('a -> 'b) -> 'a -> 'b
+
+(** Resolve deferred residuals on demand. Create once per invocation of the linear
+    function or its transpose so replays never escape their evaluation context. *)
+val materializer : unit -> Value.t -> Value.t

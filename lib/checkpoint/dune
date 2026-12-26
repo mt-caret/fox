@@ -1,0 +1,13 @@
+(library
+ (name fox_checkpoint)
+ (public_name fox.checkpoint)
+ (libraries
+  core
+  core_unix
+  core_unix.filename_unix
+  fox_core
+  ox.kernel
+  unboxed.float32
+  unboxed_indexing)
+ (preprocess
+  (pps ppx_jane)))

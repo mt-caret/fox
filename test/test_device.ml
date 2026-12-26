@@ -255,3 +255,36 @@ let%test_unit "host checks precede donation, device checks run after donation" =
   reject ~substring:"donated" (fun () -> Value.to_tensor_exn x);
   Fox_jit.release ids
 ;;
+
+let%test_unit "host captures upload once and the trace owns its snapshot" =
+  let bias = Tensor.Typed.of_list Float [ 1.; 2. ] in
+  let capture = Value.of_typed_tensor bias in
+  let x = Fox_jit.device_put (vector [ 3.; 4. ]) in
+  let run ~retrace =
+    let transfers = Transfers.create () in
+    let f x = Value.add x capture in
+    let call = Staged.unstage (Fox_jit.jit' ~result:`Host ~transfers ~retrace ~f ()) in
+    Tensor.Typed.set bias [: 0 :] 1.;
+    check (call x) [ 4.; 6. ];
+    Tensor.Typed.set bias [: 0 :] 7.;
+    check (call x) [ (if retrace then 10. else 4.); 6. ];
+    [%test_eq: int] (Transfers.uploads transfers) (if retrace then 2 else 1)
+  in
+  run ~retrace:false;
+  run ~retrace:true;
+  Fox_jit.release x
+;;
+
+let%test_unit "cached indices are validated against the captured snapshot" =
+  let ids = Tensor.Typed.of_list Int64 [ 1L ] in
+  let indices = Value.of_typed_tensor ids in
+  let f x = Value.gather x ~indices ~dim:0 in
+  let call = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
+  let input = vector [ 1.; 2. ] in
+  check (call input) [ 2. ];
+  Tensor.Typed.set ids [: 0 :] 2L;
+  check (call input) [ 2. ];
+  reject ~substring:"out of bounds" (fun () -> call (vector [ 1. ]));
+  Tensor.Typed.set ids [: 0 :] 0L;
+  check (call (vector [ 1. ])) [ 1. ]
+;;

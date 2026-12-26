@@ -125,6 +125,7 @@ include Op.Make_operators (struct
     type nonrec t = t [@@deriving sexp_of]
 
     let of_float ~type_ x = of_float ~type_ x
+    let indices = indices
     let eval op = Effect.perform (Fox_effect.Op op)
     let shape = shape
   end)

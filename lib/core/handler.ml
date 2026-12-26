@@ -2,6 +2,7 @@ open! Core
 module Partial_value = Partial_eval.Partial_value
 
 let partially_apply_expr_flat = Partial_eval.partially_apply_expr_flat
+let remat = Partial_eval.remat
 
 let flatten_function
   (type in_ out)
@@ -131,11 +132,12 @@ let build_expr' ~f ~in_dims =
   build_expr (module Value) (module Value) ~f ~in_tree_def:(Value.tree_def ~dims:in_dims)
 ;;
 
-let eval_expr_flat (expr : Value.t Expr.t) (input : Value.t list) =
+let eval_expr_flat ?(checkpointed = false) (expr : Value.t Expr.t) (input : Value.t list) =
+  let materialize = if checkpointed then Partial_eval.materializer () else Fn.id in
   let eval_atom (atom : Value.t Expr.Atom.t) ~env =
     match atom with
     | Var var -> Map.find_exn env var
-    | Value value -> value
+    | Value value -> materialize value
   in
   let env =
     List.map2_exn expr.parameters input ~f:(fun parameter value ->
@@ -194,7 +196,7 @@ let linearize
          Partial_value.Unknown
            { name = [%string "a_%{i#Int}"]; shape = Partial_value.shape primal }))
   in
-  let primal_outputs, expr =
+  let { Partial_eval.primal_outputs; expr; checkpointed } =
     partially_apply_expr_flat inputs ~f:(fun inputs ->
       let #(primals, tangents) = List.split_n inputs primals_length in
       let out_primal, out_tangent =
@@ -219,7 +221,7 @@ let linearize
   let f_lin (tangents : in_) =
     In.tree_of_t tangents
     |> Value_tree.flatten
-    |> eval_expr_flat expr
+    |> eval_expr_flat ~checkpointed expr
     |> Value_tree.unflatten ~def:expr.out_tree_def
     |> Out.t_of_tree
   in
@@ -277,7 +279,14 @@ let transpose_matmul ~side var v cotangent =
     |> reshape_if_needed ~dims
 ;;
 
-let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
+let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~checkpointed =
+  let materialize_op =
+    if checkpointed
+    then (
+      let materialize = Partial_eval.materializer () in
+      Op.map ~f:(Expr.Atom.map ~f:materialize))
+    else Fn.id
+  in
   let accum_gradient ~ct_env var value =
     Map.update ct_env var ~f:(function
       | None -> value
@@ -299,6 +308,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
       (* An unused result has no path to the output. Transposing it with a numerical zero
          could replay a failed operation or introduce a NaN. *)
       Option.value_map (Map.find ct_env var) ~default:ct_env ~f:(fun cotangent ->
+        let op = materialize_op op in
         match op with
         | Unary (Neg, Var var) -> accum_gradient ~ct_env var (Value.neg cotangent)
         | Binary (Add, Var var, Value _) | Binary (Add, Value _, Var var) ->
@@ -397,6 +407,19 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
             in
             ct_env, stop)
           |> fst
+        | Cast (Var var, _) ->
+          let (T type_) = (Expr.Var.shape var).type_ in
+          Value.cast cotangent type_ |> accum_gradient ~ct_env var
+        | Take_along_axis { value = Var var; dim; indices = Value indices } ->
+          Value.scatter_add_along_axis
+            cotangent
+            ~dim
+            ~indices
+            ~size:(Expr.Var.dims var).:(dim)
+          |> accum_gradient ~ct_env var
+        | Scatter_add_along_axis
+            { value = Var var; dim; indices = Value indices; size = _ } ->
+          Value.take_along_axis cotangent ~dim ~indices |> accum_gradient ~ct_env var
         | Gather { value = Var var; dim; indices = Value indices } ->
           Value.scatter_add cotangent ~dim ~indices ~size:(Expr.Var.dims var).:(dim)
           |> accum_gradient ~ct_env var
@@ -404,8 +427,14 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
           Value.gather cotangent ~dim ~indices |> accum_gradient ~ct_env var
         (* Nonlinear primitives are differentiated by JVP before this pass. Only their
            linear tangent equations have a transpose. *)
-        | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), _)
+        | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), _)
         | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
+        | Argsort _
+        | Round_bf16 _
+        | Cast _
+        | Argmax _
+        | Take_along_axis _
+        | Scatter_add_along_axis _
         | Select _
         | Matmul _
         | Transpose _
@@ -450,7 +479,7 @@ let vjp
   let inputs =
     List.append primals (List.map tangent_vars ~f:(fun var -> Partial_value.Unknown var))
   in
-  let primal_outputs, expr =
+  let { Partial_eval.primal_outputs; expr; checkpointed } =
     partially_apply_expr_flat inputs ~f:(fun inputs ->
       let #(primals, tangents) = List.split_n inputs primals_length in
       let out_primal, out_tangent =
@@ -483,6 +512,7 @@ let vjp
       eval_expr_transposed
         expr
         tangent_vars
+        ~checkpointed
         ~cotangents:(Value_tree.flatten cotangents_tree)
       |> Value_tree.unflatten ~def:primals_tree_def
       |> In.t_of_tree

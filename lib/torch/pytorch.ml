@@ -64,6 +64,7 @@ module Eval = struct
     | Float32 -> Torch.Tensor.of_float0 f
   ;;
 
+  let indices values = of_tensor (Tensor.indices values)
   let dims t = Torch.Tensor.shape t |> Iarray.of_list
 
   let shape (t : t) : Shape.t =
@@ -96,12 +97,56 @@ module Eval = struct
     in
     (* Torch's amax and amin reject empty slices. Fill them with the same identities as
        the eager and OpenXLA reductions. *)
-    let empty_reduction identity =
+    let empty_reduction identity integer_identity =
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
-      let scalar = of_float ~type_:(Type.Packed.float_exn out.type_) identity in
+      let scalar =
+        match out.type_ with
+        | T Int64 -> of_tensor (Tensor.of_lit Int64 integer_identity)
+        | _ -> of_float ~type_:(Type.Packed.float_exn out.type_) identity
+      in
       Tt.broadcast_to scalar ~size:(Iarray.to_list out.dims)
     in
     match op with
+    | Round_bf16 value ->
+      Tt.to_type value ~type_:Kind.(T BFloat16) |> Tt.to_type ~type_:Kind.(T Float)
+    | Argsort { value; dim; descending } ->
+      Tt.argsort_stable value ~stable:true ~dim ~descending
+    | Cast (value, type_) ->
+      let type_ =
+        match type_ with
+        | T Float -> Kind.T Double
+        | T Float32 -> Kind.T Float
+        | T Bool -> Kind.T Bool
+        | T Int64 -> Kind.T Int64
+      in
+      let converted = Tt.to_type value ~type_ in
+      (match type_, (shape value).type_ with
+       | T Int64, (T Float | T Float32) ->
+         (* Torch converts positive overflow and NaNs to the smallest int64. *)
+         let fill x = of_tensor (Tensor.of_lit Int64 x) in
+         Tt.where_self
+           ~condition:(Tt.isnan value)
+           (fill 0L)
+           (Tt.where_self
+              ~condition:(Tt.ge_tensor value (Tt.of_double0 0x1p63))
+              (fill Int64.max_value)
+              converted)
+       | _ -> converted)
+    | Argmax { value; dim; keep_dims } -> Tt.argmax value ~dim ~keepdim:keep_dims
+    | Take_along_axis { value; dim; indices } ->
+      let index =
+        clamped_indices indices ~size:(dims value).:(dim)
+        |> Tt.reshape ~shape:(Tt.shape indices)
+      in
+      Tt.gather value ~dim ~index ~sparse_grad:false
+    | Scatter_add_along_axis { value; dim; indices; size } ->
+      let index = clamped_indices indices ~size |> Tt.reshape ~shape:(Tt.shape indices) in
+      let out = Iarray.set (dims indices) dim size in
+      Tt.scatter_add
+        (Tt.zeros ~kind:(Tt.kind value) (Iarray.to_list out))
+        ~dim
+        ~index
+        ~src:value
     | Unary (kind, a) ->
       (match kind with
        | Neg -> Tt.neg a
@@ -110,7 +155,9 @@ module Eval = struct
        | Sqrt -> Tt.sqrt a
        | Exp -> Tt.exp a
        | Log -> Tt.log a
-       | Sigmoid -> Tt.sigmoid a)
+       | Sigmoid -> Tt.sigmoid a
+       | Tanh -> Tt.tanh a
+       | Erf -> Tt.erf a)
     | Binary (kind, a, b) ->
       (match kind with
        | Add -> Tt.add a b
@@ -132,11 +179,11 @@ module Eval = struct
       Tt.sum_dim_intlist value ~dim:(Some dim) ~keepdim:keep_dims ~dtype:(Tt.kind value)
     | Max { value; dims; keep_dims } ->
       if List.mem (Tt.shape value) 0 ~equal:Int.equal
-      then empty_reduction Float.neg_infinity
+      then empty_reduction Float.neg_infinity Int64.min_value
       else Tt.amax value ~dim:(reduction_axes value dims) ~keepdim:keep_dims
     | Min { value; dims; keep_dims } ->
       if List.mem (Tt.shape value) 0 ~equal:Int.equal
-      then empty_reduction Float.infinity
+      then empty_reduction Float.infinity Int64.max_value
       else Tt.amin value ~dim:(reduction_axes value dims) ~keepdim:keep_dims
     | Broadcast { value; dims } -> Tt.broadcast_to value ~size:(Iarray.to_list dims)
     | Reshape { value; dims } -> Tt.reshape value ~shape:(Iarray.to_list dims)

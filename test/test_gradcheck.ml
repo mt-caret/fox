@@ -112,6 +112,15 @@ let%expect_test "finite-difference gradient checks: indexing" =
     Tensor.of_list2_exn Int64 [ [ 2L; 0L; 2L ]; [ 2L; 1L; 0L ] ] |> Value.of_tensor
   in
   check
+    ~name:"take along axis"
+    ~f:(fun x -> sum Value.O.(Value.take_along_axis x ~dim:(-1) ~indices * m23))
+    m23;
+  check
+    ~name:"scatter-add along axis"
+    ~f:(fun x ->
+      sum Value.O.(Value.scatter_add_along_axis x ~dim:1 ~indices ~size:3 * m23))
+    m23;
+  check
     ~name:"matrix gather"
     ~f:(fun x -> sum Value.O.(Value.gather x ~dim:(-1) ~indices * m23))
     v3;
@@ -127,6 +136,8 @@ let%expect_test "finite-difference gradient checks: indexing" =
     (scatter-add (ok true))
     ("scalar gather" (ok true))
     ("scalar scatter-add" (ok true))
+    ("take along axis" (ok true))
+    ("scatter-add along axis" (ok true))
     ("matrix gather" (ok true))
     ("matrix scatter-add" (ok true))
     |}]
@@ -340,4 +351,63 @@ let%expect_test "finite differences for both matmul operands" =
     ("crossed lhs" (ok true))
     ("crossed rhs" (ok true))
     |}]
+;;
+
+let%expect_test "finite-difference gradient checks for activations and log reductions" =
+  List.iter
+    [ "gelu", Value.gelu
+    ; "silu", Value.silu
+    ; "tanh", Value.tanh
+    ; "erf", Value.erf
+    ; "logsumexp", Value.logsumexp ~dim:1 ~keep_dims:false
+    ; "log_softmax", Value.log_softmax ~dim:(-1)
+    ]
+    ~f:(fun (name, f) -> check ~name ~f:(fun x -> sum (f x)) m23);
+  [%expect
+    {|
+    (gelu (ok true))
+    (silu (ok true))
+    (tanh (ok true))
+    (erf (ok true))
+    (logsumexp (ok true))
+    (log_softmax (ok true))
+  |}]
+;;
+
+let%expect_test "convolution and pooling gradients" =
+  let image =
+    Tensor.reshape (Value.to_tensor_exn m23) ~dims:[: 1; 2; 3; 1 :] |> Value.of_tensor
+  in
+  let kernel =
+    Tensor.of_list Float [ 1.; -3.; 4.; 2. ]
+    |> Tensor.reshape ~dims:[: 2; 2; 1; 1 :]
+    |> Value.of_tensor
+  in
+  let conv x kernel = sum (Value.conv2d ~padding:((1, 0), (0, 1)) x ~kernel) in
+  check ~name:"image" ~f:(fun x -> conv x kernel) image;
+  check ~name:"kernel" ~f:(conv image) kernel;
+  check
+    ~name:"max_pool"
+    ~f:(fun x -> sum (Value.max_pool2d x ~window:(2, 2) ~stride:(1, 1)))
+    image;
+  check
+    ~name:"avg_pool"
+    ~f:(fun x -> sum (Value.avg_pool2d x ~window:(2, 2) ~stride:(1, 1)))
+    image;
+  [%expect
+    {|
+    (image (ok true))
+    (kernel (ok true))
+    (max_pool (ok true))
+    (avg_pool (ok true))
+  |}]
+;;
+
+let%expect_test "finite-difference gradients through stable permutations" =
+  check ~name:"sort" ~f:(fun x -> sum Value.O.(Value.sort x ~dim:0 * v3)) v3;
+  check ~name:"top_k" ~f:(fun x -> sum (fst (Value.top_k x ~dim:0 ~k:2))) v3;
+  [%expect {|
+    (sort (ok true))
+    (top_k (ok true))
+  |}]
 ;;

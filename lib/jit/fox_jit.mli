@@ -31,9 +31,10 @@ val is_device : Value.t -> bool
 val release : Value.t -> unit
 
 (** [jit] traces [f] once per input tree structure, dimensions and element types. The
-    trace holds its captured values. Treat [f] as pure and pass changing values as inputs.
-    With [~retrace:true], Fox runs [f] on each call and reuses compiled code for
-    equivalent expressions.
+    trace snapshots captured host tensors on the device once. Mutating a captured host
+    tensor later has no effect on that trace. Captured device values must remain live.
+    Treat [f] as pure and pass changing values as inputs. With [~retrace:true], Fox runs
+    [f] on each call and reuses compiled code for equivalent expressions.
 
     Donation choices and device index checks can select a different executable for the
     same trace. Both host and device inputs are accepted. Device inputs and captured

@@ -58,13 +58,20 @@ a vector and `Value.of_f32 #1.0s` builds a scalar.
 
 Fox traces the OCaml function once per input tree structure, shape and
 element type. Later calls reuse that trace and its captured values, so
-side effects in the function run only when Fox traces it.
+side effects in the function run only when Fox traces it. Fox uploads a
+snapshot of captured host tensors once per trace. Keep captured device
+values live for as long as the trace needs them.
 
 Pass changing weights, learning rates and random keys as inputs.
 If your function needs to read a reference on every call, use
 `~retrace:true`. Fox can still reuse compiled code for equivalent traces.
 
 ## Examples
+
+The [training libraries](lib/README.md) provide neural network layers, optimizers,
+losses, random keys and checkpoints. The [six-layer GPT](example/gpt/README.md)
+trains 10.7 million parameters and can resume training or generate text from
+a saved checkpoint.
 
 After [building](#building), train a small model from scratch. The first run
 downloads and verifies the selected dataset. Append `-cuda` to run on the GPU.
@@ -83,14 +90,14 @@ separate MNIST classifier.
 
 ## First-class Fox functions
 
-In this workspace, add `fox` and `fox_core` to your Dune libraries and
-`ppx_fox` to your preprocessors. A training executable can use this stanza.
+Add `fox` and `fox.core` to your Dune libraries and `fox.ppx` to your
+preprocessors. A training executable can use this stanza.
 
 ```lisp
 (executable
  (name train)
- (libraries core fox_core fox)
- (preprocess (pps ppx_jane ppx_fox)))
+ (libraries core fox.core fox)
+ (preprocess (pps ppx_jane fox.ppx)))
 ```
 
 `let%fox` packages a function with its input and output descriptions.
@@ -274,6 +281,20 @@ For a scalar input, `run` returns the derivative with respect to `x`,
 which is 3. A capture is fixed for the inner derivative. If the captured
 value is an input of an enclosing Fox function, differentiating that
 outer function can still propagate gradients through the capture.
+
+### Activation checkpointing
+
+Use `Fox.remat` on a block whose intermediate tensors would otherwise be
+kept for the backward pass. For example, `Fox.grad (Fox.remat loss)`
+has the same calling convention as `Fox.grad loss`. Plain OCaml functions
+use `Fox_core.remat ~f:block x`.
+
+Fox records tensor operations within the block. Each pullback recomputes
+the intermediate values it needs from the block inputs and captures.
+Keep those values unchanged until the pullback finishes. Nested checkpoints
+share the outer block. The JIT stages the replay operations, which XLA
+may combine with the originals. Measure peak memory on the target device
+before relying on a reduction.
 
 ### Shape contracts
 
@@ -459,23 +480,24 @@ Fox uses [OxCaml](https://oxcaml.org/) 5.4.0+ox on Linux x86-64. Its JIT uses
 [opam overlay](opam-overlay) supplies the pinned OCaml bindings and a
 [Torch package](lib/torch/README.md) patched for CPU libtorch 2.7.1.
 
-### One-time setup
+### Install Fox
 
-Install libtorch before creating the local switch. Torch needs its headers
-at build time and records the library path for later use.
+From the checkout, create the switch and install the libraries. This
+installs `fox`, `fox.core`, `fox.jit` and `fox.ppx` without requiring libtorch.
 
 ```bash
-wget "https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip" -O libtorch.zip
-unzip -q libtorch.zip   # -> ./libtorch
-export LIBTORCH=$PWD/libtorch
-
 opam switch create . 5.4.0+ox \
   --repos fox-overlay=$PWD/opam-overlay,ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default \
-  --deps-only --with-test --locked
+  --deps-only --locked
+opam install . --locked
 ```
 
-In an existing Fox switch, run `opam update fox-overlay` followed by
-`opam install . --deps-only --with-test --locked`.
+In another Dune project using that switch, use the
+[function API](#first-class-fox-functions). Add `fox.jit` to the libraries
+for direct access to `Fox_jit`. The [standalone consumer](test/installed)
+computes a gradient eagerly and through the JIT.
+
+### OpenXLA runtime
 
 Build the CPU runtime once per OpenXLA revision. This step uses Git, Python
 3.9+, curl and Bazel to build from the same source pin as the bindings.
@@ -490,12 +512,30 @@ If you already built the [pinned revision](https://github.com/mt-caret/ocaml-ope
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader checks that the adapter ABI matches the bindings.
 
-### Build and test
+Set the absolute path before running a JIT program, including when
+running it from another project.
 
 ```bash
 export OPENXLA_LIBRARY="${OPENXLA_LIBRARY:-$PWD/_openxla/libopenxla.so}"
+```
+
+### Optional Torch backend and test suite
+
+The full tests compare Fox with Torch. Install CPU libtorch before the
+test dependencies. Keep the unpacked directory in place because the
+Torch bindings record its path at build time.
+
+```bash
+wget "https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip" -O libtorch.zip
+unzip -q libtorch.zip
+export LIBTORCH=$PWD/libtorch
+opam update fox-overlay
+opam install . --deps-only --with-test --locked
 opam exec -- dune build @default @runtest @fmt
 ```
+
+To use `fox.torch` outside the checkout after adding Torch, reinstall Fox
+with `opam reinstall . --locked`.
 
 ### Device values and CUDA
 

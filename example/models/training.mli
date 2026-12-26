@@ -11,11 +11,18 @@ type 'a t =
   ; learning_rate : float
   }
 
-(** One-hot Float32 targets from Int64 class IDs. The final dimension indexes classes. A
-    label of [-1L] masks a row out of both loss and accuracy. *)
+(** Validate Int64 class IDs and retain their original shape. A label of [-1L] masks a row
+    out of both loss and accuracy. *)
 val labels : classes:int -> Tensor.t -> Value.t
 
-(** Mean cross-entropy over unmasked rows. Takes unnormalized logits. *)
+val%fox sparse_loss
+  :  (Value.t[@shape prefix @ [ classes ]])
+  -> (Value.t[@shape prefix])
+  -> (Value.t[@shape []])
+
+val sparse_accuracy : Value.t -> targets:Value.t -> Value.t
+
+(** Mean cross-entropy for the dense MNIST targets. *)
 val%fox cross_entropy
   :  (Value.t[@shape prefix @ [ classes ]])
   -> (Value.t[@shape prefix @ [ classes ]])

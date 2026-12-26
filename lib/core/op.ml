@@ -9,6 +9,8 @@ module Unary = struct
     | Exp
     | Log
     | Sigmoid
+    | Tanh
+    | Erf
   [@@deriving sexp, enumerate, compare, hash]
 
   let to_string t = [%sexp_of: t] t |> Sexp.to_string |> String.lowercase
@@ -33,6 +35,29 @@ end
 type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
+  | Cast of 'value * Type.Packed.t
+  | Round_bf16 of 'value
+  | Argsort of
+      { value : 'value
+      ; dim : int
+      ; descending : bool
+      }
+  | Argmax of
+      { value : 'value
+      ; dim : int
+      ; keep_dims : bool
+      }
+  | Take_along_axis of
+      { value : 'value
+      ; dim : int
+      ; indices : 'value
+      }
+  | Scatter_add_along_axis of
+      { value : 'value
+      ; dim : int
+      ; indices : 'value
+      ; size : int
+      }
   | Select of
       { mask : 'value
       ; on_true : 'value
@@ -94,6 +119,14 @@ let map t ~f =
   match t with
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
+  | Round_bf16 a -> Round_bf16 (f a)
+  | Argsort { value; dim; descending } -> Argsort { value = f value; dim; descending }
+  | Cast (a, type_) -> Cast (f a, type_)
+  | Argmax { value; dim; keep_dims } -> Argmax { value = f value; dim; keep_dims }
+  | Take_along_axis { value; dim; indices } ->
+    Take_along_axis { value = f value; dim; indices = f indices }
+  | Scatter_add_along_axis { value; dim; indices; size } ->
+    Scatter_add_along_axis { value = f value; dim; indices = f indices; size }
   | Select { mask; on_true; on_false } ->
     Select { mask = f mask; on_true = f on_true; on_false = f on_false }
   | Matmul (a, b) -> Matmul (f a, f b)
@@ -112,7 +145,13 @@ let map t ~f =
 ;;
 
 let to_list = function
+  | Argsort { value = a; dim = _; descending = _ }
+  | Round_bf16 a
+  | Cast (a, _)
+  | Argmax { value = a; dim = _; keep_dims = _ }
   | Unary (_, a) -> [ a ]
+  | Take_along_axis { value; dim = _; indices }
+  | Scatter_add_along_axis { value; dim = _; indices; size = _ } -> [ value; indices ]
   | Binary (_, a, b) -> [ a; b ]
   | Select { mask; on_true; on_false } -> [ mask; on_true; on_false ]
   | Matmul (a, b) -> [ a; b ]
@@ -141,6 +180,8 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Exp -> M.exp
       | Log -> M.log
       | Sigmoid -> M.sigmoid
+      | Tanh -> M.tanh
+      | Erf -> M.erf
     in
     f a
   | Binary (kind, a, b) ->
@@ -157,6 +198,13 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Lt -> M.lt
     in
     f a b
+  | Round_bf16 value -> M.round_bf16 value
+  | Argsort { value; dim; descending } -> M.argsort value ~dim ~descending
+  | Cast (value, T type_) -> M.cast value type_
+  | Argmax { value; dim; keep_dims } -> M.argmax value ~dim ~keep_dims
+  | Take_along_axis { value; dim; indices } -> M.take_along_axis value ~dim ~indices
+  | Scatter_add_along_axis { value; dim; indices; size } ->
+    M.scatter_add_along_axis value ~dim ~indices ~size
   | Select { mask; on_true; on_false } -> M.select ~mask ~on_true ~on_false
   | Matmul (a, b) -> M.matmul a b
   | Transpose a -> M.transpose a
@@ -177,6 +225,20 @@ let to_string t ~f =
     Iarray.to_list values |> List.map ~f:Int.to_string |> String.concat ~sep:", "
   in
   match t with
+  | Round_bf16 value -> [%string "round_bf16 %{f value}"]
+  | Argsort { value; dim; descending } ->
+    [%string "argsort %{f value} dim=%{dim#Int} descending=%{descending#Bool}"]
+  | Cast (value, type_) ->
+    let type_ = [%sexp_of: Type.Packed.t] type_ |> Sexp.to_string in
+    [%string "cast %{f value} %{type_}"]
+  | Argmax { value; dim; keep_dims } ->
+    [%string "argmax %{f value} dim=%{dim#Int} keep_dims=%{keep_dims#Bool}"]
+  | Take_along_axis { value; dim; indices } ->
+    [%string "take_along_axis %{f value} dim=%{dim#Int} indices=%{f indices}"]
+  | Scatter_add_along_axis { value; dim; indices; size } ->
+    [%string
+      "scatter_add_along_axis %{f value} dim=%{dim#Int} indices=%{f indices} \
+       size=%{size#Int}"]
   | Unary (kind, a) -> [%string "%{kind#Unary} %{f a}"]
   | Binary (kind, a, b) -> [%string "%{kind#Binary} %{f a} %{f b}"]
   | Select { mask; on_true; on_false } ->
@@ -227,11 +289,16 @@ let normalize_dim dims dim =
 
 let index_bound t ~dims =
   match t with
-  | Gather { value; dim; indices } ->
+  | Take_along_axis { value; dim; indices } | Gather { value; dim; indices } ->
     let shape = dims value in
     let dim = normalize_dim shape dim |> ok_exn in
     Some (indices, shape.:(dim))
+  | Scatter_add_along_axis { value = _; dim = _; indices; size }
   | Scatter_add { value = _; dim = _; indices; size } -> Some (indices, size)
+  | Round_bf16 _
+  | Argsort _
+  | Cast _
+  | Argmax _
   | Unary _
   | Binary _
   | Select _
@@ -310,8 +377,45 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
         [%message
           [%string "infer_shape: %{name}: %{dtype} not supported"] ~op:(t : Shape.t t)]
   in
+  let require_numeric = function
+    | Type.Packed.T Type.Int64 -> Ok ()
+    | other -> require_float other
+  in
   match t with
-  | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid), { dims; type_ }) ->
+  | Round_bf16 value ->
+    (match value.type_ with
+     | T Float32 -> Ok value
+     | _ -> Or_error.error_string "round_bf16: expected Float32")
+  | Argsort { value = { dims; type_ }; dim; descending = _ } ->
+    let%bind.Or_error () = require_numeric type_ in
+    let%map.Or_error (_ : int) = normalize_dim dims dim in
+    { Shape.dims; type_ = T Int64 }
+  | Cast ({ dims; type_ = _ }, type_) -> Ok { dims; type_ }
+  | Argmax { value = { dims; type_ }; dim; keep_dims } ->
+    let%bind.Or_error () = require_numeric type_ in
+    let%bind.Or_error dim = normalize_dim dims dim in
+    if dims.:(dim) = 0
+    then Or_error.error_string "argmax: empty axis"
+    else (
+      let with_ = if keep_dims then [: 1 :] else [::] in
+      Ok { Shape.dims = replace_dims dims ~dim ~length:1 ~with_; type_ = T Int64 })
+  | Take_along_axis { value = { dims; type_ }; dim; indices } ->
+    let%bind.Or_error dim = normalize_dim dims dim in
+    let%bind.Or_error () = check_indices ~indices ~size:dims.:(dim) in
+    if Iarray.length indices.dims <> Iarray.length dims
+       || not (Iarray.for_alli indices.dims ~f:(fun i n -> i = dim || n = dims.:(i)))
+    then Or_error.error_string "take_along_axis: incompatible index shape"
+    else Ok { Shape.dims = indices.dims; type_ }
+  | Scatter_add_along_axis { value = { dims; type_ }; dim; indices; size } ->
+    let%bind.Or_error () = require_float type_ in
+    let%bind.Or_error dim = normalize_dim dims dim in
+    let%bind.Or_error () = check_indices ~indices ~size in
+    if size < 0 || not ([%equal: int iarray] dims indices.dims)
+    then Or_error.error_string "scatter_add_along_axis: invalid updates or size"
+    else Ok { Shape.dims = Iarray.set dims dim size; type_ }
+  | Unary (Neg, ({ type_ = T Int64; dims = _ } as shape)) -> Ok shape
+  | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), { dims; type_ })
+    ->
     let%map.Or_error () = require_float type_ in
     { Shape.dims; type_ }
   | Binary (binary_op, { dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 })
@@ -323,6 +427,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     and () =
       match binary_op, type1, type2 with
       | _, T Float, T Float | _, T Float32, T Float32 -> Ok ()
+      | (Add | Sub | Mul | Maximum | Minimum | Eq | Gt | Lt), T Int64, T Int64
       | Eq, T Bool, T Bool -> Ok ()
       | _, _, _ ->
         Or_error.error_s
@@ -383,7 +488,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   | Sum { value = { dims; type_ }; dims = axes; keep_dims }
   | Max { value = { dims; type_ }; dims = axes; keep_dims }
   | Min { value = { dims; type_ }; dims = axes; keep_dims } ->
-    let%bind.Or_error () = require_float type_ in
+    let%bind.Or_error () = require_numeric type_ in
     let%map.Or_error dims =
       match axes with
       | `All -> Ok (if keep_dims then Iarray.map dims ~f:(fun _ -> 1) else [::])
@@ -532,6 +637,7 @@ module Make_operators (M : sig
     type t [@@deriving sexp_of]
 
     val of_float : type_:Type.Precision.t -> float -> t
+    val indices : int iarray -> t
     val eval : t op -> t
     val shape : t -> Shape.t
   end) : Operators_intf.S with type t := M.t = struct
@@ -545,6 +651,7 @@ module Make_operators (M : sig
     out
   ;;
 
+  let cast value type_ = eval (Cast (value, T type_))
   let neg a = eval (Unary (Neg, a))
   let sin a = eval (Unary (Sin, a))
   let cos a = eval (Unary (Cos, a))
@@ -552,6 +659,8 @@ module Make_operators (M : sig
   let exp a = eval (Unary (Exp, a))
   let log a = eval (Unary (Log, a))
   let sigmoid a = eval (Unary (Sigmoid, a))
+  let tanh a = eval (Unary (Tanh, a))
+  let erf a = eval (Unary (Erf, a))
   let add a b = eval (Binary (Add, a, b))
   let sub a b = eval (Binary (Sub, a, b))
   let mul a b = eval (Binary (Mul, a, b))
@@ -563,6 +672,8 @@ module Make_operators (M : sig
   let lt a b = eval (Binary (Lt, a, b))
   let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
   let matmul a b = eval (Matmul (a, b))
+  let round_bf16 x = eval (Round_bf16 x)
+  let matmul_bf16 a b = matmul (round_bf16 a) (round_bf16 b)
   let transpose a = eval (Transpose a)
   let permute value ~axes = eval (Permute { value; axes })
 
@@ -584,6 +695,18 @@ module Make_operators (M : sig
 
   (* Canonical axes let all backends and transformations index dimensions directly. *)
   let axis value dim = normalize_dim (dims value) dim |> ok_exn
+
+  let argmax ?(keep_dims = false) value ~dim =
+    eval (Argmax { value; dim = axis value dim; keep_dims })
+  ;;
+
+  let take_along_axis value ~dim ~indices =
+    eval (Take_along_axis { value; dim = axis value dim; indices })
+  ;;
+
+  let scatter_add_along_axis value ~dim ~indices ~size =
+    eval (Scatter_add_along_axis { value; dim = axis value dim; indices; size })
+  ;;
 
   let slice value ~dim ~start ~stop =
     eval (Slice { value; dim = axis value dim; start; stop })
@@ -657,8 +780,17 @@ module Make_operators (M : sig
     var ?dims ?keep_dims ?correction value |> sqrt
   ;;
 
-  let softmax ~dim value =
+  let gelu x =
+    let one = broadcast (scalar_like x 1.) ~dims:(dims x) in
+    let cdf = scale (add one (erf (scale x (1. /. Float.sqrt 2.)))) 0.5 in
+    mul x cdf
+  ;;
+
+  let silu x = mul x (sigmoid x)
+
+  let normalize ~logarithmic ~dim value =
     let shape = M.shape value in
+    let (_ : Type.Precision.t) = Type.Packed.float_exn shape.type_ in
     let dims = `Just (Nonempty_list.singleton dim) in
     match Iarray.mem shape.dims 0 ~equal:Int.equal with
     | true ->
@@ -669,8 +801,179 @@ module Make_operators (M : sig
     | false ->
       let expand x = broadcast x ~dims:shape.dims in
       let peak = max value ~dims ~keep_dims:true |> expand in
-      let weights = exp O.(value - peak) in
-      let total = sum weights ~dims ~keep_dims:true |> expand in
-      O.(weights / total)
+      let shifted = sub value peak in
+      let weights = exp shifted in
+      let total = sum weights ~dims ~keep_dims:true in
+      (match logarithmic with
+       | false -> div weights (expand total)
+       | true -> sub shifted (expand (log total)))
+  ;;
+
+  let softmax ~dim value = normalize ~logarithmic:false ~dim value
+  let log_softmax value ~dim = normalize ~logarithmic:true ~dim value
+
+  let logsumexp ?(keep_dims = false) value ~dim =
+    let dim = axis value dim in
+    let axes = `Just (Nonempty_list.singleton dim) in
+    let shape = M.shape value in
+    let (_ : Type.Precision.t) = Type.Packed.float_exn shape.type_ in
+    if Iarray.mem shape.dims 0 ~equal:Int.equal
+    then log (sum (exp value) ~dims:axes ~keep_dims)
+    else (
+      (* A slice containing positive infinity or only negative infinities needs no shift.
+         Subtracting an infinite maximum would introduce a NaN. *)
+      let peak = max value ~dims:axes ~keep_dims:true in
+      let fill x = broadcast (scalar_like value x) ~dims:(dims peak) in
+      let finite = lt (maximum peak (neg peak)) (fill Float.infinity) in
+      let shift = select ~mask:finite ~on_true:peak ~on_false:(fill 0.) in
+      let shifted = sub value (broadcast shift ~dims:shape.dims) in
+      let total = log (sum (exp shifted) ~dims:axes ~keep_dims) in
+      add total (if keep_dims then shift else reshape shift ~dims:(dims total)))
+  ;;
+
+  let argsort ?(descending = false) value ~dim =
+    eval (Argsort { value; dim = axis value dim; descending })
+  ;;
+
+  let sort ?descending value ~dim =
+    take_along_axis value ~dim ~indices:(argsort ?descending value ~dim)
+  ;;
+
+  let top_k ?(dim = -1) value ~k =
+    let dim = axis value dim in
+    if k < 0 || k > (dims value).:(dim) then invalid_arg "top_k: invalid k";
+    let indices = argsort value ~dim ~descending:true |> slice ~dim ~start:0 ~stop:k in
+    take_along_axis value ~dim ~indices, indices
+  ;;
+
+  let cumsum x ~dim =
+    let dim = axis x dim in
+    if Type.Packed.equal (M.shape x).type_ (T Bool)
+    then invalid_arg "cumsum: expected a numeric tensor";
+    let size = (dims x).:(dim) in
+    (* After each round the accumulated width doubles. Keeping the prefix intact also
+       avoids introducing a synthetic zero of the wrong precision. *)
+    let rec loop x width =
+      if width >= size
+      then x
+      else (
+        let prefix = slice x ~dim ~start:0 ~stop:width in
+        let prev = slice x ~dim ~start:0 ~stop:(size - width) in
+        let tail = slice x ~dim ~start:width ~stop:size in
+        let x = concat [ prefix; add prev tail ] ~dim in
+        if width >= size - width then x else loop x (2 * width))
+    in
+    loop x 1
+  ;;
+
+  let pad x ~padding =
+    let shape = M.shape x in
+    if Iarray.length padding <> Iarray.length shape.dims
+    then invalid_arg "pad: expected one pair of widths per axis";
+    let zero =
+      lazy
+        (match shape.type_ with
+         | T (Float | Float32) -> scalar_like x 0.
+         | T type_ -> cast (M.of_float ~type_:Float 0.) type_)
+    in
+    Iarray.foldi padding ~init:x ~f:(fun dim x (before, after) ->
+      if before < 0 || after < 0 then invalid_arg "pad: negative width";
+      let fill n = broadcast (Lazy.force zero) ~dims:(Iarray.set (dims x) dim n) in
+      match before, after with
+      | 0, 0 -> x
+      | 0, n -> concat [ x; fill n ] ~dim
+      | n, 0 -> concat [ fill n; x ] ~dim
+      | n, m -> concat [ fill n; x; fill m ] ~dim)
+  ;;
+
+  (* A two-dimensional index tensor inserts the output and window axes together. Its
+     transpose automatically scatter-adds overlapping contributions. *)
+  let windows x ~dim ~window ~stride ~dilation =
+    if window <= 0 || stride <= 0 || dilation <= 0
+    then invalid_arg "windows: window, stride and dilation must be positive";
+    let size = (dims x).:(dim) in
+    let count =
+      if size = 0 || window - 1 > (size - 1) / dilation
+      then 0
+      else 1 + ((size - 1 - ((window - 1) * dilation)) / stride)
+    in
+    if count > Int.max_value / window then invalid_arg "windows: index count overflow";
+    let indices =
+      M.indices
+        (Iarray.init (count * window) ~f:(fun i ->
+           (i / window * stride) + (i % window * dilation)))
+      |> reshape ~dims:[: count; window :]
+    in
+    gather x ~dim ~indices
+  ;;
+
+  let spatial_shape x ~rank =
+    let shape = M.shape x in
+    if Iarray.length shape.dims <> rank
+    then invalid_arg "convolution or pooling: wrong rank";
+    let (_ : Type.Precision.t) = Type.Packed.float_exn shape.type_ in
+    shape.dims
+  ;;
+
+  let windows2d x ~window:(h, w) ~stride:(sh, sw) ~dilation:(dh, dw) =
+    x
+    |> windows ~dim:1 ~window:h ~stride:sh ~dilation:dh
+    |> windows ~dim:3 ~window:w ~stride:sw ~dilation:dw
+    |> permute ~axes:[: 0; 1; 3; 2; 4; 5 :]
+  ;;
+
+  let project windows kernel ~spatial_rank =
+    let kernel_shape = dims kernel in
+    let outputs = kernel_shape.:(spatial_rank + 1) in
+    let inputs =
+      Iarray.sub kernel_shape ~pos:0 ~len:(spatial_rank + 1)
+      |> Iarray.fold ~init:1 ~f:( * )
+    in
+    let rows = Iarray.sub (dims windows) ~pos:0 ~len:(spatial_rank + 1) in
+    let x = reshape windows ~dims:(Iarray.append rows [: inputs :]) in
+    matmul x (reshape kernel ~dims:[: inputs; outputs :])
+  ;;
+
+  let conv1d ?(stride = 1) ?(dilation = 1) ?(padding = 0, 0) x ~kernel =
+    let input = spatial_shape x ~rank:3 in
+    let k = spatial_shape kernel ~rank:3 in
+    if input.:(2) <> k.:(1) then invalid_arg "conv1d: input channels differ";
+    let x = pad x ~padding:[: 0, 0; padding; 0, 0 :] in
+    project (windows x ~dim:1 ~window:k.:(0) ~stride ~dilation) kernel ~spatial_rank:1
+  ;;
+
+  let conv2d
+    ?(stride = 1, 1)
+    ?(dilation = 1, 1)
+    ?padding:(vertical, horizontal = (0, 0), (0, 0))
+    x
+    ~kernel
+    =
+    let input = spatial_shape x ~rank:4 in
+    let k = spatial_shape kernel ~rank:4 in
+    if input.:(3) <> k.:(2) then invalid_arg "conv2d: input channels differ";
+    let x = pad x ~padding:[: 0, 0; vertical; horizontal; 0, 0 :] in
+    project
+      (windows2d x ~window:(k.:(0), k.:(1)) ~stride ~dilation)
+      kernel
+      ~spatial_rank:2
+  ;;
+
+  let pool1d ?stride x ~window =
+    let (_ : int iarray) = spatial_shape x ~rank:3 in
+    windows x ~dim:1 ~window ~stride:(Option.value stride ~default:window) ~dilation:1
+  ;;
+
+  let pool2d ?stride x ~window =
+    let (_ : int iarray) = spatial_shape x ~rank:4 in
+    windows2d x ~window ~stride:(Option.value stride ~default:window) ~dilation:(1, 1)
+  ;;
+
+  let max_pool1d ?stride x ~window = max (pool1d ?stride x ~window) ~dims:(`Just [ 2 ])
+  let avg_pool1d ?stride x ~window = mean (pool1d ?stride x ~window) ~dims:(`Just [ 2 ])
+  let max_pool2d ?stride x ~window = max (pool2d ?stride x ~window) ~dims:(`Just [ 3; 4 ])
+
+  let avg_pool2d ?stride x ~window =
+    mean (pool2d ?stride x ~window) ~dims:(`Just [ 3; 4 ])
   ;;
 end

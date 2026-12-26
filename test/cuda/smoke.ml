@@ -24,19 +24,22 @@ let check_attention client input ~is_finite =
     let last = Value.slice context ~dim:1 ~start:2 ~stop:3 in
     Value.concat [ first; last ] ~dim:1 |> Value.sum
   in
-  let f x = grad_and_value' ~f:loss ~x in
-  let reference, reference_grad = eval ~f:(fun () -> f x) in
-  let run =
-    Staged.unstage (Fox_jit.jit (module Value) (module Value.Tuple2) ~client ~f ())
-  in
-  let result, gradient = run x in
-  assert (Float.is_finite (Value.to_float_exn result));
-  let type_ = Tensor.Typed.type_ input in
-  Tensor.Typed.iter (Value.to_typed_tensor_exn type_ gradient) ~f:(fun x ->
-    assert (is_finite x));
-  check result ~expected:(Value.to_tensor_exn reference);
-  check gradient ~expected:(Value.to_tensor_exn reference_grad);
-  List.iter [ result; gradient ] ~f:Fox_jit.release
+  let reference, reference_grad = eval ~f:(fun () -> grad_and_value' ~f:loss ~x) in
+  List.iter
+    [ loss; remat ~f:loss ]
+    ~f:(fun loss ->
+      let f x = grad_and_value' ~f:loss ~x in
+      let run =
+        Staged.unstage (Fox_jit.jit (module Value) (module Value.Tuple2) ~client ~f ())
+      in
+      let result, gradient = run x in
+      assert (Float.is_finite (Value.to_float_exn result));
+      let type_ = Tensor.Typed.type_ input in
+      Tensor.Typed.iter (Value.to_typed_tensor_exn type_ gradient) ~f:(fun x ->
+        assert (is_finite x));
+      check result ~expected:(Value.to_tensor_exn reference);
+      check gradient ~expected:(Value.to_tensor_exn reference_grad);
+      List.iter [ result; gradient ] ~f:Fox_jit.release)
 ;;
 
 let check_indices client =
@@ -62,10 +65,39 @@ let check_indices client =
   List.iter [ loss; gradient ] ~f:Fox_jit.release
 ;;
 
+let check_numeric client =
+  let f x =
+    grad_and_value' ~x ~f:(fun x ->
+      let selected, _indices = Value.top_k x ~k:2 in
+      let weights = Value.of_tensor (Tensor.of_list Float32 [ 2.s; 1.s ]) in
+      Value.sum (Value.matmul_bf16 selected weights))
+  in
+  let run =
+    Staged.unstage
+      (Fox_jit.jit (module Value) (module Value.Tuple2) ~client ~result:`Host ~f ())
+  in
+  let input =
+    Tensor.of_list2_exn
+      Float32
+      [ [ 1.00390625s; 1.01171875s; -1.s; 1.01171875s; 0.s ]
+      ; [ 2.s; 1.s; 0.s; 0.s; 0.s ]
+      ]
+  in
+  let total, gradient = run (Value.of_tensor input) in
+  check total ~expected:(Tensor.of_lit Float32 8.046875s);
+  check
+    gradient
+    ~expected:
+      (Tensor.of_list2_exn
+         Float32
+         [ [ 0.s; 2.s; 0.s; 1.s; 0.s ]; [ 2.s; 1.s; 0.s; 0.s; 0.s ] ])
+;;
+
 let () =
   let client = Openxla.Client.gpu ~memory_fraction:0.1 () in
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
   Device.run client;
+  check_numeric client;
   let module Pair = Treeable.Tuple2 (Value) (Value) in
   let predict =
     Staged.unstage

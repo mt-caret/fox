@@ -15,15 +15,18 @@ let constant builder (Tensor.T tensor) =
   | Int64 -> Openxla.Op.constant builder (Tensor.Private.to_int64_bigarray tensor)
 ;;
 
+let element_type type_ : Openxla.Element_type.t =
+  match (type_ : Type.Packed.t) with
+  | T Float -> F64
+  | T Float32 -> F32
+  | T Bool -> Pred
+  | T Int64 -> S64
+;;
+
 let parameter builder ~index ~name shape =
-  let element_type : Openxla.Element_type.t =
-    match Shape.type_ shape with
-    | T Float -> F64
-    | T Float32 -> F32
-    | T Bool -> Pred
-    | T Int64 -> S64
+  let xla_shape =
+    Openxla.Shape.create_iarray (element_type (Shape.type_ shape)) (Shape.dims shape)
   in
-  let xla_shape = Openxla.Shape.create_iarray element_type (Shape.dims shape) in
   Openxla.Op.parameter builder ~index ~name xla_shape, shape
 ;;
 
@@ -63,6 +66,12 @@ let donation_aliases (expr : _ Expr.t) =
         | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
         | _ -> None)
       |> Option.iter ~f:(offer var)
+    | Argsort _
+    | Round_bf16 _
+    | Cast _
+    | Argmax _
+    | Take_along_axis _
+    | Scatter_add_along_axis _
     | Matmul _
     | Transpose _
     | Permute _
@@ -132,6 +141,71 @@ let indices_valid ~builder ~env bounds =
   |> List.reduce ~f:X.bit_and
 ;;
 
+let iota builder ~dims ~axis =
+  let indices =
+    Tensor.Typed.I64.init ~dims:[: dims.:(axis) :] ~f:(fun i -> I64.of_int i.:(0))
+  in
+  constant builder (Tensor.of_typed indices)
+  |> Openxla.Op.broadcast_in_dim_iarray ~dims ~axes:[: axis :]
+;;
+
+(* Convert an index along one axis to an offset in the flattened operand. Clamp before
+   adding the offsets, so invalid indices cannot reach an adjacent row. *)
+let along_axis_offsets builder ~dims ~dim (indices, shape) =
+  let module X = Openxla.Op in
+  let product dims = Iarray.fold dims ~init:1 ~f:( * ) in
+  let rows = product (Iarray.sub dims ~pos:0 ~len:dim) in
+  let cols =
+    product (Iarray.sub dims ~pos:(dim + 1) ~len:(Iarray.length dims - dim - 1))
+  in
+  let size = dims.:(dim) in
+  let count = (Shape.dims shape).:(dim) in
+  let dims = [: rows; count; cols :] in
+  let fill i =
+    X.scalar_s64 builder (I64.of_int i) |> X.broadcast_in_dim_iarray ~dims ~axes:[::]
+  in
+  let offset =
+    X.reshape_iarray indices dims |> X.max (fill 0) |> X.min (fill (size - 1))
+  in
+  let offset =
+    if rows <= 1
+    then offset
+    else X.add offset (X.mul (iota builder ~dims ~axis:0) (fill size))
+  in
+  let offset =
+    if cols <= 1
+    then offset
+    else X.add (X.mul offset (fill cols)) (iota builder ~dims ~axis:2)
+  in
+  X.reshape_iarray offset [: product dims :]
+;;
+
+let xla_argmax builder (value, shape) ~dim ~keep_dims =
+  let module X = Openxla.Op in
+  let dims = Shape.dims shape in
+  let axes = [: dim :] in
+  let expand t =
+    X.broadcast_in_dim_iarray t ~dims ~axes:(Iarray.init (Iarray.length dims) ~f:Fn.id)
+  in
+  let peak = X.reduce_max_iarray value ~axes ~keep_dims:true |> expand in
+  let maxima = X.eq value peak in
+  let mask =
+    match Shape.type_ shape with
+    | T Int64 -> maxima
+    | _ ->
+      (* A NaN anywhere on the axis takes precedence over finite maxima. *)
+      let nan = X.ne value value in
+      let any_nan = X.reduce_any_iarray nan ~axes ~keep_dims:true |> expand in
+      X.select ~mask:any_nan ~on_true:nan ~on_false:maxima
+  in
+  let sentinel =
+    X.scalar_s64 builder (I64.of_int dims.:(dim))
+    |> X.broadcast_in_dim_iarray ~dims ~axes:[::]
+  in
+  X.select ~mask ~on_true:(iota builder ~dims ~axis:dim) ~on_false:sentinel
+  |> X.reduce_min_iarray ~axes ~keep_dims
+;;
+
 let xla_subcomp
   ?(aliases = [])
   (expr : Value.t Expr.t)
@@ -176,19 +250,49 @@ let xla_subcomp
   in
   let reduce_extremum var (value, shape) ~dims ~keep_dims ~kind =
     let axes = reduction_axes shape dims in
-    let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
-    propagate_nan
-      var
-      ~valid
-      (match kind with
-       | `Max -> Openxla.Op.reduce_max_iarray value ~axes ~keep_dims
-       | `Min -> Openxla.Op.reduce_min_iarray value ~axes ~keep_dims)
+    let result =
+      match kind with
+      | `Max -> Openxla.Op.reduce_max_iarray value ~axes ~keep_dims
+      | `Min -> Openxla.Op.reduce_min_iarray value ~axes ~keep_dims
+    in
+    match Shape.type_ shape with
+    | T Int64 -> result
+    | _ ->
+      let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
+      propagate_nan var ~valid result
   in
   let env =
     List.fold equations ~init:env ~f:(fun env { var; op } ->
       let op = Op.map op ~f:(read_atom ~env) in
       let xla_op =
         match op with
+        | Round_bf16 (value, _) -> Openxla.Op.convert (Openxla.Op.convert value BF16) F32
+        | Argsort { value = value, shape; dim; descending } ->
+          Xla_argsort.run builder value ~dims:(Shape.dims shape) ~dim ~descending
+        | Cast ((value, _), type_) -> Openxla.Op.convert value (element_type type_)
+        | Argmax { value; dim; keep_dims } -> xla_argmax builder value ~dim ~keep_dims
+        | Take_along_axis { value = value, shape; dim; indices } ->
+          let offsets =
+            along_axis_offsets builder ~dims:(Shape.dims shape) ~dim indices
+          in
+          let flat, _ = index_vector (value, shape) in
+          Openxla.Op.reshape_iarray
+            (Openxla.Op.index_select flat ~axis:0 ~indices:offsets)
+            (Expr.Var.dims var)
+        | Scatter_add_along_axis { value; dim; indices; size = _ } ->
+          let dims = Expr.Var.dims var in
+          let offsets = along_axis_offsets builder ~dims ~dim indices in
+          let updates, _ = index_vector value in
+          let size = Iarray.fold dims ~init:1 ~f:( * ) in
+          let zeros =
+            Openxla.Op.broadcast_in_dim_iarray
+              (scalar var #0.0)
+              ~dims:[: size :]
+              ~axes:[::]
+          in
+          Openxla.Op.reshape_iarray
+            (Openxla.Op.index_add zeros ~axis:0 ~indices:offsets ~updates)
+            dims
         | Unary (kind, (a, _)) ->
           let f =
             match kind with
@@ -199,11 +303,16 @@ let xla_subcomp
             | Exp -> Openxla.Op.exp
             | Log -> Openxla.Op.log
             | Sigmoid -> Openxla.Op.sigmoid
+            | Tanh -> Openxla.Op.tanh
+            | Erf -> Openxla.Op.erf
           in
           f a
         | Binary (kind, (a, _), (b, _)) ->
           let extremum result =
-            propagate_nan var ~valid:(Openxla.Op.bit_and (not_nan a) (not_nan b)) result
+            match (Expr.Var.shape var).type_ with
+            | T Int64 -> result
+            | _ ->
+              propagate_nan var ~valid:(Openxla.Op.bit_and (not_nan a) (not_nan b)) result
           in
           (match kind with
            | Add -> Openxla.Op.add a b
@@ -374,22 +483,33 @@ let compile ?client ?(print_hlo = false) ~donors ~bounds (expr : Value.t Expr.t)
     computation
 ;;
 
-(* Validate host IDs before any upload or donation. Only device variables need the extra
-   scalar result. The locations of those checks are part of the program key. *)
-let check_host_indices (expr : Value.t Expr.t) ~bounds inputs =
-  if Map.is_empty bounds
-  then bounds
-  else (
-    let remove_checked bounds var value =
-      match Map.find bounds var with
-      | Some size when not (is_device value) ->
-        Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
-        Map.remove bounds var
-      | None | Some _ -> bounds
-    in
-    let bounds = List.fold2_exn expr.parameters inputs ~init:bounds ~f:remove_checked in
-    Map.fold expr.consts ~init:bounds ~f:(fun ~key ~data bounds ->
-      remove_checked bounds key data))
+(* Only device variables need the extra scalar result. Validate host captures once before
+   snapshotting them, and host arguments on every invocation. *)
+let check_host_indices bounds var value =
+  match Map.find bounds var with
+  | Some size when not (is_device value) ->
+    Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
+    Map.remove bounds var
+  | None | Some _ -> bounds
+;;
+
+(* Device captures keep their original owner so explicit release and donation remain
+   observable. The trace owns only the uploads it made itself. *)
+let snapshot ?client ~transfers expr =
+  let uploaded = ref [] in
+  match
+    Expr.map expr ~f:(fun value ->
+      if is_device value
+      then value
+      else (
+        let device = device_put ?client ~transfers value in
+        uploaded := device :: !uploaded;
+        device))
+  with
+  | expr -> expr
+  | exception exn ->
+    List.iter !uploaded ~f:release;
+    raise exn
 ;;
 
 let compile_for_host ?client ?print_hlo ~bounds expr =
@@ -433,11 +553,27 @@ let donor_positions inputs selected =
 
 (* A single trace may need several executables. Donation and the location of index tensors
    can change without changing the function's typed inputs. *)
-let specialize ?client ?print_hlo ~transfers ~result cache (expr : Value.t Expr.t) =
+let specialize
+  ?client
+  ?print_hlo
+  ~transfers
+  ~result
+  ~retrace
+  cache
+  (expr : Value.t Expr.t)
+  =
+  let bounds =
+    Map.fold expr.consts ~init:(index_bounds expr) ~f:(fun ~key ~data bounds ->
+      check_host_indices bounds key data)
+  in
+  let expr = if retrace then expr else snapshot ?client ~transfers expr in
   let consts = Map.data expr.consts in
-  let bounds = index_bounds expr in
   fun ~donors inputs ->
-    let bounds = check_host_indices expr ~bounds inputs in
+    let bounds =
+      if Map.is_empty bounds
+      then bounds
+      else List.fold2_exn expr.parameters inputs ~init:bounds ~f:check_host_indices
+    in
     let key : Cache_key.t =
       { donor_positions = donors; device_index_checks = Map.keys bounds }
     in
@@ -467,7 +603,7 @@ let jit
   : (in_ -> out) Staged.t
   =
   let trace in_tree_def = build_expr (module In) (module Out) ~f ~in_tree_def in
-  let specialize = specialize ?client ?print_hlo ~transfers ~result in
+  let specialize = specialize ?client ?print_hlo ~transfers ~result ~retrace in
   let executables () = Hashtbl.create (module Cache_key) in
   let lookup =
     if retrace
