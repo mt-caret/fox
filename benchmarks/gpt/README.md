@@ -4,14 +4,16 @@
 PyTorch using the same six-block architecture as the Fox benchmark. Python
 is optional and stays outside the Fox build and tests.
 
-After a Fox nanoGPT training run has cached Tiny Shakespeare, run each
-backend in a separate process. Pass `--data PATH` to use an existing copy.
+From the repository root, run each backend in a separate process. Fox
+fetches Tiny Shakespeare on first use. The optional comparison scripts
+read the same cache and accept `--data PATH` to use an existing copy.
 
 ```sh
 export XLA_PYTHON_CLIENT_PREALLOCATE=false NVIDIA_TF32_OVERRIDE=0
-python reference.py jax
-python reference.py torch
-python reference.py torch-eager
+opam exec -- dune exec --profile release example/gpt/train.exe -- -cuda -steps 100 -benchmark
+python benchmarks/gpt/reference.py jax
+python benchmarks/gpt/reference.py torch
+python benchmarks/gpt/reference.py torch-eager
 ```
 
 The benchmark trains 10,666,368 float32 parameters with batches of eight
@@ -27,10 +29,19 @@ The median covers steps 21–100. Allocator peaks use each framework's own
 accounting and may cover different buffers.
 
 One local run on a shared RTX 4090 with NumPy 2.5.5 and Python 3.12.3 gave
-the following results. All three runs reduced loss from 4.2761 to 2.5915.
+the following results. The three Python runs reduced loss from 4.2761
+to 2.5915. Fox went from 4.1983 to 2.5587 with its own initialization.
+Timing varies with machine load and compiler settings. This comparison
+measures the update only, excluding host-side batch and mask production.
 
 | Backend | First update | Median update | Tokens/s | Peak MiB |
 | --- | ---: | ---: | ---: | ---: |
+| Fox, release with donated state | 7.68 s | 3.12 ms | 163,981 | — |
 | JAX 0.12.2, jit with donated state | 10.17 s | 3.72 ms | 137,662 | 435 |
 | PyTorch 2.16.0+cu132, compile | 21.90 s | 3.54 ms | 144,478 | 339 |
 | PyTorch 2.16.0+cu132, eager | 3.98 s | 21.17 ms | 24,183 | 378 |
+
+
+Fox sampled 128.3 MiB of live PJRT allocations after updates. This
+excludes temporary buffers used during execution, so the table leaves
+the Fox allocator peak blank. Fox reported 7,800 donations over 100 steps.
