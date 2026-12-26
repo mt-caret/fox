@@ -186,6 +186,23 @@ let%test_unit "the two terms of the derivative of x / x cancel at small inputs" 
   check Float32 1e-7
 ;;
 
+let%test_unit "a division JVP can mix finite and overflowing quotients" =
+  let vector xs = Tensor.of_list Float xs in
+  let value xs = Value.of_tensor (vector xs) in
+  let f x =
+    jvp
+      (module Value.Tuple2)
+      (module Value)
+      ~f:(fun (a, b) -> Value.div a b)
+      ~primals:(x, value [ 1e-10; 1e-18 ])
+      ~tangents:(value [ 1.; 1. ], value [ 0.; 1. ])
+  in
+  check_pair
+    ~f
+    ~input:(vector [ 1e300; 1e-18 ])
+    (vector [ Float.infinity; 1. ], vector [ 1e10; 0. ])
+;;
+
 let%test_unit "division derivatives avoid overflow and underflow in squared divisors" =
   let check type_ exponent =
     let input = Tensor.of_float ~type_ (2. ** exponent) in
@@ -217,14 +234,19 @@ let%test_unit "unary derivatives preserve empty axes" =
 ;;
 
 let%test_unit "second derivatives of a quotient in forward and reverse mode" =
+  let check f input expected =
+    let second x = nth_order_derivative ~n:2 ~f ~x, grad' ~x ~f:(fun x -> grad' ~x ~f) in
+    check_pair ~f:second ~input (expected, expected)
+  in
   let f x =
     let one = Value.scalar_like x 1. in
     Value.O.(Value.exp x * Value.sigmoid x / Value.sqrt (one + x))
   in
-  let second x = nth_order_derivative ~n:2 ~f ~x, grad' ~x ~f:(fun x -> grad' ~x ~f) in
-  let check input expected = check_pair ~f:second ~input (expected, expected) in
-  check (scalar 0.0s) (scalar 0.625s);
-  check (Tensor.of_lit Float 0.) (Tensor.of_lit Float 0.625)
+  check f (scalar 0.0s) (scalar 0.625s);
+  check f (Tensor.of_lit Float 0.) (Tensor.of_lit Float 0.625);
+  (* Squaring the input is finite, but the division overflows. *)
+  let overflowing x = Value.div (Value.mul x x) (Value.of_float 1e-10) in
+  check overflowing (Tensor.of_lit Float 1e150) (Tensor.of_lit Float 2e10)
 ;;
 
 let check_gradient ~f ~input ~loss ~gradient =
