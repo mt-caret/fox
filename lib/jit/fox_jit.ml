@@ -374,22 +374,33 @@ let compile ?client ?(print_hlo = false) ~donors ~bounds (expr : Value.t Expr.t)
     computation
 ;;
 
-(* Validate host IDs before any upload or donation. Only device variables need the extra
-   scalar result. The locations of those checks are part of the program key. *)
-let check_host_indices (expr : Value.t Expr.t) ~bounds inputs =
-  if Map.is_empty bounds
-  then bounds
-  else (
-    let remove_checked bounds var value =
-      match Map.find bounds var with
-      | Some size when not (is_device value) ->
-        Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
-        Map.remove bounds var
-      | None | Some _ -> bounds
-    in
-    let bounds = List.fold2_exn expr.parameters inputs ~init:bounds ~f:remove_checked in
-    Map.fold expr.consts ~init:bounds ~f:(fun ~key ~data bounds ->
-      remove_checked bounds key data))
+(* Only device variables need the extra scalar result. Validate host captures once before
+   snapshotting them, and host arguments on every invocation. *)
+let check_host_indices bounds var value =
+  match Map.find bounds var with
+  | Some size when not (is_device value) ->
+    Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
+    Map.remove bounds var
+  | None | Some _ -> bounds
+;;
+
+(* Device captures keep their original owner so explicit release and donation remain
+   observable. The trace owns only the uploads it made itself. *)
+let snapshot ?client ~transfers expr =
+  let uploaded = ref [] in
+  match
+    Expr.map expr ~f:(fun value ->
+      if is_device value
+      then value
+      else (
+        let device = device_put ?client ~transfers value in
+        uploaded := device :: !uploaded;
+        device))
+  with
+  | expr -> expr
+  | exception exn ->
+    List.iter !uploaded ~f:release;
+    raise exn
 ;;
 
 let compile_for_host ?client ?print_hlo ~bounds expr =
@@ -433,11 +444,27 @@ let donor_positions inputs selected =
 
 (* A single trace may need several executables. Donation and the location of index tensors
    can change without changing the function's typed inputs. *)
-let specialize ?client ?print_hlo ~transfers ~result cache (expr : Value.t Expr.t) =
+let specialize
+  ?client
+  ?print_hlo
+  ~transfers
+  ~result
+  ~retrace
+  cache
+  (expr : Value.t Expr.t)
+  =
+  let bounds =
+    Map.fold expr.consts ~init:(index_bounds expr) ~f:(fun ~key ~data bounds ->
+      check_host_indices bounds key data)
+  in
+  let expr = if retrace then expr else snapshot ?client ~transfers expr in
   let consts = Map.data expr.consts in
-  let bounds = index_bounds expr in
   fun ~donors inputs ->
-    let bounds = check_host_indices expr ~bounds inputs in
+    let bounds =
+      if Map.is_empty bounds
+      then bounds
+      else List.fold2_exn expr.parameters inputs ~init:bounds ~f:check_host_indices
+    in
     let key : Cache_key.t =
       { donor_positions = donors; device_index_checks = Map.keys bounds }
     in
@@ -467,7 +494,7 @@ let jit
   : (in_ -> out) Staged.t
   =
   let trace in_tree_def = build_expr (module In) (module Out) ~f ~in_tree_def in
-  let specialize = specialize ?client ?print_hlo ~transfers ~result in
+  let specialize = specialize ?client ?print_hlo ~transfers ~result ~retrace in
   let executables () = Hashtbl.create (module Cache_key) in
   let lookup =
     if retrace
