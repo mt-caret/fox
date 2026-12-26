@@ -163,6 +163,18 @@ let%test_unit "derivative and JVP keep unit tangents and captured constants in f
   check_pair ~f:derivatives ~input:(scalar 0.0s) (scalar 0.125s, scalar 0.25s)
 ;;
 
+let%test_unit "the derivative of division can be finite when the quotient overflows" =
+  let check type_ numerator =
+    let input = Tensor.of_float ~type_ numerator in
+    let f x = Value.div x (Value.scalar_like x 1e-10) in
+    let derivatives x = derivative ~f ~x, grad' ~f ~x in
+    let expected = Tensor.of_float ~type_ 1e10 in
+    check_pair ~f:derivatives ~input (expected, expected)
+  in
+  check Float 1e300;
+  check Float32 1e35
+;;
+
 let%test_unit "division derivatives avoid overflow and underflow in squared divisors" =
   let check type_ exponent =
     let input = Tensor.of_float ~type_ (2. ** exponent) in

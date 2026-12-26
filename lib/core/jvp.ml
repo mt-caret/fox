@@ -137,15 +137,16 @@ let handle t ~f =
             (Option.map2 a.tangent b.tangent ~f:(fun a_tangent b_tangent ->
                Value.O.((a_tangent * b.primal) + (a.primal * b_tangent))))
       | Binary (Div, a, b) ->
-        (* Differentiate [primal * b = a]. Squaring the denominator can underflow or
-           overflow even when the quotient and both partial derivatives are finite. *)
+        (* Scale [db] first. Using [(a / b) * db] gives infinity times zero when the
+           quotient overflows and [b] is constant. Squaring [b] can also overflow or
+           underflow even when both partial derivatives are finite. *)
         let primal = Value.div a.primal b.primal in
         dual_number
           t
           ~primal
           ~tangent:
             (Option.map2 a.tangent b.tangent ~f:(fun da db ->
-               Value.O.((da - (primal * db)) / b.primal)))
+               Value.O.((da - (a.primal * (db / b.primal))) / b.primal)))
       | Binary (((Maximum | Minimum) as kind), a, b) ->
         let primal = Op.eval (module Value) (Binary (kind, a.primal, b.primal)) in
         dual_number
