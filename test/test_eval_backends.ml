@@ -154,6 +154,12 @@ module Op = struct
     | Unary of Unary.t * 'value
     | Binary of Binary.t * 'value * 'value
     | Cast of 'value * Dtype.t
+    | Round_bf16 of 'value
+    | Argsort of
+        { value : 'value
+        ; dim : int
+        ; descending : bool
+        }
     | Argmax of
         { value : 'value
         ; dim : int
@@ -369,6 +375,23 @@ let op_generator ~values_by_shape =
         in
         let%map other = choose compatible >>| Map.find_exn values_by_shape >>= choose in
         Some (Op.Concat { values = [ value; other ]; dim }))
+    | Round_bf16 () ->
+      (match
+         Map.to_alist values_by_shape
+         |> List.filter_map ~f:(fun (shape, values) ->
+           match Shape.type_ shape with
+           | T Float32 -> Some values
+           | _ -> None)
+       with
+       | [] -> return None
+       | choices ->
+         let%map value = choose choices >>= choose in
+         Some (Op.Round_bf16 value))
+    | Argsort { value = (); dim = _; descending } ->
+      with_axis (fun ~shape ~value ~dim ~size:_ ->
+        match shape.type_ with
+        | T Bool -> return None
+        | _ -> return (Some (Op.Argsort { value; dim; descending })))
     | Cast ((), type_) ->
       let%bind values = choose (Map.data values_by_shape) in
       let%map value = choose values in
@@ -475,33 +498,33 @@ let%expect_test "expr_generator" =
   [%expect
     {|
     arg[4]: float ->
-    v_0[8]: float = concat arg arg dim=0;
+    v_0[1]: float = slice arg dim=0 start=3 stop=4;
     ( v_0 )
     --------------------------------
-    arg[6]: float ->
-    v_0[1,6]: float = scatter_add arg dim=0 indices=((dims())(type_ Int64)) size=1;
-    v_1[1,6]: float = cast v_0 Float;
+    arg[5]: float ->
+    v_0[10]: float = concat arg arg dim=0;
+    v_1[10]: float = sqrt v_0;
     ( v_1 )
     --------------------------------
-    arg[4]: float ->
-    v_0[8]: float = concat arg arg dim=0;
-    v_1[]: float = gather arg dim=0 indices=((dims())(type_ Int64));
-    v_2[8]: float32 = cast v_0 Float32;
+    arg[6]: float ->
+    v_0[4]: float = scatter_add arg dim=0 indices=((dims(6))(type_ Int64)) size=4;
+    v_1[4]: float = scatter_add_along_axis arg dim=0 indices=((dims(6))(type_ Int64)) size=4;
+    v_2[]: float = min arg dims=all keep_dims=false;
     ( v_2 )
     --------------------------------
-    arg[5]: float ->
-    v_0[]: int64 = argmax arg dim=-1 keep_dims=false;
-    v_1[5]: float = maximum arg arg;
-    v_2[4]: float = take_along_axis v_1 dim=0 indices=((dims(4))(type_ Int64));
-    v_3[7]: int64 = broadcast v_0 dims=[7];
+    arg[5,1]: float ->
+    v_0[5]: float = reshape arg dims=[5];
+    v_1[1,1]: float = slice arg dim=-2 start=4 stop=5;
+    v_2[5]: int64 = argsort v_0 dim=0 descending=false;
+    v_3[1]: float = slice v_0 dim=-1 start=3 stop=4;
     ( v_3 )
     --------------------------------
-    arg[6]: float ->
-    v_0[3]: float = scatter_add_along_axis arg dim=-1 indices=((dims(6))(type_ Int64)) size=3;
-    v_1[3,2]: float = reshape arg dims=[3, 2];
-    v_2[3]: float = select ((dims(3))(type_ Bool)) v_0 ((dims(3))(type_ Float));
-    v_3[2,3]: float = transpose v_1;
-    v_4[1,2]: int64 = argmax v_1 dim=-2 keep_dims=true;
+    arg[2,3,1]: float ->
+    v_0[2,4,3,1]: float = gather arg dim=0 indices=((dims(2 4))(type_ Int64));
+    v_1[1,1,1,1]: float = min v_0 dims=all keep_dims=true;
+    v_2[1,1,1,1]: bool = gt v_1 v_1;
+    v_3[1,1,1]: int64 = argmax v_1 dim=-1 keep_dims=false;
+    v_4[2,4,1,1]: float = slice v_0 dim=-2 start=2 stop=3;
     ( v_4 )
     --------------------------------
     |}]

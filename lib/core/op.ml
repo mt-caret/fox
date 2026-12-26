@@ -36,6 +36,12 @@ type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
   | Cast of 'value * Type.Packed.t
+  | Round_bf16 of 'value
+  | Argsort of
+      { value : 'value
+      ; dim : int
+      ; descending : bool
+      }
   | Argmax of
       { value : 'value
       ; dim : int
@@ -113,6 +119,8 @@ let map t ~f =
   match t with
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
+  | Round_bf16 a -> Round_bf16 (f a)
+  | Argsort { value; dim; descending } -> Argsort { value = f value; dim; descending }
   | Cast (a, type_) -> Cast (f a, type_)
   | Argmax { value; dim; keep_dims } -> Argmax { value = f value; dim; keep_dims }
   | Take_along_axis { value; dim; indices } ->
@@ -137,7 +145,11 @@ let map t ~f =
 ;;
 
 let to_list = function
-  | Cast (a, _) | Argmax { value = a; dim = _; keep_dims = _ } | Unary (_, a) -> [ a ]
+  | Argsort { value = a; dim = _; descending = _ }
+  | Round_bf16 a
+  | Cast (a, _)
+  | Argmax { value = a; dim = _; keep_dims = _ }
+  | Unary (_, a) -> [ a ]
   | Take_along_axis { value; dim = _; indices }
   | Scatter_add_along_axis { value; dim = _; indices; size = _ } -> [ value; indices ]
   | Binary (_, a, b) -> [ a; b ]
@@ -186,6 +198,8 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Lt -> M.lt
     in
     f a b
+  | Round_bf16 value -> M.round_bf16 value
+  | Argsort { value; dim; descending } -> M.argsort value ~dim ~descending
   | Cast (value, T type_) -> M.cast value type_
   | Argmax { value; dim; keep_dims } -> M.argmax value ~dim ~keep_dims
   | Take_along_axis { value; dim; indices } -> M.take_along_axis value ~dim ~indices
@@ -211,6 +225,9 @@ let to_string t ~f =
     Iarray.to_list values |> List.map ~f:Int.to_string |> String.concat ~sep:", "
   in
   match t with
+  | Round_bf16 value -> [%string "round_bf16 %{f value}"]
+  | Argsort { value; dim; descending } ->
+    [%string "argsort %{f value} dim=%{dim#Int} descending=%{descending#Bool}"]
   | Cast (value, type_) ->
     let type_ = [%sexp_of: Type.Packed.t] type_ |> Sexp.to_string in
     [%string "cast %{f value} %{type_}"]
@@ -278,6 +295,8 @@ let index_bound t ~dims =
     Some (indices, shape.:(dim))
   | Scatter_add_along_axis { value = _; dim = _; indices; size }
   | Scatter_add { value = _; dim = _; indices; size } -> Some (indices, size)
+  | Round_bf16 _
+  | Argsort _
   | Cast _
   | Argmax _
   | Unary _
@@ -363,6 +382,14 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     | other -> require_float other
   in
   match t with
+  | Round_bf16 value ->
+    (match value.type_ with
+     | T Float32 -> Ok value
+     | _ -> Or_error.error_string "round_bf16: expected Float32")
+  | Argsort { value = { dims; type_ }; dim; descending = _ } ->
+    let%bind.Or_error () = require_numeric type_ in
+    let%map.Or_error (_ : int) = normalize_dim dims dim in
+    { Shape.dims; type_ = T Int64 }
   | Cast ({ dims; type_ = _ }, type_) -> Ok { dims; type_ }
   | Argmax { value = { dims; type_ }; dim; keep_dims } ->
     let%bind.Or_error () = require_numeric type_ in
@@ -645,6 +672,8 @@ module Make_operators (M : sig
   let lt a b = eval (Binary (Lt, a, b))
   let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
   let matmul a b = eval (Matmul (a, b))
+  let round_bf16 x = eval (Round_bf16 x)
+  let matmul_bf16 a b = matmul (round_bf16 a) (round_bf16 b)
   let transpose a = eval (Transpose a)
   let permute value ~axes = eval (Permute { value; axes })
 
@@ -800,6 +829,21 @@ module Make_operators (M : sig
       let shifted = sub value (broadcast shift ~dims:shape.dims) in
       let total = log (sum (exp shifted) ~dims:axes ~keep_dims) in
       add total (if keep_dims then shift else reshape shift ~dims:(dims total)))
+  ;;
+
+  let argsort ?(descending = false) value ~dim =
+    eval (Argsort { value; dim = axis value dim; descending })
+  ;;
+
+  let sort ?descending value ~dim =
+    take_along_axis value ~dim ~indices:(argsort ?descending value ~dim)
+  ;;
+
+  let top_k ?(dim = -1) value ~k =
+    let dim = axis value dim in
+    if k < 0 || k > (dims value).:(dim) then invalid_arg "top_k: invalid k";
+    let indices = argsort value ~dim ~descending:true |> slice ~dim ~start:0 ~stop:k in
+    take_along_axis value ~dim ~indices, indices
   ;;
 
   let cumsum x ~dim =

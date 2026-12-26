@@ -423,6 +423,8 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
            linear tangent equations have a transpose. *)
         | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), _)
         | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
+        | Argsort _
+        | Round_bf16 _
         | Cast _
         | Argmax _
         | Take_along_axis _

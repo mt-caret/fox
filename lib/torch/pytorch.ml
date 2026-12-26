@@ -107,6 +107,10 @@ module Eval = struct
       Tt.broadcast_to scalar ~size:(Iarray.to_list out.dims)
     in
     match op with
+    | Round_bf16 value ->
+      Tt.to_type value ~type_:Kind.(T BFloat16) |> Tt.to_type ~type_:Kind.(T Float)
+    | Argsort { value; dim; descending } ->
+      Tt.argsort_stable value ~stable:true ~dim ~descending
     | Cast (value, type_) ->
       let type_ =
         match type_ with

@@ -16,6 +16,16 @@ module type S = sig
       contains NaNs, return the first NaN's index. [dim] must be nonempty. *)
   val argmax : ?keep_dims:bool -> t -> dim:int -> t
 
+  (** Stable numeric sorting. NaNs sort after numbers in ascending order, before numbers
+      in descending order. [argsort] returns the Int64 permutation. *)
+  val argsort : ?descending:bool -> t -> dim:int -> t
+
+  val sort : ?descending:bool -> t -> dim:int -> t
+
+  (** The [k] largest values and their Int64 indices, in stable descending order. The
+      default axis is the last. *)
+  val top_k : ?dim:int -> t -> k:int -> t * t
+
   (** [neg], [add], [sub], [mul], comparisons, extrema and [sum] also accept Int64 inputs.
       Integer arithmetic wraps modulo 2^64. *)
   val neg : t -> t
@@ -55,6 +65,14 @@ module type S = sig
       vector on the left acts as a row, and one on the right as a column. The temporary
       axes are removed from the result, so two vectors give a scalar. *)
   val matmul : t -> t -> t
+
+  (** Round Float32 to bfloat16 precision, nearest with ties to even. Storage and tangents
+      are Float32. Differentiation treats rounding as the identity. *)
+  val round_bf16 : t -> t
+
+  (** Round both inputs with [round_bf16] before a Float32 matmul. Accumulation and
+      results remain Float32. The backend chooses the physical dot kernel. *)
+  val matmul_bf16 : t -> t -> t
 
   (** Swaps the final two axes, preserving any leading batch axes. Requires rank >= 2. *)
   val transpose : t -> t

@@ -35,6 +35,12 @@ type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
   | Cast of 'value * Type.Packed.t
+  | Round_bf16 of 'value
+  | Argsort of
+      { value : 'value
+      ; dim : int
+      ; descending : bool
+      }
   | Argmax of
       { value : 'value
       ; dim : int

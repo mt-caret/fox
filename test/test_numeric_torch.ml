@@ -213,3 +213,59 @@ let%test_unit "cumulative sums and their transposes handle non-power-of-two leng
     ~f:(Value.cumsum ~dim:0)
     ~expected:(Tensor.indices [: 1; 3; 6 :])
 ;;
+
+let%test_unit "stable argsort places NaNs after numbers, even on non-power-of-two axes" =
+  let data = Tensor.of_list Float [ Float.nan; 1.; -2.; 1.; Float.nan ] in
+  check
+    data
+    ~f:(fun x -> Value.argsort x ~dim:(-1))
+    ~expected:(Tensor.indices [: 2; 1; 3; 0; 4 :]);
+  check
+    data
+    ~f:(fun x -> Value.argsort x ~dim:0 ~descending:true)
+    ~expected:(Tensor.indices [: 0; 4; 1; 3; 2 :]);
+  check
+    data
+    ~f:(fun x -> Value.sort x ~dim:0)
+    ~expected:(Tensor.of_list Float [ -2.; 1.; 1.; Float.nan; Float.nan ]);
+  check
+    (Tensor.indices [::])
+    ~f:(fun x -> Value.argsort x ~dim:0)
+    ~expected:(Tensor.indices [::]);
+  check
+    (Tensor.of_list2_exn Int64 [ [ 2L; 1L ]; [ 4L; 2L ]; [ 1L; 2L ] ])
+    ~f:(fun x -> Value.sort x ~dim:0)
+    ~expected:(Tensor.of_list2_exn Int64 [ [ 1L; 1L ]; [ 2L; 2L ]; [ 4L; 2L ] ])
+;;
+
+let%test_unit "top_k returns descending values and stable IDs, and transposes by \
+               scattering"
+  =
+  let data = Tensor.of_list Float [ 1.; 3.; 1.; 2.; 2. ] in
+  check
+    data
+    ~f:(fun x -> fst (Value.top_k x ~k:2))
+    ~expected:(Tensor.of_list Float [ 3.; 2. ]);
+  check data ~f:(fun x -> snd (Value.top_k x ~k:2)) ~expected:(Tensor.indices [: 1; 3 :]);
+  check
+    data
+    ~f:(fun x -> grad' ~x ~f:(fun x -> Value.sum (fst (Value.top_k x ~k:2))))
+    ~expected:(Tensor.of_list Float [ 0.; 1.; 0.; 1.; 0. ]);
+  assert (Exn.does_raise (fun () -> Tensor.top_k data ~k:6))
+;;
+
+let%test_unit "bfloat16 rounds ties to even and matmul keeps Float32 gradients" =
+  let input = Tensor.of_list Float32 [ 1.00390625s; 1.01171875s ] in
+  let rounded = Tensor.of_list Float32 [ 1.s; 1.015625s ] in
+  check input ~f:Value.round_bf16 ~expected:rounded;
+  let rhs = Value.of_tensor input in
+  check
+    input
+    ~f:(fun x -> Value.matmul_bf16 x rhs)
+    ~expected:(Tensor.of_lit Float32 2.031494140625s);
+  check
+    input
+    ~f:(fun x -> grad' ~x ~f:(fun x -> Value.matmul_bf16 x rhs))
+    ~expected:rounded;
+  assert (Exn.does_raise (fun () -> Tensor.round_bf16 (Tensor.of_lit Float 1.)))
+;;

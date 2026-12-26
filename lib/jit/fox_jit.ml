@@ -66,6 +66,8 @@ let donation_aliases (expr : _ Expr.t) =
         | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
         | _ -> None)
       |> Option.iter ~f:(offer var)
+    | Argsort _
+    | Round_bf16 _
     | Cast _
     | Argmax _
     | Take_along_axis _
@@ -264,6 +266,9 @@ let xla_subcomp
       let op = Op.map op ~f:(read_atom ~env) in
       let xla_op =
         match op with
+        | Round_bf16 (value, _) -> Openxla.Op.convert (Openxla.Op.convert value BF16) F32
+        | Argsort { value = value, shape; dim; descending } ->
+          Xla_argsort.run builder value ~dims:(Shape.dims shape) ~dim ~descending
         | Cast ((value, _), type_) -> Openxla.Op.convert value (element_type type_)
         | Argmax { value; dim; keep_dims } -> xla_argmax builder value ~dim ~keep_dims
         | Take_along_axis { value = value, shape; dim; indices } ->

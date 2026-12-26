@@ -143,7 +143,8 @@ let handle t ~f =
               | Some tangent -> Value.cast tangent type_
               | None ->
                 Value.broadcast (Value.scalar_like primal 0.) ~dims:(Value.dims primal)))
-      | Argmax _ -> None
+      | Round_bf16 a -> a.tangent
+      | Argsort _ | Argmax _ -> None
       | Take_along_axis { value; dim; indices } ->
         Option.map value.tangent ~f:(Value.take_along_axis ~dim ~indices:indices.primal)
       | Scatter_add_along_axis { value; dim; indices; size } ->

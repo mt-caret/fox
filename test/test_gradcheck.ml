@@ -402,3 +402,12 @@ let%expect_test "convolution and pooling gradients" =
     (avg_pool (ok true))
   |}]
 ;;
+
+let%expect_test "finite-difference gradients through stable permutations" =
+  check ~name:"sort" ~f:(fun x -> sum Value.O.(Value.sort x ~dim:0 * v3)) v3;
+  check ~name:"top_k" ~f:(fun x -> sum (fst (Value.top_k x ~dim:0 ~k:2))) v3;
+  [%expect {|
+    (sort (ok true))
+    (top_k (ok true))
+  |}]
+;;
