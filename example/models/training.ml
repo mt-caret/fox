@@ -24,7 +24,11 @@ let labels ~classes ids =
   Value.of_typed_tensor targets
 ;;
 
-let cross_entropy logits targets =
+let%fox cross_entropy
+  (logits : (Value.t[@shape prefix @ [ classes ]]))
+  (targets : (Value.t[@shape prefix @ [ classes ]]))
+  : (Value.t[@shape []])
+  =
   let dims = `Just (Nonempty_list.singleton (-1)) in
   let expand = Value.broadcast ~dims:(Value.dims logits) in
   let open Value.O in
@@ -82,7 +86,8 @@ let%test_unit "stable cross-entropy and accuracy ignore masked rows" =
     |> Value.of_tensor
   in
   let loss, gradient =
-    eval ~f:(fun () -> grad_and_value' ~f:(fun x -> cross_entropy x targets) ~x:logits)
+    eval ~f:(fun () ->
+      grad_and_value' ~f:(fun x -> (cross_entropy [@fox]) x targets) ~x:logits)
   in
   assert (Float.(abs (Value.to_float_exn loss - log 2.) < 1e-6));
   [%test_eq: float] (accuracy logits ~targets) 0.5;
@@ -95,4 +100,17 @@ let%test_unit "stable cross-entropy and accuracy ignore masked rows" =
 let%test_unit "invalid batches cannot silently produce a zero denominator" =
   List.iter [ [: -1 :]; [: -2 :]; [: 2 :]; [::] ] ~f:(fun ids ->
     assert (Exn.does_raise (fun () -> labels ~classes:2 (Tensor.indices ids))))
+;;
+
+let%test_unit "cross entropy keeps batch and sequence axes distinct" =
+  let logits = Layers.weight ~seed:1 [: 2; 3; 4 :] in
+  let targets = Layers.weight ~seed:2 [: 6; 4 :] in
+  match
+    Or_error.try_with (fun () ->
+      eval ~f:(fun () -> (cross_entropy [@fox]) logits targets))
+  with
+  | Ok _ -> failwith "accepted flattened targets"
+  | Error e ->
+    assert (
+      String.is_substring (Error.to_string_hum e) ~substring:"Fox shape prefix mismatch")
 ;;

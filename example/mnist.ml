@@ -59,28 +59,14 @@ end
 
 module Model = struct
   type t =
-    { h1 : Value.t
-    ; b1 : Value.t
-    ; h2 : Value.t
-    ; b2 : Value.t
-    ; h3 : Value.t
-    ; b3 : Value.t
+    { h1 : Value.t [@shape [ 784; 128 ]]
+    ; b1 : Value.t [@shape [ 128 ]]
+    ; h2 : Value.t [@shape [ 128; 64 ]]
+    ; b2 : Value.t [@shape [ 64 ]]
+    ; h3 : Value.t [@shape [ 64; 10 ]]
+    ; b3 : Value.t [@shape [ 10 ]]
     }
-  [@@deriving typed_fields, sexp_of]
-
-  let field_treeable (type a) (local_ (field : a Typed_field.t))
-    : (a -> Value_tree.t) * (module Treeable.S with type t = a)
-    =
-    match field with
-    | H1 -> Value.tree_of_t, (module Value)
-    | B1 -> Value.tree_of_t, (module Value)
-    | H2 -> Value.tree_of_t, (module Value)
-    | B2 -> Value.tree_of_t, (module Value)
-    | H3 -> Value.tree_of_t, (module Value)
-    | B3 -> Value.tree_of_t, (module Value)
-  ;;
-
-  include functor Treeable.Of_typed_fields
+  [@@deriving fox, sexp_of]
 
   let create ~rng =
     let weights inputs outputs =
@@ -112,47 +98,71 @@ module Model = struct
     }
   ;;
 
-  let linear ~h ~b ~bs x =
-    let open Value.O in
-    let b = Value.broadcast b ~dims:(Iarray.append [: bs :] (Value.dims b)) in
-    Value.matmul x h + b
+  let%fox linear
+    ~(h : (Value.t[@shape [ inputs; outputs ]]))
+    ~(b : (Value.t[@shape [ outputs ]]))
+    (x : (Value.t[@shape prefix @ [ inputs ]]))
+    : (Value.t[@shape prefix @ [ outputs ]])
+    =
+    let y = Value.matmul x h in
+    Value.add y (Value.broadcast b ~dims:(Value.dims y))
   ;;
 
-  let run { h1; b1; h2; b2; h3; b3 } x =
-    match Value.dims x with
-    | [: bs; 784 :] ->
-      let x (* bs x 128 *) = linear ~h:h1 ~b:b1 ~bs x |> Value.sigmoid in
-      let x (* bs x 64 *) = linear ~h:h2 ~b:b2 ~bs x |> Value.sigmoid in
-      linear ~h:h3 ~b:b3 ~bs x
-    | _ -> raise_s [%message "Invalid input dimensions" ~dims:(Value.dims x : int iarray)]
+  let%fox run ({ h1; b1; h2; b2; h3; b3 } : t) ~(x : (Value.t[@shape prefix @ [ 784 ]]))
+    : (Value.t[@shape prefix @ [ 10 ]])
+    =
+    let hidden1 : (Value.t[@shape prefix @ [ 128 ]]) =
+      (linear [@fox]) ~h:h1 ~b:b1 x |> Value.sigmoid
+    in
+    let hidden2 : (Value.t[@shape prefix @ [ 64 ]]) =
+      (linear [@fox]) ~h:h2 ~b:b2 hidden1 |> Value.sigmoid
+    in
+    (linear [@fox]) ~h:h3 ~b:b3 hidden2
   ;;
-
-  let cross_entropy_loss t ~x ~y = Training.cross_entropy (run t x) y
 end
+
+let%fox loss
+  (model : Model.t)
+  (x : (Value.t[@shape [ batch; 784 ]]))
+  (y : (Value.t[@shape [ batch; 10 ]]))
+  : (Value.t[@shape []])
+  =
+  (Training.cross_entropy [@fox]) ((Model.run [@fox]) model ~x) y
+;;
 
 let seed = 42
 let batch_size = 128
 let learning_rate = 1.
 
-module Input = Treeable.Tuple2 (Model) (Value.Tuple2)
-
-let loss_and_grad (model, (x, y)) =
-  grad_and_value
-    (module Model)
-    ~f:(fun model -> Model.cross_entropy_loss model ~x ~y)
-    ~x:model
+let%fox loss_and_grad
+  (model : Model.t)
+  ~(x : (Value.t[@shape [ batch; 784 ]]))
+  ~(y : (Value.t[@shape [ batch; 10 ]]))
+  : (Value.t[@shape []]) * Model.t
+  =
+  let step =
+    Fox.grad_and_value
+      [%fox
+        fun [@name "objective"] (params : Model.t) : Value.t -> (loss [@fox]) params x y]
+  in
+  (step [@fox]) model
 ;;
 
 let update model grad =
   Model.map2 model grad ~f:(fun a b -> Value.O.(a - Value.scale b learning_rate))
 ;;
 
-let train_step ((model, _) as input) =
-  let loss, grad = loss_and_grad input in
+let%fox train_step
+  (model : Model.t)
+  ~(x : (Value.t[@shape [ batch; 784 ]]))
+  ~(y : (Value.t[@shape [ batch; 10 ]]))
+  : Model.t * ((Value.t[@shape []]) * (Value.t[@shape []]))
+  =
+  let loss, grad = (loss_and_grad [@fox]) model ~x ~y in
   let means = Model.map grad ~f:(fun x -> Value.mean Value.O.(x * x)) |> Model.to_list in
   let mean_squared_gradient =
     List.reduce_exn means ~f:Value.add
-    |> fun x -> Value.scale x (1. /. Float.of_int (List.length means))
+    |> Value.scale _ (1. /. Float.of_int (List.length means))
   in
   update model grad, (loss, mean_squared_gradient)
 ;;
@@ -160,15 +170,11 @@ let train_step ((model, _) as input) =
 let with_training ~client initial ~f =
   let transfers = Fox_jit.Transfers.create () in
   let run =
-    Staged.unstage
-      (Fox_jit.jit
-         (module Input)
-         (module Treeable.Tuple2 (Model) (Value.Tuple2))
-         ~client
-         ~transfers
-         ~donate:(fun (model, _) -> Model.to_list model)
-         ~f:train_step
-         ())
+    Fox.jit
+      ~client
+      ~transfers
+      ~donate:(fun (model, ~x:_, ~y:_) -> Model.to_list model)
+      train_step
   in
   let model =
     let uploaded = ref [] in
@@ -183,8 +189,8 @@ let with_training ~client initial ~f =
       List.iter !uploaded ~f:Fox_jit.release;
       raise exn
   in
-  let step batch =
-    let next, (loss, mean_squared_gradient) = run (!model, batch) in
+  let step (x, y) =
+    let next, (loss, mean_squared_gradient) = run !model ~x ~y in
     model := next;
     Exn.protect
       ~finally:(fun () ->
@@ -199,16 +205,7 @@ let with_training ~client initial ~f =
 
 let check_updates ~client initial =
   (* Compare against the original training loop, which ran the update on the host. *)
-  let host_grad =
-    Staged.unstage
-      (Fox_jit.jit
-         (module Input)
-         (module Treeable.Tuple2 (Value) (Model))
-         ~client
-         ~result:`Host
-         ~f:loss_and_grad
-         ())
-  in
+  let host_grad = Fox.jit ~client ~result:`Host loss_and_grad in
   let x =
     Tensor.normal ~dims:[: 8; 784 :] ~rng:(Splittable_random.of_int seed) ()
     |> Value.of_tensor
@@ -221,7 +218,7 @@ let check_updates ~client initial =
     let initial_elements = Fox_jit.Transfers.uploaded_elements transfers in
     let reference = ref initial in
     for _ = 1 to 3 do
-      let expected, grad = host_grad (!reference, (x, y)) in
+      let expected, grad = host_grad !reference ~x ~y in
       reference := eval ~f:(fun () -> update !reference grad);
       let loss, mean_squared_gradient = step (x, y) in
       assert (Float.is_finite mean_squared_gradient);
@@ -265,23 +262,21 @@ let train ~client ~download initial =
     in
     x, y
   in
-  let evaluate =
-    Staged.unstage
-      (Fox_jit.jit
-         (module Input)
-         (module Value.Tuple2)
-         ~client
-         ~result:`Host
-         ~f:(fun (model, (x, y)) ->
-           let logits = Model.run model x in
-           Training.cross_entropy logits y, logits)
-         ())
+  let%fox evaluate
+    (model : Model.t)
+    ~(x : (Value.t[@shape [ batch; 784 ]]))
+    ~(y : (Value.t[@shape [ batch; 10 ]]))
+    : (Value.t[@shape []]) * (Value.t[@shape [ batch; 10 ]])
+    =
+    let logits = (Model.run [@fox]) model ~x in
+    (Training.cross_entropy [@fox]) logits y, logits
   in
-  let eval_batch = batch_values ~images:test.x ~labels:test.y in
+  let evaluate = Fox.jit ~client ~result:`Host evaluate in
+  let eval_x, eval_y = batch_values ~images:test.x ~labels:test.y in
   with_training ~client initial ~f:(fun ~model ~step ~transfers:_ ->
     let print_dataset_loss () =
-      let loss, logits = evaluate (!model, eval_batch) in
-      let accuracy = Training.accuracy logits ~targets:(snd eval_batch) in
+      let loss, logits = evaluate !model ~x:eval_x ~y:eval_y in
+      let accuracy = Training.accuracy logits ~targets:eval_y in
       print_s
         [%message "MNIST test" ~loss:(Value.to_float_exn loss : float) (accuracy : float)]
     in

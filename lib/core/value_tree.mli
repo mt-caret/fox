@@ -3,6 +3,8 @@ open! Core
 type t [@@deriving sexp_of]
 
 val node : t String.Map.t -> t
+val of_option : t option -> t
+val to_option_exn : t -> t option
 val get_exn : t -> string -> t
 val of_value : Value0.t -> t
 val to_value_exn : t -> Value0.t

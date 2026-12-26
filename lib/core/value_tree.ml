@@ -22,6 +22,19 @@ type t = Value0.t General.t [@@deriving sexp_of]
 
 let node = General.node
 
+(* The extra node distinguishes [Some None] from [None] without adding a tensor. *)
+let of_option = function
+  | None -> node String.Map.empty
+  | Some child -> node (String.Map.singleton "some" child)
+;;
+
+let to_option_exn (t : t) =
+  match t with
+  | Node children when Map.is_empty children -> None
+  | Node children when Map.length children = 1 -> Some (Map.find_exn children "some")
+  | Leaf _ | Node _ -> raise_s [%message "Expected an option node" (t : t)]
+;;
+
 let get_exn (t : t) name =
   match t with
   | Leaf _ -> raise_s [%message "Unexpected leaf node" (t : t) (name : string)]

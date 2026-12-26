@@ -1,0 +1,24 @@
+(library
+ (name ppx_fox_test)
+ (libraries fox fox_core)
+ (preprocess
+  (pps ppx_fox)))
+
+(alias
+ (name runtest)
+ (deps ppx_fox_test.cma))
+
+; ocaml-expect loads the rewriter and only needs the Fox interfaces for typing.
+
+(rule
+ (alias runtest)
+ (deps
+  (sandbox always)
+  (glob_files ../../lib/core/.fox_core.objs/byte/*.cmi)
+  (glob_files ../../lib/fox/.fox.objs/byte/*.cmi)
+  ../src/ppx_fox.cma
+  signature_errors.mlt)
+ (action
+  (progn
+   (run %{bin:ocaml-expect} -diff-cmd - signature_errors.mlt)
+   (diff? signature_errors.mlt signature_errors.mlt.corrected))))

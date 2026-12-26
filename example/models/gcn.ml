@@ -2,25 +2,28 @@ open! Core
 open! Fox_core
 open! Fox_datasets
 
-let classify ~hidden_width ~classes ~params (features, edges) =
-  let nodes =
-    match Value.dims features, Value.dims edges with
-    | [: nodes; width :], [: 2; _ :] when nodes > 0 && width > 0 -> nodes
-    | features, edges ->
-      raise_s
-        [%message
-          "GCN expects an N×F feature matrix and a 2×E edge list"
-            (features : int iarray)
-            (edges : int iarray)]
-  in
-  let row i =
-    Value.gather edges ~dim:0 ~indices:(Value.of_tensor (Tensor.of_lit Int64 i))
-  in
-  let u = row 0L
-  and v = row 1L in
+let%fox classify
+  ~(hidden_width : (int[@static]))
+  ~(classes : (int[@static]))
+  (params : (Layers.params[@static]))
+  ((features, edges) :
+    (Value.t[@shape [ nodes; channels ]]) * (Value.t[@shape [ 2; edge_count ]]))
+  : (Value.t[@shape [ nodes; classes ]])
+  =
+  let dims = Value.dims features in
+  let nodes = dims.:(0) in
+  if nodes = 0 || dims.:(1) = 0
+  then raise_s [%message "GCN expects a nonempty feature matrix" (dims : int iarray)];
+  let row i = Value.gather edges ~dim:0 ~indices:(Value.of_i64 i) in
+  let u = row #0L
+  and v = row #1L in
   let loops = Value.indices (Iarray.init nodes ~f:Fn.id) in
-  let sources = Value.concat [ u; v; loops ] ~dim:0 in
-  let targets = Value.concat [ v; u; loops ] ~dim:0 in
+  let sources : (Value.t[@shape [ (2 * edge_count) + nodes ]]) =
+    Value.concat [ u; v; loops ] ~dim:0
+  in
+  let targets : (Value.t[@shape [ (2 * edge_count) + nodes ]]) =
+    Value.concat [ v; u; loops ] ~dim:0
+  in
   let aggregate messages =
     Value.scatter_add messages ~dim:0 ~indices:targets ~size:nodes
   in
@@ -34,20 +37,22 @@ let classify ~hidden_width ~classes ~params (features, edges) =
      node has positive degree thanks to its self-loop. *)
   let normalize x = Value.div x (Value.broadcast sqrt_degree ~dims:(Value.dims x)) in
   let convolve ~seed ~width x =
-    Layers.linear ~params ~bias:false ~seed ~width x
+    (Layers.linear ~bias:false ~seed ~width params [@fox]) x
     |> normalize
     |> Value.gather ~dim:0 ~indices:sources
     |> aggregate
     |> normalize
   in
-  let hidden = convolve ~seed:5 ~width:hidden_width features in
+  let hidden : (Value.t[@shape [ nodes; hidden_width ]]) =
+    convolve ~seed:5 ~width:hidden_width features
+  in
   Value.maximum
     hidden
     (Value.broadcast (Value.scalar_like hidden 0.) ~dims:(Value.dims hidden))
   |> convolve ~seed:6 ~width:classes
 ;;
 
-let forward = classify ~hidden_width:4 ~classes:2
+let forward ~params = classify ~hidden_width:4 ~classes:2 params [@fox]
 
 let features =
   Tensor.of_list2_exn
@@ -195,12 +200,42 @@ let dataset () =
   let features, ids, labels = Cora.papers content in
   let graph = features, Cora.citations ids cites in
   let train, validation = Cora.targets labels in
-  { Training.forward = classify ~hidden_width:16 ~classes:Cora.classes
+  let forward ~params = classify ~hidden_width:16 ~classes:Cora.classes params [@fox] in
+  { Training.forward
   ; train = (fun _ -> graph, train)
   ; validation = graph, validation
   ; steps = 50
   ; learning_rate = 0.03
   }
+;;
+
+let%test_unit "an edgeless graph still propagates each node's own features" =
+  let empty = Tensor.indices [::] |> Tensor.reshape ~dims:[: 2; 0 :] |> Value.of_tensor in
+  let logits =
+    eval ~f:(fun () -> example.forward (features, empty)) |> Value.to_tensor_exn
+  in
+  [%test_eq: int iarray] (Tensor.dims logits) [: 6; 2 :];
+  (* Node 5 is also isolated in the reference graph. *)
+  let isolated t = Tensor.left_slice t ~indices:[: 5 :] in
+  assert (Tensor.allclose (isolated logits) (isolated example.expected))
+;;
+
+let%test_unit "classify checks the edge layout and requires nonempty features" =
+  let check features edges ~error =
+    match
+      Or_error.try_with (fun () -> eval ~f:(fun () -> example.forward (features, edges)))
+    with
+    | Ok _ -> failwith "accepted an invalid graph"
+    | Error e -> assert (String.is_substring (Error.to_string_hum e) ~substring:error)
+  in
+  check features (Value.of_tensor (Tensor.transpose edges)) ~error:"Fox shape mismatch";
+  List.iter
+    [ [: 0; 3 :]; [: 6; 0 :] ]
+    ~f:(fun dims ->
+      check
+        (Value.of_tensor (Tensor.zeros ~dims))
+        (Value.of_tensor edges)
+        ~error:"nonempty feature matrix")
 ;;
 
 let%test_unit "edge order is immaterial and rewiring only affects connected nodes" =

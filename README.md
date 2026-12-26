@@ -81,6 +81,377 @@ task, or omit it to check inference and gradients across backends.
 See [training examples](example/README.md) for datasets, results, and the
 separate MNIST classifier.
 
+## First-class Fox functions
+
+In this workspace, add `fox` and `fox_core` to your Dune libraries and
+`ppx_fox` to your preprocessors. A training executable can use this stanza.
+
+```lisp
+(executable
+ (name train)
+ (libraries core fox_core fox)
+ (preprocess (pps ppx_jane ppx_fox)))
+```
+
+`let%fox` packages a function with its input and output descriptions.
+`[@@deriving fox]` gives a record named `t` a `fox_spec` and the two
+conversions required by `Treeable.S`. A model can then travel through JIT
+and differentiation without passing its dictionary at each call.
+
+```ocaml
+open Fox_core
+
+module Model = struct
+  type t =
+    { w : Value.t [@shape [features]]
+    ; bias : Value.t [@shape []]
+    }
+  [@@deriving fox]
+end
+
+let%fox predict
+  ({ w; bias } : Model.t)
+  (x : Value.t [@shape [batch; features]])
+  : (Value.t [@shape [batch]])
+  =
+  let y = Value.matmul x w in
+  Value.add y (Value.broadcast bias ~dims:(Value.dims y))
+;;
+
+let%fox loss
+  (model : Model.t)
+  (x : Value.t [@shape [batch; features]])
+  (y : Value.t [@shape [batch]])
+  : (Value.t [@shape []])
+  =
+  let prediction : Value.t [@shape [batch]] = (predict [@fox]) model x in
+  let diff = Value.sub prediction y in
+  Value.sum (Value.mul diff diff)
+;;
+
+let%fox train_step
+  (model : Model.t)
+  (x : Value.t [@shape [batch; features]])
+  (y : Value.t [@shape [batch]])
+  : (Value.t [@shape []]) * Model.t
+  =
+  let%fox objective (params : Model.t) : Value.t =
+    (loss [@fox]) params x y
+  in
+  (Fox.grad_and_value objective [@fox]) model
+;;
+
+let run_step = Fox.jit train_step
+```
+
+Call `run_step model x y` to obtain the loss and a gradient of type
+`Model.t`. The local `objective` takes the model as its only argument and
+captures `x` and `y`. Both remain runtime inputs to `train_step`, so you can
+reuse the same jitted function across batches.
+[MNIST](example/mnist.ml) uses this pattern with six parameter tensors.
+Its `linear` function checks that the input width matches the weight matrix
+and the bias matches the output width at each of the three layers.
+
+- `(loss [@fox]) model x y` calls the checked function under the surrounding
+  Fox handler. Use `eval ~f:(fun () -> (loss [@fox]) model x y)` for eager
+  execution. Unmarked `loss` remains a Fox function for transformations.
+- `Fox.Fn.signature` exposes the name, symbolic schemas and requirements.
+  `Fox.Fn.input` and `Fox.Fn.output` return the typed specs.
+  `Fox.Fn.trace fn ~in_tree_def` produces the existing `Expr.t`.
+- `Fox.grad` and `Fox.grad_and_value` require a float scalar result. Both
+  differentiate every explicit input. The gradient has the same structure
+  and shape contract as the input. `Fox.grad_and_value` returns the pair
+  `(value, gradient)`.
+- `Fox.jvp` takes a primal and an input tangent. `Fox.vjp` takes a primal
+  and an output cotangent.
+  Both return a Fox function that produces the value and derivative.
+
+### Calling conventions
+
+`(f [@fox])` expands to `Fox.Fn.curried f`. It works with local functions,
+module paths, aliases, and expressions such as `(chunk 4 [@fox])` after
+supplying static parameters. The resulting OCaml function supports partial
+application and reordering of labelled arguments. Fox checks the contract
+when all dynamic arguments have been supplied.
+
+You can destructure a record or tuple directly in a `let%fox` or `fun%fox`
+parameter. In `predict`, `({ w; bias } : Model.t)` takes one model. The
+gradient of `loss` with respect to that model still has type `Model.t`.
+Fox checks the entire input, including fields omitted by the pattern.
+Diagnostics use the argument label, then
+the variable or `as` alias, then the dynamic argument position. For example,
+`predict` reports `arg1.bias`, while `~model:({ w; bias } : Model.t)` would
+report `model.bias`.
+
+`Fox.jit f` preserves the argument order, labels, and currying of the
+`let%fox` declaration. Use `Fox.jit_uncurried f` to pass the inputs together
+in the same form as `Fox.Fn.call`.
+
+```ocaml
+let%fox affine ~(scale : Value.t) (x : Value.t) ~(bias : Value.t) : Value.t =
+  Value.add (Value.mul scale x) bias
+;;
+
+let run_affine = Fox.jit affine
+let shifted = run_affine ~bias:(Value.of_float 1.)
+let run_tuple = Fox.jit_uncurried affine
+```
+
+| Declaration | Curried call | Tupled call |
+| --- | --- | --- |
+| Positional | `(loss [@fox]) model x y` | `Fox.Fn.call loss (model, x, y)` |
+| Mixed | `(affine [@fox]) ~bias ~scale x` | `Fox.Fn.call affine (~scale, x, ~bias)` |
+
+`shifted ~scale x` and `run_tuple (~scale, x, ~bias:(Value.of_float 1.))`
+give the same result. Tuples use declaration order and retain the labels of
+named arguments. A single argument passes through directly. Use
+`Fox.Fn.tupled f` where a signature requires `'f Fox.Fn.t` or to explicitly
+group all the arguments before transforming a function.
+
+`Fox.grad` and `Fox.grad_and_value` preserve the original arguments, including
+labels and partial application. The gradient itself has the input structure.
+
+| Curried call | Result |
+| --- | --- |
+| `Fox.jit (Fox.grad loss) model x y` | `(dmodel, dx, dy)` |
+| `Fox.jit (Fox.grad affine) ~scale x ~bias` | `(~scale:ds, dx, ~bias:db)` |
+| `Fox.jit (Fox.grad_and_value affine) ~scale x ~bias` | `(value, (~scale:ds, dx, ~bias:db))` |
+
+The same calls work under a Fox handler, e.g. `(Fox.grad loss [@fox]) model x y`.
+For a directional derivative, pass the direction as one extra labelled argument.
+`Fox.jit (Fox.jvp affine) ~scale x ~bias ~tangents` takes a tangent tuple
+`(~scale:ds, dx, ~bias:db)`. For `Fox.vjp`, pass `~cotangents` matching the
+output instead. This also works for `Fox.jvp (Fox.grad affine)`.
+
+`Fox.jit_uncurried (Fox.jvp affine)` takes `((~scale, x, ~bias), tangents)`.
+If you apply another JVP or VJP to a JVP or VJP, pass that whole pair as
+the first argument, followed by the new direction.
+
+### Choosing which inputs to differentiate
+
+Pass the values you want gradients for as arguments to a local `let%fox`
+function. Capture the remaining values from the surrounding scope.
+For example, `Fox.grad loss` gives gradients for the model, features, and
+targets. To differentiate only the model and targets, capture `x`.
+
+```ocaml
+let gradients_for x =
+  let%fox objective (model : Model.t) (y : Value.t) : Value.t =
+    (loss [@fox]) model x y
+  in
+  Fox.grad objective
+;;
+```
+
+Use `fun%fox` for a one-off objective. This version of the training step
+captures the batch and differentiates only the model.
+
+```ocaml
+let step_for x y =
+  Fox.grad_and_value (fun%fox[@name "objective"] (params : Model.t) : Value.t ->
+    (loss [@fox]) params x y)
+;;
+```
+
+`[@name "objective"]` sets the name shown by `Fox.Fn.signature` and in
+contract failures. Omit it to use the source file, line and column.
+OCamlformat can also print this as `[%fox fun [@name "objective"] …]`.
+An inline function accepts `[@requires …]` on the `fun` in the same way
+a named binding accepts `[@@requires …]`.
+
+You can also return a local Fox function and transform it later.
+
+```ocaml
+let make_scaled scale =
+  let%fox scaled (x : Value.t) : Value.t = Value.mul x scale in
+  scaled
+;;
+
+let run = make_scaled (Value.of_float 3.) |> Fox.grad |> Fox.jit
+```
+
+For a scalar input, `run` returns the derivative with respect to `x`,
+which is 3. A capture is fixed for the inner derivative. If the captured
+value is an input of an enclosing Fox function, differentiating that
+outer function can still propagate gradients through the capture.
+
+### Shape contracts
+
+Each call binds dimension names from input axes in a fresh environment.
+Repeated names must agree across arguments and record fields. An empty
+shape `[]` means scalar. Omitting `[@shape]` leaves the rank and sizes open.
+Input checks run before the body and output checks run after it. Inside
+`let%fox`, annotate an intermediate tensor with
+`let hidden : Value.t [@shape [batch; 128]] = ... in`. Fox checks its shape
+as soon as the binding is evaluated, using the same input dimensions and
+static parameters as the result contract. A nested `let%fox` gets a fresh
+environment. Local checks stay out of `Fox.Fn.signature`.
+
+All three checks run during eager evaluation and tracing. By default,
+`Fox.jit` and `Fox.jit_uncurried` check each distinct typed input tree once.
+Supplying an optional tensor and omitting it produce separate traces.
+Use `~retrace:true` to [read changing captures](#jit-tracing) on each call.
+Both JIT forms forward the client, result location, transfer tracker and
+donation options to [Fox_jit.jit](lib/jit/fox_jit.mli).
+The donation callback receives the packed input in declaration order.
+
+Use leading `[@static]` parameters to construct a specialized function.
+Each integer bound by a static pattern can appear in shape expressions.
+For example, `Fox.jit (chunk 4)` accepts a vector whose length is divisible
+by four.
+
+```ocaml
+let%fox chunk
+  (size : int [@static])
+  (x : Value.t [@shape [n]])
+  : (Value.t [@shape [n / size; size]])
+  =
+  Value.reshape x ~dims:[: -1; size :]
+[@@requires n mod size = 0]
+;;
+```
+
+Dimension expressions support nonnegative integers, names, `+`, `-`, `*`,
+integer `/` and `mod`. Requirements are equalities joined with `&&`. Bind
+each variable on at least one bare input axis or supply it as a static
+integer. Fox evaluates expressions once the variables are known. It cannot
+infer `h` and `w` from a product `h * w` alone.
+
+### Optional arguments
+
+The [shared model layers](example/models/layers.ml) use optional arguments
+at two different points. Static options such as `?bias` and `?causal` select
+the layer configuration. OCaml applies their defaults when the positional
+`params` argument completes the specialization. Dynamic options such as
+`?memory` supply tensor inputs to the resulting function.
+
+```ocaml
+let project = Layers.linear ~seed:1 ~width:32 params
+let decode = Layers.block ~causal:true ~seed:5 ~heads:4 params
+let run = Fox.jit decode
+
+let self_attention = run x
+let cross_attention = run ~memory x
+```
+
+Put a positional argument after the optional arguments in each group.
+Bind `let run = Fox.jit f` before calling `run x` so OCaml sees the optional
+labels when it type-checks the call. This also lets calls reuse the JIT cache.
+
+In a `let%fox` binding, write `?(bias : (bool[@static]) = true)` for a
+defaulted configuration flag. A dynamic argument binds an option in the
+body. Put its shape on the payload, as in
+`?(memory : (Value.t[@shape [batch; source; channels]]) option)`.
+The corresponding `val%fox` arguments are `?bias:(bool[@static])` and
+`?memory:(Value.t[@shape [batch; source; channels]])`. Only static arguments
+accept default expressions. For a tensor, handle `None` in the body.
+
+`Fox.jit_uncurried decode` takes `(~memory:None, x)` or
+`(~memory:(Some memory), x)`. An absent input contributes no tensor leaves
+and binds no dimensions. A supplied input participates in shape checks
+and differentiation. Gradients keep the same option structure, and JVP
+tangents must match it.
+
+### Matching any number of leading axes
+
+`[@shape prefix @ [inputs]]` binds the last axis to `inputs` and all the
+preceding axes to `prefix`. The prefix may be empty. For example, the
+[MNIST linear layer](example/mnist.ml) can project vectors, batches, or
+sequences with one declaration.
+
+```ocaml
+let%fox linear
+  ~(h : Value.t [@shape [inputs; outputs]])
+  ~(b : Value.t [@shape [outputs]])
+  (x : Value.t [@shape prefix @ [inputs]])
+  : (Value.t [@shape prefix @ [outputs]])
+  =
+  let y = Value.matmul x h in
+  Value.add y (Value.broadcast b ~dims:(Value.dims y))
+;;
+```
+
+With weights of shape `[64; 10]`, the same `Fox.jit linear ~h ~b` accepts
+`[64]`, `[32; 64]`, and `[32; 128; 64]`. The results have shapes `[10]`,
+`[32; 10]`, and `[32; 128; 10]` respectively. Matmul broadcasts batch axes.
+`Value.add` requires equal shapes, so the bias broadcast is explicit.
+
+Use `[@shape prefix]` to bind an entire shape, including a scalar's empty
+shape. Reusing a prefix requires exactly the same axes in the same order.
+The prefix must be bound by an input before it can be checked on an
+intermediate or result. Arithmetic applies to individual dimensions in
+the suffix. The manual equivalent is `Fox.Spec.tensor ~prefix:"prefix" [Var "inputs"]`.
+
+### Fox functions in interfaces
+
+Use `val%fox` in an `.mli` or a module type to expose a `let%fox` binding.
+Write the curried argument types, including labels. The exported value
+keeps its Fox descriptor, so clients can use `Fox.jit`, `[@fox]`, and AD
+just as they can inside the implementation.
+
+```ocaml
+(* model.mli *)
+open Fox_core
+
+type t [@@deriving fox]
+
+val%fox run
+  :  t
+  -> x:(Value.t [@shape [batch; features]])
+  -> (Value.t [@shape [batch]])
+
+val%fox chunk
+  :  size:(int [@static])
+  -> (Value.t [@shape [n]])
+  -> (Value.t [@shape [n / size; size]])
+[@@requires n mod size = 0]
+```
+
+Here `type t [@@deriving fox]` exposes `fox_spec` and the two tree conversions
+while keeping the record fields private. If both files declare the record
+with `[@@deriving fox]`, the compiler also compares its field shapes.
+See the [interface](test/signature_model.mli) and its
+[implementation](test/signature_model.ml).
+
+The label `size` names the static dimension in `chunk`. For a positional
+parameter, write `(int [@static size])` in the interface. For a destructured
+pair, use `((int * int) [@static? (rows, cols)])`.
+
+The PPX generates a type alias such as `_fox_shape_run` on both sides.
+Changing the result of `run` to `[batch; 1]` in only one file fails to build.
+The [signature tests](ppx/test/signature_errors.mlt) show the compiler
+diagnostics for this kind of mismatch.
+
+- Tensor-only signatures allow consistent renaming of bound dimensions.
+  Keep names identical when using records or custom specs, since their
+  dimensions can be shared with other arguments.
+- Arithmetic and `[@@requires]` are compared structurally, in order.
+  Custom `[@fox.spec]` expressions are compared by syntax.
+- This check compares declarations. Fox still checks actual tensor shapes,
+  intermediate bindings and the body's result during evaluation or tracing.
+
+### Without the PPX
+
+```ocaml
+let norm_squared =
+  Fox.Fn.create
+    ~name:"norm_squared"
+    ~input:(Fox.Spec.tensor [ Var "n" ])
+    ~output:Fox.Spec.scalar
+    (fun x -> Value.sum (Value.mul x x))
+;;
+```
+
+The PPX supports top-level and local nonrecursive bindings and anonymous
+functions with one to three dynamic arguments and explicit parameter and
+result types. Arguments can be positional, labelled or optional.
+Group larger inputs into records. It resolves `Value.t`, `Module.t` via
+`Module.fox_spec`, pairs and triples. Use `[@fox.spec my_spec]` for a custom
+type, including a legacy dictionary wrapped with
+`Fox.Spec.tree (module My_treeable)`. See [the frontend tests](test/test_fn.ml)
+for examples and [the inline expansions](ppx/test/test_deriving_fox.ml) for
+the signature and implementation generated by `[@@deriving fox]`.
+
 ## Building
 
 Fox uses [OxCaml](https://oxcaml.org/) 5.4.0+ox on Linux x86-64. Its JIT uses
@@ -100,7 +471,7 @@ export LIBTORCH=$PWD/libtorch
 
 opam switch create . 5.4.0+ox \
   --repos fox-overlay=$PWD/opam-overlay,ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default \
-  --deps-only --locked
+  --deps-only --with-test --locked
 ```
 
 In an existing Fox switch, run `opam update fox-overlay` followed by
