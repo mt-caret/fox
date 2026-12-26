@@ -1,0 +1,6 @@
+(library
+ (name fox_training_test)
+ (inline_tests)
+ (libraries core fox_core fox_jit fox_loss)
+ (preprocess
+  (pps ppx_jane)))

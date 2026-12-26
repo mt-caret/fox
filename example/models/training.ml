@@ -29,13 +29,7 @@ let%fox cross_entropy
   (targets : (Value.t[@shape prefix @ [ classes ]]))
   : (Value.t[@shape []])
   =
-  let dims = `Just (Nonempty_list.singleton (-1)) in
-  let expand = Value.broadcast ~dims:(Value.dims logits) in
-  let open Value.O in
-  let shifted = logits - expand (Value.max logits ~dims ~keep_dims:true) in
-  let log_z = Value.log (Value.sum (Value.exp shifted) ~dims ~keep_dims:true) in
-  (* Masked rows have all-zero targets. Count only unmasked labels. *)
-  Value.sum (targets * (expand log_z - shifted)) / Value.sum targets
+  Fox_loss.cross_entropy ~targets logits
 ;;
 
 let accuracy logits ~targets =
