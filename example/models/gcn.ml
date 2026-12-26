@@ -34,7 +34,7 @@ let classify ~hidden_width ~classes ~params (features, edges) =
      node has positive degree thanks to its self-loop. *)
   let normalize x = Value.div x (Value.broadcast sqrt_degree ~dims:(Value.dims x)) in
   let convolve ~seed ~width x =
-    Layers.linear ~params ~bias:false ~seed ~width x
+    (Layers.linear ~bias:false ~seed ~width params [@fox]) x
     |> normalize
     |> Value.gather ~dim:0 ~indices:sources
     |> aggregate

@@ -22,7 +22,8 @@ let%fox patchify
 
 let classify ~patch_size ~width ~heads ~classes ~params images =
   let patches =
-    (patchify ~size:patch_size [@fox]) images |> Layers.linear ~params ~seed:1 ~width
+    (patchify ~size:patch_size [@fox]) images
+    |> (Layers.linear ~seed:1 ~width params [@fox])
   in
   let batch = (Value.dims patches).:(0) in
   let cls =
@@ -34,11 +35,11 @@ let classify ~patch_size ~width ~heads ~classes ~params images =
     |> Value.broadcast ~dims:(Value.dims tokens)
   in
   Value.add tokens positions
-  |> Layers.block ~params ~seed:5 ~heads
+  |> (Layers.block ~seed:5 ~heads params [@fox])
   |> Layers.norm ~params ~seed:31
   |> Value.slice ~dim:1 ~start:0 ~stop:1
   |> Value.reshape ~dims:[: batch; width :]
-  |> Layers.linear ~params ~seed:33 ~width:classes
+  |> (Layers.linear ~seed:33 ~width:classes params [@fox])
 ;;
 
 let forward = classify ~patch_size:2 ~width:8 ~heads:2 ~classes:3

@@ -22,7 +22,7 @@ let forward ~params ~context ~heads (embedding, tokens) =
   in
   let hidden =
     Value.add words positions
-    |> Layers.block ~params ~seed:10 ~heads ~causal:true
+    |> (Layers.block ~causal:true ~seed:10 ~heads params [@fox])
     |> Layers.norm ~params ~seed:40
   in
   (* Tying the weights sends gradients through both the lookup and the readout. *)

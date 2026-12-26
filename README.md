@@ -315,6 +315,41 @@ each variable on at least one bare input axis or supply it as a static
 integer. Fox evaluates expressions once the variables are known. It cannot
 infer `h` and `w` from a product `h * w` alone.
 
+### Optional arguments
+
+The [shared model layers](example/models/layers.ml) use optional arguments
+at two different points. Static options such as `?bias` and `?causal` select
+the layer configuration. OCaml applies their defaults when the positional
+`params` argument completes the specialization. Dynamic options such as
+`?memory` supply tensor inputs to the resulting function.
+
+```ocaml
+let project = Layers.linear ~seed:1 ~width:32 params
+let decode = Layers.block ~causal:true ~seed:5 ~heads:4 params
+let run = Fox.jit decode
+
+let self_attention = run x
+let cross_attention = run ~memory x
+```
+
+Put a positional argument after the optional arguments in each group.
+Bind `let run = Fox.jit f` before calling `run x` so OCaml sees the optional
+labels when it type-checks the call. This also lets calls reuse the JIT cache.
+
+In a `let%fox` binding, write `?(bias : (bool[@static]) = true)` for a
+defaulted configuration flag. A dynamic argument binds an option in the
+body. Put its shape on the payload, as in
+`?(memory : (Value.t[@shape [batch; source; channels]]) option)`.
+The corresponding `val%fox` arguments are `?bias:(bool[@static])` and
+`?memory:(Value.t[@shape [batch; source; channels]])`. Only static arguments
+accept default expressions. For a tensor, handle `None` in the body.
+
+`Fox.jit_uncurried decode` takes `(~memory:None, x)` or
+`(~memory:(Some memory), x)`. An absent input contributes no tensor leaves
+and binds no dimensions. A supplied input participates in shape checks
+and differentiation. Gradients keep the same option structure, and JVP
+tangents must match it.
+
 ### Matching any number of leading axes
 
 `[@shape prefix @ [inputs]]` binds the last axis to `inputs` and all the
@@ -407,8 +442,7 @@ let norm_squared =
 
 The PPX supports top-level and local nonrecursive bindings and anonymous
 functions with one to three dynamic arguments and explicit parameter and
-result types. Arguments can be positional or labelled. Optional arguments
-are unsupported.
+result types. Arguments can be positional, labelled or optional.
 Group larger inputs into records. It resolves `Value.t`, `Module.t` via
 `Module.fox_spec`, pairs and triples. Use `[@fox.spec my_spec]` for a custom
 type, including a legacy dictionary wrapped with

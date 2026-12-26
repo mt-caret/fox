@@ -31,7 +31,7 @@ let conv1d ~params ~width ~seed ~stride x =
   Value.concat [ pad; x; pad ] ~dim:1
   |> Value.gather ~dim:1 ~indices:(Value.indices indices)
   |> Value.reshape ~dims:[: batch; steps; 3 * channels :]
-  |> Layers.linear ~params ~seed ~width
+  |> (Layers.linear ~seed ~width params [@fox])
   |> Layers.gelu
 ;;
 
@@ -63,7 +63,7 @@ let encode ~params ~width ~heads features =
     |> conv1d ~params ~width ~seed:3 ~stride:2
   in
   Value.add x (audio_positions x)
-  |> Layers.block ~params ~seed:5 ~heads ~key_bias:false
+  |> (Layers.block ~key_bias:false ~seed:5 ~heads params [@fox])
   |> Layers.norm ~params ~seed:31
 ;;
 
@@ -76,7 +76,7 @@ let decode ~params ~width ~heads ~vocab memory ~tokens =
   in
   let hidden =
     Value.add words positions
-    |> Layers.block ~params ~seed:35 ~heads ~causal:true ~memory ~key_bias:false
+    |> (Layers.block ~causal:true ~key_bias:false ~seed:35 ~heads params [@fox]) ~memory
     |> Layers.norm ~params ~seed:61
   in
   Value.matmul hidden (Value.transpose embeddings)
