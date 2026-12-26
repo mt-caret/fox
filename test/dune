@@ -8,6 +8,7 @@
    test_eval_backends
    test_float32
    test_integer_tensors
+   test_numeric_torch
    test_runtime_indices))
  (inline_tests)
  (libraries core fox fox_core fox_jit openxla ox.kernel unboxed.float32)
@@ -21,6 +22,7 @@
   test_eval_backends
   test_float32
   test_integer_tensors
+  test_numeric_torch
   test_runtime_indices)
  (inline_tests)
  (libraries
