@@ -10,6 +10,12 @@ module Layer : sig
   include sig
     [@@@ocaml.warning "-32"]
 
+    type _fox_fields =
+      [ `Fields of
+        [ `Tensor of [ `Dim_inputs ] * [ `Dim_outputs ] ]
+        * [ `Tensor of [ `Dim_outputs ] ]
+      ]
+
     val fox_spec : t Fox.Spec.t
 
     include Fox_core.Treeable.S with type t := t
@@ -28,6 +34,12 @@ end = struct
     [@@@ocaml.warning "-60"]
 
     let _ = fun (_ : t) -> ()
+
+    type _fox_fields =
+      [ `Fields of
+        [ `Tensor of [ `Dim_inputs ] * [ `Dim_outputs ] ]
+        * [ `Tensor of [ `Dim_outputs ] ]
+      ]
 
     let fox_spec : t Fox.Spec.t =
       let spec_weights = Fox.Spec.tensor [ Fox.Dim.Var "inputs"; Fox.Dim.Var "outputs" ]
@@ -71,3 +83,20 @@ end = struct
 
   [@@@end]
 end
+
+module type Abstract = sig
+  type t [@@deriving_inline fox]
+
+  include sig
+    [@@@ocaml.warning "-32"]
+
+    val fox_spec : t Fox.Spec.t
+
+    include Fox_core.Treeable.S with type t := t
+  end
+  [@@ocaml.doc "@inline"]
+
+  [@@@end]
+end
+
+module Abstract_layer : Abstract = Layer

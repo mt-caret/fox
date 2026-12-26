@@ -547,3 +547,42 @@ let%test_unit "inline Fox functions use an explicit name or a source location" =
   assert (String.is_substring name ~substring:"test_fn.ml:");
   expect_error (fun () -> Fox.Fn.call unnamed (vector [ 1. ])) [ name; "rank mismatch" ]
 ;;
+
+let%test_unit "val%fox exposes curried calls and AD over an abstract model" =
+  let module M = Signature_model in
+  let w = vector [ 2.; 3. ] in
+  let model = M.create w in
+  let x = matrix [ [ 1.; 0. ]; [ 0.; 1. ] ] in
+  let y = vector [ 1.; 2. ] in
+  let model = M.t_of_tree (Fox.Spec.tree_of_t M.fox_spec model) in
+  expect_value (eval ~f:(fun () -> (M.run [@fox]) model ~x)) w;
+  expect_value (Fox.jit_uncurried M.run (model, ~x)) w;
+  let run = Fox.jit (Fox.grad_and_value M.loss) in
+  let partial = run ~x in
+  let loss, (dm, ~x:dx, dy) = partial model y in
+  expect_value loss (Value.of_float 2.);
+  expect_value (M.weights dm) (vector [ 2.; 2. ]);
+  expect_value dx (matrix [ [ 4.; 6. ]; [ 4.; 6. ] ]);
+  expect_value dy (vector [ -2.; -2. ]);
+  let _, tangent = Fox.jit (Fox.jvp M.run) model ~x ~tangents:(model, ~x) in
+  expect_value tangent (vector [ 4.; 6. ]);
+  let _, (dm, ~x:_) = Fox.jit (Fox.vjp M.run) model ~x ~cotangents:y in
+  expect_value (M.weights dm) y;
+  expect_error
+    (fun () -> Fox.jit M.run model ~x:(matrix [ [ 1. ] ]))
+    [ "features"; "path x"; "shape mismatch" ]
+;;
+
+let%test_unit "val%fox preserves statics, dimension renaming, and labelled tuple inputs" =
+  let module M = Signature_model in
+  let left = vector [ 1.; 2. ] in
+  let right = vector [ 3. ] in
+  let a, b = Fox.jit M.swap (~left, ~right) in
+  expect_value a right;
+  expect_value b left;
+  let pairs = Fox.jit (M.chunk ~size:2) in
+  expect_value (pairs left) (matrix [ [ 1.; 2. ] ]);
+  expect_value (Fox.jit (M.reshape ~dims:(1, 2)) left) (pairs left);
+  expect_error (fun () -> pairs right) [ "requirement failed" ];
+  expect_value (Fox.jit (M.scale 2) left) (vector [ 2.; 4. ])
+;;

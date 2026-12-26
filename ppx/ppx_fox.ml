@@ -1,18 +1,14 @@
 open Ppxlib
 open Ast_builder.Default
-
-let error ~loc fmt = Location.raise_errorf ~loc ("ppx_fox: " ^^ fmt)
-
-let expression_attribute name context =
-  Attribute.declare name context Ast_pattern.(single_expr_payload __) Fun.id
-;;
+open Contract
 
 let call = Attribute.declare "fox" Attribute.Context.expression Ast_pattern.(pstr nil) ()
-let shape = expression_attribute "fox.shape" Attribute.Context.core_type
-let field_shape = expression_attribute "fox.shape" Attribute.Context.label_declaration
-let override = expression_attribute "fox.@spec" Attribute.Context.core_type
-let field_override = expression_attribute "fox.@spec" Attribute.Context.label_declaration
-let static = Attribute.declare_flag "fox.static" Attribute.Context.core_type
+
+let static =
+  Attribute.declare "fox.static" Attribute.Context.core_type Ast_pattern.__ Fun.id
+;;
+
+let val_requires = expression_attribute "fox.requires" Attribute.Context.value_description
 let requires = expression_attribute "fox.requires" Attribute.Context.value_binding
 let function_requires = expression_attribute "fox.requires" Attribute.Context.expression
 
@@ -22,43 +18,6 @@ let function_name =
     Attribute.Context.expression
     Ast_pattern.(single_expr_payload (estring __))
     Fun.id
-;;
-
-let rec dimension statics expr =
-  let loc = expr.pexp_loc in
-  match expr.pexp_desc with
-  | Pexp_constant (Pconst_integer (_, None)) -> [%expr Fox.Dim.Const [%e expr]]
-  | Pexp_ident { txt = Lident name; _ } ->
-    if List.mem name statics
-    then [%expr Fox.Dim.Const [%e expr]]
-    else [%expr Fox.Dim.Var [%e estring ~loc name]]
-  | Pexp_apply
-      ( { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }
-      , [ (Nolabel, l); (Nolabel, r) ] ) ->
-    let ctor =
-      match op with
-      | "+" -> "Add"
-      | "-" -> "Sub"
-      | "*" -> "Mul"
-      | "/" -> "Div"
-      | "mod" -> "Mod"
-      | _ -> error ~loc "unsupported shape operator %s" op
-    in
-    pexp_construct
-      ~loc
-      (Located.mk ~loc (Longident.parse ("Fox.Dim." ^ ctor)))
-      (Some (pexp_tuple ~loc (List.map (dimension statics) [ l; r ])))
-  | _ -> error ~loc "expected a dimension name, integer, or arithmetic expression"
-;;
-
-let rec dimensions statics expr =
-  match expr.pexp_desc with
-  | Pexp_construct ({ txt = Lident "[]"; _ }, None) -> []
-  | Pexp_construct
-      ( { txt = Lident "::"; _ }
-      , Some { pexp_desc = Pexp_tuple [ (None, head); (None, tail) ]; _ } ) ->
-    dimension statics head :: dimensions statics tail
-  | _ -> error ~loc:expr.pexp_loc "expected a list of dimensions"
 ;;
 
 (* Packing and unpacking labelled tuples changes only the OCaml representation. The tree
@@ -97,39 +56,14 @@ let product ~loc labels specs =
         ~f_inverse:(fun [%p tuple_pat ~loc labels pats] -> [%e pexp_tuple ~loc exprs])])
 ;;
 
-let rec spec ?field statics ty =
-  let loc = ty.ptyp_loc in
-  let dims =
-    match Option.bind field (Attribute.get field_shape), Attribute.get shape ty with
-    | Some _, Some _ -> error ~loc "duplicate shape"
-    | Some e, _ | _, Some e -> Some e
-    | _ -> None
-  in
-  let custom =
-    match Option.bind field (Attribute.get field_override), Attribute.get override ty with
-    | Some _, Some _ -> error ~loc "duplicate custom spec"
-    | Some e, _ | _, Some e -> Some e
-    | _ -> None
-  in
-  match custom, dims, ty.ptyp_desc with
-  | Some _, Some _, _ -> error ~loc "a custom spec already defines its shape"
-  | Some expr, None, _ -> expr
-  | ( None
-    , dims
-    , Ptyp_constr
-        ( { txt =
-              Ldot (Lident "Value", "t") | Ldot (Ldot (Lident "Fox_core", "Value"), "t")
-          ; _
-          }
-        , [] ) ) ->
-    (match dims with
-     | None -> [%expr Fox.Spec.value]
-     | Some e -> [%expr Fox.Spec.tensor [%e elist ~loc (dimensions statics e)]])
-  | None, Some _, _ -> error ~loc "[@shape] requires Value.t"
-  | None, None, Ptyp_constr ({ txt = Ldot (m, "t"); _ }, []) ->
-    pexp_ident ~loc (Located.mk ~loc (Ldot (m, "fox_spec")))
-  | None, None, Ptyp_constr ({ txt = Lident "t"; _ }, []) -> [%expr fox_spec]
-  | None, None, Ptyp_tuple ts ->
+let rec spec statics { loc; desc } =
+  match desc with
+  | Tensor None -> [%expr Fox.Spec.value]
+  | Tensor (Some dims) ->
+    [%expr Fox.Spec.tensor [%e elist ~loc (List.map (runtime_dim ~loc statics) dims)]]
+  | Tree path -> pexp_ident ~loc (Located.mk ~loc path)
+  | Custom expr -> expr
+  | Product ts ->
     let labels, specs =
       List.split
         (List.map
@@ -142,21 +76,6 @@ let rec spec ?field statics ty =
            ts)
     in
     product ~loc labels specs
-  | _ -> error ~loc "use Value.t, Module.t, a pair, a triple or [@fox.spec ...]"
-;;
-
-let rec requirements statics e =
-  let loc = e.pexp_loc in
-  match e.pexp_desc with
-  | Pexp_apply
-      ( { pexp_desc = Pexp_ident { txt = Lident "="; _ }; _ }
-      , [ (Nolabel, l); (Nolabel, r) ] ) ->
-    [ pexp_tuple ~loc (List.map (dimension statics) [ l; r ]) ]
-  | Pexp_apply
-      ( { pexp_desc = Pexp_ident { txt = Lident "&&"; _ }; _ }
-      , [ (Nolabel, l); (Nolabel, r) ] ) ->
-    requirements statics l @ requirements statics r
-  | _ -> error ~loc "expected dimension equalities joined by &&"
 ;;
 
 type argument =
@@ -177,6 +96,9 @@ let argument param =
       | Labelled label -> Some label
       | _ -> None
     in
+    (match Attribute.get static ty with
+     | None | Some (PStr []) -> ()
+     | Some _ -> error ~loc:ty.ptyp_loc "name static arguments in the parameter pattern");
     let name =
       match label, inner.ppat_desc with
       | Some label, _ -> Some label
@@ -188,19 +110,34 @@ let argument param =
     error ~loc:param.pparam_loc "expected (pattern : type) or ~label:(pattern : type)"
 ;;
 
-(* Static dimensions refer to the variables bound by the pattern, independently of the
-   argument's label or the name used in diagnostics. *)
-let static_names =
-  object
-    inherit [string list] Ast_traverse.fold as super
-    method! attributes _ names = names
-
-    method! pattern pat names =
-      let names = super#pattern pat names in
-      match pat.ppat_desc with
-      | Ppat_var name | Ppat_alias (_, name) -> name.txt :: names
-      | _ -> names
-  end
+(* A static axis names a position in an argument, even when the interface and the
+   implementation bind different variables or ignore some fields. *)
+let rec static_bindings path pat =
+  let component i pat = static_bindings (path ^ "_" ^ string_of_int i) pat in
+  let field key pat =
+    static_bindings (Printf.sprintf "%s_F%d_%s" path (String.length key) key) pat
+  in
+  match pat.ppat_desc with
+  | Ppat_var id -> [ id.txt, path ]
+  | Ppat_alias (p, id) -> (id.txt, path) :: static_bindings path p
+  | Ppat_constraint (p, _, _)
+  | Ppat_open (_, p)
+  | Ppat_lazy p
+  | Ppat_construct (_, Some (_, p))
+  | Ppat_variant (_, Some p)
+  | Ppat_or (p, _) -> static_bindings path p
+  | Ppat_tuple (ps, _) | Ppat_unboxed_tuple (ps, _) ->
+    List.mapi
+      (fun i (label, p) ->
+        match label with
+        | None -> component i p
+        | Some key -> field key p)
+      ps
+    |> List.concat
+  | Ppat_record (fields, _) | Ppat_record_unboxed_product (fields, _) ->
+    List.concat_map (fun (id, p) -> field (Longident.name id.txt) p) fields
+  | Ppat_array (_, ps) -> List.concat (List.mapi component ps)
+  | _ -> []
 ;;
 
 let arg_label = function
@@ -209,7 +146,7 @@ let arg_label = function
 ;;
 
 let rec split_static = function
-  | arg :: rest when Attribute.has_flag static arg.ty ->
+  | arg :: rest when Option.is_some (Attribute.get static arg.ty) ->
     if Option.is_some (Attribute.get shape arg.ty)
        || Option.is_some (Attribute.get override arg.ty)
     then error ~loc:arg.ty.ptyp_loc "static arguments cannot have tensor specs";
@@ -218,7 +155,7 @@ let rec split_static = function
   | dynamic ->
     List.iter
       (fun arg ->
-        if Attribute.has_flag static arg.ty
+        if Option.is_some (Attribute.get static arg.ty)
         then error ~loc:arg.ty.ptyp_loc "static arguments must precede tensor arguments")
       dynamic;
     [], dynamic
@@ -243,6 +180,25 @@ let anonymous_name ~loc =
   Printf.sprintf "%s:%d:%d" pos.pos_fname pos.pos_lnum (pos.pos_cnum - pos.pos_bol + 1)
 ;;
 
+let contract ~loc ~name ~requires args result =
+  let fixed, dynamic = split_static args in
+  if dynamic = [] || List.length dynamic > 3
+  then error ~loc "use one to three dynamic arguments, or group arguments in a record";
+  let statics =
+    List.mapi (fun i arg -> static_bindings ("S" ^ string_of_int i) arg.pat) fixed
+    |> List.rev
+    |> List.concat
+  in
+  let inputs = List.map (fun arg -> parse arg.ty) dynamic in
+  let output = parse result in
+  let requires =
+    match requires with
+    | None -> []
+    | Some e -> requirements e
+  in
+  fixed, dynamic, { name; statics; inputs; output; requires }
+;;
+
 let rec expand_function ~loc ~name ~requires expr =
   let params, result, body =
     match expr.pexp_desc with
@@ -252,27 +208,27 @@ let rec expand_function ~loc ~name ~requires expr =
         , Pfunction_body body ) -> params, result, body
     | _ -> error ~loc "annotate the arguments and return type of the Fox function"
   in
-  let fixed, dynamic = split_static (List.map argument params) in
-  let statics =
-    List.fold_left (fun acc arg -> static_names#pattern arg.pat acc) [] fixed
+  let fixed, dynamic, signature =
+    contract ~loc ~name ~requires (List.map argument params) result
   in
+  let statics = signature.statics in
   let labels = List.map (fun arg -> arg.label) dynamic in
   let input =
     product
       ~loc
       labels
       (List.mapi
-         (fun i arg ->
+         (fun i (arg, input) ->
            let loc = arg.ty.ptyp_loc in
            let name = Option.value arg.name ~default:("arg" ^ string_of_int (i + 1)) in
-           [%expr Fox.Spec.named [%e estring ~loc name] [%e spec statics arg.ty]])
-         dynamic)
+           [%expr Fox.Spec.named [%e estring ~loc name] [%e spec statics input]])
+         (List.combine dynamic signature.inputs))
   in
-  let output = spec statics result in
+  let output = spec statics signature.output in
   let requires =
-    match requires with
-    | None -> []
-    | Some e -> requirements statics e
+    List.map
+      (fun (l, r) -> pexp_tuple ~loc (List.map (runtime_dim ~loc statics) [ l; r ]))
+      signature.requires
   in
   let pat = tuple_pat ~loc labels (List.map (fun arg -> arg.pat) dynamic) in
   let check = gen_symbol ~prefix:"_fox_check" () in
@@ -311,10 +267,11 @@ let rec expand_function ~loc ~name ~requires expr =
     | [] -> create
     | _ -> pexp_let ~loc Nonrecursive specs create
   in
-  List.fold_right
-    (fun arg expr -> pexp_fun ~loc (arg_label arg.label) None arg.pat expr)
-    fixed
-    create
+  ( List.fold_right
+      (fun arg expr -> pexp_fun ~loc (arg_label arg.label) None arg.pat expr)
+      fixed
+      create
+  , signature )
 
 and expand_binding binding =
   let loc = binding.pvb_loc in
@@ -328,12 +285,13 @@ and expand_binding binding =
     | None -> binding, None
     | Some (binding, e) -> binding, Some e
   in
-  { binding with pvb_expr = expand_function ~loc ~name ~requires binding.pvb_expr }
+  let expr, signature = expand_function ~loc ~name ~requires binding.pvb_expr in
+  { binding with pvb_expr = expr }, signature
 
 and expand_local ~loc ~continuation expr =
   match expr.pexp_desc with
   | Pexp_let (Immutable, Nonrecursive, [ binding ], body) ->
-    pexp_let ~loc Nonrecursive [ expand_binding binding ] (continuation body)
+    pexp_let ~loc Nonrecursive [ fst (expand_binding binding) ] (continuation body)
   | Pexp_function _ ->
     let name =
       match Attribute.get function_name expr with
@@ -341,7 +299,7 @@ and expand_local ~loc ~continuation expr =
       | None -> anonymous_name ~loc
     in
     let requires = Attribute.get function_requires expr in
-    expand_function ~loc ~name ~requires expr
+    fst (expand_function ~loc ~name ~requires expr)
   | _ -> error ~loc "expected let%%fox ... in ... or fun%%fox ..."
 
 and expand_body ~statics ~check body =
@@ -373,7 +331,9 @@ and expand_body ~statics ~check body =
             | _ -> error ~loc "expected a name for a tensor with [@shape]"
           in
           let id = gen_symbol ~prefix:"shape" () in
-          let expr = [%expr Fox.Spec.named [%e estring ~loc name] [%e spec statics ty]] in
+          let expr =
+            [%expr Fox.Spec.named [%e estring ~loc name] [%e spec statics (parse ty)]]
+          in
           specs := value_binding ~loc ~pat:(pvar ~loc id) ~expr :: !specs;
           let rhs =
             [%expr [%e evar ~loc check] [%e evar ~loc id] [%e binding.pvb_expr]]
@@ -430,7 +390,7 @@ let fields ~loc = function
         ; ptype_params = []
         ; _
         }
-      ] ) -> fields
+      ] ) -> List.map (fun field -> field, parse ~field field.pld_type) fields
   | _ -> error ~loc "[@@deriving fox] expects a single record type t"
 ;;
 
@@ -438,13 +398,13 @@ let derive ~loc ~path:_ decl =
   let fields = fields ~loc decl in
   let specs =
     List.map
-      (fun field ->
+      (fun (field, schema) ->
         let loc = field.pld_loc in
         let name = field.pld_name.txt in
         let key = estring ~loc name in
         let label = Located.lident ~loc name in
         let spec_name = "spec_" ^ name in
-        let rhs = spec ~field [] field.pld_type in
+        let rhs = spec [] schema in
         let binding = value_binding ~loc ~pat:(pvar ~loc spec_name) ~expr:rhs in
         let s = evar ~loc spec_name in
         let schema = [%expr [%e key], Fox.Spec.schema [%e s]] in
@@ -470,29 +430,164 @@ let derive ~loc ~path:_ decl =
       in
       Fox.Spec.tree ~schema:(Fox.Spec.Schema.Node [%e schemas]) (module T)]
   in
-  [%str
-    let fox_spec : t Fox.Spec.t = [%e pexp_let ~loc Nonrecursive bindings expr]
-    let tree_of_t x = Fox.Spec.tree_of_t fox_spec x
-    let t_of_tree tree = Fox.Spec.t_of_tree fox_spec tree]
+  pstr_type ~loc Recursive [ record_declaration ~loc fields ]
+  :: [%str
+       let fox_spec : t Fox.Spec.t = [%e pexp_let ~loc Nonrecursive bindings expr]
+       let tree_of_t x = Fox.Spec.tree_of_t fox_spec x
+       let t_of_tree tree = Fox.Spec.t_of_tree fox_spec tree]
 ;;
 
 let derive_sig ~loc ~path:_ decl =
-  let _ = fields ~loc decl in
-  [%sig:
-    val fox_spec : t Fox.Spec.t
+  let contract =
+    match decl with
+    | ( _
+      , [ { ptype_name = { txt = "t"; _ }
+          ; ptype_kind = Ptype_abstract
+          ; ptype_manifest = None
+          ; ptype_params = []
+          ; _
+          }
+        ] ) -> []
+    | _ -> [ psig_type ~loc Recursive [ record_declaration ~loc (fields ~loc decl) ] ]
+  in
+  contract
+  @ [%sig:
+      val fox_spec : t Fox.Spec.t
 
-    include Fox_core.Treeable.S with type t := t]
-    .psg_items
+      include Fox_core.Treeable.S with type t := t]
+      .psg_items
+;;
+
+(* Construct the signature using only types. In particular, a value of an abstract type
+   need not expose its dictionary to clients of the function. *)
+let signature_arg label ty =
+  let loc = ty.ptyp_loc in
+  let label =
+    match label with
+    | Optional _ -> error ~loc "optional arguments are not supported"
+    | Labelled l -> Some l
+    | Nolabel -> None
+  in
+  let pat =
+    match Attribute.get static ty with
+    | None -> ppat_any ~loc
+    | Some (PStr []) ->
+      (match label with
+       | None -> ppat_any ~loc
+       | Some l -> pvar ~loc l)
+    | Some
+        (PStr
+          [ { pstr_desc =
+                Pstr_eval ({ pexp_desc = Pexp_ident { txt = Lident x; _ }; _ }, [])
+            ; _
+            }
+          ]) -> pvar ~loc x
+    | Some (PPat (p, None)) -> p
+    | Some _ -> error ~loc "expected [@static], [@static name] or [@static? pattern]"
+  in
+  { label; name = label; pat; ty }
+;;
+
+let rec signature_args ty =
+  match ty.ptyp_desc with
+  | Ptyp_arrow (label, arg, result, [], []) ->
+    let args, result = signature_args result in
+    (* In [t -> Value.t [@shape ...]] the parser puts the attribute on the arrow, whereas
+       parentheses put it directly on the result. *)
+    let attrs = ty.ptyp_attributes @ result.ptyp_attributes in
+    signature_arg label arg :: args, { result with ptyp_attributes = attrs }
+  | Ptyp_arrow _ -> error ~loc:ty.ptyp_loc "modes on Fox arguments are not supported"
+  | _ -> [], ty
+;;
+
+(* Do not repeat the contract attributes in each generated AD type. *)
+let erase_contract =
+  object
+    inherit Ast_traverse.map as super
+
+    method! core_type ty =
+      let ty =
+        Attribute.remove_seen
+          Attribute.Context.core_type
+          [ T shape; T override; T static ]
+          ty
+      in
+      super#core_type ty
+  end
+;;
+
+let descriptor_type ~loc fixed dynamic output =
+  let erase arg = { arg with ty = erase_contract#core_type arg.ty } in
+  let fixed = List.map erase fixed in
+  let dynamic = List.map erase dynamic in
+  let output = erase_contract#core_type output in
+  let arrows args result =
+    List.fold_right
+      (fun arg t -> ptyp_arrow ~loc (arg_label arg.label) arg.ty t)
+      args
+      result
+  in
+  let input =
+    match dynamic with
+    | [ arg ] -> arg.ty
+    | args ->
+      Ppxlib_jane.Ast_builder.Default.ptyp_tuple
+        ~loc
+        (List.map (fun a -> a.label, a.ty) args)
+  in
+  let calls result =
+    let call = arrows dynamic result in
+    let jvp = arrows dynamic [%type: tangents:[%t input] -> [%t result] * [%t result]] in
+    let vjp =
+      arrows dynamic [%type: cotangents:[%t result] -> [%t result] * [%t input]]
+    in
+    [%type: ([%t input], [%t result], [%t call], [%t jvp], [%t vjp]) Fox.Fn.calls]
+  in
+  let both = [%type: Fox_core.Value.t * [%t input]] in
+  arrows
+    fixed
+    [%type:
+      ( [%t input] -> [%t output]
+        , [%t calls output]
+        , [%t calls input]
+        , [%t calls both] )
+        Fox.Fn.descriptor]
+;;
+
+let expand_signature ~loc value =
+  let value, requires =
+    match Attribute.consume val_requires value with
+    | None -> value, None
+    | Some (value, e) -> value, Some e
+  in
+  let args, result = signature_args value.pval_type in
+  let fixed, dynamic, signature =
+    contract ~loc ~name:value.pval_name.txt ~requires args result
+  in
+  let ty = descriptor_type ~loc fixed dynamic result in
+  [ psig_type ~loc Recursive [ function_declaration ~loc signature ]
+  ; psig_value ~loc { value with pval_type = ty }
+  ]
 ;;
 
 let () =
   let top_level =
-    Extension.declare
+    Extension.declare_inline
       "fox"
       Extension.Context.structure_item
       Ast_pattern.(pstr (pstr_value nonrecursive (__ ^:: nil) ^:: nil))
       (fun ~loc ~path:_ binding ->
-        pstr_value ~loc Nonrecursive [ expand_binding binding ])
+        let binding, signature = expand_binding binding in
+        [ pstr_type ~loc Recursive [ function_declaration ~loc signature ]
+        ; pstr_value ~loc Nonrecursive [ binding ]
+        ])
+  in
+  let signature =
+    Extension.declare_inline
+      "fox"
+      Extension.Context.signature_item
+      Ast_pattern.(psig (signature (psig_value __ ^:: nil)))
+      (fun ~loc ~path:_ value -> expand_signature ~loc value)
   in
   let local =
     Extension.declare
@@ -504,7 +599,7 @@ let () =
   Driver.register_transformation
     "ppx_fox"
     ~impl:calls#structure
-    ~rules:Context_free.Rule.[ extension top_level; extension local ];
+    ~rules:Context_free.Rule.[ extension top_level; extension signature; extension local ];
   Deriving.add
     "fox"
     ~str_type_decl:(Deriving.Generator.make_noarg derive)

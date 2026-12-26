@@ -1,0 +1,12 @@
+(library
+ (name mismatches)
+ (libraries fox fox_core)
+ (preprocess
+  (pps ppx_fox)))
+
+(rule
+ (alias runtest)
+ (deps
+  (sandbox always))
+ (action
+  (run sh %{dep:check.sh} %{ocamlc} %{cmi:Mismatches})))

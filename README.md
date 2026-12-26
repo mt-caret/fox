@@ -313,6 +313,53 @@ each variable on at least one bare input axis or supply it as a static
 integer. Fox evaluates expressions once the variables are known. It cannot
 infer `h` and `w` from a product `h * w` alone.
 
+### Fox functions in interfaces
+
+Use `val%fox` in an `.mli` or a module type to expose a `let%fox` binding.
+Write the curried argument types, including labels. The exported value
+keeps its Fox descriptor, so clients can use `Fox.jit`, `[@fox]`, and AD
+just as they can inside the implementation.
+
+```ocaml
+(* model.mli *)
+open Fox_core
+
+type t [@@deriving fox]
+
+val%fox run
+  :  t
+  -> x:(Value.t [@shape [batch; features]])
+  -> (Value.t [@shape [batch]])
+
+val%fox chunk
+  :  size:(int [@static])
+  -> (Value.t [@shape [n]])
+  -> (Value.t [@shape [n / size; size]])
+[@@requires n mod size = 0]
+```
+
+Here `type t [@@deriving fox]` exposes `fox_spec` and the two tree conversions
+while keeping the record fields private. If both files declare the record
+with `[@@deriving fox]`, the compiler also compares its field shapes.
+See the [interface](test/signature_model.mli) and its
+[implementation](test/signature_model.ml).
+
+The label `size` names the static dimension in `chunk`. For a positional
+parameter, write `(int [@static size])` in the interface. For a destructured
+pair, use `((int * int) [@static? (rows, cols)])`.
+
+The PPX generates a type alias such as `_fox_shape_run` on both sides.
+OCaml rejects a mismatch when compiling the implementation. For example,
+changing the result of `run` to `[batch; 1]` in only one file fails to build.
+
+- Tensor-only signatures allow consistent renaming of bound dimensions.
+  Keep names identical when using records or custom specs, since their
+  dimensions can be shared with other arguments.
+- Arithmetic and `[@@requires]` are compared structurally, in order.
+  Custom `[@fox.spec]` expressions are compared by syntax.
+- This check compares declarations. Fox still checks actual tensor shapes,
+  intermediate bindings and the body's result during evaluation or tracing.
+
 ### Without the PPX
 
 ```ocaml
