@@ -415,8 +415,13 @@ module For_testing = struct
   ;;
 end
 
-module Structure = struct
-  type t = unit Expr.t * int list * Expr.Var.t list [@@deriving compare, hash, sexp_of]
+module Cache_key = struct
+  type t =
+    { expr : unit Expr.t
+    ; donor_positions : int list
+    ; device_index_checks : Expr.Var.t list
+    }
+  [@@deriving compare, hash, sexp_of]
 end
 
 let donor_positions inputs selected =
@@ -428,8 +433,8 @@ let donor_positions inputs selected =
 ;;
 
 (* [jit] returns a reusable function that traces [f] on every call and reuses a compiled
-   executable cached by the program's [Structure.t] (the traced [expr] with all values
-   erased). Because constants are fed as runtime parameters, one executable serves every
+   executable cached by the value-erased expression, donor positions and device index
+   checks. Because constants are fed as runtime parameters, one executable serves every
    call that shares a structure, and each call supplies its own constants - so even a
    closure whose captured constants change reuses the executable and still gets correct
    results.
@@ -451,7 +456,7 @@ let jit
   ()
   : (in_ -> out) Staged.t
   =
-  let cache = Hashtbl.create (module Structure) in
+  let cache = Hashtbl.create (module Cache_key) in
   Staged.stage (fun input ->
     let input_tree = In.tree_of_t input in
     let in_tree_def = Value_tree.to_def input_tree in
@@ -460,11 +465,15 @@ let jit
     let expr = build_expr (module In) (module Out) ~f ~in_tree_def in
     let consts = Map.data expr.consts in
     let bounds = check_host_indices expr inputs consts in
+    let key : Cache_key.t =
+      { expr = Expr.map expr ~f:(fun _ -> ())
+      ; donor_positions = donors
+      ; device_index_checks = Map.keys bounds
+      }
+    in
     let callable =
-      Hashtbl.find_or_add
-        cache
-        (Expr.map expr ~f:(fun _ -> ()), donors, Map.keys bounds)
-        ~default:(fun () -> compile ?client ?print_hlo ~donors ~bounds expr)
+      Hashtbl.find_or_add cache key ~default:(fun () ->
+        compile ?client ?print_hlo ~donors ~bounds expr)
     in
     let outputs = callable ~transfers ~result inputs consts in
     match Value_tree.unflatten outputs ~def:expr.out_tree_def |> Out.t_of_tree with
