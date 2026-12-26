@@ -425,11 +425,11 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     { Shape.dims; type_ }
   | Broadcast { value = { dims = from_dims; type_ }; dims = to_dims } ->
     let%bind.Or_error () =
-      if Iarray.for_all to_dims ~f:Int.is_positive
+      if Iarray.for_all to_dims ~f:Int.is_non_negative
       then Ok ()
       else
         Or_error.error_s
-          [%message "infer_dims: dims must be positive" ~op:(t : Shape.t t)]
+          [%message "infer_dims: dims must be nonnegative" ~op:(t : Shape.t t)]
     in
     let%bind.Or_error () =
       if Iarray.length to_dims >= Iarray.length from_dims
@@ -622,30 +622,35 @@ module Make_operators (M : sig
     O.(value * broadcast (scalar_like value float) ~dims:(dims value))
   ;;
 
-  let length value = Iarray.fold (dims value) ~init:1 ~f:( * )
-
-  let mean ?dims:over_dims ?keep_dims value =
-    let sum = sum ?dims:over_dims ?keep_dims value in
-    let reduction_factor =
-      length value / length sum |> Int.to_float |> scalar_like value
+  let divide_by_count sum ~input ~axes ~correction =
+    (* An empty batch can make the input and output lengths both zero. Count elements in
+       one reduction slice directly, after [sum] validates the axes. *)
+    let shape = dims input in
+    let count =
+      match axes with
+      | `All -> Iarray.fold shape ~init:1 ~f:( * )
+      | `Just axes ->
+        Nonempty_list.fold axes ~init:1 ~f:(fun n i -> n * shape.:(axis input i))
     in
-    O.(sum / broadcast reduction_factor ~dims:(dims sum))
+    let divisor =
+      match correction with
+      | true -> Int.max 0 (count - 1)
+      | false -> count
+    in
+    let divisor = scalar_like sum (Int.to_float divisor) in
+    O.(sum / broadcast divisor ~dims:(dims sum))
   ;;
 
-  let var ?dims:over_dims ?keep_dims ?(correction = true) value =
-    let mean =
-      mean ?dims:over_dims ~keep_dims:true value |> broadcast ~dims:(dims value)
-    in
+  let mean ?dims:(axes = `All) ?keep_dims value =
+    sum ~dims:axes ?keep_dims value
+    |> divide_by_count ~input:value ~axes ~correction:false
+  ;;
+
+  let var ?dims:(axes = `All) ?keep_dims ?(correction = true) value =
+    let mean = mean ~dims:axes ~keep_dims:true value |> broadcast ~dims:(dims value) in
     let diff = O.(value - mean) in
-    let diff_squared = O.(diff * diff) in
-    let sum = sum ?dims:over_dims ?keep_dims diff_squared in
-    let reduction_factor = length value / length sum in
-    let reduction_factor =
-      (if correction then reduction_factor - 1 else reduction_factor)
-      |> Int.to_float
-      |> scalar_like value
-    in
-    O.(sum / broadcast reduction_factor ~dims:(dims sum))
+    sum ~dims:axes ?keep_dims O.(diff * diff)
+    |> divide_by_count ~input:value ~axes ~correction
   ;;
 
   let std ?dims ?keep_dims ?correction value =

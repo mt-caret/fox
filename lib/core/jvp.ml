@@ -50,8 +50,7 @@ let lift_value t ~operand value : Dual_number.t =
 
 let lift t = lift_value t ~operand:false
 
-(* Empty outputs have a constant tangent. Avoid broadcasting the scalar weights and the
-   zeros used by the transpose into a zero-length dimension. *)
+(* Empty outputs have a constant tangent. Skip building the masks and weights. *)
 let masked_tangent a b ~f =
   Option.map2 a b ~f:(fun da db ->
     let dims = Value.dims da in
@@ -60,7 +59,6 @@ let masked_tangent a b ~f =
 
 let unary_tangent kind ~input ~primal tangent =
   let dims = Value.dims input in
-  (* The factors in the sqrt and sigmoid rules cannot broadcast into an empty axis. *)
   if Iarray.mem dims 0 ~equal:Int.equal
   then zero_tangent (Value.shape primal)
   else (

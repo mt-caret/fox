@@ -77,6 +77,9 @@ module type S = sig
   val max : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
 
   val min : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
+
+  (** [mean], [var] and [std] return NaN for each empty reduction slice. A zero length on
+      an unreduced axis yields an empty result. *)
   val mean : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
 
   val var

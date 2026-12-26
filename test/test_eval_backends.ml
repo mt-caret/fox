@@ -640,6 +640,35 @@ let%expect_test "softmax of empty batches and empty reduction axes" =
   [%expect {| ((0 0) (0 0)) |}]
 ;;
 
+let%expect_test "statistics over an empty batch preserve the unreduced axes" =
+  let x = Value.of_tensor (Tensor.of_list2_exn Float [ [ 1.; 2.; 3. ] ]) in
+  let batch x = Value.slice x ~dim:0 ~start:1 ~stop:1 in
+  check_backends x ~f:(fun x -> Value.scale (batch x) 2.);
+  [%expect {| ((dims (0 3))) |}];
+  check_backends x ~f:(fun x -> Value.mean (batch x) ~dims:(`Just [ 1 ]));
+  [%expect {| ((dims (0))) |}];
+  check_backends x ~f:(fun x -> Value.var (batch x) ~dims:(`Just [ -1 ]) ~keep_dims:true);
+  [%expect {| ((dims (0 1))) |}];
+  let std x = Value.std (batch x) ~dims:(`Just [ -1 ]) ~correction:false in
+  check_backends x ~f:std;
+  [%expect {| ((dims (0))) |}];
+  check_backends x ~f:(fun x -> grad' ~x ~f:(fun x -> Value.sum (std x)));
+  [%expect {| ((0 0 0)) |}]
+;;
+
+let%test_unit "reducing an empty axis yields NaN" =
+  let x = Value.of_tensor (Tensor.of_list2_exn Float [ []; [] ]) in
+  let check ~dims ~f =
+    let result = compare_backends x ~f in
+    [%test_eq: int iarray] (Tensor.dims result) dims;
+    Tensor.to_typed_exn Float result
+    |> Tensor.Typed.iter ~f:(fun x -> assert (Float.is_nan x))
+  in
+  check ~dims:[: 2 :] ~f:(fun x -> Value.mean x ~dims:(`Just [ -1 ]));
+  check ~dims:[::] ~f:(fun x -> Value.var x);
+  check ~dims:[::] ~f:(fun x -> Value.std x ~correction:false)
+;;
+
 let%expect_test "select masks, branches and cotangents" =
   let x = Value.of_tensor (Tensor.of_list Float [ 1.; -2.; 3. ]) in
   let positive x = Value.gt x (Value.neg x) in

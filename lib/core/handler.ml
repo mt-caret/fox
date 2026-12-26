@@ -351,8 +351,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
           |> accum_gradient ~ct_env var
         | Sum { value = Var var; dims = _; keep_dims = _ }
           when Iarray.mem (Expr.Var.dims var) 0 ~equal:Int.equal ->
-          (* An empty slice or gather contributes nothing. Broadcasting a cotangent to an
-             empty input would also violate [broadcast]'s positive-size rule. *)
+          (* An empty slice or gather contributes nothing. *)
           ct_env
         | Sum { value = Var var; dims; keep_dims } ->
           let var_shape = Expr.Var.shape var in

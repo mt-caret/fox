@@ -145,13 +145,16 @@ let%expect_test "broadcast: rank padding and dim stretching" =
      ("infer_dims: can't broadcast to a larger rank"
       (op (Broadcast (value ((dims (2 3)) (type_ Float))) (dims (3))))))
     |}];
-  (* Target dims must be positive. *)
   infer (Broadcast { value = f [: 3 :]; dims = [: 0; 3 :] });
+  [%expect {| (Ok ((dims (0 3)) (type_ Float))) |}];
+  infer (Broadcast { value = f [: 1; 3 :]; dims = [: 0; 3 :] });
+  [%expect {| (Ok ((dims (0 3)) (type_ Float))) |}];
+  infer (Broadcast { value = f [: 3 :]; dims = [: -1; 3 :] });
   [%expect
     {|
     (Error
-     ("infer_dims: dims must be positive"
-      (op (Broadcast (value ((dims (3)) (type_ Float))) (dims (0 3))))))
+     ("infer_dims: dims must be nonnegative"
+      (op (Broadcast (value ((dims (3)) (type_ Float))) (dims (-1 3))))))
     |}]
 ;;
 
