@@ -1,41 +1,5 @@
 #reset_line_numbers_after_expect true;;
-#directory "../lib/jit/.fox_jit.objs/byte";;
 #directory "../lib/core/.fox_core.objs/byte";;
-
-let capture_ref enabled =
-  Fox_jit.stateless (fun (module V) x ->
-    if enabled.contents then V.neg x else x)
-[%%expect {|
-Line _, characters _-_:
-Error: This value is immutable
-         because it is used inside the function at file "modes.mlt", lines 2-3, characters 20-44
-         which is expected to be stateless.
-       However, the highlighted expression is expected to be read or read_write
-         because its mutable field contents is being read.
-|}]
-
-let capture_reader enabled =
-  let read () = enabled.contents in
-  Fox_jit.stateless (fun (module V) x -> if read () then V.neg x else x)
-[%%expect {|
-Line _, characters _-_:
-Error: The value read is reading
-         because it contains a usage (of the value enabled at file "modes.mlt", line 2, characters 16-23)
-         which is expected to be read or read_write
-         because its mutable field contents is being read.
-       However, the value read highlighted is expected to be stateless
-         because it is used inside the function at file "modes.mlt", line 3, characters 20-72
-         which is expected to be stateless.
-|}]
-
-let capture_operand y = Fox_jit.stateless (fun (module V) x -> V.add x y)
-[%%expect {|
-Line _, characters _-_:
-Error: This value is immutable
-         because it is used inside the function at file "modes.mlt", line 1, characters 42-73
-         which is expected to be stateless.
-       However, the highlighted expression is expected to be read_write.
-|}]
 
 let retain_borrowed_payload () =
   let saved = ref None in

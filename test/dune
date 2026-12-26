@@ -13,13 +13,12 @@
  (preprocess
   (pps ppx_jane)))
 
-; Check the public interface without loading the native JIT at the toplevel.
+; Check that backend callbacks cannot retain borrowed payloads.
 
 (rule
  (alias runtest)
  (deps
   modes.mlt
-  ../lib/jit/.fox_jit.objs/byte/fox_jit.cmi
   (glob_files ../lib/core/.fox_core.objs/byte/*.cmi))
  (action
   (progn

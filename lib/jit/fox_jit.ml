@@ -1,25 +1,6 @@
 open! Core
 open! Ox_kernel
 open! Fox_core
-
-module type Ops = sig
-  include Operators_intf.S with type t = Value.t
-
-  val dims : t -> int iarray
-  val type_ : t -> Type.Packed.t
-  val shape : t -> Shape.t
-  val indices : int iarray -> t
-  val of_float : ?type_:Type.Precision.t -> float -> t
-  val of_float32 : float32 -> t
-  val of_f32 : f32 -> t
-  val of_f64 : f64 -> t
-  val of_i64 : i64 -> t
-end
-
-(* Apply both arguments on every call. A stateless function can allocate fresh mutable
-   state between receiving the module and receiving its input. *)
-let stateless (f @ stateless) x = f (module Value : Ops) x
-
 module Transfers = Runtime.Transfers
 
 let device_put = Runtime.device_put

@@ -5,33 +5,6 @@ open! Core
 open! Ox_kernel
 open! Fox_core
 
-(** Tensor operations available when tracing a [stateless] function. *)
-module type Ops = sig
-  include Operators_intf.S with type t = Value.t
-
-  val dims : t -> int iarray
-  val type_ : t -> Type.Packed.t
-  val shape : t -> Shape.t
-  val indices : int iarray -> t
-  val of_float : ?type_:Type.Precision.t -> float -> t
-  val of_float32 : float32 -> t
-  val of_f32 : f32 -> t
-  val of_f64 : f64 -> t
-  val of_i64 : i64 -> t
-end
-
-(** [jit' ~f:(stateless (fun (module V) x -> V.O.(x + x))) ()] asks OxCaml to check the
-    callback's captures. Use [V] for tensor operations. [Value.add] and even ordinary
-    OCaml arithmetic operators are declared stateful, so using them directly inside the
-    callback fails to typecheck.
-
-    The callback can capture immutable scalars. It cannot read a captured reference or use
-    a captured [Value.t] as an operand. Pass tensors as inputs instead. The check applies
-    only to captures. The supplied operations perform Fox effects, and the callback can
-    use its arguments and allocate fresh mutable state. [stateless] applies the callback
-    to both the module and the input on each call. *)
-val stateless : ((module Ops) -> 'a -> 'b) @ stateless -> 'a -> 'b
-
 module Transfers : sig
   (** Optional cumulative counters for calls sharing this tracker. Uploads and downloads
       count tensors, including constants, scalar bounds checks and explicit host reads.

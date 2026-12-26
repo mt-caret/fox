@@ -103,3 +103,21 @@ let%test_unit "empty tensors skip callbacks and fail invalid accesses" =
       assert (Exn.does_raise (fun () -> I64.box (U.get t index)));
       assert (Exn.does_raise (fun () -> U.set t index #1L)))
 ;;
+
+let%test_unit "unboxed constants and results retain their precision across jit" =
+  let f x =
+    match Value.type_ x with
+    | T Float32 -> Value.add x (Value.of_f32 #1.25s)
+    | T Float -> Value.add x (Value.of_f64 #1.)
+    | T Int64 -> Value.of_i64 #9_007_199_254_740_993L
+    | T Bool -> x
+  in
+  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
+  let single = run (Value.of_f32 #2.25s) in
+  let double = run (Value.of_f64 #16_777_216.) in
+  let integer = run (Value.of_i64 #1L) in
+  [%test_eq: Float32.t] (F32.box (Value.to_f32_exn single)) 3.5s;
+  [%test_eq: float] (F64.box (Value.to_f64_exn double)) 16_777_217.;
+  [%test_eq: int64] (I64.box (Value.to_i64_exn integer)) 9_007_199_254_740_993L;
+  assert (Exn.does_raise (fun () -> F64.box (Value.to_f64_exn single)))
+;;

@@ -56,24 +56,13 @@ a vector and `Value.of_f32 #1.0s` builds a scalar.
 
 ## JIT tracing
 
-Each compiled function traces the OCaml code once per input tree structure,
-shape and element type. Later calls reuse that trace, including its captured
-values. Pass changing weights, learning rates and random keys as inputs.
+Fox traces the OCaml function once per input tree structure, shape and
+element type. Later calls reuse that trace and its captured values, so
+side effects in the function run only when Fox traces it.
+
+Pass changing weights, learning rates and random keys as inputs.
 If your function needs to read a reference on every call, use
 `~retrace:true`. Fox can still reuse compiled code for equivalent traces.
-
-To have OxCaml check captures, wrap your function with `Fox_jit.stateless`.
-Use the supplied module for tensor operations so Fox can trace them.
-
-```ocaml
-let square = Fox_jit.stateless (fun (module V) x -> V.O.(x * x))
-let run_square = Staged.unstage (Fox_jit.jit' ~f:square ())
-```
-
-The compiler rejects reading a captured reference or using a captured
-`Value.t` as an operand. The function can still use its inputs and allocate
-fresh mutable state. Use a compiled function and its device values from
-one domain at a time.
 
 ## Examples
 
@@ -141,6 +130,7 @@ opam exec -- dune build @default @runtest @fmt
 
 `Fox_jit.jit` and `Fox_jit.jit'` default to a shared CPU client. Pass
 `~client:(Openxla.Client.gpu ())` to compile and run on an NVIDIA GPU.
+Use a compiled function and its device values from one domain at a time.
 
 JIT results stay on the device by default, including on CPU. Pass them directly
 to another JIT call on the same client. Printing, `Value.to_tensor_exn` and
