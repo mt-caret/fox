@@ -1,0 +1,15 @@
+(executable
+ (name check)
+ (libraries core fox fox_core fox_jit openxla)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(rule
+ (alias runtest)
+ (action
+  (run %{exe:check.exe} cpu)))
+
+(rule
+ (alias runtest-gpu)
+ (action
+  (run %{exe:check.exe} cuda)))

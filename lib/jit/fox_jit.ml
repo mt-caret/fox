@@ -210,14 +210,7 @@ let xla_argmax builder (value, shape) ~dim ~keep_dims =
   |> X.reduce_min_iarray ~axes ~keep_dims
 ;;
 
-let xla_subcomp
-  ?(aliases = [])
-  (expr : Value.t Expr.t)
-  arguments
-  ~const_ops
-  ~builder
-  ~bounds
-  =
+let lower (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -434,8 +427,13 @@ let xla_subcomp
     |> Nonempty_list.to_list
     |> List.unzip
   in
+  ops, shapes, indices_valid ~builder ~env bounds
+;;
+
+let xla_subcomp ~aliases expr arguments ~const_ops ~builder ~bounds =
+  let ops, shapes, valid = lower expr arguments ~const_ops ~builder ~bounds in
   let ops, shapes =
-    match indices_valid ~builder ~env bounds with
+    match valid with
     | None -> ops, shapes
     | Some valid -> ops @ [ valid ], shapes @ [ { Shape.dims = [::]; type_ = T Bool } ]
   in
@@ -687,6 +685,27 @@ let jit' ?client ?print_hlo ?retrace ?result ?donate ?transfers ~f () =
     ~f
     ()
 ;;
+
+include Control.Make (struct
+    let parameter builder ~index shape =
+      fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
+    ;;
+
+    let snapshot = snapshot
+
+    let lower builder (expr : Value.t Expr.t) ~arguments ~captures =
+      let pair var op = op, Expr.Var.shape var in
+      let arguments = List.map2_exn expr.parameters arguments ~f:pair in
+      let const_ops =
+        List.map2_exn (Map.keys expr.consts) captures ~f:(fun var op -> var, pair var op)
+        |> Expr.Var.Map.of_alist_exn
+      in
+      let ops, _, valid =
+        lower expr arguments ~const_ops ~builder ~bounds:(index_bounds expr)
+      in
+      ops, valid
+    ;;
+  end)
 
 let foo x = Value.O.(x * (x + Value.of_float 3.))
 

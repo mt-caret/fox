@@ -91,3 +91,33 @@ module For_testing : sig
     -> Tensor.t list
     -> Tensor.t iarray
 end
+
+(** Trace both branches once per typed input tree, then run only the selected branch on
+    the device. The predicate is a scalar Bool. Branches must return the same tree of
+    shapes and types. Index errors in an inactive branch are ignored. As with [jit], call
+    the staged function outside a trace. *)
+val cond
+  :  (module Treeable.S with type t = 'a)
+  -> (module Treeable.S with type t = 'b)
+  -> ?client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?result:[ `Host | `Device ]
+  -> ?transfers:Transfers.t
+  -> on_true:('a -> 'b)
+  -> on_false:('a -> 'b)
+  -> unit
+  -> (predicate:Value.t -> 'a -> 'b) Staged.t
+
+(** [scan state ~f ()] stages a loop over the leading axis of a tensor. Each iteration
+    takes the current carry and one slice, returning a new carry and one output. The carry
+    tree, shapes and types must be invariant. Returns the final carry and stacked outputs.
+    The body is traced even for an empty leading axis. This is a standalone compiled loop. *)
+val scan
+  :  (module Treeable.S with type t = 'a)
+  -> ?client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?result:[ `Host | `Device ]
+  -> ?transfers:Transfers.t
+  -> f:('a -> Value.t -> 'a * Value.t)
+  -> unit
+  -> (init:'a -> Value.t -> 'a * Value.t) Staged.t

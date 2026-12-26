@@ -6,6 +6,8 @@ module General = struct
     | Node of 'value t Map.M(String).t
   [@@deriving sexp, compare, hash, variants, quickcheck]
 
+  let pair a b = node (String.Map.of_alist_exn [ "fst", a; "snd", b ])
+
   let rec length : _ t -> int = function
     | Leaf _ -> 1
     | Node children -> Map.data children |> List.sum (module Int) ~f:length
@@ -21,6 +23,7 @@ end
 type t = Value0.t General.t [@@deriving sexp_of]
 
 let node = General.node
+let pair = General.pair
 
 (* The extra node distinguishes [Some None] from [None] without adding a tensor. *)
 let of_option = function
@@ -63,6 +66,7 @@ module Def = struct
   let leaf_of_shape = General.leaf
   let leaf ~dims = leaf_of_shape { Shape.dims; type_ = T Float }
   let node = General.node
+  let pair = General.pair
   let create tree = General.map tree ~f:Value0.shape
   let length = General.length
   let flatten = flatten

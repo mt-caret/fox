@@ -74,6 +74,43 @@ Pass changing weights, learning rates and random keys as inputs.
 If your function needs to read a reference on every call, use
 `~retrace:true`. Fox can still reuse compiled code for equivalent traces.
 
+### Compiled loops and branches
+
+`Fox.scan` takes a `let%fox` function over a running state and one slice of
+the input. It compiles a single XLA loop over the leading axis.
+
+```ocaml
+open! Core
+open! Fox_core
+
+let%fox prefix (carry : (Value.t[@shape []])) (x : (Value.t[@shape []]))
+  : (Value.t[@shape []]) * (Value.t[@shape []])
+  =
+  let y = Value.add carry x in
+  y, y
+;;
+
+let run = Fox.scan ~state:Fox.Spec.scalar prefix
+let xs = Value.of_tensor (Tensor.of_list Float [ 1.; 3.; 2. ])
+let total, sums = run ~init:(Value.of_float 0.) xs
+(* total is 6 and sums contains [1; 4; 6]. *)
+```
+
+The state can be a tree. Its structure, shapes and element types stay fixed
+throughout the loop. An empty input returns the initial state and an empty
+stack of outputs.
+
+`Fox.cond ~on_true ~on_false ()` accepts two `let%fox` functions with the
+same arguments and output structure. Pass the resulting function a scalar
+Bool via `~predicate` followed by the branch arguments. Fox traces both
+branches and checks their output shapes and types. Only the selected
+branch contributes runtime bounds checks.
+
+Use `scan` and `cond` as the outermost compilation step. You can compute a
+gradient inside a step or branch. Differentiating the compiled call and
+nesting it inside `jit` are unsupported. Rebuild the pinned OpenXLA adapter
+for these operations, checkpoint barriers and mixed-precision dots (ABI 7).
+
 ## Examples
 
 The [training libraries](lib/README.md) provide neural network layers, optimizers,
