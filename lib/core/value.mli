@@ -1,4 +1,5 @@
 open! Core
+open! Ox_kernel
 
 type t = Value0.t = private
   | T :
@@ -34,6 +35,16 @@ val indices : int iarray -> t
 val to_typed_tensor_exn : 'a Type.t -> t -> 'a Tensor.Typed.t
 
 val to_tensor_exn : t -> Tensor.t
+
+(** Unboxed scalar constructors and readers. Each reader requires a rank-zero tensor of
+    the corresponding element type. *)
+val of_f32 : f32 -> t
+
+val of_f64 : f64 -> t
+val of_i64 : i64 -> t
+val to_f32_exn : t -> f32
+val to_f64_exn : t -> f64
+val to_i64_exn : t -> i64
 
 (** Create a scalar from an OCaml [float]. The default is [Float] (float64).
     [~type_:Float32] rounds to single precision. *)

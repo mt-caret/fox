@@ -11,6 +11,9 @@ module type Ops = sig
   val indices : int iarray -> t
   val of_float : ?type_:Type.Precision.t -> float -> t
   val of_float32 : float32 -> t
+  val of_f32 : f32 -> t
+  val of_f64 : f64 -> t
+  val of_i64 : i64 -> t
 end
 
 (* Apply both arguments on every call. A stateless function can allocate fresh mutable

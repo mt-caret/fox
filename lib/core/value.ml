@@ -1,4 +1,5 @@
 open! Core
+open! Ox_kernel
 
 module T = struct
   include Value0
@@ -95,20 +96,26 @@ let to_typed_tensor_exn expected t =
 ;;
 
 let of_float ?type_ x = Tensor.of_float ?type_ x |> of_tensor
-let of_float32 x = Tensor.of_lit Float32 x |> of_tensor
+let of_f32 x = of_typed_tensor (Tensor.Typed.F32.of_lit x)
+let of_f64 x = of_typed_tensor (Tensor.Typed.F64.of_lit x)
+let of_i64 x = of_typed_tensor (Tensor.Typed.I64.of_lit x)
+let of_float32 x = of_f32 (F32.unbox x)
 
-let scalar_exn expected t =
+let scalar_tensor_exn expected t =
   let dims = dims t in
   if not (Iarray.is_empty dims)
   then raise_s [%message "Value: expected a scalar" (dims : int iarray)];
-  to_typed_tensor_exn expected t |> Tensor.Typed.item
+  to_typed_tensor_exn expected t
 ;;
 
-let to_float32_exn t = scalar_exn Float32 t
+let to_f32_exn t = Tensor.Typed.F32.item (scalar_tensor_exn Float32 t)
+let to_f64_exn t = Tensor.Typed.F64.item (scalar_tensor_exn Float t)
+let to_i64_exn t = Tensor.Typed.I64.item (scalar_tensor_exn Int64 t)
+let to_float32_exn t = F32.box (to_f32_exn t)
 
 let to_float_exn t =
   match Type.Packed.float_exn (type_ t) with
-  | Float -> scalar_exn Float t
+  | Float -> F64.box (to_f64_exn t)
   | Float32 -> to_float32_exn t |> Float32.to_float
 ;;
 

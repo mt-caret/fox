@@ -56,7 +56,7 @@ let adam ~learning_rate (weights, (m, v)) gradients (correct_m, correct_v) =
   let m = moment m beta1 ~f:Fn.id in
   let v = moment v beta2 ~f:(fun g -> Value.mul g g) in
   let learning_rate = scalar learning_rate in
-  let epsilon = Value.of_float32 1e-8s in
+  let epsilon = Value.of_f32 #1e-8s in
   let weights =
     Map.mapi weights ~f:(fun ~key ~data:w ->
       let expand = Value.broadcast ~dims:(Value.dims w) in

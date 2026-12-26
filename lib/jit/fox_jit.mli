@@ -15,6 +15,9 @@ module type Ops = sig
   val indices : int iarray -> t
   val of_float : ?type_:Type.Precision.t -> float -> t
   val of_float32 : float32 -> t
+  val of_f32 : f32 -> t
+  val of_f64 : f64 -> t
+  val of_i64 : i64 -> t
 end
 
 (** [jit' ~f:(stateless (fun (module V) x -> V.O.(x + x))) ()] asks OxCaml to check the
