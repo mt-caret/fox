@@ -45,8 +45,8 @@ to sample without more updates. `-prompt` accepts characters from the
 training alphabet. Generation uses a fixed context and temperature 0.8.
 
 One RTX 4090 run went from 4.179 to 1.980 held-out cross-entropy in nats
-and from 1.83% to 41.24% accuracy. A second run restored at step 500
-finished with the same accuracy and a loss within 0.00002 of the first.
+and from 1.83% to 41.21% accuracy. A second run restored at step 500
+finished with the same accuracy and a loss within 0.000007 of the first.
 Floating-point GPU results can differ across executions.
 
 See [the benchmark](../../benchmarks/gpt/README.md) to compare blocking
