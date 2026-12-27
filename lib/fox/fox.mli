@@ -158,3 +158,37 @@ val grad_and_value
 val grad
   :  ('a -> Value.t, _, 'grad, 'both) Fn.descriptor
   -> ('a -> 'a, 'grad, 'grad, 'both) Fn.descriptor
+
+(** Compile a data-dependent branch. Each branch receives the same arguments, with labels
+    and currying preserved. The scalar Bool predicate is a runtime input. Both contracts
+    are checked when tracing. Only the selected branch executes and contributes index
+    checks. Pass [~check_indices:false] to clamp invalid indices without raising. *)
+val cond
+  :  ?client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?check_indices:bool
+  -> ?result:[ `Host | `Device ]
+  -> ?transfers:Fox_jit.Transfers.t
+  -> on_true:('a -> 'b, ('a, 'b, 'call, _, _) Fn.calls, _, _) Fn.descriptor
+  -> on_false:('a -> 'b, ('a, 'b, 'call, _, _) Fn.calls, _, _) Fn.descriptor
+  -> unit
+  -> predicate:Value.t
+  -> 'call
+
+(** [scan step] compiles a loop over the first tensor axis. [step ~carry ~input] returns
+    the next [~carry] and one [~output] slice. The compiled function returns the final
+    [~carry] and all stacked [~outputs]. Like [jit] and [cond], this runs at the outermost
+    level. For a hand-written step, the input spec must encode the carry first and the
+    input slice second. The step's carry contract checks [init] at trace time. Index
+    checks cover every executed iteration unless [~check_indices:false] is supplied.
+    Invalid indices still clamp. *)
+val scan
+  :  ?client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?check_indices:bool
+  -> ?result:[ `Host | `Device ]
+  -> ?transfers:Fox_jit.Transfers.t
+  -> ((carry:'a * input:Value.t) -> carry:'a * output:Value.t, _, _, _) Fn.descriptor
+  -> init:'a
+  -> Value.t
+  -> carry:'a * outputs:Value.t

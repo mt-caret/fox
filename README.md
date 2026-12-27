@@ -93,6 +93,51 @@ Pass changing weights, learning rates and random keys as inputs.
 If your function needs to read a reference on every call, use
 `~retrace:true`. Fox can still reuse compiled code for equivalent traces.
 
+### Compiled loops and branches
+
+`Fox.scan` compiles a `let%fox` step into a single XLA loop over the leading
+axis. Each step receives the current `~carry` and one `~input` slice and
+returns the next `~carry` and one `~output`. The loop returns the final
+`~carry` and the stacked `~outputs`.
+
+```ocaml
+open! Core
+open! Fox_core
+
+let%fox prefix ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+  : carry:(Value.t[@shape []]) * output:(Value.t[@shape []])
+  =
+  let carry = Value.add carry input in
+  ~carry, ~output:carry
+;;
+
+let run = Fox.scan prefix
+let xs = Value.of_tensor (Tensor.of_list Float [ 1.; 3.; 2. ])
+let ~carry:total, ~outputs:sums = run ~init:(Value.of_float 0.) xs
+(* total is 6 and sums contains [1; 4; 6]. *)
+```
+
+The step's `~carry` contract checks the initial state when Fox traces the
+loop. The state can be a tree. Its structure, shapes and element types stay
+fixed throughout the loop. An empty input returns the initial state and an
+empty stack of outputs.
+
+`Fox.cond ~on_true ~on_false ()` accepts two `let%fox` functions with the
+same arguments and output structure. Pass the resulting function a scalar
+Bool via `~predicate` followed by the branch arguments. Fox traces both
+branches and checks their output shapes and types. Only the selected
+branch contributes runtime bounds checks, including for captured indices.
+
+Both `Fox.cond` and `Fox.scan` check indices by default. A scan combines the
+checks from all executed iterations into one scalar read. Pass
+`~check_indices:false` to skip validation and its host read. Out-of-range
+indices still clamp to the nearest endpoint. Shape and type checks remain
+active.
+
+Use `scan` and `cond` as the outermost compilation step. You can compute a
+gradient inside a step or branch. Differentiating the compiled call and
+nesting it inside `jit` are unsupported.
+
 ## Examples
 
 After [building](#building), train a small model from scratch. The first run

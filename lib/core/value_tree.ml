@@ -6,6 +6,14 @@ module General = struct
     | Node of 'value t Map.M(String).t
   [@@deriving sexp, compare, hash, variants, quickcheck]
 
+  let pair a b = node (String.Map.of_alist_exn [ "fst", a; "snd", b ])
+
+  let get_exn (type value) (t : value t) name ~sexp_of_value =
+    match t with
+    | Leaf _ -> raise_s [%message "Unexpected leaf node" (t : value t) (name : string)]
+    | Node children -> Map.find_exn children name
+  ;;
+
   let rec length : _ t -> int = function
     | Leaf _ -> 1
     | Node children -> Map.data children |> List.sum (module Int) ~f:length
@@ -21,6 +29,7 @@ end
 type t = Value0.t General.t [@@deriving sexp_of]
 
 let node = General.node
+let pair = General.pair
 
 (* The extra node distinguishes [Some None] from [None] without adding a tensor. *)
 let of_option = function
@@ -35,12 +44,7 @@ let to_option_exn (t : t) =
   | Leaf _ | Node _ -> raise_s [%message "Expected an option node" (t : t)]
 ;;
 
-let get_exn (t : t) name =
-  match t with
-  | Leaf _ -> raise_s [%message "Unexpected leaf node" (t : t) (name : string)]
-  | Node children -> Map.find_exn children name
-;;
-
+let get_exn = General.get_exn ~sexp_of_value:Value0.sexp_of_t
 let of_value value = General.leaf value
 
 let to_value_exn : t -> Value0.t = function
@@ -63,6 +67,8 @@ module Def = struct
   let leaf_of_shape = General.leaf
   let leaf ~dims = leaf_of_shape { Shape.dims; type_ = T Float }
   let node = General.node
+  let pair = General.pair
+  let get_exn = General.get_exn ~sexp_of_value:Shape.sexp_of_t
   let create tree = General.map tree ~f:Value0.shape
   let length = General.length
   let flatten = flatten

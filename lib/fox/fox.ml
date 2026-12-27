@@ -292,3 +292,59 @@ let grad t =
     ~output:Core.Fn.id
     ~result:(fun _ dy -> dy)
 ;;
+
+let cond
+  (type a b c)
+  ?client
+  ?print_hlo
+  ?check_indices
+  ?result
+  ?transfers
+  ~(on_true : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
+  ~(on_false : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
+  ()
+  =
+  let (Fn.Fn fn) = on_true in
+  let call =
+    Fox_jit.cond
+      (Spec.treeable fn.input)
+      (Spec.treeable fn.output)
+      ?client
+      ?print_hlo
+      ?check_indices
+      ?result
+      ?transfers
+      ~on_true:(Fn.call on_true)
+      ~on_false:(Fn.call on_false)
+      ()
+    |> Staged.unstage
+  in
+  fun ~predicate -> fn.calls.curry (call ~predicate)
+;;
+
+let scan
+  (type a)
+  ?client
+  ?print_hlo
+  ?check_indices
+  ?result
+  ?transfers
+  (step : ((carry:a * input:Value.t) -> carry:a * output:Value.t, _, _, _) Fn.descriptor)
+  =
+  let pair =
+    Spec.map
+      (Fn.input step)
+      ~f:(fun (~carry, ~input) -> carry, input)
+      ~f_inverse:(fun (carry, input) -> ~carry, ~input)
+  in
+  Fox_jit.Private.scan_pair
+    (Spec.treeable pair)
+    ?client
+    ?print_hlo
+    ?check_indices
+    ?result
+    ?transfers
+    ~f:(fun ~carry ~input -> Fn.call step (~carry, ~input))
+    ()
+  |> Staged.unstage
+;;

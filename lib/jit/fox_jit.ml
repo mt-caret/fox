@@ -246,14 +246,7 @@ let xla_argmax builder (value, shape) ~dim ~keep_dims =
   |> X.reduce_min_iarray ~axes ~keep_dims
 ;;
 
-let xla_subcomp
-  ?(aliases = [])
-  (expr : Value.t Expr.t)
-  arguments
-  ~const_ops
-  ~builder
-  ~bounds
-  =
+let lower (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -308,7 +301,6 @@ let xla_subcomp
       let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
       propagate_nan var ~valid result
   in
-  (* Constant folding also sees through broadcasts and other operations on literals. *)
   let constants = Hash_set.create (module Expr.Var) in
   let divisors = Hash_set.create (module Expr.Var) in
   List.iter equations ~f:(fun { op; _ } ->
@@ -484,8 +476,13 @@ let xla_subcomp
     |> Nonempty_list.to_list
     |> List.unzip
   in
+  ops, shapes, indices_valid ~builder ~env bounds
+;;
+
+let xla_subcomp ~aliases expr arguments ~const_ops ~builder ~bounds =
+  let ops, shapes, valid = lower expr arguments ~const_ops ~builder ~bounds in
   let ops, shapes =
-    match indices_valid ~builder ~env bounds with
+    match valid with
     | None -> ops, shapes
     | Some valid -> ops @ [ valid ], shapes @ [ { Shape.dims = [::]; type_ = T Bool } ]
   in
@@ -593,9 +590,9 @@ let check_host_indices bounds var value =
 (* Replace small host captures with literal atoms before selecting executable variants.
    Each variant must see the same bits, even if the original host data later changes.
    Removing their variables also keeps donation aliases aligned with XLA parameters. *)
-let embed_small_captures expr =
+let embed_small_captures ?(keep = Value.On_id.Set.empty) expr =
   Expr.inline_consts expr ~f:(fun value ->
-    if is_device value
+    if is_device value || Set.mem keep value
     then None
     else
       Tensor.Private.copy_if_small (Value.to_tensor_exn value) ~max_bytes:1024
@@ -604,21 +601,25 @@ let embed_small_captures expr =
 
 (* Device captures keep their original owner so explicit release and donation remain
    observable. The trace owns only the uploads it made itself. *)
-let snapshot ?client ~transfers expr =
+let with_snapshot ?client ~transfers f =
   let uploaded = ref [] in
-  match
-    Expr.map_consts expr ~f:(fun value ->
-      if is_device value
-      then value
-      else (
-        let device = device_put ?client ~transfers value in
-        uploaded := device :: !uploaded;
-        device))
-  with
-  | expr -> expr
+  let snapshot value =
+    match is_device value with
+    | true -> value
+    | false ->
+      let device = device_put ?client ~transfers value in
+      uploaded := device :: !uploaded;
+      device
+  in
+  match f snapshot with
+  | result -> result
   | exception exn ->
     List.iter !uploaded ~f:release;
     raise exn
+;;
+
+let snapshot ?client ~transfers expr =
+  with_snapshot ?client ~transfers (fun f -> Expr.map_consts expr ~f)
 ;;
 
 let compile_for_host ?client ?print_hlo ~bounds expr =
@@ -758,6 +759,48 @@ let jit' ?client ?print_hlo ?retrace ?check_indices ?result ?donate ?transfers ~
     ?transfers
     ~f
     ()
+;;
+
+include Control.Make (struct
+    let parameter builder ~index shape =
+      fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
+    ;;
+
+    (* Keep checked index captures as parameters. A failing check belongs to the executed
+       branch or iteration, so it must not raise while tracing both branches. *)
+    let prepare ~check_indices expr =
+      let bounds = index_bounds ~check_indices expr in
+      let keep =
+        Map.fold bounds ~init:Value.On_id.Set.empty ~f:(fun ~key ~data:_ keep ->
+          match Map.find expr.Expr.consts key with
+          | None -> keep
+          | Some value -> Set.add keep value)
+      in
+      embed_small_captures ~keep expr, bounds
+    ;;
+
+    let snapshot ?client ~transfers captures =
+      with_snapshot ?client ~transfers (fun f -> List.map captures ~f)
+    ;;
+
+    let lower builder (expr : Value.t Expr.t) ~bounds ~arguments ~captures =
+      let pair var op = op, Expr.Var.shape var in
+      let arguments = List.map2_exn expr.parameters arguments ~f:pair in
+      let const_ops =
+        List.map2_exn (Map.keys expr.consts) captures ~f:(fun var op -> var, pair var op)
+        |> Expr.Var.Map.of_alist_exn
+      in
+      let ops, _, valid = lower expr arguments ~const_ops ~builder ~bounds in
+      ops, valid
+    ;;
+  end)
+
+module Private = struct
+  let scan_pair = scan_pair
+end
+
+let scan (type a) (module State : Treeable.S with type t = a) =
+  scan_pair (module Treeable.Tuple2 (State) (Value))
 ;;
 
 let foo x = Value.O.(x * (x + Value.of_float 3.))

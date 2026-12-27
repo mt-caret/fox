@@ -98,3 +98,52 @@ val xla_callable
   -> (Tensor.t list -> Tensor.t list -> Tensor.t Nonempty_list.t) Staged.t
 
 val donation_aliases : 'a Expr.t -> Openxla.Computation.alias list
+
+(** Trace both branches once per typed input tree, then run only the selected branch on
+    the device. The predicate is a scalar Bool. Branches must return the same tree of
+    shapes and types. Only the selected branch contributes index checks, including checks
+    on captured indices. [~check_indices:false] skips validation and keeps index clamping.
+    As with [jit], call the staged function outside a trace. *)
+val cond
+  :  (module Treeable.S with type t = 'a)
+  -> (module Treeable.S with type t = 'b)
+  -> ?client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?check_indices:bool
+  -> ?result:[ `Host | `Device ]
+  -> ?transfers:Transfers.t
+  -> on_true:('a -> 'b)
+  -> on_false:('a -> 'b)
+  -> unit
+  -> (predicate:Value.t -> 'a -> 'b) Staged.t
+
+(** [scan state ~f ()] stages a loop over the leading axis of a tensor. Each iteration
+    calls [f ~carry ~input] to produce the next [~carry] and one [~output] slice. The
+    carry tree, shapes and types must be invariant. Returns the final [~carry] and stacked
+    [~outputs]. The body is traced even for an empty leading axis. By default, a single
+    scalar reports index errors from all executed iterations. Pass [~check_indices:false]
+    to skip this check and keep index clamping. This is a standalone compiled loop. *)
+val scan
+  :  (module Treeable.S with type t = 'a)
+  -> ?client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?check_indices:bool
+  -> ?result:[ `Host | `Device ]
+  -> ?transfers:Transfers.t
+  -> f:(carry:'a -> input:Value.t -> carry:'a * output:Value.t)
+  -> unit
+  -> (init:'a -> Value.t -> carry:'a * outputs:Value.t) Staged.t
+
+module Private : sig
+  (** [Fox.scan] already has a dictionary for the pair of carry and input. *)
+  val scan_pair
+    :  (module Treeable.S with type t = 'a * Value.t)
+    -> ?client:Openxla.Client.t
+    -> ?print_hlo:bool
+    -> ?check_indices:bool
+    -> ?result:[ `Host | `Device ]
+    -> ?transfers:Transfers.t
+    -> f:(carry:'a -> input:Value.t -> carry:'a * output:Value.t)
+    -> unit
+    -> (init:'a -> Value.t -> carry:'a * outputs:Value.t) Staged.t
+end
