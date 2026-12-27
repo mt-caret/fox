@@ -10,6 +10,7 @@ open Openxla
 let release_independent_handles client host =
   let b = Buffer.of_bigarray client host in
   let other = Buffer.retain (borrow_ b) in
+  Buffer.await_ready (borrow_ b);
   ignore (Buffer.shape (borrow_ b));
   Buffer.release b;
   Buffer.release other

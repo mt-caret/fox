@@ -58,6 +58,9 @@ let scopes client e (retained @ local) =
   let escaped =
     Buffer.with_scope_unique (fun scope ->
       let x = Buffer.of_bigarray_in scope client (host ()) in
+      Buffer.await_ready x;
+      Buffer.await_ready x;
+      assert (Buffer.reference_count x = 1);
       let ys = Executable.run_in scope e (stack_ [: x :]) in
       let first = ys.:(0) in
       let second = ys.:(1) in
@@ -68,6 +71,7 @@ let scopes client e (retained @ local) =
   in
   assert (Buffer.reference_count (borrow_ escaped) = 1);
   Stdlib.Gc.compact ();
+  Buffer.await_ready (borrow_ escaped);
   check (borrow_ escaped);
   let results =
     let x = borrow_ escaped in

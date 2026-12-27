@@ -38,6 +38,7 @@ val buffer_release : buffer @ local -> unit
 val buffer_reference_count : buffer @ local -> int
 val buffer_donated_parameter : buffer @ local -> int
 val buffer_shape : buffer @ local -> shape
+val buffer_await_ready : buffer @ local -> unit
 val buffer_copy : buffer @ local -> ('a, 'b) host -> bool -> unit
 val builder : string -> builder
 val parameter : builder -> int -> int iarray @ local -> int -> string -> op
@@ -48,6 +49,7 @@ val scalar_s32 : builder -> i32 -> op
 val scalar_s64 : builder -> i64 -> op
 val scalar_pred : builder -> bool -> op
 val binary : int -> op -> op -> op
+val dot : precision:int -> batched:bool -> f32_output:bool -> op -> op -> op
 val unary : int -> op -> op
 val select : op -> op -> op -> op
 val slice : op -> int iarray @ local -> int iarray @ local -> int iarray @ local -> op

@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 7
+#define OX_ABI_VERSION 8
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -25,10 +25,10 @@ static inline int ox_width(int dtype) {
     default: return 0;
   }
 }
+enum ox_precision { OX_DEFAULT, OX_HIGH, OX_HIGHEST };
 enum ox_binary {
-  OX_ADD, OX_SUB, OX_MUL, OX_DIV, OX_MIN, OX_MAX, OX_DOT,
-  OX_EQ, OX_NE, OX_LT, OX_LE, OX_GT, OX_GE, OX_AND, OX_OR, OX_XOR, OX_POW,
-  OX_BATCH_MATMUL, OX_MATMUL_F32
+  OX_ADD, OX_SUB, OX_MUL, OX_DIV, OX_MIN, OX_MAX,
+  OX_EQ, OX_NE, OX_LT, OX_LE, OX_GT, OX_GE, OX_AND, OX_OR, OX_XOR, OX_POW
 };
 enum ox_unary {
   OX_NEG, OX_EXP, OX_LOG, OX_TANH, OX_SQRT, OX_ABS,
@@ -66,6 +66,7 @@ typedef struct {
   int64_t (*buffer_reference_count)(void *buffer);
   int (*buffer_donated_parameter)(void *buffer, int *parameter);
   int (*buffer_shape)(void *buffer, ox_shape *out);
+  int (*buffer_await_ready)(void *buffer);
   int (*buffer_copy)(void *buffer, void *data, size_t bytes);
   int (*builder_create)(const char *name, void **out);
   int (*parameter)(void *builder, int64_t index, const ox_shape *shape,
@@ -73,6 +74,7 @@ typedef struct {
   int (*constant)(void *builder, const ox_shape *shape, const void *data,
                   size_t bytes, void **out);
   int (*binary)(int operation, void *lhs, void *rhs, void **out);
+  int (*dot)(int precision, int batched, int f32_output, void *lhs, void *rhs, void **out);
   int (*unary)(int operation, void *operand, void **out);
   int (*select)(void *mask, void *when_true, void *when_false, void **out);
   int (*slice)(void *operand, int rank, const int64_t *starts, const int64_t *limits,
