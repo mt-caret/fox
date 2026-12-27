@@ -66,14 +66,66 @@ let run client =
   invalid [| 2; 2; 3 |] [| 2; 1; 2 |]
 ;;
 
+let check_hlo computation ~precision =
+  let hlo = Computation.to_hlo_text computation in
+  let dots =
+    String.split_lines hlo |> List.filter ~f:(String.is_substring ~substring:" dot(")
+  in
+  assert (not (List.is_empty dots));
+  List.iter dots ~f:(fun line ->
+    let matches =
+      match precision with
+      | `Default -> not (String.is_substring line ~substring:"operand_precision=")
+      | `High -> String.is_substring line ~substring:"operand_precision={high,high}"
+      | `Highest ->
+        String.is_substring line ~substring:"operand_precision={highest,highest}"
+    in
+    if not matches then failwith [%string "Unexpected dot precision in %{line}"])
+;;
+
+let precision client =
+  List.iter [ `Default; `High; `Highest ] ~f:(fun precision ->
+    let b = Builder.create "dot_precision" in
+    let v = Op.parameter b ~index:0 (Shape.create_iarray F32 [: 4 :]) in
+    let m = Op.parameter b ~index:1 (Shape.create_iarray F32 [: 3; 2; 4 :]) in
+    let products =
+      Computation.tuple_iarray
+        [: Op.dot ~precision v v; Op.matmul ~precision v v; Op.matmul ~precision m v :]
+    in
+    check_hlo products ~precision);
+  let b = Builder.create "highest_precision" in
+  let x = Op.parameter b ~index:0 (Shape.create_iarray F32 [: 2; 64; 384 :]) in
+  let w = Op.parameter b ~index:1 (Shape.create_iarray F32 [: 384; 128 :]) in
+  let product = Computation.build (Op.matmul ~precision:`Highest x w) in
+  let executable = Executable.compile client product in
+  (* The sum of 384 copies of 1 + 2^-12 is exact in F32. Rounding the inputs to TF32 first
+     would give 384. *)
+  Buffer.with_scope (fun scope ->
+    let input dims value =
+      let array = Genarray.create float32 c_layout dims in
+      Genarray.fill array value;
+      array
+    in
+    let left =
+      Buffer.of_bigarray_in scope client (input [| 2; 64; 384 |] 1.000244140625)
+    in
+    let right = Buffer.of_bigarray_in scope client (input [| 384; 128 |] 1.) in
+    let results = Executable.run_in scope executable (stack_ [: left; right :]) in
+    let values = Buffer.to_bigarray results.:(0) ~kind:float32 in
+    [%test_eq: float] (Genarray.get values [| 1; 63; 127 |]) 384.09375)
+;;
+
 let bf16 client =
   let builder = Builder.create "matmul_f32" in
   let vector = Op.parameter builder ~index:0 (Shape.create_iarray BF16 [: 2 :]) in
   let matrices = Op.broadcast_in_dim_iarray vector ~dims:[: 2; 1; 2 :] ~axes:[: 2 :] in
   let outputs =
     Computation.tuple_iarray
-      [: Op.matmul_f32 vector vector; Op.matmul_f32 matrices vector :]
+      [: Op.matmul_f32 ~precision:`Highest vector vector
+       ; Op.matmul_f32 ~precision:`Highest matrices vector
+      :]
   in
+  check_hlo outputs ~precision:`Highest;
   let executable = Executable.compile client outputs in
   (* 16 * 16 + 1 = 257, halfway between two adjacent BF16 values. *)
   let bits = Array1.of_array int16_unsigned c_layout [| 0x4180; 0x3f80 |] in

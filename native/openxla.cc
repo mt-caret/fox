@@ -7,6 +7,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -295,6 +296,12 @@ int BufferShape(void* handle, ox_shape* out) {
     return ExportShape(buffer->value->on_device_shape(), out);
   });
 }
+int BufferAwaitReady(void* handle) {
+  return Guard([&]() -> absl::Status {
+    TRY(buffer, Borrow(handle));
+    return buffer->value->GetReadyFuture().Await();
+  });
+}
 int BufferCopy(void* handle, void* data, size_t bytes) {
   return Guard([&]() -> absl::Status {
     TRY(buffer, Borrow(handle));
@@ -351,35 +358,6 @@ int Binary(int operation, void* lhs, void* rhs, void** out) {
       case OX_DIV: value = xla::Div(a.value, b.value); break;
       case OX_MIN: value = xla::Min(a.value, b.value); break;
       case OX_MAX: value = xla::Max(a.value, b.value); break;
-      case OX_DOT: value = xla::Dot(a.value, b.value); break;
-      case OX_MATMUL_F32:
-      case OX_BATCH_MATMUL: {
-        // The OCaml side already broadcast both operands to the same batch shape.
-        TRY(left, a.builder->value.GetShape(a.value));
-        TRY(right, b.builder->value.GetShape(b.value));
-        const int rank = left.dimensions().size();
-        if (operation == OX_MATMUL_F32) {
-          if (left.element_type() != xla::BF16 || right.element_type() != xla::BF16)
-            return Invalid("matmul_f32 expects two BF16 operands");
-          if (rank <= 2 && right.dimensions().size() <= 2) {
-            value = xla::Dot(a.value, b.value, nullptr, xla::F32);
-            break;
-          }
-        }
-        if (rank < 3 || left.dimensions().size() != right.dimensions().size())
-          return Invalid("Batched matrix multiplication requires matching ranks of at least three");
-        xla::DotDimensionNumbers dims;
-        for (int i = 0; i < rank - 2; ++i) {
-          dims.add_lhs_batch_dimensions(i);
-          dims.add_rhs_batch_dimensions(i);
-        }
-        dims.add_lhs_contracting_dimensions(rank - 1);
-        dims.add_rhs_contracting_dimensions(rank - 2);
-        value = operation == OX_MATMUL_F32
-                    ? xla::DotGeneral(a.value, b.value, dims, nullptr, xla::F32)
-                    : xla::DotGeneral(a.value, b.value, dims);
-        break;
-      }
       case OX_EQ: value = xla::Eq(a.value, b.value); break;
       case OX_NE: value = xla::Ne(a.value, b.value); break;
       case OX_LT: value = xla::Lt(a.value, b.value); break;
@@ -393,6 +371,49 @@ int Binary(int operation, void* lhs, void* rhs, void** out) {
       default: return Invalid("Unknown binary operation");
     }
     return SaveOp(a.builder, value, out);
+  });
+}
+int Dot(int precision, int batched, int f32_output, void* lhs, void* rhs, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& a = *static_cast<Op*>(lhs);
+    auto& b = *static_cast<Op*>(rhs);
+    if (a.builder != b.builder) return Invalid("Operands belong to different builders");
+    CHECK_STATUS(Active(a.builder));
+
+    xla::PrecisionConfig config;
+    xla::PrecisionConfig::Precision level;
+    switch (precision) {
+      case OX_DEFAULT: level = xla::PrecisionConfig::DEFAULT; break;
+      case OX_HIGH: level = xla::PrecisionConfig::HIGH; break;
+      case OX_HIGHEST: level = xla::PrecisionConfig::HIGHEST; break;
+      default: return Invalid("Unknown dot precision");
+    }
+    config.add_operand_precision(level);
+    config.add_operand_precision(level);
+
+    TRY(left, a.builder->value.GetShape(a.value));
+    TRY(right, b.builder->value.GetShape(b.value));
+    std::optional<xla::PrimitiveType> output;
+    if (f32_output) {
+      if (left.element_type() != xla::BF16 || right.element_type() != xla::BF16)
+        return Invalid("matmul_f32 expects two BF16 operands");
+      output = xla::F32;
+    }
+    if (!batched)
+      return SaveOp(a.builder, xla::Dot(a.value, b.value, &config, output), out);
+
+    // The OCaml side already broadcast both operands to the same batch shape.
+    const int rank = left.dimensions().size();
+    if (rank < 3 || left.dimensions().size() != right.dimensions().size())
+      return Invalid("Batched matrix multiplication requires matching ranks of at least three");
+    xla::DotDimensionNumbers dims;
+    for (int i = 0; i < rank - 2; ++i) {
+      dims.add_lhs_batch_dimensions(i);
+      dims.add_rhs_batch_dimensions(i);
+    }
+    dims.add_lhs_contracting_dimensions(rank - 1);
+    dims.add_rhs_contracting_dimensions(rank - 2);
+    return SaveOp(a.builder, xla::DotGeneral(a.value, b.value, dims, &config, output), out);
   });
 }
 int Unary(int operation, void* operand, void** out) {
@@ -866,8 +887,8 @@ int Execute(void* executable, const ox_argument* arguments, int count, void** ou
 const ox_api api = {
     sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientInfo, ClientDeviceCount,
     ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
-    BufferDonatedParameter, BufferShape, BufferCopy, BuilderCreate, Parameter, Constant,
-    Binary, Unary, Select, Slice, Gather, IndexAdd, Concatenate, Reshape, Transpose,
+    BufferDonatedParameter, BufferShape, BufferAwaitReady, BufferCopy, BuilderCreate,
+    Parameter, Constant, Binary, Dot, Unary, Select, Slice, Gather, IndexAdd, Concatenate, Reshape, Transpose,
     Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
     WhileLoop, TupleSize, Conditional, DynamicUpdateSlice};

@@ -134,6 +134,10 @@ module Buffer : sig @@ portable
 
   val shape : t @ local -> Shape.t
 
+  (** Wait for pending work, including asynchronous uploads, without copying data back to
+      the host. The runtime lock is released while waiting. *)
+  val await_ready : t @ local -> unit
+
   (** Acquire an independent owner of the same device buffer without copying tensor data.
       Use this to keep a result beyond the end of a scope. *)
   val retain : t @ local -> t @ unique
@@ -221,18 +225,21 @@ module Op : sig
   (** Elementwise arithmetic accepts equal shapes or a scalar operand. *)
   val pow : t -> t -> t
 
-  (** XLA Dot for vectors and matrices. *)
-  val dot : t -> t -> t
+  (** XLA Dot for vectors and matrices. The optional [precision] applies to both operands.
+      [`Default] lets XLA choose the precision, which may include TF32 on NVIDIA GPUs.
+      [`High] and [`Highest] request increasing precision. This setting leaves the operand
+      and result types unchanged. *)
+  val dot : ?precision:[ `Default | `High | `Highest ] -> t -> t -> t
 
   (** Multiply the last two dimensions as matrices. Leading batch dimensions align from
       the right and must match or have size one. A vector acts as a row on the left or a
       column on the right, with that extra dimension removed from the result. Two vectors
-      give a scalar. *)
-  val matmul : t -> t -> t
+      give a scalar. [precision] is as in [dot]. *)
+  val matmul : ?precision:[ `Default | `High | `Highest ] -> t -> t -> t
 
   (** Same shapes as [matmul], with two [BF16] operands and an [F32] result. XLA receives
-      the output precision on the dot operation before rounding. *)
-  val matmul_f32 : t -> t -> t
+      the output type on the dot operation before rounding. [precision] is as in [dot]. *)
+  val matmul_f32 : ?precision:[ `Default | `High | `Highest ] -> t -> t -> t
 
   val eq : t -> t -> t
   val ne : t -> t -> t

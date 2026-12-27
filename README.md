@@ -65,6 +65,16 @@ output at build time and pass `Donate` at execution time. The
 [donation example](docs/building.md#buffer-donation) shows how to keep
 other inputs available.
 
+For matrix products, ``Op.matmul ~precision:`Highest x w`` requests XLA's
+highest operand precision. The default lets the backend choose and may
+use TF32 for float32 inputs on NVIDIA GPUs. The same option applies to
+`Op.dot` and `Op.matmul_f32`. The latter still returns float32 for bfloat16
+operands.
+
+To time an upload separately from execution, call `Buffer.await_ready` on
+the uploaded buffer before starting the execution timer. This waits for
+the device without transferring the result back to the host.
+
 ## License
 
 MIT. This project grew out of a source-build experiment in

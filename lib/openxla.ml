@@ -180,6 +180,7 @@ module Buffer = struct
     { Raw.handle = Raw.buffer client array true }
   ;;
 
+  let await_ready = Raw.buffer_await_ready
   let shape (t @ local) = Shape.of_raw (Raw.buffer_shape t)
 
   let copy (t @ local) kind ~bf16_bits =
@@ -294,17 +295,16 @@ module Op = struct
   let div = Raw.binary 3
   let min = Raw.binary 4
   let max = Raw.binary 5
-  let dot = Raw.binary 6
-  let eq = Raw.binary 7
-  let ne = Raw.binary 8
-  let lt = Raw.binary 9
-  let le = Raw.binary 10
-  let gt = Raw.binary 11
-  let ge = Raw.binary 12
-  let bit_and = Raw.binary 13
-  let bit_or = Raw.binary 14
-  let bit_xor = Raw.binary 15
-  let pow = Raw.binary 16
+  let eq = Raw.binary 6
+  let ne = Raw.binary 7
+  let lt = Raw.binary 8
+  let le = Raw.binary 9
+  let gt = Raw.binary 10
+  let ge = Raw.binary 11
+  let bit_and = Raw.binary 12
+  let bit_or = Raw.binary 13
+  let bit_xor = Raw.binary 14
+  let pow = Raw.binary 15
   let select ~mask ~on_true ~on_false = Raw.select mask on_true on_false
   let neg = Raw.unary 0
   let exp = Raw.unary 1
@@ -590,7 +590,18 @@ module Op = struct
   let softmax = normalize ~logarithmic:false
   let log_softmax = normalize ~logarithmic:true
 
-  let matmul_with ~dot ~batched lhs rhs =
+  let precision_code = function
+    | `Default -> 0
+    | `High -> 1
+    | `Highest -> 2
+  ;;
+
+  let dot ?(precision = `Default) lhs rhs =
+    Raw.dot ~precision:(precision_code precision) ~batched:false ~f32_output:false lhs rhs
+  ;;
+
+  let matmul_with ~f32_output ?(precision = `Default) lhs rhs =
+    let precision = precision_code precision in
     let left = Shape.dims_iarray (shape lhs)
     and right = Shape.dims_iarray (shape rhs) in
     let l = Iarray.length left
@@ -598,7 +609,7 @@ module Op = struct
     if l = 0 || r = 0 then invalid_arg "Openxla.Op.matmul: scalar operand";
     let rank = Int.max l r in
     if rank <= 2
-    then dot lhs rhs
+    then Raw.dot ~precision ~batched:false ~f32_output lhs rhs
     else (
       let m = if l = 1 then 1 else Iarray.get left (l - 2) in
       let k = Iarray.get left (l - 1) in
@@ -634,7 +645,7 @@ module Op = struct
          the synthetic matrix dimension is removed afterwards. *)
       let a = expand lhs left m k ~vector_axis:(rank - 1) in
       let b = expand rhs right k n ~vector_axis:(rank - 2) in
-      let result = batched a b in
+      let result = Raw.dot ~precision ~batched:true ~f32_output a b in
       if l = 1
       then reshape_iarray result (Iarray.append batch [: n :])
       else if r = 1
@@ -642,12 +653,8 @@ module Op = struct
       else result)
   ;;
 
-  let matmul = matmul_with ~dot ~batched:(Raw.binary 17)
-
-  let matmul_f32 =
-    let dot = Raw.binary 18 in
-    matmul_with ~dot ~batched:dot
-  ;;
+  let matmul = matmul_with ~f32_output:false
+  let matmul_f32 = matmul_with ~f32_output:true
 end
 
 module Computation = struct

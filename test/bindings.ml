@@ -546,6 +546,7 @@ let () =
       [ ("vector addition and executable reuse", fun () -> vector_add client)
       ; ("matrix multiplication, transpose and reductions", fun () -> matrix_math client)
       ; ("batched matrix products and vectors", fun () -> Batched.run client)
+      ; ("dot and matmul precision", fun () -> Batched.precision client)
       ; ("BF16 matrix products with F32 results", fun () -> Batched.bf16 client)
       ; ("structured control flow", fun () -> Control_flow.run client)
       ; ( "slicing, concatenation, index selection and addition"

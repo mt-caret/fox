@@ -229,6 +229,14 @@ let buffer_shape (buffer @ local) =
      : shape value)]
 ;;
 
+let buffer_await_ready (buffer @ local) =
+  [%c.alloc
+    {|
+    void *b = get_buffer(%{buffer:buffer local_value});
+    BLOCKING_CALL(api->buffer_await_ready(b));
+  |}]
+;;
+
 let buffer_copy (buffer @ local) array bf16_bits =
   [%c.alloc
     {|
@@ -424,6 +432,15 @@ let binary operation lhs rhs =
   [%c.alloc
     ({|
     RETURN_OP(binary, Int_val(%{operation:int value}), OP(%{lhs:op value}), OP(%{rhs:op value}));
+  |}
+     : op value)]
+;;
+
+let dot ~precision ~batched ~f32_output lhs rhs =
+  [%c.alloc
+    ({|
+    RETURN_OP(dot, Int_val(%{precision:int value}), Bool_val(%{batched:bool value}),
+              Bool_val(%{f32_output:bool value}), OP(%{lhs:op value}), OP(%{rhs:op value}));
   |}
      : op value)]
 ;;
