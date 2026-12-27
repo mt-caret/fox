@@ -9,10 +9,11 @@ for the checked shape declarations in the example below.
 | [fox.nn](nn/fox_nn.mli) | Linear projections, embeddings, layer normalization, attention and activations |
 | [fox.loss](loss/fox_loss.mli) | Dense and sparse classification, binary cross-entropy and squared error |
 | [fox.random](random/fox_random.mli) | Splittable keys, Gaussian and Xavier initialization, dropout |
+| [fox.optim](optim/fox_optim.mli) | SGD, Adam, AdamW, global gradient clipping and cosine decay |
 
 ## Layers and losses as Fox functions
 
-Layers, losses and dropout expose their shape contracts
+Layers, losses, dropout and optimizer updates expose their shape contracts
 through `val%fox`. Pass a layer directly to `Fox.jit` or a scalar loss over
 floating-point inputs to `Fox.grad`.
 For example, `let project = Fox.jit (Fox_nn.linear ())` takes a layer with
@@ -22,7 +23,7 @@ pass it before `()`. The weight, bias and input are dynamic tensors.
 
 Use `[@fox]` when calling a layer inside another Fox function. Eager calls
 and JIT tracing both check the layer's input and output shapes. Host-side
-initializers are ordinary OCaml functions.
+initializers and schedules are ordinary OCaml functions.
 
 ## A classifier with dropout
 
@@ -65,3 +66,14 @@ example, it reshapes a `[8; 64; 384]` input into `[512; 384]`, multiplies it
 by the shared weight matrix once and restores the batch and sequence axes.
 Attention still uses separate products for each head. Both layers accept
 the same optional precision request as `Value.matmul`.
+
+## Training state
+
+Define `module Opt = Fox_optim.Make (Params)` for a tree of floating-point
+parameters of one precision. Call `Opt.init` once to pair the parameters
+with zero moments. The state is a labelled tuple of `params`, `first_moment`
+and `second_moment`. The two bias corrections carry the same moment labels.
+Compile AdamW using
+`let update = Fox.jit (Opt.adamw ~weight_decay:0.1 ())`. Pass the tensors
+to `update ~learning_rate ~corrections ~gradients state`. Each
+update returns a new state that can replace a donated input.
