@@ -25,11 +25,13 @@ let check_attention client input ~is_finite =
     Value.concat [ first; last ] ~dim:1 |> Value.sum
   in
   let f x = grad_and_value' ~f:loss ~x in
-  let reference, reference_grad = eval ~f:(fun () -> f x) in
-  let run =
-    Staged.unstage (Fox_jit.jit (module Value) (module Value.Tuple2) ~client ~f ())
+  let ~value:reference, ~gradient:reference_grad =
+    eval ~f:(fun () -> grad_and_value' ~f:loss ~x)
   in
-  let result, gradient = run x in
+  let run =
+    Staged.unstage (Fox_jit.jit (module Value) (module Value.With_gradient) ~client ~f ())
+  in
+  let ~value:result, ~gradient = run x in
   assert (Float.is_finite (Value.to_float_exn result));
   let type_ = Tensor.Typed.type_ input in
   Tensor.Typed.iter (Value.to_typed_tensor_exn type_ gradient) ~f:(fun x ->
@@ -46,7 +48,7 @@ let check_indices client =
     grad_and_value' ~x:table ~f:(fun x -> Value.gather x ~dim:0 ~indices |> Value.sum)
   in
   let run =
-    Staged.unstage (Fox_jit.jit (module Input) (module Value.Tuple2) ~client ~f ())
+    Staged.unstage (Fox_jit.jit (module Input) (module Value.With_gradient) ~client ~f ())
   in
   let batch bit =
     ( Value.of_tensor (Tensor.of_list Float [ 3.; 5. ])
@@ -56,7 +58,7 @@ let check_indices client =
   (match run (batch true) with
    | exception Invalid_argument _ -> ()
    | _ -> failwith "CUDA accepted an out-of-bounds index");
-  let loss, gradient = run (batch false) in
+  let ~value:loss, ~gradient = run (batch false) in
   check loss ~expected:(Tensor.of_lit Float 10.);
   check gradient ~expected:(Tensor.of_list Float [ 0.; 2. ]);
   List.iter [ loss; gradient ] ~f:Fox_jit.release

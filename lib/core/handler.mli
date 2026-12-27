@@ -12,13 +12,13 @@ val jvp
   -> f:('in_ -> 'out)
   -> primals:'in_
   -> tangents:'in_
-  -> 'out * 'out
+  -> value:'out * tangent:'out
 
 val jvp'
   :  f:(Value.t -> Value.t)
   -> primal:Value.t
   -> tangent:Value.t
-  -> Value.t * Value.t
+  -> value:Value.t * tangent:Value.t
 
 (** The derivative of a scalar [f] at [x] (its tangent for a unit input tangent). *)
 val derivative : f:(Value.t -> Value.t) -> x:Value.t -> Value.t
@@ -76,9 +76,12 @@ val grad_and_value
   :  (module Treeable_intf.S with type t = 'in_)
   -> f:('in_ -> Value.t)
   -> x:'in_
-  -> Value.t * 'in_
+  -> value:Value.t * gradient:'in_
 
-val grad_and_value' : f:(Value.t -> Value.t) -> x:Value.t -> Value.t * Value.t
+val grad_and_value'
+  :  f:(Value.t -> Value.t)
+  -> x:Value.t
+  -> value:Value.t * gradient:Value.t
 
 val grad
   :  (module Treeable_intf.S with type t = 'in_)

@@ -560,15 +560,22 @@ let descriptor_type ~loc fixed dynamic output =
         ~loc
         (List.map (fun a -> tuple_label a.label, packed_type a) args)
   in
+  let pair value label derivative =
+    Ppxlib_jane.Ast_builder.Default.ptyp_tuple
+      ~loc
+      [ Some "value", value; Some label, derivative ]
+  in
   let calls result =
     let call = arrows dynamic result in
-    let jvp = arrows dynamic [%type: tangents:[%t input] -> [%t result] * [%t result]] in
+    let jvp =
+      arrows dynamic [%type: tangents:[%t input] -> [%t pair result "tangent" result]]
+    in
     let vjp =
-      arrows dynamic [%type: cotangents:[%t result] -> [%t result] * [%t input]]
+      arrows dynamic [%type: cotangents:[%t result] -> [%t pair result "cotangent" input]]
     in
     [%type: ([%t input], [%t result], [%t call], [%t jvp], [%t vjp]) Fox.Fn.calls]
   in
-  let both = [%type: Fox_core.Value.t * [%t input]] in
+  let both = pair [%type: Fox_core.Value.t] "gradient" input in
   arrows
     fixed
     [%type:

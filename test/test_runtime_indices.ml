@@ -15,10 +15,15 @@ let%expect_test "token batches reuse a compiled lookup and its sparse gradient" 
   in
   let run =
     Staged.unstage
-      (Fox_jit.jit (module Value.Tuple2) (module Value.Tuple2) ~print_hlo:true ~f ())
+      (Fox_jit.jit
+         (module Value.Tuple2)
+         (module Value.With_gradient)
+         ~print_hlo:true
+         ~f
+         ())
   in
   let batch indices =
-    let loss, gradient = run (table, ids indices) in
+    let ~value:loss, ~gradient = run (table, ids indices) in
     let compilations =
       [%expect.output]
       |> String.split_lines
@@ -26,15 +31,13 @@ let%expect_test "token batches reuse a compiled lookup and its sparse gradient" 
     in
     compilations, Value.to_float_exn loss, Value.to_tensor_exn gradient
   in
-  let first = batch [ [ 2L; 1L ]; [ 2L; 0L ] ] in
-  let second = batch [ [ 0L; 3L ]; [ 3L; 0L ] ] in
-  let shorter = batch [ [ 0L; 1L ] ] in
-  print_s [%sexp ([ first; second; shorter ] : (int * float * Tensor.t) list)];
-  [%expect
-    {|
-    ((1 99 ((1 1) (1 1) (2 2) (0 0))) (0 110 ((2 2) (0 0) (0 0) (2 2)))
-     (1 33 ((1 1) (1 1) (0 0) (0 0))))
-    |}]
+  let show indices = print_s [%sexp (batch indices : int * float * Tensor.t)] in
+  show [ [ 2L; 1L ]; [ 2L; 0L ] ];
+  [%expect {| (1 99 ((1 1) (1 1) (2 2) (0 0))) |}];
+  show [ [ 0L; 3L ]; [ 3L; 0L ] ];
+  [%expect {| (0 110 ((2 2) (0 0) (0 0) (2 2))) |}];
+  show [ [ 0L; 1L ] ];
+  [%expect {| (1 33 ((1 1) (1 1) (0 0) (0 0))) |}]
 ;;
 
 let%expect_test "index tensors replace an axis, including scalar and empty indices" =

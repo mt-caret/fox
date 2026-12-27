@@ -67,8 +67,8 @@ let jvp
     |> List.unzip
   in
   let out_tree_def = Set_once.get_exn out_tree_def in
-  ( Out.t_of_tree (Value_tree.unflatten primals ~def:out_tree_def)
-  , Out.t_of_tree (Value_tree.unflatten tangents ~def:out_tree_def) )
+  ( ~value:(Out.t_of_tree (Value_tree.unflatten primals ~def:out_tree_def))
+  , ~tangent:(Out.t_of_tree (Value_tree.unflatten tangents ~def:out_tree_def)) )
 ;;
 
 let jvp' ~f ~primal ~tangent =
@@ -76,9 +76,7 @@ let jvp' ~f ~primal ~tangent =
 ;;
 
 let derivative ~f ~x =
-  let (_primal : Value.t), tangent =
-    jvp' ~f ~primal:x ~tangent:(Value.scalar_like x 1.)
-  in
+  let ~value:_, ~tangent = jvp' ~f ~primal:x ~tangent:(Value.scalar_like x 1.) in
   tangent
 ;;
 
@@ -192,7 +190,7 @@ let linearize
   let primal_outputs, expr =
     partially_apply_expr_flat inputs ~f:(fun inputs ->
       let #(primals, tangents) = List.split_n inputs primals_length in
-      let out_primal, out_tangent =
+      let ~value:out_primal, ~tangent:out_tangent =
         jvp
           (module In)
           (module Out)
@@ -448,7 +446,7 @@ let vjp
   let primal_outputs, expr =
     partially_apply_expr_flat inputs ~f:(fun inputs ->
       let #(primals, tangents) = List.split_n inputs primals_length in
-      let out_primal, out_tangent =
+      let ~value:out_primal, ~tangent:out_tangent =
         jvp
           (module In)
           (module Out)
@@ -502,13 +500,13 @@ let grad_and_value
   ~x
   =
   let y, f_vjp = vjp (module In) (module Value) ~f ~primals:x in
-  y, f_vjp (Value.scalar_like y 1.)
+  ~value:y, ~gradient:(f_vjp (Value.scalar_like y 1.))
 ;;
 
 let grad_and_value' ~f ~x = grad_and_value (module Value) ~f ~x
 
 let grad module_ ~f ~x =
-  let _y, grad = grad_and_value module_ ~f ~x in
+  let ~value:_, ~gradient:grad = grad_and_value module_ ~f ~x in
   grad
 ;;
 

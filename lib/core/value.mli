@@ -96,3 +96,6 @@ module Private : sig
       when both descriptors use the same payload type. *)
   val buffer : 'a Backend.t -> t -> 'a option
 end
+
+module With_tangent : Treeable.S with type t = value:t * tangent:t
+module With_gradient : Treeable.S with type t = value:t * gradient:t

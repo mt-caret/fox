@@ -138,18 +138,19 @@ let%fox loss_and_grad
   (model : Model.t)
   ~(x : (Value.t[@shape [ batch; 784 ]]))
   ~(y : (Value.t[@shape [ batch; 10 ]]))
-  : (Value.t[@shape []]) * Model.t
+  : loss:(Value.t[@shape []]) * gradient:Model.t
   =
   let step =
     Fox.grad_and_value
       [%fox
         fun [@name "objective"] (params : Model.t) : Value.t -> (loss [@fox]) params x y]
   in
-  (step [@fox]) model
+  let ~value:loss, ~gradient = (step [@fox]) model in
+  ~loss, ~gradient
 ;;
 
-let update model grad =
-  Model.map2 model grad ~f:(fun a b -> Value.O.(a - Value.scale b learning_rate))
+let update model ~gradient =
+  Model.map2 model gradient ~f:(fun a b -> Value.O.(a - Value.scale b learning_rate))
 ;;
 
 let%fox train_step
@@ -158,13 +159,15 @@ let%fox train_step
   ~(y : (Value.t[@shape [ batch; 10 ]]))
   : Model.t * ((Value.t[@shape []]) * (Value.t[@shape []]))
   =
-  let loss, grad = (loss_and_grad [@fox]) model ~x ~y in
-  let means = Model.map grad ~f:(fun x -> Value.mean Value.O.(x * x)) |> Model.to_list in
+  let ~loss, ~gradient = (loss_and_grad [@fox]) model ~x ~y in
+  let means =
+    Model.map gradient ~f:(fun x -> Value.mean Value.O.(x * x)) |> Model.to_list
+  in
   let mean_squared_gradient =
     List.reduce_exn means ~f:Value.add
     |> Value.scale _ (1. /. Float.of_int (List.length means))
   in
-  update model grad, (loss, mean_squared_gradient)
+  update model ~gradient, (loss, mean_squared_gradient)
 ;;
 
 let with_training ~client initial ~f =
@@ -218,8 +221,8 @@ let check_updates ~client initial =
     let initial_elements = Fox_jit.Transfers.uploaded_elements transfers in
     let reference = ref initial in
     for _ = 1 to 3 do
-      let expected, grad = host_grad !reference ~x ~y in
-      reference := eval ~f:(fun () -> update !reference grad);
+      let ~loss:expected, ~gradient = host_grad !reference ~x ~y in
+      reference := eval ~f:(fun () -> update !reference ~gradient);
       let loss, mean_squared_gradient = step (x, y) in
       assert (Float.is_finite mean_squared_gradient);
       assert (Float.(abs (loss - Value.to_float_exn expected) < 1e-8))

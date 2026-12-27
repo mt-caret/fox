@@ -21,24 +21,24 @@ let%expect_test "jvp'" =
       ~f:foo
       ~primals:(Value.of_float 2.)
       ~tangents:(Value.of_float 1.))
-  |> [%sexp_of: Value.t * Value.t]
+  |> (fun (~value, ~tangent) -> [%sexp (value : Value.t), (tangent : Value.t)])
   |> print_s;
   [%expect {| ((Tensor 10 Float) (Tensor 7 Float)) |}]
 ;;
 
 let%expect_test "jvp" =
   eval ~f:(fun () -> jvp' ~f:foo ~primal:(Value.of_float 2.) ~tangent:(Value.of_float 1.))
-  |> [%sexp_of: Value.t * Value.t]
+  |> (fun (~value, ~tangent) -> [%sexp (value : Value.t), (tangent : Value.t)])
   |> print_s;
   [%expect {| ((Tensor 10 Float) (Tensor 7 Float)) |}];
   eval ~f:(fun () ->
     jvp'
       ~f:(fun x ->
-        let _, tangent = jvp' ~f:foo ~primal:x ~tangent:(Value.of_float 1.) in
+        let ~value:_, ~tangent = jvp' ~f:foo ~primal:x ~tangent:(Value.of_float 1.) in
         tangent)
       ~primal:(Value.of_float 2.)
       ~tangent:(Value.of_float 1.))
-  |> [%sexp_of: Value.t * Value.t]
+  |> (fun (~value, ~tangent) -> [%sexp (value : Value.t), (tangent : Value.t)])
   |> print_s;
   [%expect {| ((Tensor 7 Float) (Tensor 2 Float)) |}]
 ;;

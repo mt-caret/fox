@@ -20,8 +20,8 @@ module Fn = struct
      argument. *)
   type ('a, 'b, 'call, 'jvp, 'vjp) calls =
     { curry : ('a -> 'b) -> 'call
-    ; jvp : ('a -> tangents:'a -> 'b * 'b) -> 'jvp
-    ; vjp : ('a -> cotangents:'b -> 'b * 'a) -> 'vjp
+    ; jvp : ('a -> tangents:'a -> value:'b * tangent:'b) -> 'jvp
+    ; vjp : ('a -> cotangents:'b -> value:'b * cotangent:'a) -> 'vjp
     }
 
   type (_, _, _, _) descriptor =
@@ -38,13 +38,18 @@ module Fn = struct
         -> ('a -> 'b, 'calls, 'grad, 'both) descriptor
 
   type ('a, 'b, 'call) packed =
-    ('a, 'b, 'call, 'a -> tangents:'a -> 'b * 'b, 'a -> cotangents:'b -> 'b * 'a) calls
+    ( 'a
+      , 'b
+      , 'call
+      , 'a -> tangents:'a -> value:'b * tangent:'b
+      , 'a -> cotangents:'b -> value:'b * cotangent:'a )
+      calls
 
   type ('f, 'call) with_call =
     ( 'f
       , ('a, 'b, 'call) packed
       , ('a, 'a, 'a -> 'a) packed
-      , ('a, Value.t * 'a, 'a -> Value.t * 'a) packed )
+      , ('a, value:Value.t * gradient:'a, 'a -> value:Value.t * gradient:'a) packed )
       descriptor
     constraint 'f = 'a -> 'b
 
@@ -186,8 +191,12 @@ let jvp (type a b) (Fn.Fn fn as t : (a -> b, _, _, _) Fn.descriptor) =
     ~curry:(fun call ->
       fn.calls.Fn.jvp (fun primals ~tangents -> call (primals, tangents)))
     ~name:("jvp " ^ fn.name)
-    ~input:(Spec.pair fn.input fn.input)
-    ~output:(Spec.pair fn.output fn.output)
+    ~input:(Spec.pair fn.input (Spec.named "tangents" fn.input))
+    ~output:
+      (Spec.map
+         (Spec.pair (Spec.named "value" fn.output) (Spec.named "tangent" fn.output))
+         ~f:(fun (value, tangent) -> ~value, ~tangent)
+         ~f_inverse:(fun (~value, ~tangent) -> value, tangent))
     ~requires:fn.requires
     (fun ~check_shape:_ (primals, tangents) ->
       Fox_core.jvp
@@ -203,18 +212,22 @@ let vjp (type a b) (Fn.Fn fn as t : (a -> b, _, _, _) Fn.descriptor) =
     ~curry:(fun call ->
       fn.calls.Fn.vjp (fun primals ~cotangents -> call (primals, cotangents)))
     ~name:("vjp " ^ fn.name)
-    ~input:(Spec.pair fn.input fn.output)
-    ~output:(Spec.pair fn.output fn.input)
+    ~input:(Spec.pair fn.input (Spec.named "cotangents" fn.output))
+    ~output:
+      (Spec.map
+         (Spec.pair (Spec.named "value" fn.output) (Spec.named "cotangent" fn.input))
+         ~f:(fun (value, cotangent) -> ~value, ~cotangent)
+         ~f_inverse:(fun (~value, ~cotangent) -> value, cotangent))
     ~requires:fn.requires
     (fun ~check_shape:_ (primals, cotangents) ->
-      let y, pullback =
+      let value, pullback =
         Fox_core.vjp
           (Spec.treeable fn.input)
           (Spec.treeable fn.output)
           ~f:(Fn.call t)
           ~primals
       in
-      y, pullback cotangents)
+      ~value, ~cotangent:(pullback cotangents))
 ;;
 
 let differentiate
@@ -234,7 +247,7 @@ let differentiate
     ~output:(output fn.input)
     ~requires:fn.requires
     (fun ~check_shape:_ x ->
-      let value, gradient =
+      let ~value, ~gradient =
         Fox_core.grad_and_value (Spec.treeable fn.input) ~x ~f:(fun x ->
           let y = Fn.call t x in
           (match Value.shape y with
@@ -251,8 +264,12 @@ let grad_and_value t =
     ~calls:(fun _ both -> both)
     ~name:"grad_and_value"
     t
-    ~output:(Spec.pair Spec.scalar)
-    ~result:(fun y dy -> y, dy)
+    ~output:(fun input ->
+      Spec.map
+        (Spec.pair (Spec.named "value" Spec.scalar) (Spec.named "gradient" input))
+        ~f:(fun (value, gradient) -> ~value, ~gradient)
+        ~f_inverse:(fun (~value, ~gradient) -> value, gradient))
+    ~result:(fun value gradient -> ~value, ~gradient)
 ;;
 
 let grad t =

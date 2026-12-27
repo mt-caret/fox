@@ -53,11 +53,17 @@ let default_results client ~before =
       [%test_eq: float] x (Int.to_float i)))
 ;;
 
+(* This stress test checks every old handle in a long history. *)
+let check_invalid_argument ~message f =
+  let actual = Or_error.try_with (fun () -> ignore (f ())) in
+  [%test_result: unit Or_error.t]
+    actual
+    ~expect:(Or_error.of_exn (Invalid_argument message))
+;;
+
 let check_donated value =
-  match Value.to_tensor_exn value with
-  | exception Invalid_argument message ->
-    assert (String.is_substring message ~substring:"donated")
-  | _ -> failwith "Read donated weights"
+  check_invalid_argument ~message:"Fox: device value has been donated" (fun () ->
+    Value.to_tensor_exn value)
 ;;
 
 let invalid_indices client =
@@ -79,10 +85,8 @@ let invalid_indices client =
      must be gone as soon as the device-side validity check fails. *)
   let before = bytes client in
   let donor = Tensor.zeros ~dims:[: 2; 131072 :] |> Value.of_tensor |> put in
-  (match run (donor, indices) with
-   | exception Invalid_argument message ->
-     assert (String.is_substring message ~substring:"index out of bounds")
-   | _ -> failwith "CUDA accepted an invalid device index");
+  check_invalid_argument ~message:"Fox: index out of bounds" (fun () ->
+    run (donor, indices));
   let after = bytes client in
   [%test_eq: int] after before;
   check_donated donor;
@@ -138,7 +142,7 @@ let donation client =
 let train_embeddings client =
   let transfers = Transfers.create () in
   let f (table, indices) =
-    let loss, gradient =
+    let ~value:loss, ~gradient =
       grad_and_value' ~x:table ~f:(fun table ->
         Value.gather table ~dim:0 ~indices |> Value.sum)
     in

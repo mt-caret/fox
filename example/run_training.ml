@@ -130,7 +130,9 @@ let train_model
       =
       (Training.cross_entropy [@fox]) (predict weights inputs) targets
     in
-    let loss, gradients = (Fox.grad_and_value objective [@fox]) weights in
+    let ~value:loss, ~gradient:gradients =
+      (Fox.grad_and_value objective [@fox]) weights
+    in
     adam ~learning_rate state gradients corrections, loss
   in
   let%fox evaluate

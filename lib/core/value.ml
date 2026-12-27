@@ -147,3 +147,25 @@ module Tuple2 = struct
     |> Value_tree.to_def
   ;;
 end
+
+module With_tangent = struct
+  type nonrec t = value:t * tangent:t
+
+  let tree_of_t (~value, ~tangent) = Tuple2.tree_of_t (value, tangent)
+
+  let t_of_tree tree =
+    let value, tangent = Tuple2.t_of_tree tree in
+    ~value, ~tangent
+  ;;
+end
+
+module With_gradient = struct
+  type nonrec t = value:t * gradient:t
+
+  let tree_of_t (~value, ~gradient) = Tuple2.tree_of_t (value, gradient)
+
+  let t_of_tree tree =
+    let value, gradient = Tuple2.t_of_tree tree in
+    ~value, ~gradient
+  ;;
+end

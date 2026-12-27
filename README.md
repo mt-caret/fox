@@ -137,7 +137,7 @@ let%fox train_step
   (model : Model.t)
   (x : Value.t [@shape [batch; features]])
   (y : Value.t [@shape [batch]])
-  : (Value.t [@shape []]) * Model.t
+  : value:(Value.t [@shape []]) * gradient:Model.t
   =
   let%fox objective (params : Model.t) : Value.t =
     (loss [@fox]) params x y
@@ -148,10 +148,10 @@ let%fox train_step
 let run_step = Fox.jit train_step
 ```
 
-Call `run_step model x y` to obtain the loss and a gradient of type
-`Model.t`. The local `objective` takes the model as its only argument and
-captures `x` and `y`. Both remain runtime inputs to `train_step`, so you can
-reuse the same jitted function across batches.
+Bind `let ~value:loss, ~gradient = run_step model x y in …` to obtain the loss
+and a gradient of type `Model.t`. The local `objective` takes the model as
+its only argument and captures `x` and `y`. Both remain runtime inputs to
+`train_step`, so you can reuse the same jitted function across batches.
 [MNIST](example/mnist.ml) uses this pattern with six parameter tensors.
 Its `linear` function checks that the input width matches the weight matrix
 and the bias matches the output width at each of the three layers.
@@ -165,10 +165,14 @@ and the bias matches the output width at each of the three layers.
 - `Fox.grad` and `Fox.grad_and_value` require a float scalar result. Both
   differentiate every explicit input. The gradient has the same structure
   and shape contract as the input. `Fox.grad_and_value` returns the pair
-  `(value, gradient)`.
-- `Fox.jvp` takes a primal and an input tangent. `Fox.vjp` takes a primal
-  and an output cotangent.
-  Both return a Fox function that produces the value and derivative.
+  `(~value, ~gradient)`.
+- `Fox.jvp` takes a primal and an input tangent and returns
+  `(~value, ~tangent)`. Both components have the output structure.
+- `Fox.vjp` takes a primal and an output cotangent and returns
+  `(~value, ~cotangent)`. The cotangent has the input structure.
+
+The lower-level `Fox_core.jvp` and `Fox_core.grad_and_value` functions and
+their single-tensor variants use the same result labels as the Fox transforms.
 
 ### Calling conventions
 
@@ -219,7 +223,9 @@ labels and partial application. The gradient itself has the input structure.
 | --- | --- |
 | `Fox.jit (Fox.grad loss) model x y` | `(dmodel, dx, dy)` |
 | `Fox.jit (Fox.grad affine) ~scale x ~bias` | `(~scale:ds, dx, ~bias:db)` |
-| `Fox.jit (Fox.grad_and_value affine) ~scale x ~bias` | `(value, (~scale:ds, dx, ~bias:db))` |
+| `Fox.jit (Fox.grad_and_value affine) ~scale x ~bias` | `(~value, ~gradient:(~scale:ds, dx, ~bias:db))` |
+| `Fox.jit (Fox.jvp affine) ~scale x ~bias ~tangents` | `(~value, ~tangent)` |
+| `Fox.jit (Fox.vjp affine) ~scale x ~bias ~cotangents` | `(~value, ~cotangent:(~scale:ds, dx, ~bias:db))` |
 
 The same calls work under a Fox handler, e.g. `(Fox.grad loss [@fox]) model x y`.
 For a directional derivative, pass the direction as one extra labelled argument.

@@ -139,22 +139,26 @@ let check t x ~bindings ~input =
         Hashtbl.set bindings.dims ~key:name ~data:actual
       | _ -> pending := (path, axis, dim, actual) :: !pending)
   in
-  let rec visit path (schema : Schema.t) tree =
+  let rec visit ~prefix path (schema : Schema.t) tree =
     match schema with
     | Any -> ()
-    | Named (name, schema) -> visit name schema tree
+    | Named (name, schema) ->
+      (* Keep the transform's role when a parameter already has its own name. *)
+      let path = prefix ^ name in
+      visit ~prefix:(path ^ ".") path schema tree
     | Optional schema ->
-      Option.iter (Value_tree.to_option_exn tree) ~f:(visit path schema)
+      Option.iter (Value_tree.to_option_exn tree) ~f:(visit ~prefix path schema)
     | Node fields ->
       List.iter fields ~f:(fun (key, child) ->
-        visit (path ^ "." ^ key) child (Value_tree.get_exn tree key))
+        visit ~prefix (path ^ "." ^ key) child (Value_tree.get_exn tree key))
     | Tensor None -> ()
     | Tensor (Some dims) -> check_tensor path None dims tree
     | Prefixed { prefix; suffix } -> check_tensor path (Some prefix) suffix tree
   in
   (match t.schema with
    | Any | Tensor None -> ()
-   | schema -> visit (if input then "input" else "output") schema (tree_of_t t x));
+   | schema ->
+     visit ~prefix:"" (if input then "input" else "output") schema (tree_of_t t x));
   (* A product may depend on a dimension bound by a later parameter. *)
   List.rev !pending
   |> List.iter ~f:(fun (path, axis, dim, actual) ->

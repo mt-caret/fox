@@ -231,7 +231,7 @@ let%expect_test "constant device outputs can be differentiated without an outer 
   let array = Fox_jit.device_put (vector [ 2.; 3. ]) in
   show (grad' ~x:array ~f:(fun _ -> scalar));
   [%expect {| (0 0) |}];
-  let _, tangent = jvp' ~primal:scalar ~tangent:scalar ~f:(fun _ -> array) in
+  let ~value:_, ~tangent = jvp' ~primal:scalar ~tangent:scalar ~f:(fun _ -> array) in
   show tangent;
   [%expect {| (0 0) |}];
   List.iter [ scalar; array ] ~f:Fox_jit.release

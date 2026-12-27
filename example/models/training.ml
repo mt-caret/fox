@@ -85,7 +85,7 @@ let%test_unit "stable cross-entropy and accuracy ignore masked rows" =
       [ [ 1000.0s; 1000.0s ]; [ 1000.0s; -1000.0s ]; [ -1000.0s; -1000.0s ] ]
     |> Value.of_tensor
   in
-  let loss, gradient =
+  let ~value:loss, ~gradient =
     eval ~f:(fun () ->
       grad_and_value' ~f:(fun x -> (cross_entropy [@fox]) x targets) ~x:logits)
   in

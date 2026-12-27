@@ -8,8 +8,8 @@ module Fn : sig
       generates all three from the same argument list. *)
   type ('a, 'b, 'call, 'jvp, 'vjp) calls =
     { curry : ('a -> 'b) -> 'call
-    ; jvp : ('a -> tangents:'a -> 'b * 'b) -> 'jvp
-    ; vjp : ('a -> cotangents:'b -> 'b * 'a) -> 'vjp
+    ; jvp : ('a -> tangents:'a -> value:'b * tangent:'b) -> 'jvp
+    ; vjp : ('a -> cotangents:'b -> value:'b * cotangent:'a) -> 'vjp
     }
 
   (** ['f] is the tupled function type. The other parameters describe the calls for the
@@ -17,14 +17,19 @@ module Fn : sig
   type ('f, 'calls, 'grad, 'both) descriptor
 
   type ('a, 'b, 'call) packed =
-    ('a, 'b, 'call, 'a -> tangents:'a -> 'b * 'b, 'a -> cotangents:'b -> 'b * 'a) calls
+    ( 'a
+      , 'b
+      , 'call
+      , 'a -> tangents:'a -> value:'b * tangent:'b
+      , 'a -> cotangents:'b -> value:'b * cotangent:'a )
+      calls
 
   (** A custom call with a single packed input for subsequent transforms. *)
   type ('f, 'call) with_call =
     ( 'f
       , ('a, 'b, 'call) packed
       , ('a, 'a, 'a -> 'a) packed
-      , ('a, Value.t * 'a, 'a -> Value.t * 'a) packed )
+      , ('a, value:Value.t * gradient:'a, 'a -> value:Value.t * gradient:'a) packed )
       descriptor
     constraint 'f = 'a -> 'b
 
@@ -57,7 +62,7 @@ module Fn : sig
     -> output:'b Spec.t
     -> calls:(('a, 'b, _, _, _) calls as 'calls)
     -> grad:(('a, 'a, _, _, _) calls as 'grad)
-    -> grad_and_value:(('a, Value.t * 'a, _, _, _) calls as 'both)
+    -> grad_and_value:(('a, value:Value.t * gradient:'a, _, _, _) calls as 'both)
     -> (check_shape:check_shape -> 'a -> 'b)
     -> ('a -> 'b, 'calls, 'grad, 'both) descriptor
 
@@ -125,22 +130,25 @@ val jit_uncurried
   -> 'a
   -> 'b
 
-(** The original arguments followed by [~tangents] with the input structure. *)
+(** The original arguments followed by [~tangents] with the input structure. Returns
+    [(~value, ~tangent)], both with the output structure. The singular result label names
+    the entire tangent tree and leaves the input [tangents] binding in scope. *)
 val jvp
   :  ('a -> 'b, ('a, 'b, _, 'jvp, _) Fn.calls, _, _) Fn.descriptor
-  -> ('a * 'a -> 'b * 'b, 'jvp) Fn.with_call
+  -> ('a * 'a -> value:'b * tangent:'b, 'jvp) Fn.with_call
 
-(** The original arguments followed by [~cotangents] with the output structure. *)
+(** The original arguments followed by [~cotangents] with the output structure. Returns
+    [(~value, ~cotangent)], with the cotangent structured like the input. *)
 val vjp
   :  ('a -> 'b, ('a, 'b, _, _, 'vjp) Fn.calls, _, _) Fn.descriptor
-  -> ('a * 'b -> 'b * 'a, 'vjp) Fn.with_call
+  -> ('a * 'b -> value:'b * cotangent:'a, 'vjp) Fn.with_call
 
-(** Keeps the arguments and labels of the original [let%fox] declaration. Returns the
-    float scalar result and the gradient of every explicit input. To hold a value fixed,
-    capture it in a local [let%fox] binding. *)
+(** Keeps the arguments and labels of the original [let%fox] declaration. Returns
+    [(~value, ~gradient)], the float scalar result and the gradient of every explicit
+    input. To hold a value fixed, capture it in a local [let%fox] binding. *)
 val grad_and_value
   :  ('a -> Value.t, _, 'grad, 'both) Fn.descriptor
-  -> ('a -> Value.t * 'a, 'both, 'grad, 'both) Fn.descriptor
+  -> ('a -> value:Value.t * gradient:'a, 'both, 'grad, 'both) Fn.descriptor
 
 (** Like [grad_and_value], returning only the gradient with the input's structure. *)
 val grad

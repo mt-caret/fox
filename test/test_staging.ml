@@ -482,7 +482,7 @@ let%expect_test "interpreting a trace can use values from the surrounding transf
   in
   let x = Value.of_float 2. in
   eval ~f:(fun () ->
-    let value, tangent = jvp' ~f ~primal:x ~tangent:(Value.of_float 1.) in
+    let ~value, ~tangent = jvp' ~f ~primal:x ~tangent:(Value.of_float 1.) in
     let gradient = grad' ~f ~x in
     let interpreted = eval_expr' (build_expr' ~f ~in_dims:[::]) x in
     print_s

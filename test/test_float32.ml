@@ -1,66 +1,136 @@
 open! Core
 open! Fox_core
+open! Expect_test_helpers_core
 
 let scalar x = Tensor.of_lit Float32 x
 let vector xs = Tensor.of_list Float32 xs
 let matrix rows = Tensor.of_list2_exn Float32 rows
 
-let%test_unit "float32 storage rounds values without changing the float64 default" =
+let%expect_test "float32 storage rounds values without changing the float64 default" =
   let x = 1. +. (2. ** -25.) in
   let single = Value.of_float ~type_:Float32 x in
   let double = Value.of_float x in
-  [%test_eq: float] (Value.to_float_exn single) 1.;
-  [%test_eq: float] (Value.to_float_exn double) x;
   let t = Value.to_typed_tensor_exn Float32 single in
-  [%test_eq: Float32.t] (Tensor.Typed.item t) 1.0s;
   let storage = Tensor.Private.to_float32_bigarray t in
-  [%test_eq: float] (Bigarray.Genarray.get storage [||]) 1.;
-  assert (Exn.does_raise (fun () -> Value.to_float32_exn double));
-  assert (Exn.does_raise (fun () -> Value.to_typed_tensor_exn Float single));
-  assert (Exn.does_raise (fun () -> Value.to_typed_tensor_exn Float32 double));
+  print_s
+    [%message
+      ""
+        ~single:(Value.to_float_exn single : float)
+        ~double:(Value.to_float_exn double : float)
+        ~typed:(Tensor.Typed.item t : Float32.t)
+        ~storage:(Bigarray.Genarray.get storage [||] : float)];
+  [%expect
+    {|
+          ((single  1)
+           (double  1.0000000298023224)
+           (typed   1)
+           (storage 1))
+          |}];
+  require_does_raise (fun () -> Value.to_float32_exn double);
+  [%expect
+    {|
+    ("Value.to_typed_tensor_exn: type mismatch"
+      (expected Float32)
+      (actual   Float))
+    |}];
+  require_does_raise (fun () -> Value.to_typed_tensor_exn Float single);
+  [%expect
+    {|
+    ("Value.to_typed_tensor_exn: type mismatch"
+      (expected Float)
+      (actual   Float32))
+    |}];
+  require_does_raise (fun () -> Value.to_typed_tensor_exn Float32 double);
+  [%expect
+    {|
+    ("Value.to_typed_tensor_exn: type mismatch"
+      (expected Float32)
+      (actual   Float))
+    |}];
   let a = Value.to_tensor_exn single in
   let b = Value.to_tensor_exn double in
-  assert (Exn.does_raise (fun () -> Tensor.to_typed_exn Float a));
-  assert (Exn.does_raise (fun () -> Tensor.item_exn Float32 b));
-  assert (Exn.does_raise (fun () -> Tensor.get_exn Float a [::]));
-  assert (not (Tensor.allclose (scalar 1.0s) (Tensor.of_lit Float 1.)))
+  require_does_raise (fun () -> Tensor.to_typed_exn Float a);
+  [%expect {|
+    ("to_typed: type mismatch"
+      (type_ Float)
+      (t     _))
+    |}];
+  require_does_raise (fun () -> Tensor.item_exn Float32 b);
+  [%expect
+    {|
+    ("to_typed: type mismatch"
+      (type_ Float32)
+      (t     _))
+    |}];
+  require_does_raise (fun () -> Tensor.get_exn Float a [::]);
+  [%expect {|
+    ("to_typed: type mismatch"
+      (type_ Float)
+      (t     _))
+    |}];
+  print_s [%message "" ~allclose:(Tensor.allclose a b : bool)];
+  [%expect {| (allclose false) |}]
 ;;
 
-let%test_unit "typed float32 accessors and arithmetic preserve adjacent values" =
+let%expect_test "typed float32 accessors and arithmetic preserve adjacent values" =
   let x = Float32.one_ulp `Up 1.0s in
   (* Exercise row-major offsets from scalar through higher-rank storage. *)
+  print_endline "(rank typed packed delta)";
   for rank = 0 to 4 do
     let dims = Iarray.init rank ~f:(fun i -> i + 2) in
     let index = Iarray.map dims ~f:Int.pred in
     let values = Tensor.Typed.create Float32 ~dims 1.0s in
     Tensor.Typed.set values index x;
-    [%test_eq: Float32.t] (Tensor.Typed.get values index) x;
-    [%test_eq: Float32.t] (Tensor.get_exn Float32 (Tensor.of_typed values) index) x;
+    let typed = Tensor.Typed.get values index in
+    let packed = Tensor.get_exn Float32 (Tensor.of_typed values) index in
     let difference =
       Tensor.Typed.map Float32 values ~f:(fun y -> Float32.sub y 1.0s)
       |> Tensor.of_typed
       |> Tensor.sum
     in
-    [%test_eq: Float32.t] (Tensor.item_exn Float32 difference) Float32.epsilon_float
+    let delta = Tensor.item_exn Float32 difference in
+    print_s
+      [%sexp ((rank, typed, packed, delta) : int * Float32.t * Float32.t * Float32.t)]
   done;
+  [%expect
+    {|
+    (rank typed packed delta)
+    (0 1.00000012 1.00000012 1.1920929E-07)
+    (1 1.00000012 1.00000012 1.1920929E-07)
+    (2 1.00000012 1.00000012 1.1920929E-07)
+    (3 1.00000012 1.00000012 1.1920929E-07)
+    (4 1.00000012 1.00000012 1.1920929E-07)
+    |}];
   let scalar = Value.of_float32 x in
-  [%test_eq: Float32.t] (Value.to_float32_exn scalar) x;
-  [%test_eq: float] (Value.to_float_exn scalar) (Float32.to_float x)
+  print_s
+    [%message
+      ""
+        ~single:(Value.to_float32_exn scalar : Float32.t)
+        ~widened:(Value.to_float_exn scalar : float)];
+  [%expect {|
+    ((single  1.00000012)
+     (widened 1.0000001192092896))
+    |}]
 ;;
 
-let%test_unit "native float32 rounds (2^24 + 1) before subtraction on every backend" =
+let%expect_test "native float32 rounds (2^24 + 1) before subtraction on every backend" =
   let x = Value.of_float32 16_777_216.0s in
   let f x = Value.O.(x + Value.of_float32 1.0s - x) in
-  let check y = [%test_eq: Float32.t] (Value.to_float32_exn y) 0.0s in
-  check (eval ~f:(fun () -> f x));
-  check (Fox_torch.Pytorch.handle ~f:(fun () -> f x));
+  let eager = eval ~f:(fun () -> f x) in
+  let torch = Fox_torch.Pytorch.handle ~f:(fun () -> f x) in
   let run = Staged.unstage (Fox_jit.jit' ~f ()) in
-  let y = run x in
-  check y;
-  Fox_jit.release y
+  let jit = run x in
+  print_s [%message (eager : Value.t) (torch : Value.t) (jit : Value.t)];
+  Fox_jit.release jit;
+  [%expect
+    {|
+    ((eager (Tensor 0 Float32))
+     (torch (Tensor 0 Float32))
+     (jit   (Tensor 0 Float32)))
+    |}]
 ;;
 
-let%test_unit "float32 initializers and backend scalar constants preserve precision" =
+let%expect_test "float32 initializers and backend scalar constants preserve precision" =
   let sample type_ =
     Tensor.normal ~type_ ~dims:[: 3 :] ~rng:(Splittable_random.of_int 1) ()
   in
@@ -70,17 +140,24 @@ let%test_unit "float32 initializers and backend scalar constants preserve precis
     |> Tensor.Typed.map Float32 ~f:Float32.of_float
     |> Tensor.of_typed
   in
-  assert (Tensor.allclose (sample Float32) expected);
+  require (Tensor.allclose (sample Float32) expected);
   let x = scalar 16_777_216.0s in
   let eager = Tensor.add x (Tensor.scalar_like x 1.) in
   let module Torch = Fox_torch.Pytorch in
   let y = Torch.of_tensor x in
   let torch = Torch.Backend.(add y (scalar_like y 1.)) |> Torch.to_tensor in
-  [%test_eq: Float32.t] (Tensor.item_exn Float32 eager) 16_777_216.0s;
-  [%test_eq: Float32.t] (Tensor.item_exn Float32 torch) 16_777_216.0s
+  print_s
+    [%message
+      ""
+        ~eager:(Tensor.item_exn Float32 eager : Float32.t)
+        ~torch:(Tensor.item_exn Float32 torch : Float32.t)];
+  [%expect {|
+    ((eager 16777216)
+     (torch 16777216))
+    |}]
 ;;
 
-let%test_unit "eager accumulators round intermediate sums to float32" =
+let%expect_test "eager accumulators round intermediate sums to float32" =
   (* Adding one at 2^24 rounds back to 2^24. Accumulating in float64 and only rounding the
      final result would incorrectly produce one. *)
   let x = vector [ 16_777_216.0s; 1.0s; -16_777_216.0s ] in
@@ -89,37 +166,101 @@ let%test_unit "eager accumulators round intermediate sums to float32" =
   let scatter =
     Tensor.scatter_add x ~dim:0 ~indices:(Tensor.indices [: 0; 0; 0 :]) ~size:1
   in
-  [%test_eq: Float32.t] (Tensor.item_exn Float32 sum) 0.0s;
-  [%test_eq: Float32.t] (Tensor.item_exn Float32 dot) 0.0s;
-  [%test_eq: Float32.t] (Tensor.get_exn Float32 scatter [: 0 :]) 0.0s
+  print_s
+    [%message
+      ""
+        ~sum:(Tensor.item_exn Float32 sum : Float32.t)
+        ~dot:(Tensor.item_exn Float32 dot : Float32.t)
+        ~scatter:(Tensor.get_exn Float32 scatter [: 0 :] : Float32.t)];
+  [%expect {|
+    ((sum     0)
+     (dot     0)
+     (scatter 0))
+    |}]
 ;;
 
-let%test_unit "operations and tangents reject mixed precisions" =
+let%expect_test "operations and tangents reject mixed precisions" =
   let single = Tensor.Typed.of_list2_exn Float32 [ [ 1.0s ] ] in
   let double = Tensor.Typed.of_list2_exn Float [ [ 1. ] ] in
-  assert (
-    Exn.does_raise (fun () ->
-      Tensor.Typed.map2 Float single double ~f:(fun a b -> Float32.to_float a +. b)));
+  require_does_raise (fun () ->
+    Tensor.Typed.map2 Float single double ~f:(fun a b -> Float32.to_float a +. b));
+  [%expect {| (Invalid_argument "Tensor.map2: precision mismatch") |}];
   let a = Value.of_typed_tensor single in
   let b = Value.of_typed_tensor double in
   let mask = Tensor.of_lit Bool true |> Value.of_tensor in
-  List.iter
-    [ Value.add
-    ; Value.gt
-    ; Value.matmul
-    ; (fun on_true on_false -> Value.select ~mask ~on_true ~on_false)
-    ; (fun x y -> Value.concat [ x; y ] ~dim:0)
-    ]
-    ~f:(fun op ->
-      let f x = op x b in
-      assert (Exn.does_raise (fun () -> eval ~f:(fun () -> f a)));
-      assert (Exn.does_raise (fun () -> Fox_torch.Pytorch.handle ~f:(fun () -> f a)));
-      let run = Staged.unstage (Fox_jit.jit' ~f ()) in
-      assert (Exn.does_raise (fun () -> run a)));
-  eval ~f:(fun () ->
-    assert (Exn.does_raise (fun () -> jvp' ~f:Fn.id ~primal:a ~tangent:b));
-    let _, pullback = vjp' ~f:Fn.id ~primal:a in
-    assert (Exn.does_raise (fun () -> pullback b)))
+  let check op =
+    let error run =
+      require_does_raise (fun () -> run (fun x -> op x b));
+      [%expect.output]
+    in
+    let eager = error (fun f -> eval ~f:(fun () -> f a)) in
+    let torch = error (fun f -> Fox_torch.Pytorch.handle ~f:(fun () -> f a)) in
+    let jit = error (fun f -> Staged.unstage (Fox_jit.jit' ~f ()) a) in
+    require_equal (module String) eager torch;
+    require_equal (module String) eager jit;
+    print_string eager
+  in
+  check Value.add;
+  [%expect
+    {|
+    ("infer_shape: Binary: type mismatch" (
+      op (
+        Binary Add
+        ((dims (1 1)) (type_ Float32))
+        ((dims (1 1)) (type_ Float)))))
+    |}];
+  check Value.gt;
+  [%expect
+    {|
+    ("infer_shape: Binary: type mismatch" (
+      op (
+        Binary Gt
+        ((dims (1 1)) (type_ Float32))
+        ((dims (1 1)) (type_ Float)))))
+    |}];
+  check Value.matmul;
+  [%expect
+    {|
+    ("infer_shape: Matmul: type mismatch" (
+      op (
+        Matmul
+        ((dims (1 1)) (type_ Float32))
+        ((dims (1 1)) (type_ Float)))))
+    |}];
+  check (fun on_true on_false -> Value.select ~mask ~on_true ~on_false);
+  [%expect
+    {|
+    ("infer_shape: Select: branch mismatch" (
+      op (
+        Select
+        (mask ((dims ()) (type_ Bool)))
+        (on_true ((dims (1 1)) (type_ Float32)))
+        (on_false ((dims (1 1)) (type_ Float))))))
+    |}];
+  check (fun x y -> Value.concat [ x; y ] ~dim:0);
+  [%expect
+    {|
+    ("infer_shape: Concat: incompatible shapes" (
+      op (
+        Concat
+        (values (
+          ((dims (1 1)) (type_ Float32))
+          ((dims (1 1)) (type_ Float))))
+        (dim 0))))
+    |}];
+  require_does_raise (fun () -> eval ~f:(fun () -> jvp' ~f:Fn.id ~primal:a ~tangent:b));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.jvp: primals and tangents must have matching shapes and types")
+    |}];
+  let _, pullback = eval ~f:(fun () -> vjp' ~f:Fn.id ~primal:a) in
+  require_does_raise (fun () -> eval ~f:(fun () -> pullback b));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.vjp: cotangents must match the output shapes and types")
+    |}]
 ;;
 
 let check_pair ~f ~input (expected1, expected2) =
@@ -157,7 +298,7 @@ let%test_unit "derivative and JVP keep unit tangents and captured constants in f
     Value.sigmoid Value.O.(Value.sqrt (x + one) - one)
   in
   let derivatives x =
-    let _, tangent = jvp' ~f ~primal:x ~tangent:(Value.of_float32 2.0s) in
+    let ~value:_, ~tangent = jvp' ~f ~primal:x ~tangent:(Value.of_float32 2.0s) in
     derivative ~f ~x, tangent
   in
   check_pair ~f:derivatives ~input:(scalar 0.0s) (scalar 0.125s, scalar 0.25s)
@@ -196,6 +337,7 @@ let%test_unit "a division JVP can mix finite and overflowing quotients" =
       ~f:(fun (a, b) -> Value.div a b)
       ~primals:(x, value [ 1e-10; 1e-18 ])
       ~tangents:(value [ 1.; 1. ], value [ 0.; 1. ])
+    |> fun (~value, ~tangent) -> value, tangent
   in
   check_pair
     ~f
@@ -227,7 +369,7 @@ let%test_unit "unary derivatives preserve empty axes" =
     ~f:(fun input ->
       List.iter [ Value.sqrt; Value.sigmoid ] ~f:(fun f ->
         let derivatives x =
-          let _, tangent = jvp' ~f ~primal:x ~tangent:x in
+          let ~value:_, ~tangent = jvp' ~f ~primal:x ~tangent:x in
           tangent, grad' ~x ~f:(fun x -> Value.sum (f x))
         in
         check_pair ~f:derivatives ~input (input, input)))
@@ -250,7 +392,12 @@ let%test_unit "second derivatives of a quotient in forward and reverse mode" =
 ;;
 
 let check_gradient ~f ~input ~loss ~gradient =
-  check_pair ~f:(fun x -> grad_and_value' ~f ~x) ~input (scalar loss, gradient)
+  check_pair
+    ~f:(fun x ->
+      let ~value, ~gradient = grad_and_value' ~f ~x in
+      value, gradient)
+    ~input
+    (scalar loss, gradient)
 ;;
 
 let%test_unit "float32 linearization and gradient agree with a central difference" =
@@ -334,5 +481,10 @@ let%expect_test "JIT reuses separate float32 and float64 executables" =
   let third = step Float32 2. in
   let fourth = step Float 3. in
   print_s [%sexp ([ first; second; third; fourth ] : (int * float) list)];
-  [%expect {| ((1 16777216) (1 16777217) (0 3) (0 4)) |}]
+  [%expect {|
+    ((1 16777216)
+     (1 16777217)
+     (0 3)
+     (0 4))
+    |}]
 ;;

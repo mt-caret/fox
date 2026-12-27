@@ -714,7 +714,9 @@ let%expect_test "extrema share derivatives equally across ties" =
   [%expect {| 1.5 |}];
   let f x = Value.max x ~dims:(`Just [ 0; -1 ]) in
   let tangent = mat [ [ 1.; 2.; 3. ]; [ 6.; 5.; 4. ] ] in
-  check_backends x ~f:(fun primal -> jvp' ~f ~primal ~tangent |> snd);
+  check_backends x ~f:(fun primal ->
+    let ~value:_, ~tangent = jvp' ~f ~primal ~tangent in
+    tangent);
   [%expect {| 3 |}];
   check_backends x ~f:(fun primal ->
     let _, pullback = vjp' ~f ~primal in
@@ -730,7 +732,11 @@ let%test_unit "averaging tied extrema keeps large finite tangents finite" =
   let x = Value.of_tensor (Tensor.of_list Float [ 1.; 1. ]) in
   let tangent = Value.of_tensor (Tensor.of_list Float [ 1e308; 1e308 ]) in
   let check f expected =
-    let actual = compare_backends x ~f:(fun primal -> jvp' ~f ~primal ~tangent |> snd) in
+    let actual =
+      compare_backends x ~f:(fun primal ->
+        let ~value:_, ~tangent = jvp' ~f ~primal ~tangent in
+        tangent)
+    in
     [%test_result: bool]
       (Tensor.allclose actual (Value.to_tensor_exn expected))
       ~expect:true
@@ -785,7 +791,9 @@ let%expect_test "indexing and its linearization agree across eager, Torch and XL
   in
   run f;
   [%expect {| ((2 9 3 1 3) (5 8 6 4 6)) |}];
-  run (fun x -> jvp' ~f ~primal:x ~tangent:(Value.neg x) |> snd);
+  run (fun x ->
+    let ~value:_, ~tangent = jvp' ~f ~primal:x ~tangent:(Value.neg x) in
+    tangent);
   [%expect {| ((-2 0 -3 -1 -3) (-5 0 -6 -4 -6)) |}];
   run (fun x ->
     let _, pullback = vjp' ~f ~primal:x in
@@ -853,12 +861,10 @@ let%expect_test "JIT reads current values of captured index tensors" =
     |> print_s
   in
   run ();
+  [%expect {| (3 1) |}];
   indices := Value.indices [: 1; 1 :];
   run ();
-  [%expect {|
-    (3 1)
-    (2 2)
-    |}]
+  [%expect {| (2 2) |}]
 ;;
 
 let%expect_test "grad+jit vs grad+eval" =
@@ -902,20 +908,20 @@ let%expect_test "permutations and their inverses across backends" =
   let check f = check_backends x ~f in
   let permute = Value.permute ~axes:[: 1; 2; 0 :] in
   check permute;
+  [%expect {| (((0 6) (1 7) (2 8)) ((3 9) (4 10) (5 11))) |}];
   check Value.transpose;
+  [%expect {| (((0 3) (1 4) (2 5)) ((6 9) (7 10) (8 11))) |}];
   check (fun x -> permute Value.O.(x > Value.scale x 0.));
+  [%expect
+    {|
+    (((false true) (true true) (true true))
+     ((true true) (true true) (true true)))
+    |}];
   check (fun x ->
     grad' ~x ~f:(fun x ->
       let p = permute x in
       Value.sum Value.O.(p * p)));
-  [%expect
-    {|
-    (((0 6) (1 7) (2 8)) ((3 9) (4 10) (5 11)))
-    (((0 3) (1 4) (2 5)) ((6 9) (7 10) (8 11)))
-    (((false true) (true true) (true true))
-     ((true true) (true true) (true true)))
-    (((0 2 4) (6 8 10)) ((12 14 16) (18 20 22)))
-    |}]
+  [%expect {| (((0 2 4) (6 8 10)) ((12 14 16) (18 20 22))) |}]
 ;;
 
 let%expect_test "matmul broadcasts different batch axes on each side" =
@@ -928,7 +934,7 @@ let%expect_test "matmul broadcasts different batch axes on each side" =
   let f (a, b) = Value.matmul a b in
   let y, dy, (da, db) =
     eval ~f:(fun () ->
-      let y, dy =
+      let ~value:y, ~tangent:dy =
         jvp
           (module Value.Tuple2)
           (module Value)
