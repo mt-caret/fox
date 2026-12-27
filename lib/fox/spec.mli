@@ -40,7 +40,7 @@ val tree_of_t : 'a t -> 'a -> Value_tree.t
 val t_of_tree : 'a t -> Value_tree.t -> 'a
 
 (** Change the representation of a tree with a pair of inverse functions. The PPX uses
-    this for labelled tuples. *)
+    this for flat and labelled tuples. *)
 val map : 'a t -> f:('a -> 'b) -> f_inverse:('b -> 'a) -> 'b t
 
 (** Helpers used by [@@deriving fox]. *)
