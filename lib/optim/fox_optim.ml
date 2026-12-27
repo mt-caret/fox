@@ -76,7 +76,8 @@ let%fox sgd_leaf
 
 let%fox update_moment
   ~(square : (bool[@static]))
-  ((decay, gain) : (Value.t[@shape []]) * (Value.t[@shape []]))
+  ~(decay : (Value.t[@shape []]))
+  ~(gain : (Value.t[@shape []]))
   (moment : (Value.t[@shape dims]))
   (g : (Value.t[@shape dims]))
   : (Value.t[@shape dims])
@@ -87,6 +88,29 @@ let%fox update_moment
     | true -> Value.mul g g
   in
   Value.O.((moment * expand moment decay) + (x * expand moment gain))
+;;
+
+let%fox adamw_leaf
+  ~(learning_rate : (Value.t[@shape []]))
+  ~(correct_m : (Value.t[@shape []]))
+  ~(correct_v : (Value.t[@shape []]))
+  ~(epsilon : (Value.t[@shape []]))
+  ?(decay : (Value.t[@shape []]) option)
+  (w : (Value.t[@shape dims]))
+  (m : (Value.t[@shape dims]))
+  (v : (Value.t[@shape dims]))
+  : (Value.t[@shape dims])
+  =
+  let open Value.O in
+  let m_hat = m * expand w correct_m in
+  let v_hat = v * expand w correct_v in
+  let direction = m_hat / (Value.sqrt v_hat + expand w epsilon) in
+  let direction =
+    match decay with
+    | None -> direction
+    | Some decay -> direction + (w * expand w decay)
+  in
+  w - (expand w learning_rate * direction)
 ;;
 
 module Make (Params : Treeable.S) = struct
@@ -149,7 +173,7 @@ module Make (Params : Treeable.S) = struct
     ?(eps = 1e-8)
     ~weight_decay
     ~learning_rate
-    ~corrections
+    ~corrections:(correct_m, correct_v)
     ~gradients
     (params, (m, v))
     =
@@ -163,36 +187,21 @@ module Make (Params : Treeable.S) = struct
     let gradients = matching_leaves def gradients in
     let scalar x = Value.of_float ~type_ x in
     let moment old beta ~square =
-      let coefficients = scalar beta, scalar (1. -. beta) in
+      let decay = scalar beta in
+      let gain = scalar (1. -. beta) in
       List.map2_exn
         (matching_leaves def old)
         gradients
-        ~f:((update_moment ~square [@fox]) coefficients)
+        ~f:((update_moment ~square [@fox]) ~decay ~gain)
     in
     let m = moment m beta1 ~square:false in
     let v = moment v beta2 ~square:true in
     let epsilon = scalar eps in
     let decay = if Float.(weight_decay = 0.) then None else Some (scalar weight_decay) in
-    let%fox adamw_leaf
-      ~(learning_rate : (Value.t[@shape []]))
-      ((correct_m, correct_v) : (Value.t[@shape []]) * (Value.t[@shape []]))
-      ((w, m, v) :
-        (Value.t[@shape dims]) * (Value.t[@shape dims]) * (Value.t[@shape dims]))
-      : (Value.t[@shape dims])
-      =
-      let open Value.O in
-      let m_hat = m * expand w correct_m in
-      let v_hat = v * expand w correct_v in
-      let direction = m_hat / (Value.sqrt v_hat + expand w epsilon) in
-      let direction =
-        match decay with
-        | None -> direction
-        | Some decay -> direction + (w * expand w decay)
-      in
-      w - (expand w learning_rate * direction)
+    let update =
+      (adamw_leaf [@fox]) ~learning_rate ~correct_m ~correct_v ~epsilon ?decay
     in
-    let update = (adamw_leaf [@fox]) ~learning_rate corrections in
-    let weights = List.map3_exn weights m v ~f:(fun w m v -> update (w, m, v)) in
+    let weights = List.map3_exn weights m v ~f:update in
     unflatten def weights, (unflatten def m, unflatten def v)
   ;;
 
