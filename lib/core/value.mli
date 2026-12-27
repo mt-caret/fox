@@ -88,6 +88,10 @@ module Private : sig
   val of_buffer : 'a Backend.t -> 'a -> t
   val is_device : t -> bool
 
+  (** Reject traced values when a host tensor or device buffer is required. Does not
+      download device data. *)
+  val check_concrete : t -> unit
+
   (** Returns [None] for a host value. A different backend raises [Invalid_argument], even
       when both descriptors use the same payload type. *)
   val buffer : 'a Backend.t -> t -> 'a option

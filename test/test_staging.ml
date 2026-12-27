@@ -187,18 +187,18 @@ let%expect_test "tree definitions retain element types across staging and evalua
   in
   print_s [%sexp (List.map expr.parameters ~f:Expr.Var.shape : Shape.t list)];
   print_s [%sexp (Value_tree.Def.flatten expr.out_tree_def : Shape.t list)];
+  [%expect
+    {|
+    (((dims (2)) (type_ Bool)) ((dims (2)) (type_ Int64)))
+    (((dims (2)) (type_ Int64)) ((dims (2)) (type_ Bool)))
+    |}];
   let selected, mask =
     eval ~f:(fun () -> eval_expr (module Value.Tuple2) (module Value.Tuple2) expr inputs)
   in
   print_s
     [%sexp
       ((Value.to_tensor_exn selected, Value.to_tensor_exn mask) : Tensor.t * Tensor.t)];
-  [%expect
-    {|
-    (((dims (2)) (type_ Bool)) ((dims (2)) (type_ Int64)))
-    (((dims (2)) (type_ Int64)) ((dims (2)) (type_ Bool)))
-    ((3 0) (true false))
-    |}]
+  [%expect {| ((3 0) (true false)) |}]
 ;;
 
 let%test_unit "cache keys track captured index shapes across value changes" =
@@ -290,4 +290,48 @@ let%test_unit "a trace does not keep a released device capture usable" =
   | exception Invalid_argument message ->
     assert (String.is_substring message ~substring:"released")
   | _ -> failwith "Read a released capture"
+;;
+
+let expect_trace_error f =
+  match f () with
+  | exception Invalid_argument message ->
+    assert (String.is_substring message ~substring:"outside its trace")
+  | _ -> failwith "Expected a trace error"
+;;
+
+let%test_unit "nested jit cannot capture an outer parameter with the same name and shape" =
+  let%fox outer (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let%fox inner (y : (Value.t[@shape []])) : (Value.t[@shape []]) = Value.add x y in
+    Fox.jit ~result:`Host inner (Value.of_float 1.)
+  in
+  expect_trace_error (fun () -> Fox.jit ~result:`Host outer (Value.of_float 10.))
+;;
+
+let%test_unit "nested jit' cannot return an outer intermediate as its own" =
+  let jit f = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
+  let outer x =
+    let squared = Value.mul x x in
+    jit
+      (fun y ->
+        ignore (Value.add y y : Value.t);
+        squared)
+      (Value.of_float 1.)
+  in
+  expect_trace_error (fun () -> jit outer (Value.of_float 10.))
+;;
+
+let%test_unit "a value that escaped a completed trace cannot be captured or read" =
+  let saved = Set_once.create () in
+  let f x =
+    Set_once.set_exn saved ~here:[%here] x;
+    x
+  in
+  ignore (build_expr' ~f ~in_dims:[::] : Value.t Expr.t);
+  let x = Set_once.get_exn saved in
+  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f:(fun y -> Value.add x y) ()) in
+  expect_trace_error (fun () -> run (Value.of_float 1.));
+  expect_trace_error (fun () -> Value.to_tensor_exn x);
+  let identity = Staged.unstage (Fox_jit.jit' ~result:`Host ~f:Fn.id ()) in
+  ignore (identity (Value.of_float 2.) : Value.t);
+  expect_trace_error (fun () -> identity x)
 ;;
