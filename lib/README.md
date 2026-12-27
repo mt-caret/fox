@@ -1,0 +1,67 @@
+# Training libraries
+
+Add the libraries you need to your Dune `libraries` field. Each works with
+`Fox_core.Value` and can be used without Torch. Use `(pps ppx_jane fox.ppx)`
+for the checked shape declarations in the example below.
+
+| Library | API |
+| --- | --- |
+| [fox.nn](nn/fox_nn.mli) | Linear projections, embeddings, layer normalization, attention and activations |
+| [fox.loss](loss/fox_loss.mli) | Dense and sparse classification, binary cross-entropy and squared error |
+| [fox.random](random/fox_random.mli) | Splittable keys, Gaussian and Xavier initialization, dropout |
+
+## Layers and losses as Fox functions
+
+Layers, losses and dropout expose their shape contracts
+through `val%fox`. Pass a layer directly to `Fox.jit` or a scalar loss over
+floating-point inputs to `Fox.grad`.
+For example, `let project = Fox.jit (Fox_nn.linear ())` takes a layer with
+the default precision and returns a function you can call as
+`project ~weight ~bias x` or `project ~weight x`. To set a static option,
+pass it before `()`. The weight, bias and input are dynamic tensors.
+
+Use `[@fox]` when calling a layer inside another Fox function. Eager calls
+and JIT tracing both check the layer's input and output shapes. Host-side
+initializers are ordinary OCaml functions.
+
+## A classifier with dropout
+
+```ocaml
+open! Core
+open! Fox_core
+
+let rate = 0.1
+let key = Fox_random.key 42
+let ~left:init_key, ~right:training_key = Fox_random.split key
+let weight =
+  Fox_random.xavier_normal ~type_:Float32 ~fan_in:128 ~fan_out:10 init_key
+;;
+
+let mask ~step =
+  Fox_random.fold_in training_key step
+  |> Fox_random.dropout_mask ~rate ~dims:[: 32; 128 :]
+;;
+
+let%fox objective
+  ~(x : (Value.t[@shape [ batch; inputs ]]))
+  ~(mask : (Value.t[@shape [ batch; inputs ]]))
+  ~(labels : (Value.t[@shape [ batch ]]))
+  (weight : (Value.t[@shape [ inputs; classes ]]))
+  : (Value.t[@shape []])
+  =
+  (Fox_random.dropout ~rate [@fox]) ~mask x
+  |> (Fox_nn.linear ~precision:`Highest () [@fox]) ~weight
+  |> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets:labels
+;;
+```
+
+This takes float32 features of shape `[32; 128]` and Int64 labels of shape
+`[32]`. Create the mask on the host and pass it as a JIT input each step.
+Sampling inside a cached trace would reuse one mask. Skip dropout at
+inference time.
+
+`Fox_nn.linear` treats every leading axis as part of the row count. For
+example, it reshapes a `[8; 64; 384]` input into `[512; 384]`, multiplies it
+by the shared weight matrix once and restores the batch and sequence axes.
+Attention still uses separate products for each head. Both layers accept
+the same optional precision request as `Value.matmul`.

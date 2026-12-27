@@ -22,5 +22,10 @@ let () =
   let project = Fox.jit ~result:`Host (Fox_nn.linear ()) in
   let x = vector [ 1.; 2. ] in
   let projected = project ~weight ~bias:(vector [ 1. ]) x in
-  [%test_eq: float] (Tensor.get_exn Float (Value.to_tensor_exn projected) [: 0 :]) 9.
+  let targets = vector [ 6. ] in
+  let gradient = Fox.jit ~result:`Host (Fox.grad Fox_loss.mse) in
+  let ~targets:dt, dx = gradient ~targets projected in
+  let component v = Tensor.get_exn Float (Value.to_tensor_exn v) [: 0 :] in
+  [%test_eq: float] (component dx) 6.;
+  [%test_eq: float] (component dt) (-6.)
 ;;

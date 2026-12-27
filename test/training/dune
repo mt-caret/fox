@@ -7,6 +7,7 @@
   fox
   fox_core
   fox_jit
+  fox_loss
   fox_nn
   fox_random)
  (preprocess
