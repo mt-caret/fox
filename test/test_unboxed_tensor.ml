@@ -137,8 +137,10 @@ let%test_unit "bfloat16 host storage uses two bytes and PJRT preserves every bit
 ;;
 
 let%expect_test "the JIT emits a Bfloat16 dot with Float32 output and no widening" =
-  let f x = Value.matmul_bf16 x x in
-  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~print_hlo:true ~f ()) in
+  let%fox square (x : (Value.t[@shape [ n; n ]])) : (Value.t[@shape [ n; n ]]) =
+    Value.matmul_bf16 ~precision:`High x x
+  in
+  let run = Fox.jit ~result:`Host ~print_hlo:true square in
   let x = T.create Bfloat16 ~dims:[: 2; 2 :] (Bfloat16.of_float 1.) in
   let output = run (Value.of_typed_tensor x) in
   let hlo = [%expect.output] in
@@ -147,6 +149,7 @@ let%expect_test "the JIT emits a Bfloat16 dot with Float32 output and no widenin
   in
   assert (String.is_substring hlo ~substring:"bf16[2,2]");
   assert (String.is_substring dot ~substring:"f32[2,2]");
+  assert (String.is_substring dot ~substring:"operand_precision={high,high}");
   assert (not (String.is_substring hlo ~substring:"convert("));
   print_s [%sexp (Value.type_ output : Type.Packed.t)];
   [%expect {| Float32 |}]
