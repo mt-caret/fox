@@ -43,3 +43,66 @@ let%test_unit "linear, layer norm and ReLU validate their feature dimensions" =
   in
   check gradient (vector [ 0.; 0.; 1. ])
 ;;
+
+let%test_unit "linear uses one matrix product across all leading dimensions" =
+  let weight = matrix [ [ 1.; 0.; 1. ]; [ 0.; 2.; 1. ] ] in
+  let f x = Fox_nn.linear ~weight x in
+  let expr = build_expr' ~f ~in_dims:[: 2; 3; 4; 2 :] in
+  let products =
+    List.filter_map expr.equations ~f:(fun eq ->
+      match eq.op with
+      | Matmul _ -> Some (List.map (Op.to_list eq.op) ~f:Expr.Atom.dims)
+      | _ -> None)
+  in
+  [%test_eq: int iarray list list] products [ [ [: 24; 2 :]; [: 2; 3 :] ] ]
+;;
+
+let%test_unit "linear restores leading axes and sums shared parameter gradients" =
+  let module Input = Treeable.Tuple2 (Value) (Value.Tuple2) in
+  let module Out = Treeable.Tuple2 (Value) (Input) in
+  let reshape dims xs =
+    Tensor.reshape (Tensor.of_list Float xs) ~dims |> Value.of_tensor
+  in
+  let dims = [: 2; 1; 2; 2 :] in
+  let x = reshape dims [ 1.; 2.; 3.; 4.; 5.; 6.; 7.; 8. ] in
+  let weight = matrix [ [ 1.; 0.; 1. ]; [ 0.; 2.; 1. ] ] in
+  let bias = vector [ 1.; 2.; -1. ] in
+  let f primals =
+    let f (x, (weight, bias)) = Fox_nn.linear ~weight ~bias x in
+    let y, pullback = vjp (module Input) (module Value) ~f ~primals in
+    y, pullback (Value.broadcast (Value.of_float 1.) ~dims:(Value.dims y))
+  in
+  let run =
+    Fox_jit.jit (module Input) (module Out) ~result:`Host ~f () |> Staged.unstage
+  in
+  let verify (y, (dx, (dw, db))) =
+    check
+      y
+      (reshape [: 2; 1; 2; 3 :] [ 2.; 6.; 2.; 4.; 10.; 6.; 6.; 14.; 10.; 8.; 18.; 14. ]);
+    check dx (reshape dims [ 2.; 3.; 2.; 3.; 2.; 3.; 2.; 3. ]);
+    check dw (matrix [ [ 16.; 16.; 16. ]; [ 20.; 20.; 20. ] ]);
+    check db (vector [ 4.; 4.; 4. ])
+  in
+  let inputs = x, (weight, bias) in
+  verify (eval ~f:(fun () -> f inputs));
+  verify (run inputs)
+;;
+
+let%test_unit "linear supports vectors, matrices and empty dimensions" =
+  let zeros dims = Value.of_tensor (Tensor.zeros ~dims) in
+  let f (x, weight) = Fox_nn.linear ~weight x in
+  let run =
+    Fox_jit.jit (module Value.Tuple2) (module Value) ~result:`Host ~f () |> Staged.unstage
+  in
+  List.iter
+    [ [: 2 :], [: 2; 3 :], [: 3 :]
+    ; [: 4; 2 :], [: 2; 3 :], [: 4; 3 :]
+    ; [: 2; 0; 2 :], [: 2; 3 :], [: 2; 0; 3 :]
+    ; [: 2; 4; 0 :], [: 0; 3 :], [: 2; 4; 3 :]
+    ; [: 2; 4; 2 :], [: 2; 0 :], [: 2; 4; 0 :]
+    ]
+    ~f:(fun (dims, weight, output) ->
+      let inputs = zeros dims, zeros weight in
+      check (eval ~f:(fun () -> f inputs)) (zeros output);
+      check (run inputs) (zeros output))
+;;
