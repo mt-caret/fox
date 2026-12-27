@@ -1,47 +1,69 @@
-# GPU reference runs
+# GPU training benchmark
 
-[reference.py](reference.py) benchmarks one GPT training update in JAX or
-PyTorch using the same six-block architecture as the Fox benchmark. Python
-is optional and stays outside the Fox build and tests.
+[reference.py](reference.py) runs the [Fox GPT](../../example/gpt/README.md)
+training workload in JAX and PyTorch. Python is optional and stays outside
+the Fox build and tests.
 
-From the repository root, run each backend in a separate process. Fox
-fetches Tiny Shakespeare on first use. The optional comparison scripts
-read the same cache and accept `--data PATH` to use an existing copy.
+Run each command from the repository root in a separate process. Fox
+fetches Tiny Shakespeare on first use. The Python runs read the same
+cache or accept `--data PATH`.
 
 ```sh
 export XLA_PYTHON_CLIENT_PREALLOCATE=false NVIDIA_TF32_OVERRIDE=0
-opam exec -- dune exec --profile release example/gpt/train.exe -- -cuda -steps 100 -benchmark
-python benchmarks/gpt/reference.py jax
-python benchmarks/gpt/reference.py torch
-python benchmarks/gpt/reference.py torch-eager
+opam exec -- dune exec --profile release example/gpt/train.exe -- \
+  -cuda -steps 100 -benchmark -precision highest
+python benchmarks/gpt/reference.py jax --precision highest
+python benchmarks/gpt/reference.py torch --precision highest
+python benchmarks/gpt/reference.py torch-eager --precision highest
 ```
 
-The benchmark trains 10,666,368 float32 parameters with batches of eight
-64-token windows, a width of 384, six attention heads and tied embeddings.
-Each update includes host-to-device transfers, a forward and backward pass,
-global gradient clipping at 1 and AdamW at a constant learning rate of
-0.0003. The input embedding dropout rate is 0.1. NumPy generates identical
-weights, batches and masks for the Python runs. Fox uses its own RNG.
+All four benchmarks request `highest` float32 matrix product precision by
+default. The explicit request matters because XLA can generate TF32 kernels
+even when TF32 is disabled in NVIDIA libraries. The other settings, `default`
+and `high`, can select different algorithms across backends. In particular,
+`default` leaves PyTorch's own setting in place.
 
-Each timed update blocks on the GPU. Sampling and scalar loss reads happen
-outside the timer. The first update includes compilation where applicable.
-The median covers steps 21–100. Allocator peaks use each framework's own
-accounting and may cover different buffers.
+## What the timers include
 
-One local run on a shared RTX 4090 with NumPy 2.5.5 and Python 3.12.3 gave
-the following results. The three Python runs reduced loss from 4.2761
-to 2.5915. Fox went from 4.1983 to 2.5587 with its own initialization.
-Timing varies with machine load and compiler settings. This comparison
-measures the update only, excluding host-side batch and mask production.
+The model has 10,666,368 float32 parameters, six blocks, six heads, width
+384 and tied embeddings. Each step trains on eight 64-token windows with
+input dropout at 0.1, global gradient clipping at 1 and AdamW at a fixed
+learning rate of 0.0003. Weights and optimizer state stay on the GPU.
 
-| Backend | First update | Median update | Tokens/s | Peak MiB |
-| --- | ---: | ---: | ---: | ---: |
-| Fox, release with donated state | 7.68 s | 3.12 ms | 163,981 | — |
-| JAX 0.12.2, jit with donated state | 10.17 s | 3.72 ms | 137,662 | 435 |
-| PyTorch 2.16.0+cu132, compile | 21.90 s | 3.54 ms | 144,478 | 339 |
-| PyTorch 2.16.0+cu132, eager | 3.98 s | 21.17 ms | 24,183 | 378 |
+- **Upload** starts with token IDs, labels, a dropout mask, the learning rate
+  and two bias corrections on the host. It ends when all six inputs are ready
+  on the GPU.
+- **Update** starts with those inputs ready and ends when the forward pass,
+  backward pass and optimizer update finish. It includes framework dispatch,
+  synchronization and Fox's index checks. The combined timer covers upload
+  and update together. Each timing has its own median.
+- **End-to-end throughput** counts 40,960 tokens over the continuous wall time
+  of steps 21–100. It includes sampling, mask generation, transfers, updates,
+  reading each scalar loss and releasing inputs. It excludes initialization,
+  warmup, validation and checkpointing.
 
+The first update is reported separately. It can include compilation and
+benefit from existing compiler caches.
 
-Fox sampled 128.3 MiB of live PJRT allocations after updates. This
-excludes temporary buffers used during execution, so the table leaves
-the Fox allocator peak blank. Fox reported 7,800 donations over 100 steps.
+## Results on a shared RTX 4090
+
+Each entry is the median across three separate processes. Within each run
+the latency columns use the median of 80 steps after 20 warmup steps.
+
+| Backend | Upload (ms) | Update (ms) | Combined (ms) | Update tokens/s | End-to-end tokens/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fox, release with donated state | 0.38 | 3.30 | 3.70 | 155,147 | 103,405 |
+| JAX 0.12.2, jit with donated state | 0.65 | 2.65 | 3.30 | 193,061 | 116,230 |
+| PyTorch 2.16.0+cu132, compile | 0.11 | 2.90 | 3.02 | 176,444 | 93,525 |
+| PyTorch 2.16.0+cu132, eager | 0.14 | 23.41 | 23.55 | 21,873 | 21,251 |
+
+JAX and compiled PyTorch both completed the update faster than Fox.
+Including host work changed the order of Fox and compiled PyTorch. These
+are measurements of the specific training loops above. Machine load,
+compiler versions and the host code all affect the results.
+
+The Python runs used Python 3.12.3 and NumPy 2.5.5 with identical weights,
+batches and masks. Training loss fell from 4.2761 to 2.5915. Fox uses its
+own random streams and went from 4.1983 to 2.5587. Fox donated 78 state
+buffers per update and downloaded two scalars per step for bounds checking
+and loss reporting.

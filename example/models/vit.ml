@@ -20,7 +20,15 @@ let%fox patchify
 [@@requires height mod size = 0 && width mod size = 0]
 ;;
 
-let classify ~patch_size ~width ~heads ~classes ~params images =
+let%fox classify
+  ~(patch_size : (int[@static]))
+  ~(width : (int[@static]))
+  ~(heads : (int[@static]))
+  ~(classes : (int[@static]))
+  ~(params : (Layers.params[@static]))
+  (images : (Value.t[@shape [ batch; rows; columns; channels ]]))
+  : (Value.t[@shape [ batch; classes ]])
+  =
   let patches =
     (patchify ~size:patch_size [@fox]) images
     |> (Layers.linear ~seed:1 ~width params [@fox])
@@ -29,7 +37,11 @@ let classify ~patch_size ~width ~heads ~classes ~params images =
   let cls =
     params ~seed:3 [: 1; 1; width :] |> Value.broadcast ~dims:[: batch; 1; width :]
   in
-  let tokens = Value.concat [ cls; patches ] ~dim:1 in
+  let tokens
+    : (Value.t[@shape [ batch; 1 + (rows / patch_size * (columns / patch_size)); width ]])
+    =
+    Value.concat [ cls; patches ] ~dim:1
+  in
   let positions =
     params ~seed:4 [: 1; (Value.dims tokens).:(1); width :]
     |> Value.broadcast ~dims:(Value.dims tokens)
@@ -42,7 +54,7 @@ let classify ~patch_size ~width ~heads ~classes ~params images =
   |> (Layers.linear ~seed:33 ~width:classes params [@fox])
 ;;
 
-let forward = classify ~patch_size:2 ~width:8 ~heads:2 ~classes:3
+let forward ~params = classify ~patch_size:2 ~width:8 ~heads:2 ~classes:3 ~params [@fox]
 
 (* Red and green ramps with a blue diagonal, then the same image transposed. *)
 let input =
@@ -143,7 +155,10 @@ let dataset () =
     batch train_images train_labels ~count ~sample:(fun i ->
       order.(((step * count) + i) % size))
   in
-  { Training.forward = classify ~patch_size:7 ~width:32 ~heads:4 ~classes:10
+  let forward ~params =
+    classify ~patch_size:7 ~width:32 ~heads:4 ~classes:10 ~params [@fox]
+  in
+  { Training.forward
   ; train
   ; validation =
       batch test_images test_labels ~count:(String.length test_labels) ~sample:Fn.id

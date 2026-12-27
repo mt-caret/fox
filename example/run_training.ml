@@ -110,7 +110,8 @@ let train_model
     : (Value.t[@shape []]) * (Value.t[@shape []])
     =
     let logits = predict weights inputs in
-    (Training.sparse_loss [@fox]) logits targets, Training.sparse_accuracy logits ~targets
+    ( (Training.sparse_loss [@fox]) logits targets
+    , (Training.sparse_accuracy [@fox]) logits targets )
   in
   let buffers state = State.tree_of_t state |> Value_tree.flatten in
   let update = Fox.jit ~client ~donate:(fun (state, _, _) -> buffers state) step in

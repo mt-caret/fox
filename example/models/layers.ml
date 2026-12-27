@@ -30,7 +30,12 @@ let%fox linear
   Fox_nn.linear ?bias ~weight x
 ;;
 
-let norm ~params ~seed x =
+let%fox norm
+  ~(params : (params[@static]))
+  ~(seed : (int[@static]))
+  (x : (Value.t[@shape prefix @ [ channels ]]))
+  : (Value.t[@shape prefix @ [ channels ]])
+  =
   let dims = [: width x :] in
   let weight =
     Value.add (Value.broadcast (Value.scalar_like x 1.) ~dims) (params ~seed dims)
@@ -39,6 +44,7 @@ let norm ~params ~seed x =
   Fox_nn.layer_norm ~weight ~bias x
 ;;
 
+let norm ~params ~seed = norm ~params ~seed [@fox]
 let gelu = Fox_nn.gelu
 
 let%fox attention
