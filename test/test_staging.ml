@@ -373,7 +373,7 @@ let%expect_test "repeated uses of a captured literal share one builder constant"
   [%expect {| ((result (Tensor 9 Float)) (literals 1)) |}]
 ;;
 
-let%expect_test "one trace selects different executables for host and device bounds" =
+let%expect_test "host and proven uploads reuse an executable, computed IDs need checks" =
   let traces = ref 0 in
   let table = Value.of_tensor (Tensor.of_list Float [ 2.; 3. ]) in
   let f indices =
@@ -390,13 +390,14 @@ let%expect_test "one trace selects different executables for host and device bou
   in
   let host = Value.indices [: 1 :] in
   let device = Fox_jit.device_put host in
+  let computed = Staged.unstage (Fox_jit.jit' ~f:Fn.id ()) device in
   let compilations =
     Exn.protect
-      ~f:(fun () -> List.map [ host; device; host; device ] ~f:check)
-      ~finally:(fun () -> Fox_jit.release device)
+      ~f:(fun () -> List.map [ host; device; computed; host; device; computed ] ~f:check)
+      ~finally:(fun () -> List.iter [ device; computed ] ~f:Fox_jit.release)
   in
   print_s [%sexp (!traces : int), (compilations : int list)];
-  [%expect {| (1 (1 1 0 0)) |}]
+  [%expect {| (1 (1 0 1 0 0 0)) |}]
 ;;
 
 let%expect_test "a trace does not keep a released device capture usable" =

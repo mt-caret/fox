@@ -1,4 +1,5 @@
 open! Core
+open! Ox_kernel
 open! Fox_core
 
 let tensor_of_buffer (buffer @ local) ~shape =
@@ -83,6 +84,7 @@ module Device = struct
     ; state : state Unique.Ref.t
     ; shape : Shape.t @@ global
     ; transfers : Transfers.t
+    ; mutable max_index : int option
     }
 
   let unavailable = function
@@ -114,7 +116,9 @@ module Device = struct
       | false -> Released
     in
     match Unique.Ref.exchange t.state state with
-    | Live b -> Openxla.Buffer.release b
+    | Live b ->
+      t.max_index <- None;
+      Openxla.Buffer.release b
     | Donated ->
       Unique.Ref.set t.state Donated;
       if donate then unavailable Donated
@@ -134,9 +138,9 @@ module Device = struct
 
   let get = Value.Private.buffer backend
 
-  let create client ~shape ~transfers (buffer @ unique) =
+  let create ?max_index client ~shape ~transfers (buffer @ unique) =
     let state = Unique.Ref.make (Live buffer) in
-    Value.Private.of_buffer backend { client; state; shape; transfers }
+    Value.Private.of_buffer backend { client; state; shape; transfers; max_index }
   ;;
 end
 
@@ -152,6 +156,11 @@ let client_or_default = function
 
 let release value = Option.iter (Device.get value) ~f:(Device.consume ~donate:false)
 let is_device value = Option.is_some (Device.get value)
+
+let indices_in_bounds value ~size =
+  Option.exists (Device.get value) ~f:(fun owner ->
+    Option.exists owner.max_index ~f:(fun maximum -> maximum < size))
+;;
 
 let block_until_ready value =
   Option.iter (Device.get value) ~f:(fun device ->
@@ -182,10 +191,38 @@ let prepare client ~transfers value : Openxla.Buffer.t @ unique =
     buffer
 ;;
 
+(* A maximum proves an index bound only when every entry is nonnegative. Check the
+   full-width value before narrowing, so even Int64.min_value cannot wrap to zero. The
+   empty tensor satisfies every bound, including zero. *)
+let max_index tensor =
+  let maximum = ref (-1) in
+  let limit = I64.of_int Int.max_value in
+  Tensor.Typed.I64.iter (Tensor.to_typed_exn Int64 tensor) ~f:(fun i ->
+    if I64.O.(i < #0L || i >= limit)
+    then maximum := Int.max_value
+    else maximum := Int.max !maximum (I64.to_int_trunc i));
+  Option.some_if (!maximum < Int.max_value) !maximum
+;;
+
+let snapshot_indices value =
+  match Device.get value, Value.type_ value with
+  | Some owner, _ -> value, owner.max_index
+  | None, T Int64 ->
+    (* Bound the copying and scanning cost for large uploads. The private snapshot gives
+       the summary and every upload attempt the same bytes. *)
+    (match
+       Tensor.Private.copy_if_small (Value.to_tensor_exn value) ~max_bytes:1_048_576
+     with
+     | Some tensor -> Value.of_tensor tensor, max_index tensor
+     | None -> value, None)
+  | None, _ -> value, None
+;;
+
 let device_put ?client ?(transfers = Transfers.create ()) value =
   let client = client_or_default client in
+  let value, max_index = snapshot_indices value in
   let buffer = retry_allocation (fun () -> prepare client ~transfers value) in
-  Device.create client ~shape:(Value.shape value) ~transfers buffer
+  Device.create ?max_index client ~shape:(Value.shape value) ~transfers buffer
 ;;
 
 let upload_time () = Or_error.ok_exn Core_unix.Clock.gettime Monotonic

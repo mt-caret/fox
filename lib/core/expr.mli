@@ -53,6 +53,9 @@ val map : 'a t -> f:('a -> 'b) -> 'b t
 (** Map only hoisted constants, leaving literal atoms in the graph unchanged. *)
 val map_consts : 'a t -> f:('a -> 'a) -> 'a t
 
+(** Like [map_consts], with the variable bound to each capture. *)
+val mapi_consts : 'a t -> f:(key:Var.t -> data:'a -> 'a) -> 'a t
+
 (** [Some value] replaces a hoisted constant with a literal of the same shape at every
     use, including direct returns. [None] keeps the constant as a parameter. *)
 val inline_consts : 'a t -> f:('a -> 'a option) -> 'a t

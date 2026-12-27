@@ -286,14 +286,14 @@ let%expect_test "device indices stay on device, invalid outputs are discarded" =
   [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
   let out = lookup ids in
   print_s [%message "" ~uploads:(Transfers.uploads transfers : int)];
-  (* Both device bounds checks return one scalar. *)
+  (* The upload proves the valid case. Only the failed check returned a scalar. *)
   print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
   print_s
     [%message "" ~downloaded_elements:(Transfers.downloaded_elements transfers : int)];
   [%expect {|
     (uploads 3)
-    (downloads 2)
-    (downloaded_elements 2)
+    (downloads 1)
+    (downloaded_elements 1)
     |}];
   show out;
   [%expect {| (1 3 3) |}];
@@ -325,6 +325,160 @@ let%expect_test "unchecked along-axis indices clamp within the same row" =
     ((1  0 3)
      (10 0 30))
     |}]
+;;
+
+let%expect_test "retained uploads preserve the original indices and their bounds" =
+  let transfers = Transfers.create () in
+  let ids = Tensor.Typed.of_list Int64 [ 0L; 1L ] in
+  let original = Fox_jit.device_put ~transfers (Value.of_typed_tensor ids) in
+  let retained = Fox_jit.device_put ~transfers original in
+  Fox_jit.release original;
+  Tensor.Typed.fill ids Int64.min_value;
+  let%fox lookup (table : (Value.t[@shape [ rows ]])) : (Value.t[@shape [ 2 ]]) =
+    Value.gather table ~dim:0 ~indices:retained
+  in
+  let run = Fox.jit ~transfers lookup in
+  let table = vector [ 4.; 5. ] in
+  let output = run table in
+  print_s [%message "" ~uploads:(Transfers.uploads transfers : int)];
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {|
+    (uploads 2)
+    (downloads 0)
+    |}];
+  show output;
+  [%expect {| (4 5) |}];
+  require_does_raise (fun () -> run (vector [ 4. ]));
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  List.iter [ retained; output ] ~f:Fox_jit.release;
+  require_does_raise (fun () -> run table);
+  [%expect {| (Invalid_argument "Fox: device value has been released") |}]
+;;
+
+let%expect_test "packed uploads prove only the bounds that hold for every slice" =
+  let transfers = Transfers.create () in
+  let%fox lookup (packed : (Value.t[@shape [ 1; 4 ]])) : (Value.t[@shape [ 2 ]]) =
+    let read table start =
+      let indices =
+        Value.slice packed ~dim:1 ~start ~stop:(start + 2) |> Value.reshape ~dims:[: 2 :]
+      in
+      Value.gather (vector table) ~dim:0 ~indices
+    in
+    Value.add (read [ 1.; 2.; 3. ] 0) (read [ 10.; 20. ] 1)
+  in
+  let run = Fox.jit ~transfers lookup in
+  let put row =
+    Tensor.of_list2_exn Int64 [ row ] |> Value.of_tensor |> Fox_jit.device_put
+  in
+  let valid row expected ~checks =
+    let packed = put row in
+    let before = Transfers.downloaded_elements transfers in
+    let output = run packed in
+    [%test_eq: int] (Transfers.downloaded_elements transfers - before) checks;
+    check output expected;
+    List.iter [ packed; output ] ~f:Fox_jit.release
+  in
+  valid [ 1L; 0L; 1L; 0L ] [ 12.; 21. ] ~checks:0;
+  valid [ 2L; 0L; 1L; 0L ] [ 13.; 21. ] ~checks:1;
+  valid [ 2L; 0L; 1L; -1L ] [ 13.; 21. ] ~checks:1;
+  List.iter [ -1L; 2L; Int64.min_value; Int64.max_value ] ~f:(fun bad ->
+    let packed = put [ 0L; 0L; bad; 0L ] in
+    require_does_raise (fun () -> run packed);
+    [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+    Fox_jit.release packed);
+  valid [ 0L; 1L; 0L; 0L ] [ 21.; 12. ] ~checks:0
+;;
+
+let%expect_test "partial index proofs share one checked executable" =
+  let proved = Value.indices [: 0; 1 :] in
+  (* The second entry prevents a proof, but lies outside the slice. *)
+  let unproved = Value.indices [: 1; 2 :] in
+  let invalid = Value.indices [: 2; 0 :] in
+  let captured = ref proved in
+  let%fox lookup ~(left : (Value.t[@shape [ 2 ]])) ~(right : (Value.t[@shape [ 2 ]]))
+    : (Value.t[@shape [ 1 ]])
+    =
+    let table = vector [ 2.; 3. ] in
+    let read ids =
+      let indices = Value.slice ids ~dim:0 ~start:0 ~stop:1 in
+      Value.gather table ~dim:0 ~indices
+    in
+    Value.O.(read left + read right + read !captured)
+  in
+  let test ~retrace =
+    let transfers = Transfers.create () in
+    let run = Fox.jit ~print_hlo:true ~transfers ~retrace lookup in
+    let last = if retrace then 7 else 3 in
+    for mask = 0 to last do
+      let ids bit = if mask land bit = 0 then proved else unproved in
+      captured := ids 4;
+      let before = Transfers.downloaded_elements transfers in
+      let result = run ~left:(ids 1) ~right:(ids 2) in
+      [%test_eq: int]
+        (Transfers.downloaded_elements transfers - before)
+        (if mask = 0 then 0 else 1);
+      check result [ Float.of_int (6 + Int.popcount mask) ];
+      Fox_jit.release result
+    done;
+    let compilations =
+      [%expect.output]
+      |> String.split_lines
+      |> List.count ~f:(String.is_prefix ~prefix:"HloModule ")
+    in
+    (* The first fallback was compiled for [left]. It must also check other views. *)
+    captured := proved;
+    require_does_raise (fun () -> run ~left:proved ~right:invalid);
+    [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+    if retrace
+    then (
+      captured := invalid;
+      require_does_raise (fun () -> run ~left:proved ~right:proved);
+      [%expect {| (Invalid_argument "Fox: index out of bounds") |}]);
+    compilations
+  in
+  let fixed = test ~retrace:false in
+  let retraced = test ~retrace:true in
+  print_s [%message (fixed : int) (retraced : int)];
+  [%expect {|
+    ((fixed    2)
+     (retraced 2))
+    |}]
+;;
+
+let%expect_test "arithmetic on proven indices is checked again within a trace" =
+  let ids = Value.indices [: 0; 1 :] in
+  let uploaded = Fox_jit.device_put ids in
+  List.iter
+    [ Value.neg; (fun ids -> Value.add ids ids) ]
+    ~f:(fun transform ->
+      let%fox lookup (ids : (Value.t[@shape [ 2 ]])) : (Value.t[@shape [ 2 ]]) =
+        Value.gather (vector [ 2.; 3. ]) ~dim:0 ~indices:(transform ids)
+      in
+      let run = Fox.jit lookup in
+      List.iter [ ids; uploaded ] ~f:(fun ids ->
+        require_does_raise (fun () -> run ids);
+        [%expect {| (Invalid_argument "Fox: index out of bounds") |}]));
+  Fox_jit.release uploaded
+;;
+
+let%expect_test "computed indices do not inherit a donated buffer's bounds" =
+  let transfers = Transfers.create () in
+  let ids = Fox_jit.device_put (Value.indices [: 0; 1 :]) in
+  let negate = Staged.unstage (Fox_jit.jit' ~f:Value.neg ~donate:List.return ()) in
+  let bad = negate ids in
+  let table = vector [ 2.; 3. ] in
+  let run =
+    Fox_jit.jit' ~transfers ~f:(fun indices -> Value.gather table ~indices ~dim:0) ()
+    |> Staged.unstage
+  in
+  require_does_raise (fun () -> run ids);
+  [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
+  require_does_raise (fun () -> run bad);
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  print_s
+    [%message "" ~downloaded_elements:(Transfers.downloaded_elements transfers : int)];
+  [%expect {| (downloaded_elements 1) |}];
+  Fox_jit.release bad
 ;;
 
 let%expect_test "unchecked indexing clamps host, device, captured and computed indices" =
@@ -473,6 +627,69 @@ let%expect_test "cached indices are validated against the captured snapshot" =
   Tensor.Typed.set ids [: 0 :] 0L;
   show (call (vector [ 1. ]));
   [%expect {| (1) |}]
+;;
+
+let%expect_test "captured index views use the snapshot that proved their bounds" =
+  let table = Fox_jit.device_put (vector [ 2.; 3. ]) in
+  let test ~length ~retrace ~uploads ~checks =
+    let ids = Tensor.Typed.create Int64 ~dims:[: length :] 0L in
+    let indices = Value.of_typed_tensor ids in
+    let%fox lookup (table : (Value.t[@shape [ 2 ]])) : (Value.t[@shape [ 2 ]]) =
+      let indices =
+        Value.reshape indices ~dims:[: 1; length :]
+        |> Value.slice ~dim:1 ~start:0 ~stop:2
+        |> Value.reshape ~dims:[: 2 :]
+      in
+      Value.gather table ~dim:0 ~indices
+    in
+    let transfers = Transfers.create () in
+    let run = Fox.jit ~retrace ~transfers lookup in
+    let read ~checks expected =
+      let before = Transfers.downloaded_elements transfers in
+      let output = run table in
+      [%test_eq: int] (Transfers.downloaded_elements transfers - before) checks;
+      check output expected;
+      Fox_jit.release output
+    in
+    read ~checks [ 2.; 2. ];
+    Tensor.Typed.set ids [: 0 :] 1L;
+    let expected = if retrace then [ 3.; 2. ] else [ 2.; 2. ] in
+    read ~checks expected;
+    [%test_eq: int] (Transfers.uploads transfers) uploads;
+    (* An invalid entry outside the slice prevents the proof but leaves the read valid. *)
+    Tensor.Typed.set ids [: 2 :] (-1L);
+    read ~checks:(if retrace then 1 else checks) expected;
+    Tensor.Typed.set ids [: 0 :] 2L;
+    if retrace then require_does_raise (fun () -> run table) else read ~checks expected
+  in
+  (* Literal embedding stops at 128 Int64 entries and range summaries at 131072. *)
+  test ~length:4 ~retrace:false ~uploads:0 ~checks:0;
+  test ~length:129 ~retrace:false ~uploads:1 ~checks:0;
+  test ~length:131_073 ~retrace:false ~uploads:1 ~checks:1;
+  test ~length:4 ~retrace:true ~uploads:2 ~checks:0;
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  test ~length:129 ~retrace:true ~uploads:2 ~checks:0;
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  Fox_jit.release table
+;;
+
+let%expect_test "pooling windows need no scalar bounds download" =
+  let%fox pool (x : (Value.t[@shape [ 4 ]])) : (Value.t[@shape [ 2 ]]) =
+    Value.reshape x ~dims:[: 1; 4; 1 :]
+    |> Value.max_pool1d ~window:2
+    |> Value.reshape ~dims:[: 2 :]
+  in
+  let transfers = Transfers.create () in
+  let run = Fox.jit ~transfers pool in
+  let first = run (vector [ 1.; 2.; 4.; 3. ]) in
+  let second = run (vector [ 1.; 0.; 2.; 3. ]) in
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {| (downloads 0) |}];
+  show first;
+  [%expect {| (2 4) |}];
+  show second;
+  [%expect {| (1 3) |}];
+  List.iter [ first; second ] ~f:Fox_jit.release
 ;;
 
 let%expect_test "donation variants share literal, uploaded and device captures" =

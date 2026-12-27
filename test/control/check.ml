@@ -36,6 +36,11 @@ let branches client =
   show x;
   show y;
   require_does_raise (fun () -> call ~predicate:(flag true) bad);
+  let uploaded = Fox_jit.device_put ~client bad in
+  let x, _ = call ~predicate:(flag false) uploaded in
+  show x;
+  require_does_raise (fun () -> call ~predicate:(flag true) uploaded);
+  Fox_jit.release uploaded;
   require_does_raise (fun () -> call ~predicate:ids ids);
   print_s [%message "" ~traces:(!traces : int)];
   let mismatch =

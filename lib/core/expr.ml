@@ -80,6 +80,7 @@ let map t ~f =
 ;;
 
 let map_consts t ~f = { t with consts = Map.map t.consts ~f }
+let mapi_consts t ~f = { t with consts = Map.mapi t.consts ~f }
 
 let inline_consts t ~f =
   let literals, consts =
