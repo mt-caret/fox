@@ -151,6 +151,11 @@ let client_or_default = function
 let release value = Option.iter (Device.get value) ~f:(Device.consume ~donate:false)
 let is_device value = Option.is_some (Device.get value)
 
+let block_until_ready value =
+  Option.iter (Device.get value) ~f:(fun device ->
+    Openxla.Buffer.with_release (Device.retain device) Openxla.Buffer.await_ready)
+;;
+
 (* The bindings report buffer sizes to the GC. Reserve a forced collection for resource
    exhaustion, and only retry operations that can safely be repeated. *)
 let retry_allocation (f : unit -> 'a @ unique) : 'a @ unique =

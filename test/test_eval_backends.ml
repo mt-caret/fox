@@ -185,8 +185,16 @@ module Op = struct
         ; on_true : 'value
         ; on_false : 'value
         }
-    | Matmul of 'value * 'value
-    | Matmul_bf16 of 'value * 'value
+    | Matmul of
+        { lhs : 'value
+        ; rhs : 'value
+        ; precision : [ `Default | `High | `Highest ]
+        }
+    | Matmul_bf16 of
+        { lhs : 'value
+        ; rhs : 'value
+        ; precision : [ `Default | `High | `Highest ]
+        }
     | Transpose of 'value
     | Permute of
         { value : 'value
@@ -336,11 +344,12 @@ let op_generator ~values_by_shape =
         | _ -> choose values
       in
       Some (Op.Select { mask; on_true; on_false })
-    | (Matmul ((), ()) | Matmul_bf16 ((), ())) as op ->
+    | ( Matmul { lhs = (); rhs = (); precision }
+      | Matmul_bf16 { lhs = (); rhs = (); precision } ) as op ->
       let make lhs rhs =
         match op with
-        | Matmul_bf16 _ -> Fox_core.Op.Matmul_bf16 (lhs, rhs)
-        | _ -> Fox_core.Op.Matmul (lhs, rhs)
+        | Matmul_bf16 _ -> Fox_core.Op.Matmul_bf16 { lhs; rhs; precision }
+        | _ -> Fox_core.Op.Matmul { lhs; rhs; precision }
       in
       let shapes = Map.keys values_by_shape in
       (match

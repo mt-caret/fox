@@ -1035,8 +1035,9 @@ let eval_unchecked (op : t Op.t) =
      | _ ->
        init type_ ~dims:(Typed.dims on_true) ~f:(fun index ->
          Typed.get (if Typed.get mask index then on_true else on_false) index))
-  | Matmul (T a, b) -> T (Typed.matmul a (to_typed_exn (Typed.type_ a) b))
-  | Matmul_bf16 (a, b) ->
+  | Matmul { lhs = T a; rhs = b; precision = _ } ->
+    T (Typed.matmul a (to_typed_exn (Typed.type_ a) b))
+  | Matmul_bf16 { lhs = a; rhs = b; precision = _ } ->
     let input t =
       match type_ t with
       | T Float32 -> Typed.map Float32 (to_typed_exn Float32 t) ~f:round_bf16

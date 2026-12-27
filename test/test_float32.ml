@@ -106,7 +106,7 @@ let%test_unit "operations and tangents reject mixed precisions" =
   List.iter
     [ Value.add
     ; Value.gt
-    ; Value.matmul
+    ; Value.matmul ~precision:`Highest
     ; (fun on_true on_false -> Value.select ~mask ~on_true ~on_false)
     ; (fun x y -> Value.concat [ x; y ] ~dim:0)
     ]

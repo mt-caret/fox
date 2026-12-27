@@ -17,6 +17,19 @@ let reject ~substring f =
   | _ -> failwith "Expected an invalid device operation"
 ;;
 
+let%test_unit "waiting for an upload does not copy the result or consume the owner" =
+  let transfers = Transfers.create () in
+  let host = vector [ 1.; 2. ] in
+  Fox_jit.block_until_ready host;
+  let input = Fox_jit.device_put ~transfers host in
+  Fox_jit.block_until_ready input;
+  [%test_eq: int] (Transfers.uploads transfers) 1;
+  [%test_eq: int] (Transfers.downloads transfers) 0;
+  check input [ 1.; 2. ];
+  Fox_jit.release input;
+  reject ~substring:"released" (fun () -> Fox_jit.block_until_ready input)
+;;
+
 let%test_unit "only the descriptor that wrapped a buffer can recover its payload" =
   let shape = Value.shape (vector [ 0. ]) in
   let backend () =

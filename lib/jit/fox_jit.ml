@@ -5,6 +5,7 @@ module Transfers = Runtime.Transfers
 
 let device_put = Runtime.device_put
 let is_device = Runtime.is_device
+let block_until_ready = Runtime.block_until_ready
 let release = Runtime.release
 
 let constant builder (Tensor.T tensor) =
@@ -352,14 +353,14 @@ let lower (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
            | Lt -> Openxla.Op.lt a b)
         | Select { mask = mask, _; on_true = on_true, _; on_false = on_false, _ } ->
           Openxla.Op.select ~mask ~on_true ~on_false
-        | Matmul ((a, _), (b, _)) -> Openxla.Op.matmul a b
-        | Matmul_bf16 ((a, shape), (b, _)) ->
+        | Matmul { lhs = a, _; rhs = b, _; precision } -> Openxla.Op.matmul ~precision a b
+        | Matmul_bf16 { lhs = a, shape; rhs = b, _; precision } ->
           let operand x =
             match Shape.type_ shape with
             | T Bfloat16 -> x
             | _ -> Openxla.Op.convert x BF16
           in
-          Openxla.Op.matmul_f32 (operand a) (operand b)
+          Openxla.Op.matmul_f32 ~precision (operand a) (operand b)
         | Transpose (a, shape) ->
           let rank = Iarray.length (Shape.dims shape) in
           Openxla.Op.transpose_iarray a (Op.transpose_axes ~rank)

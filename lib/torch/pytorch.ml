@@ -187,8 +187,8 @@ module Eval = struct
        | Lt -> Tt.lt_tensor a b)
     | Select { mask; on_true; on_false } ->
       Tt.where_self ~condition:(Tt.to_type mask ~type_:Kind.(T Bool)) on_true on_false
-    | Matmul (a, b) -> Tt.matmul a b
-    | Matmul_bf16 (a, b) ->
+    | Matmul { lhs; rhs; precision = _ } -> Tt.matmul lhs rhs
+    | Matmul_bf16 { lhs = a; rhs = b; precision = _ } ->
       let input t =
         Tt.to_type t ~type_:Kind.(T BFloat16) |> Tt.to_type ~type_:Kind.(T Float)
       in

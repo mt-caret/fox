@@ -26,6 +26,10 @@ val device_put : ?client:Openxla.Client.t -> ?transfers:Transfers.t -> Value.t -
 (** Tests storage location, including released or donated device values. *)
 val is_device : Value.t -> bool
 
+(** Wait for an upload to finish without downloading the data. Host tensors are already
+    ready. A released or donated device value raises [Invalid_argument]. *)
+val block_until_ready : Value.t -> unit
+
 (** Release a device owner immediately. Repeated calls and host values are harmless.
     Reading a released or donated value raises [Invalid_argument]. *)
 val release : Value.t -> unit
