@@ -1,5 +1,27 @@
+(data_only_dirs installed)
+
 (library
  (name fox_test)
+ (modules
+  (:standard
+   \
+   test_eval_backends
+   test_float32
+   test_integer_tensors
+   test_runtime_indices))
+ (inline_tests)
+ (libraries core fox fox_core fox_jit openxla ox.kernel unboxed.float32)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(library
+ (name fox_torch_test)
+ (optional)
+ (modules
+  test_eval_backends
+  test_float32
+  test_integer_tensors
+  test_runtime_indices)
  (inline_tests)
  (libraries
   core

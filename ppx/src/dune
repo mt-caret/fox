@@ -1,5 +1,7 @@
 (library
  (name ppx_fox)
+ (public_name fox.ppx)
+ (ppx_runtime_libraries fox fox_core)
  (kind ppx_rewriter)
  (libraries ppxlib ppxlib_jane)
  (preprocess

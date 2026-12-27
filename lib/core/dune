@@ -1,5 +1,6 @@
 (library
  (name fox_core)
+ (public_name fox.core)
  (inline_tests)
  (libraries
   core

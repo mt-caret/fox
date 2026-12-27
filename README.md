@@ -83,14 +83,14 @@ separate MNIST classifier.
 
 ## First-class Fox functions
 
-In this workspace, add `fox` and `fox_core` to your Dune libraries and
-`ppx_fox` to your preprocessors. A training executable can use this stanza.
+Add `fox` and `fox.core` to your Dune libraries and `fox.ppx` to your
+preprocessors. A training executable can use this stanza.
 
 ```lisp
 (executable
  (name train)
- (libraries core fox_core fox)
- (preprocess (pps ppx_jane ppx_fox)))
+ (libraries core fox.core fox)
+ (preprocess (pps ppx_jane fox.ppx)))
 ```
 
 `let%fox` packages a function with its input and output descriptions.
@@ -459,25 +459,26 @@ Fox uses [OxCaml](https://oxcaml.org/) 5.4.0+ox on Linux x86-64. Its JIT uses
 [opam overlay](opam-overlay) supplies the pinned OCaml bindings and a
 [Torch package](lib/torch/README.md) patched for CPU libtorch 2.7.1.
 
-### One-time setup
+### Install Fox
 
-Install libtorch before creating the local switch. Torch needs its headers
-at build time and records the library path for later use.
+From the checkout, create the switch and install the libraries. This
+installs `fox`, `fox.core`, `fox.jit` and `fox.ppx` without requiring libtorch.
 
 ```bash
-wget "https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip" -O libtorch.zip
-unzip -q libtorch.zip   # -> ./libtorch
-export LIBTORCH=$PWD/libtorch
-
 opam switch create . 5.4.0+ox \
   --repos fox-overlay=$PWD/opam-overlay,ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default \
-  --deps-only --with-test --locked
+  --deps-only --locked
+opam install . --locked
 ```
 
-In an existing Fox switch, run `opam update fox-overlay` followed by
-`opam install . --deps-only --with-test --locked`.
+In another Dune project using that switch, use the
+[function API](#first-class-fox-functions). Add `fox.jit` to the libraries
+for direct access to `Fox_jit`. The [standalone consumer](test/installed)
+computes a gradient eagerly and through the JIT.
 
-Build the CPU runtime once per OpenXLA revision. This step uses Git, Python
+### OpenXLA runtime
+
+Build the CPU runtime once per pinned `ocaml-openxla` revision. This step uses Git, Python
 3.9+, curl and Bazel to build from the same source pin as the bindings.
 It downloads the pinned Bazel tool and build dependencies and needs tens of
 GB of temporary disk space. Adjust the job count for your machine.
@@ -486,16 +487,37 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/cc80a6c94a73a50bfe2b4df8891d66a369ae112f)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/4827b2b7bf803f683f1ba5678bf5c1b4a45cb3aa)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
-`libopenxla.so`. The loader checks that the adapter ABI matches the bindings.
+`libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
+the pin, reinstall the locked bindings, rebuild the runtime and check that
+`OPENXLA_LIBRARY` points to the new library. Restart processes that loaded the
+previous build.
 
-### Build and test
+Set the absolute path before running a JIT program, including when
+running it from another project.
 
 ```bash
 export OPENXLA_LIBRARY="${OPENXLA_LIBRARY:-$PWD/_openxla/libopenxla.so}"
+```
+
+### Optional Torch backend and test suite
+
+The full tests compare Fox with Torch. Install CPU libtorch before the
+test dependencies. Keep the unpacked directory in place because the
+Torch bindings record its path at build time.
+
+```bash
+wget "https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip" -O libtorch.zip
+unzip -q libtorch.zip
+export LIBTORCH=$PWD/libtorch
+opam update fox-overlay
+opam install . --deps-only --with-test --locked
 opam exec -- dune build @default @runtest @fmt
 ```
+
+To use `fox.torch` outside the checkout after adding Torch, reinstall Fox
+with `opam reinstall . --locked`.
 
 ### Device values and CUDA
 
@@ -532,7 +554,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/cc80a6c94a73a50bfe2b4df8891d66a369ae112f/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/4827b2b7bf803f683f1ba5678bf5c1b4a45cb3aa/docs/building.md#cuda)
 at the pinned revision. With the toolkit on the runtime search paths,
 set `OPENXLA_GPU_PLUGIN` to the resulting `pjrt_c_api_gpu_plugin.so` and run
 `opam exec -- dune build @runtest-gpu --force`.
