@@ -38,6 +38,46 @@ let%expect_test "without ignore_index every row counts, including repeated targe
     |}]
 ;;
 
+let%expect_test "packed training IDs need no bounds download through the pullback" =
+  let%fox step
+    ~(tokens : (Value.t[@shape [ batch; 4 ]]))
+    (weights : (Value.t[@shape [ vocabulary; vocabulary ]]))
+    : value:(Value.t[@shape []]) * gradient:(Value.t[@shape [ vocabulary; vocabulary ]])
+    =
+    let ids = Value.slice tokens ~dim:1 ~start:0 ~stop:3 in
+    let targets = Value.slice tokens ~dim:1 ~start:1 ~stop:4 in
+    let%fox loss (w : (Value.t[@shape [ n; n ]])) : (Value.t[@shape []]) =
+      let logits = Value.gather w ~indices:ids ~dim:0 in
+      (Sparse.cross_entropy () [@fox]) ~targets logits
+    in
+    (Fox.grad_and_value loss [@fox]) weights
+  in
+  let transfers = Fox_jit.Transfers.create () in
+  let run = Fox.jit ~transfers step in
+  let put tensor = Value.of_tensor tensor |> Fox_jit.device_put ~transfers in
+  let host = Value.of_tensor (Tensor.of_list2_exn Int64 [ [ 0L; 1L; 1L; 0L ] ]) in
+  let weights = put (Tensor.zeros ~dims:[: 2; 2 :]) in
+  let check tokens =
+    let ~value, ~gradient = run ~tokens weights in
+    Fox_jit.release gradient;
+    value
+  in
+  let first = check host in
+  let tokens = Fox_jit.device_put ~transfers host in
+  let second = check tokens in
+  let downloads = Fox_jit.Transfers.downloads transfers in
+  let loss value = Value.to_float_exn value |> Float.round_decimal ~decimal_digits:11 in
+  print_s
+    [%message (downloads : int) ~host:(loss first : float) ~device:(loss second : float)];
+  [%expect
+    {|
+    ((downloads 0)
+     (host      0.69314718056)
+     (device    0.69314718056))
+    |}];
+  List.iter [ tokens; weights; first; second ] ~f:Fox_jit.release
+;;
+
 let%expect_test "sparse cross-entropy and its gradient match dense masked targets" =
   let dense =
     Value.of_tensor (Tensor.of_list2_exn Float [ [ 0.; 1. ]; [ 1.; 0. ]; [ 0.; 0. ] ])

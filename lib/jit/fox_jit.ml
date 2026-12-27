@@ -677,14 +677,47 @@ let compile
   fun ~transfers ~result inputs consts -> run ~transfers ~result (pack inputs) consts
 ;;
 
-(* Only device variables need the extra scalar result. Validate host captures once before
-   snapshotting them, and host arguments on every invocation. *)
-let check_host_indices bounds var value =
-  match Map.find bounds var with
-  | Some size when not (is_device value) ->
-    Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
-    Map.remove bounds var
-  | None | Some _ -> bounds
+(* A slice or reshape introduces no new indices. Group checks by their source so a proof
+   for the whole upload covers every view, including packed inputs and targets. Keep the
+   actual check on the view, since a slice can omit invalid entries. *)
+let checks_by_source (expr : Value.t Expr.t) bounds =
+  let checks = Map.mapi bounds ~f:(fun ~key ~data -> [ key, data ]) in
+  if Map.is_empty checks
+  then checks
+  else
+    List.fold_right expr.equations ~init:checks ~f:(fun { var; op } checks ->
+      match op with
+      | Slice { value = Var source; dim = _; start = _; stop = _ }
+      | Reshape { value = Var source; dims = _ } ->
+        (match Map.find checks var with
+         | None -> checks
+         | Some views ->
+           Map.update (Map.remove checks var) source ~f:(function
+             | None -> views
+             | Some rest -> List.rev_append views rest))
+      | _ -> checks)
+;;
+
+let check_host_indices checks remaining var value =
+  match Map.find checks var with
+  | None -> value
+  | Some views ->
+    (* Return the same snapshot whose range discharges the view checks. Captures can
+       become literals, while arguments and retraced captures are uploaded at runtime. *)
+    let value, maximum =
+      if List.exists views ~f:(fun (v, _) -> not (Expr.Var.equal v var))
+      then Runtime.snapshot_indices value
+      else value, None
+    in
+    List.iter views ~f:(fun (checked, size) ->
+      if Expr.Var.equal var checked && not (is_device value)
+      then (
+        Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
+        remaining := Map.remove !remaining checked)
+      else if Option.exists maximum ~f:(fun i -> i < size)
+              || Runtime.indices_in_bounds value ~size
+      then remaining := Map.remove !remaining checked);
+    value
 ;;
 
 (* Replace small host captures with literal atoms before selecting executable variants.
@@ -742,7 +775,7 @@ let xla_callable ?client ?print_hlo ?(check_indices = true) expr =
 module Cache_key = struct
   type t =
     { donor_positions : int list
-    ; device_index_checks : Expr.Var.t list
+    ; device_index_checks : bool
     ; packed_scalars : Scalar_inputs.group list
     }
   [@@deriving compare, hash, sexp_of]
@@ -769,12 +802,23 @@ let specialize
   cache
   (expr : Value.t Expr.t)
   =
-  let bounds =
-    Map.fold
-      expr.consts
-      ~init:(index_bounds ~check_indices expr)
-      ~f:(fun ~key ~data bounds -> check_host_indices bounds key data)
+  let bounds = index_bounds ~check_indices expr in
+  let checks = checks_by_source expr bounds in
+  let check_host_indices = check_host_indices checks in
+  let expr, after_captures =
+    if Map.is_empty bounds
+    then expr, bounds
+    else (
+      let remaining = ref bounds in
+      let expr =
+        Expr.mapi_consts expr ~f:(fun ~key ~data -> check_host_indices remaining key data)
+      in
+      expr, !remaining)
   in
+  (* Every checked call reads one scalar. Share one fallback across all combinations of
+     input proofs. Only fixed captures can permanently discharge a check, since retracing
+     can supply different captures to the same executable. *)
+  let fallback_bounds = if retrace then bounds else after_captures in
   let expr =
     if retrace then expr else embed_small_captures expr |> snapshot ?client ~transfers
   in
@@ -785,17 +829,19 @@ let specialize
     | true -> Scalar_inputs.candidates expr.parameters
   in
   fun ~donors inputs ->
-    let bounds =
-      if Map.is_empty bounds
-      then bounds
-      else List.fold2_exn expr.parameters inputs ~init:bounds ~f:check_host_indices
+    let inputs, device_index_checks =
+      if Map.is_empty after_captures
+      then inputs, false
+      else (
+        let remaining = ref after_captures in
+        let inputs =
+          List.map2_exn expr.parameters inputs ~f:(check_host_indices remaining)
+        in
+        inputs, not (Map.is_empty !remaining))
     in
     let packed = Scalar_inputs.select candidates inputs ~donors in
     let key : Cache_key.t =
-      { donor_positions = donors
-      ; device_index_checks = Map.keys bounds
-      ; packed_scalars = packed
-      }
+      { donor_positions = donors; device_index_checks; packed_scalars = packed }
     in
     (* Host/device placements have exponentially many subsets. Once a trace has eight
        executables, share the unpacked path for any new scalar layouts. *)
@@ -806,6 +852,9 @@ let specialize
     in
     let callable =
       Hashtbl.find_or_add cache key ~default:(fun () ->
+        let bounds =
+          if device_index_checks then fallback_bounds else Expr.Var.Map.empty
+        in
         compile
           ?client
           ?print_hlo

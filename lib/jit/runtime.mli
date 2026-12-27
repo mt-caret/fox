@@ -17,6 +17,13 @@ end
 
 val device_put : ?client:Openxla.Client.t -> ?transfers:Transfers.t -> Value.t -> Value.t
 val is_device : Value.t -> bool
+
+(** True only when an upload proves [0 <= i < size] for every index. *)
+val indices_in_bounds : Value.t -> size:int -> bool
+
+(** Return the exact value to upload and its maximum if all indices are nonnegative. *)
+val snapshot_indices : Value.t -> Value.t * int option
+
 val block_until_ready : Value.t -> unit
 val release : Value.t -> unit
 

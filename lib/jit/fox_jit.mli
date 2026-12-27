@@ -28,7 +28,12 @@ module Transfers : sig
 end
 
 (** Upload a tensor or acquire another owner of a value on the same client. Each owner can
-    be released independently. Retaining a second owner prevents storage reuse. *)
+    be released independently. Retaining a second owner prevents storage reuse.
+
+    For host Int64 tensors up to 1 MiB, [device_put] scans a temporary snapshot and
+    remembers the maximum if every index is nonnegative. The device value retains no host
+    tensor. [jit] can then validate indices without downloading a scalar, including after
+    slicing and reshaping. *)
 val device_put : ?client:Openxla.Client.t -> ?transfers:Transfers.t -> Value.t -> Value.t
 
 (** Tests storage location, including released or donated device values. *)
@@ -51,10 +56,11 @@ val release : Value.t -> unit
     [f] as pure and pass changing values as inputs. With [~retrace:true], Fox runs [f] on
     each call and reuses compiled code for equivalent expressions.
 
-    Index bounds are checked by default. [~check_indices:false] skips validation of host,
-    device and computed indices, including the blocking scalar read. Gather, scatter-add,
-    [take_along_axis] and [scatter_add_along_axis] still clamp to the nearest endpoint of
-    the indexed axis. Shape and type checks always run.
+    Index bounds are checked by default. Where the upload cannot establish a bound, [jit]
+    checks the actual device indices and reads a single scalar. [~check_indices:false]
+    skips index validation. Gather, scatter-add, [take_along_axis] and
+    [scatter_add_along_axis] still clamp to the nearest endpoint of the indexed axis.
+    Shape and type checks always run.
 
     By default, each scalar has its own buffer, so feeding a floating-point scalar result
     back as an input does not require a new executable. With [~pack_scalars:true], two or

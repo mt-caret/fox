@@ -42,9 +42,16 @@ let dx = run x (Value.indices [: 2; 0; 2 :])
 `Value.indices` creates an Int64 vector. An index tensor of any rank replaces
 the selected axis with its own dimensions. For example, gathering rows of an
 embedding table with `[batch; time]` token IDs produces `[batch; time; width]`.
-Changing only the IDs reuses the compiled program. Invalid indices raise
-by default. The underlying gather and scatter-add both clamp to the
-nearest endpoint, so the operations remain transposes.
+Invalid indices raise by default. The underlying gather and scatter-add
+both clamp to the nearest endpoint, so the operations remain transposes.
+
+For Int64 uploads up to 1 MiB, Fox can record the maximum when every
+index is nonnegative. This works for direct JIT inputs and explicit
+`Fox_jit.device_put` calls. `Fox.jit` can use this bound even after
+slicing and reshaping a batch. When the bound proves every index valid,
+the check needs no download. Otherwise Fox checks the actual device
+indices and reads one scalar. Changing only the IDs selects between at
+most two executables. All batches needing device checks share one fallback.
 For trusted inputs, `~check_indices:false` skips validation. Invalid indices
 still clamp and shape checks still run.
 

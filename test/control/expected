@@ -3,6 +3,8 @@ branches
 (Tensor (-1 -1) (dims (2)) (type_ Float))
 (Tensor (2 -1) (dims (2)) (type_ Int64))
 (Invalid_argument "Fox: index out of bounds")
+(Tensor (-1 -1) (dims (2)) (type_ Float))
+(Invalid_argument "Fox: index out of bounds")
 (Invalid_argument "Fox.cond: predicate must be a scalar Bool")
 (traces 2)
 ("Fox.cond: branch outputs differ"
