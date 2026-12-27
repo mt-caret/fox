@@ -31,12 +31,13 @@ def initial_state(rng):
 def load_tokens(path):
     # Use the same cached text and sorted character IDs as the Fox example.
     text = path.read_bytes()
+    text = text[: len(text) * 9 // 10]
     alphabet = sorted(set(text))
     if len(alphabet) != VOCAB:
         raise ValueError("Expected Tiny Shakespeare with 65 distinct bytes")
     lookup = np.zeros(256, np.int64)
     lookup[alphabet] = np.arange(VOCAB)
-    return lookup[np.frombuffer(text[: len(text) * 9 // 10], dtype=np.uint8)]
+    return lookup[np.frombuffer(text, dtype=np.uint8)]
 
 
 def batch(rng, tokens, step):
@@ -108,33 +109,51 @@ def benchmark(args, version, device, step, upload, synchronize, peak_bytes):
     tokens = load_tokens(args.data)
     host = initial_state(rng)
     parameters = sum(w.size for w in host[0])
-    state = tuple(tuple(upload(x) for x in group) for group in host)
+    state = tuple(upload(group) for group in host)
     del host
     synchronize(state)
-    times = []
+    uploads, updates, combined = [], [], []
     losses = []
+    # Synchronize the six input transfers before timing the training computation.
+    # Keep a separate continuous wall clock for steady-state loop throughput.
     for i in range(1, args.steps + 1):
+        if i == args.warmup + 1:
+            wall_start = time.perf_counter()
         inputs = batch(rng, tokens, i)
         start = time.perf_counter()
-        state, loss = step(state, tuple(upload(x) for x in inputs))
+        device_inputs = upload(inputs)
+        synchronize(device_inputs)
+        ready = time.perf_counter()
+        state, loss = step(state, device_inputs)
         synchronize((state, loss))
-        times.append(1000 * (time.perf_counter() - start))
+        done = time.perf_counter()
+        uploads.append(1000 * (ready - start))
+        updates.append(1000 * (done - ready))
+        combined.append(1000 * (done - start))
         losses.append(float(loss))
+        del device_inputs, inputs, loss
+    wall_seconds = time.perf_counter() - wall_start
     if not all(math.isfinite(loss) for loss in losses):
         raise RuntimeError("Non-finite loss")
-    warmed = statistics.median(times[args.warmup :])
+    samples = args.steps - args.warmup
+    warmed = statistics.median(updates[args.warmup :])
     print(
         json.dumps(
             dict(
                 backend=args.backend,
                 version=version,
                 device=device,
+                precision=args.precision,
                 parameters=parameters,
                 steps=args.steps,
                 warmup=args.warmup,
-                first_ms=times[0],
-                median_ms=warmed,
-                tokens_per_second=1000 * BATCH * TIME / warmed,
+                first_update_ms=updates[0],
+                median_upload_ms=statistics.median(uploads[args.warmup :]),
+                median_update_ms=warmed,
+                median_upload_and_update_ms=statistics.median(combined[args.warmup :]),
+                update_tokens_per_second=1000 * BATCH * TIME / warmed,
+                end_to_end_seconds=wall_seconds,
+                end_to_end_tokens_per_second=samples * BATCH * TIME / wall_seconds,
                 peak_mib=peak_bytes() / 2**20,
                 first_loss=losses[0],
                 final_loss=losses[-1],
@@ -149,7 +168,7 @@ def run_jax(args):
     import jax.numpy as jnp
 
     jax.config.update("jax_enable_x64", True)  # retain int64 token IDs
-    jax.config.update("jax_default_matmul_precision", "highest")
+    jax.config.update("jax_default_matmul_precision", args.precision)
     device = jax.devices("gpu")[0]
     causal = jnp.tri(TIME, dtype=bool)
 
@@ -165,7 +184,7 @@ def run_jax(args):
         jax.__version__,
         device.device_kind,
         jax.jit(step, donate_argnums=(0,)),
-        lambda x: jax.device_put(x, device),
+        lambda xs: jax.device_put(xs, device),
         jax.block_until_ready,
         lambda: device.memory_stats()["peak_bytes_in_use"],
     )
@@ -175,7 +194,9 @@ def run_torch(args):
     import torch
     import torch.nn.functional as F
 
-    torch.set_float32_matmul_precision("highest")
+    if args.precision != "default":
+        torch.set_float32_matmul_precision(args.precision)
+    args.precision = torch.get_float32_matmul_precision()
     causal = torch.ones((TIME, TIME), dtype=torch.bool, device="cuda").tril()
 
     def loss(logits, labels):
@@ -206,7 +227,7 @@ def run_torch(args):
         torch.__version__,
         torch.cuda.get_device_name(),
         step,
-        lambda x: torch.as_tensor(x, device="cuda"),
+        lambda xs: tuple(torch.as_tensor(x).to("cuda", non_blocking=True) for x in xs),
         lambda _: torch.cuda.synchronize(),
         torch.cuda.max_memory_allocated,
     )
@@ -218,6 +239,9 @@ if __name__ == "__main__":
     parser.add_argument("backend", choices=["jax", "torch", "torch-eager"])
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--warmup", type=int, default=20)
+    parser.add_argument(
+        "--precision", choices=("default", "high", "highest"), default="highest"
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--data", type=Path, default=cache / "fox" / "tinyshakespeare.txt")
     args = parser.parse_args()

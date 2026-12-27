@@ -14,27 +14,29 @@ all their gradient contributions.
 open! Core
 open! Fox_core
 
-let attention ~indices x =
-  let keys = Value.gather x ~dim:1 ~indices in
-  let scores = Value.matmul x (Value.transpose keys) in
-  Value.matmul (Value.softmax scores ~dim:(-1)) keys
+let%fox gradient
+  (x : (Value.t[@shape [ batch; tokens; features ]]))
+  (indices : (Value.t[@shape [ selected ]]))
+  : (Value.t[@shape [ batch; tokens; features ]])
+  =
+  let%fox objective (x : (Value.t[@shape [ batch; tokens; features ]]))
+    : (Value.t[@shape []])
+    =
+    let keys = Value.gather x ~dim:1 ~indices in
+    let scores = Value.matmul x (Value.transpose keys) in
+    Value.matmul (Value.softmax scores ~dim:(-1)) keys |> Value.sum
+  in
+  (Fox.grad objective [@fox]) x
 ;;
 
-let gradient (x, indices) =
-  grad' ~x ~f:(fun x -> Value.sum (attention ~indices x))
-;;
-
-let run =
-  Staged.unstage
-    (Fox_jit.jit (module Value.Tuple2) (module Value) ~f:gradient ())
-;;
+let run = Fox.jit gradient
 
 let x =
   Tensor.normal ~dims:[: 2; 4; 8 :] ~rng:(Splittable_random.of_int 42) ()
   |> Value.of_tensor
 ;;
 
-let dx = run (x, Value.indices [: 2; 0; 2 :])
+let dx = run x (Value.indices [: 2; 0; 2 :])
 ```
 
 `Value.indices` creates an Int64 vector. An index tensor of any rank replaces
@@ -53,6 +55,13 @@ the precision of `x`. Mixing precisions raises an error.
 `Tensor.Typed.F32`, `F64` and `I64` operate on the same tensors with unboxed
 scalars. For example, `Tensor.Typed.F32.of_iarray [: #1.0s; #2.0s :]` builds
 a vector and `Value.of_f32 #1.0s` builds a scalar.
+
+Matrix products accept an optional XLA precision request. Use
+``Value.matmul ~precision:`Highest x w`` for the highest available operand
+precision in the forward and backward passes. The default lets XLA choose
+and can use TF32 on NVIDIA GPUs. The setting leaves tensor types unchanged.
+The [GPT benchmark](benchmarks/gpt/README.md) requests the highest precision
+on every backend.
 
 ## JIT tracing
 
@@ -499,7 +508,7 @@ computes a gradient eagerly and through the JIT.
 
 ### OpenXLA runtime
 
-Build the CPU runtime once per OpenXLA revision. This step uses Git, Python
+Build the CPU runtime once per pinned `ocaml-openxla` revision. This step uses Git, Python
 3.9+, curl and Bazel to build from the same source pin as the bindings.
 It downloads the pinned Bazel tool and build dependencies and needs tens of
 GB of temporary disk space. Adjust the job count for your machine.
@@ -510,7 +519,10 @@ tools/build-openxla --jobs 4
 
 If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/dc113d239126f806526a8efc49e03de49c2bfd96)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
-`libopenxla.so`. The loader checks that the adapter ABI matches the bindings.
+`libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
+the pin, reinstall the locked bindings, rebuild the runtime and check that
+`OPENXLA_LIBRARY` points to the new library. Restart processes that loaded the
+previous build.
 
 Set the absolute path before running a JIT program, including when
 running it from another project.

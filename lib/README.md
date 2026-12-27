@@ -1,7 +1,8 @@
 # Training libraries
 
 Add the libraries you need to your Dune `libraries` field. Each works with
-`Fox_core.Value` and can be used without Torch.
+`Fox_core.Value` and can be used without Torch. Use `(pps ppx_jane fox.ppx)`
+for the checked shape declarations in the example below.
 
 | Library | API |
 | --- | --- |
@@ -29,9 +30,15 @@ let mask ~step =
   |> Fox_random.dropout_mask ~rate ~dims:[: 32; 128 :]
 ;;
 
-let objective ~x ~mask ~labels weight =
+let%fox objective
+  ~(x : (Value.t[@shape [ batch; inputs ]]))
+  ~(mask : (Value.t[@shape [ batch; inputs ]]))
+  ~(labels : (Value.t[@shape [ batch ]]))
+  (weight : (Value.t[@shape [ inputs; classes ]]))
+  : (Value.t[@shape []])
+  =
   Fox_random.dropout ~rate ~mask x
-  |> Fox_nn.linear ~weight
+  |> Fox_nn.linear ~precision:`Highest ~weight
   |> Fox_loss.Sparse.cross_entropy ~targets:labels
 ;;
 ```
@@ -40,6 +47,12 @@ This takes float32 features of shape `[32; 128]` and Int64 labels of shape
 `[32]`. Create the mask on the host and pass it as a JIT input each step.
 Sampling inside a cached trace would reuse one mask. Skip dropout at
 inference time.
+
+`Fox_nn.linear` treats every leading axis as part of the row count. For
+example, it reshapes a `[8; 64; 384]` input into `[512; 384]`, multiplies it
+by the shared weight matrix once and restores the batch and sequence axes.
+Attention still uses separate products for each head. Both layers accept
+the same optional precision request as `Value.matmul`.
 
 ## Training state
 
