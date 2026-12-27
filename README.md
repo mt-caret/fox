@@ -108,8 +108,7 @@ branch contributes runtime bounds checks.
 
 Use `scan` and `cond` as the outermost compilation step. You can compute a
 gradient inside a step or branch. Differentiating the compiled call and
-nesting it inside `jit` are unsupported. Rebuild the pinned OpenXLA adapter
-for these operations, checkpoint barriers and mixed-precision dots (ABI 7).
+nesting it inside `jit` are unsupported.
 
 ## Examples
 
@@ -545,8 +544,8 @@ computes a gradient eagerly and through the JIT.
 
 ### OpenXLA runtime
 
-Build the CPU runtime once per OpenXLA revision. This step uses Git, Python
-3.9+, curl and Bazel to build from the same source pin as the bindings.
+Build the CPU runtime once per pinned `ocaml-openxla` revision. This step uses
+Git, Python 3.9+, curl and Bazel to build from the same source pin as the bindings.
 It downloads the pinned Bazel tool and build dependencies and needs tens of
 GB of temporary disk space. Adjust the job count for your machine.
 
@@ -554,9 +553,12 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/88e1caadd2583e933ae617f9155d7c499a7b102f)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/4f76e8ebf2bb8505d3f1888d028ca482473ebccd)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
-`libopenxla.so`. The loader checks that the adapter ABI matches the bindings.
+`libopenxla.so`. The loader rejects an ABI mismatch immediately, even for
+operations supported by both versions. After updating the pin, reinstall the
+locked bindings, rebuild the runtime and check that `OPENXLA_LIBRARY` points
+to the new library. Restart any process that loaded the previous build.
 
 Set the absolute path before running a JIT program, including when
 running it from another project.
@@ -618,7 +620,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/88e1caadd2583e933ae617f9155d7c499a7b102f/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/4f76e8ebf2bb8505d3f1888d028ca482473ebccd/docs/building.md#cuda)
 at the pinned revision. With the toolkit on the runtime search paths,
 set `OPENXLA_GPU_PLUGIN` to the resulting `pjrt_c_api_gpu_plugin.so` and run
 `opam exec -- dune build @runtest-gpu --force`.
