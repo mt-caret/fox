@@ -518,10 +518,12 @@ let norm_squared =
 ```
 
 The PPX supports top-level and local nonrecursive bindings and anonymous
-functions with one to three dynamic arguments and explicit parameter and
-result types. Arguments can be positional, labelled or optional.
-Group larger inputs into records. It resolves `Value.t`, `Module.t` via
-`Module.fox_spec`, pairs and triples. Use `[@fox.spec my_spec]` for a custom
+functions with one or more dynamic arguments and explicit parameter and
+result types. Arguments can be positional, labelled or optional. Multiple
+arguments form a flat tuple in declaration order, preserving labels for
+`Fox.jit_uncurried`, gradients and donation callbacks. The PPX resolves
+`Value.t`, `Module.t` via `Module.fox_spec`, and tuples of any arity.
+Use `[@fox.spec my_spec]` for a custom
 type, including a legacy dictionary wrapped with
 `Fox.Spec.tree (module My_treeable)`. See [the frontend tests](test/test_fn.ml)
 for examples and [the inline expansions](ppx/test/test_deriving_fox.ml) for

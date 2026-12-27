@@ -123,9 +123,8 @@ let rec parse ?field ty =
       Tree (Ldot (m, "fox_spec"))
     | None, None, Ptyp_constr ({ txt = Lident "t"; _ }, []) -> Tree (Lident "fox_spec")
     | None, None, Ptyp_tuple ts ->
-      if List.length ts > 3 then error ~loc "use a pair, a triple or a record";
       Product (List.map (fun (label, ty) -> label, parse ty) ts)
-    | _ -> error ~loc "use Value.t, Module.t, a pair, a triple or [@fox.spec ...]"
+    | _ -> error ~loc "use Value.t, Module.t, a tuple or [@fox.spec ...]"
   in
   { loc; desc }
 ;;

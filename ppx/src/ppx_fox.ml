@@ -20,8 +20,6 @@ let function_name =
     Fun.id
 ;;
 
-(* Packing and unpacking labelled tuples changes only the OCaml representation. The tree
-   retains the same component order as an ordinary pair or triple. *)
 let tuple_pat ~loc labels fields =
   match fields with
   | [ p ] -> p
@@ -35,25 +33,28 @@ let tuple_expr ~loc labels fields =
   | _ -> Ppxlib_jane.Ast_builder.Default.pexp_tuple ~loc (List.combine labels fields)
 ;;
 
+(* The tree for (a, b, c, d) is (a, (b, (c, d))). Use the same nesting for the specs and
+   both conversions, keeping labels on the public flat tuple. *)
 let product ~loc labels specs =
-  let plain =
-    match specs with
+  let rec nest pair = function
+    | [] -> error ~loc "expected a nonempty product"
     | [ x ] -> x
-    | [ x; y ] -> [%expr Fox.Spec.pair [%e x] [%e y]]
-    | [ x; y; z ] -> [%expr Fox.Spec.triple [%e x] [%e y] [%e z]]
-    | _ -> error ~loc "use one to three arguments, or group arguments in a record"
+    | x :: xs -> pair x (nest pair xs)
   in
-  if List.length specs = 1 || List.for_all Option.is_none labels
-  then plain
-  else (
+  let nested = nest (fun x y -> [%expr Fox.Spec.pair [%e x] [%e y]]) specs in
+  match labels with
+  | [ _ ] | [ None; None ] -> nested
+  | _ ->
     let names = List.mapi (fun i _ -> "arg" ^ string_of_int i) specs in
     let pats = List.map (pvar ~loc) names
     and exprs = List.map (evar ~loc) names in
+    let nested_pat = nest (fun x y -> ppat_tuple ~loc [ x; y ]) pats in
+    let nested_expr = nest (fun x y -> pexp_tuple ~loc [ x; y ]) exprs in
     [%expr
       Fox.Spec.map
-        [%e plain]
-        ~f:(fun [%p ppat_tuple ~loc pats] -> [%e tuple_expr ~loc labels exprs])
-        ~f_inverse:(fun [%p tuple_pat ~loc labels pats] -> [%e pexp_tuple ~loc exprs])])
+        [%e nested]
+        ~f:(fun [%p nested_pat] -> [%e tuple_expr ~loc labels exprs])
+        ~f_inverse:(fun [%p tuple_pat ~loc labels pats] -> [%e nested_expr])]
 ;;
 
 let rec spec statics { loc; desc } =
@@ -202,8 +203,7 @@ let anonymous_name ~loc =
 
 let contract ~loc ~name ~requires args result =
   let fixed, dynamic = split_static args in
-  if dynamic = [] || List.length dynamic > 3
-  then error ~loc "use one to three dynamic arguments, or group arguments in a record";
+  if dynamic = [] then error ~loc "expected at least one dynamic argument";
   let statics =
     List.mapi (fun i arg -> static_bindings ("S" ^ string_of_int i) arg.pat) fixed
     |> List.rev
