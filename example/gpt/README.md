@@ -21,6 +21,11 @@ The learning rate, bias corrections, labels, token IDs and dropout mask
 are inputs to a single compiled update. It donates the old weights and
 both optimizer moments.
 
+Use `-precision highest` to request full float32 matrix products throughout
+training, evaluation and generation. Ordinary runs use XLA's default choice.
+Benchmark runs use `highest` unless overridden. Both accept `default`, `high`
+and `highest`. Use the same setting when resuming a run.
+
 ## Resume a run
 
 Set `-steps` to the **total** schedule length on both commands. The saved
