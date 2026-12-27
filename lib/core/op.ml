@@ -617,6 +617,7 @@ module Make_operators (M : sig
     type t [@@deriving sexp_of]
 
     val of_float : type_:Type.Precision.t -> float -> t
+    val indices : int iarray -> t
     val eval : t op -> t
     val shape : t -> Shape.t
   end) : Operators_intf.S with type t := M.t = struct
@@ -813,5 +814,222 @@ module Make_operators (M : sig
         | false -> reshape shift ~dims:(dims total)
       in
       add total shift
+  ;;
+
+  let cumsum x ~dim =
+    let dim = axis x dim in
+    if Type.Packed.equal (M.shape x).type_ (T Bool)
+    then invalid_arg "cumsum: expected a numeric tensor";
+    let size = (dims x).:(dim) in
+    (* After each round the accumulated width doubles. Keeping the prefix intact also
+       avoids introducing a synthetic zero of the wrong precision. *)
+    let rec loop x width =
+      if width >= size
+      then x
+      else (
+        let prefix = slice x ~dim ~start:0 ~stop:width in
+        let prev = slice x ~dim ~start:0 ~stop:(size - width) in
+        let tail = slice x ~dim ~start:width ~stop:size in
+        let x = concat [ prefix; add prev tail ] ~dim in
+        if width >= size - width then x else loop x (2 * width))
+    in
+    loop x 1
+  ;;
+
+  let pad x ~padding =
+    let shape = M.shape x in
+    let rank = Iarray.length shape.dims in
+    let pairs = Iarray.length padding in
+    if pairs <> rank
+    then
+      invalid_arg [%string "pad: expected %{rank#Int} pairs of widths, got %{pairs#Int}"];
+    Iarray.iteri padding ~f:(fun dim (~before, ~after) ->
+      if before < 0 || after < 0
+      then
+        invalid_arg
+          [%string
+            "pad: negative width on axis %{dim#Int} (before %{before#Int}, after \
+             %{after#Int})"];
+      if before > Int.max_value - shape.dims.:(dim) - after
+      then invalid_arg [%string "pad: dimension overflow on axis %{dim#Int}"]);
+    let zero =
+      lazy
+        (match shape.type_ with
+         | T (Float | Float32) -> scalar_like x 0.
+         | T type_ -> cast (M.of_float ~type_:Float 0.) type_)
+    in
+    Iarray.foldi padding ~init:x ~f:(fun dim x (~before, ~after) ->
+      let fill n = broadcast (Lazy.force zero) ~dims:(Iarray.set (dims x) dim n) in
+      match before, after with
+      | 0, 0 -> x
+      | 0, n -> concat [ x; fill n ] ~dim
+      | n, 0 -> concat [ fill n; x ] ~dim
+      | n, m -> concat [ fill n; x; fill m ] ~dim)
+  ;;
+
+  module Window = struct
+    type t =
+      { size : int
+      ; stride : int
+      ; dilation : int
+      }
+
+    let create_exn ~op ~axis ~size ~stride ~dilation =
+      let positive name value =
+        if value <= 0
+        then
+          invalid_arg
+            [%string "%{op}: %{axis} %{name} must be positive, got %{value#Int}"]
+      in
+      positive "window" size;
+      positive "stride" stride;
+      positive "dilation" dilation;
+      { size; stride; dilation }
+    ;;
+  end
+
+  let windows2d_exn
+    ~op
+    ~window:(~height, ~width)
+    ~stride:(~height:sh, ~width:sw)
+    ~dilation:(~height:dh, ~width:dw)
+    =
+    let rows =
+      Window.create_exn ~op ~axis:"height" ~size:height ~stride:sh ~dilation:dh
+    in
+    let cols = Window.create_exn ~op ~axis:"width" ~size:width ~stride:sw ~dilation:dw in
+    ~rows, ~cols
+  ;;
+
+  (* A two-dimensional index tensor inserts the output and window axes together. Its
+     transpose automatically scatter-adds overlapping contributions. *)
+  let windows x ~dim ~window:{ Window.size = window; stride; dilation } =
+    let size = (dims x).:(dim) in
+    let count =
+      if size = 0 || window - 1 > (size - 1) / dilation
+      then 0
+      else 1 + ((size - 1 - ((window - 1) * dilation)) / stride)
+    in
+    if count > Int.max_value / window then invalid_arg "windows: index count overflow";
+    let indices =
+      M.indices
+        (Iarray.init (count * window) ~f:(fun i ->
+           (i / window * stride) + (i % window * dilation)))
+      |> reshape ~dims:[: count; window :]
+    in
+    gather x ~dim ~indices
+  ;;
+
+  let show_dims shape = Sexp.to_string [%sexp (shape : int iarray)]
+
+  let spatial_shape x ~op ~operand ~rank =
+    let shape = M.shape x in
+    if Iarray.length shape.dims <> rank
+    then
+      invalid_arg
+        [%string
+          "%{op}: expected rank %{rank#Int} %{operand}, got shape %{show_dims shape.dims}"];
+    let (_ : Type.Precision.t) = Type.Packed.float_exn shape.type_ in
+    shape
+  ;;
+
+  let kernel_shape x ~op ~kernel ~rank =
+    let input = spatial_shape x ~op ~operand:"input" ~rank in
+    let k = spatial_shape kernel ~op ~operand:"kernel" ~rank in
+    if not (Type.Packed.equal input.type_ k.type_)
+    then (
+      let precision shape = Sexp.to_string [%sexp (shape.Shape.type_ : Type.Packed.t)] in
+      invalid_arg
+        [%string
+          "%{op}: expected matching precisions, got input %{precision input} and kernel \
+           %{precision k}"]);
+    if input.dims.:(rank - 1) <> k.dims.:(rank - 2)
+    then
+      invalid_arg
+        [%string
+          "%{op}: input channels differ for input %{show_dims input.dims} and kernel \
+           %{show_dims k.dims}"];
+    k.dims
+  ;;
+
+  let windows2d x (~rows, ~cols) =
+    x
+    |> windows ~dim:1 ~window:rows
+    |> windows ~dim:3 ~window:cols
+    |> permute ~axes:[: 0; 1; 3; 2; 4; 5 :]
+  ;;
+
+  let project windows ~kernel ~spatial_rank =
+    let kernel_shape = dims kernel in
+    let outputs = kernel_shape.:(spatial_rank + 1) in
+    let inputs =
+      Iarray.sub kernel_shape ~pos:0 ~len:(spatial_rank + 1)
+      |> Iarray.fold ~init:1 ~f:( * )
+    in
+    let rows = Iarray.sub (dims windows) ~pos:0 ~len:(spatial_rank + 1) in
+    (* One product for all positions avoids broadcasting the kernel across batch and
+       spatial axes in both the forward pass and its transpose. *)
+    let count = Iarray.fold rows ~init:1 ~f:( * ) in
+    matmul
+      (reshape windows ~dims:[: count; inputs :])
+      (reshape kernel ~dims:[: inputs; outputs :])
+    |> reshape ~dims:(Iarray.append rows [: outputs :])
+  ;;
+
+  let no_padding = ~before:0, ~after:0
+
+  let conv1d ?(stride = 1) ?(dilation = 1) ?(padding = no_padding) x ~kernel =
+    let op = "conv1d" in
+    let k = kernel_shape x ~op ~kernel ~rank:3 in
+    let window = Window.create_exn ~op ~axis:"length" ~size:k.:(0) ~stride ~dilation in
+    let x = pad x ~padding:[: no_padding; padding; no_padding :] in
+    project (windows x ~dim:1 ~window) ~kernel ~spatial_rank:1
+  ;;
+
+  let conv2d
+    ?(stride = ~height:1, ~width:1)
+    ?(dilation = ~height:1, ~width:1)
+    ?padding:(~height, ~width = ~height:no_padding, ~width:no_padding)
+    x
+    ~kernel
+    =
+    let op = "conv2d" in
+    let k = kernel_shape x ~op ~kernel ~rank:4 in
+    let windows =
+      windows2d_exn ~op ~window:(~height:k.:(0), ~width:k.:(1)) ~stride ~dilation
+    in
+    let x = pad x ~padding:[: no_padding; height; width; no_padding :] in
+    project (windows2d x windows) ~kernel ~spatial_rank:2
+  ;;
+
+  let pool1d ~op ?stride x ~window =
+    let (_ : Shape.t) = spatial_shape x ~op ~operand:"input" ~rank:3 in
+    let stride = Option.value stride ~default:window in
+    windows
+      x
+      ~dim:1
+      ~window:(Window.create_exn ~op ~axis:"length" ~size:window ~stride ~dilation:1)
+  ;;
+
+  let pool2d ~op ?stride x ~window =
+    let (_ : Shape.t) = spatial_shape x ~op ~operand:"input" ~rank:4 in
+    let stride = Option.value stride ~default:window in
+    windows2d x (windows2d_exn ~op ~window ~stride ~dilation:(~height:1, ~width:1))
+  ;;
+
+  let max_pool1d ?stride x ~window =
+    max (pool1d ~op:"max_pool1d" ?stride x ~window) ~dims:(`Just [ 2 ])
+  ;;
+
+  let avg_pool1d ?stride x ~window =
+    mean (pool1d ~op:"avg_pool1d" ?stride x ~window) ~dims:(`Just [ 2 ])
+  ;;
+
+  let max_pool2d ?stride x ~window =
+    max (pool2d ~op:"max_pool2d" ?stride x ~window) ~dims:(`Just [ 3; 4 ])
+  ;;
+
+  let avg_pool2d ?stride x ~window =
+    mean (pool2d ~op:"avg_pool2d" ?stride x ~window) ~dims:(`Just [ 3; 4 ])
   ;;
 end

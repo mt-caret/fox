@@ -372,3 +372,35 @@ let%expect_test "finite-difference gradient checks for activations and log reduc
   check_activation "log_softmax" (Value.log_softmax ~dim:(-1));
   [%expect {| (log_softmax (ok true)) |}]
 ;;
+
+let%expect_test "padding and prefix sum gradients" =
+  let squared_sum x = sum Value.O.(x * x) in
+  let padding = [: ~before:1, ~after:2; ~before:0, ~after:1 :] in
+  check ~name:"pad" ~f:(fun x -> squared_sum (Value.pad x ~padding)) m23;
+  [%expect {| (pad (ok true)) |}];
+  check ~name:"cumsum" ~f:(fun x -> squared_sum (Value.cumsum x ~dim:(-1))) m23;
+  [%expect {| (cumsum (ok true)) |}]
+;;
+
+let%expect_test "convolution and pooling gradients" =
+  let image =
+    Tensor.reshape (Value.to_tensor_exn m23) ~dims:[: 1; 2; 3; 1 :] |> Value.of_tensor
+  in
+  let kernel =
+    Tensor.of_list Float [ 1.; -3.; 4.; 2. ]
+    |> Tensor.reshape ~dims:[: 2; 2; 1; 1 :]
+    |> Value.of_tensor
+  in
+  let padding = ~height:(~before:1, ~after:0), ~width:(~before:0, ~after:1) in
+  let conv x ~kernel = sum (Value.conv2d ~padding x ~kernel) in
+  check ~name:"image" ~f:(fun x -> conv x ~kernel) image;
+  [%expect {| (image (ok true)) |}];
+  check ~name:"kernel" ~f:(fun kernel -> conv image ~kernel) kernel;
+  [%expect {| (kernel (ok true)) |}];
+  let window = ~height:2, ~width:2 in
+  let stride = ~height:1, ~width:1 in
+  check ~name:"max_pool" ~f:(fun x -> sum (Value.max_pool2d x ~window ~stride)) image;
+  [%expect {| (max_pool (ok true)) |}];
+  check ~name:"avg_pool" ~f:(fun x -> sum (Value.avg_pool2d x ~window ~stride)) image;
+  [%expect {| (avg_pool (ok true)) |}]
+;;

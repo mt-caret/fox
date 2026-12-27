@@ -59,6 +59,49 @@ module type S = sig
   (** Swaps the final two axes, preserving any leading batch axes. Requires rank >= 2. *)
   val transpose : t -> t
 
+  (** Zero-pad each axis by its explicit pair of (before, after) widths. *)
+  val pad : t -> padding:(before:int * after:int) iarray -> t
+
+  (** Channels-last cross-correlation. Input layouts are [batch, length, channels] and
+      [batch, height, width, channels]. Kernel layouts are [width, in, out] and
+      [height, width, in, out]. Padding is applied before and after each spatial axis. The
+      default performs valid convolution, with stride and dilation one. A kernel that does
+      not fit yields an empty output axis. Convolution gathers the input windows into a
+      matrix, so overlapping windows can store multiple copies of each input element. *)
+  val conv1d
+    :  ?stride:int
+    -> ?dilation:int
+    -> ?padding:(before:int * after:int)
+    -> t
+    -> kernel:t
+    -> t
+
+  val conv2d
+    :  ?stride:(height:int * width:int)
+    -> ?dilation:(height:int * width:int)
+    -> ?padding:(height:(before:int * after:int) * width:(before:int * after:int))
+    -> t
+    -> kernel:t
+    -> t
+
+  (** Channels-last valid pooling. The default stride equals the window. Both max pools
+      split the derivative equally among tied maxima in each window, like [max]. *)
+  val max_pool1d : ?stride:int -> t -> window:int -> t
+
+  val avg_pool1d : ?stride:int -> t -> window:int -> t
+
+  val max_pool2d
+    :  ?stride:(height:int * width:int)
+    -> t
+    -> window:(height:int * width:int)
+    -> t
+
+  val avg_pool2d
+    :  ?stride:(height:int * width:int)
+    -> t
+    -> window:(height:int * width:int)
+    -> t
+
   (** [permute t ~axes] takes output axis [i] from input axis [axes.:(i)]. [axes] must
       list each zero-based input axis exactly once. *)
   val permute : t -> axes:int iarray -> t
@@ -97,6 +140,11 @@ module type S = sig
       [0 <= i < size] raise [Invalid_argument] by default. The primitive clamps them to
       the nearest valid position on a nonempty axis. *)
   val scatter_add : t -> dim:int -> indices:t -> size:int -> t
+
+  (** Inclusive cumulative sums along one axis, preserving shape and dtype. Prefixes are
+      computed in parallel stages, so floating-point rounding can differ from a
+      left-to-right scan. *)
+  val cumsum : t -> dim:int -> t
 
   val sum : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
 

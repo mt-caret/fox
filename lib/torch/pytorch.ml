@@ -64,6 +64,7 @@ module Eval = struct
     | Float32 -> Torch.Tensor.of_float0 f
   ;;
 
+  let indices values = of_tensor (Tensor.indices values)
   let dims t = Torch.Tensor.shape t |> Iarray.of_list
 
   let shape (t : t) : Shape.t =

@@ -983,6 +983,7 @@ include Op.Make_operators (struct
     ;;
 
     let of_float ~type_ x = of_float ~type_ x
+    let indices = indices
     let shape t : Shape.t = { dims = dims t; type_ = type_ t }
   end)
 

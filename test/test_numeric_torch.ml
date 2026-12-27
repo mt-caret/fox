@@ -391,3 +391,190 @@ let%test_unit "smooth activations handle large magnitudes" =
   List.iter [ Value.tanh; Value.erf ] ~f:(fun f ->
     check input ~f ~expected:(Tensor.of_list Float [ -1.; 0.; 1. ]))
 ;;
+
+let shaped dims values = Tensor.of_list Float values |> Tensor.reshape ~dims
+
+let%test_unit "channels-last convolution and pooling in time" =
+  let signal = shaped [: 1; 5; 1 :] [ 1.; 2.; 3.; 4.; 5. ] in
+  let kernel = shaped [: 3; 1; 1 :] [ 1.; -2.; 3. ] |> Value.of_tensor in
+  check
+    signal
+    ~f:(fun x ->
+      Value.conv1d ~padding:(~before:2, ~after:2) ~stride:2 ~dilation:2 x ~kernel)
+    ~expected:(shaped [: 1; 3; 1 :] [ 7.; 10.; -7. ]);
+  check
+    signal
+    ~f:(fun x -> Value.max_pool1d ~stride:2 x ~window:3)
+    ~expected:(shaped [: 1; 2; 1 :] [ 3.; 5. ]);
+  check
+    signal
+    ~f:(fun x -> Value.avg_pool1d ~stride:2 x ~window:3)
+    ~expected:(shaped [: 1; 2; 1 :] [ 2.; 4. ]);
+  check
+    signal
+    ~f:(fun x -> Value.max_pool1d x ~window:2)
+    ~expected:(shaped [: 1; 2; 1 :] [ 2.; 4. ]);
+  check
+    signal
+    ~f:(fun x -> Value.avg_pool1d x ~window:2)
+    ~expected:(shaped [: 1; 2; 1 :] [ 1.5; 3.5 ]);
+  check
+    signal
+    ~f:(fun x -> Value.max_pool1d x ~window:6)
+    ~expected:(Tensor.zeros ~dims:[: 1; 0; 1 :])
+;;
+
+let%test_unit "channels-last image operations preserve window order and overlap" =
+  let image = shaped [: 1; 3; 3; 1 :] [ 1.; 2.; 3.; 4.; 5.; 6.; 7.; 8.; 9. ] in
+  let out values = shaped [: 1; 2; 2; 1 :] values in
+  let kernel = shaped [: 2; 2; 1; 1 :] [ 1.; 2.; 3.; 4. ] |> Value.of_tensor in
+  let f x = Value.conv2d x ~kernel in
+  check image ~f ~expected:(out [ 37.; 47.; 67.; 77. ]);
+  check
+    image
+    ~f:(fun x -> grad' ~x ~f:(fun x -> Value.sum (f x)))
+    ~expected:(shaped [: 1; 3; 3; 1 :] [ 1.; 3.; 2.; 4.; 10.; 6.; 3.; 7.; 4. ]);
+  let window = ~height:2, ~width:2 in
+  let stride = ~height:1, ~width:1 in
+  check
+    image
+    ~f:(fun x -> Value.max_pool2d x ~stride ~window)
+    ~expected:(out [ 5.; 6.; 8.; 9. ]);
+  check
+    image
+    ~f:(fun x -> Value.avg_pool2d x ~stride ~window)
+    ~expected:(out [ 3.; 4.; 6.; 7. ])
+;;
+
+let%test_unit "max pooling shares the gradient equally among tied maxima" =
+  let dims = [: 1; 2; 2; 1 :] in
+  let f x = Value.max_pool2d x ~window:(~height:2, ~width:2) |> Value.sum in
+  (* Taking each row's maximum first would give half the gradient to the lone maximum in
+     the second row. *)
+  let third = 1. /. 3. in
+  check
+    (shaped dims [ 1.; 1.; 1.; 0. ])
+    ~f:(fun x -> grad' ~x ~f)
+    ~expected:(shaped dims [ third; third; third; 0. ])
+;;
+
+(* Use native libtorch kernels as an independent reference. Interpreting the Fox
+   decomposition with Pytorch.handle alone would miss shared axis-order mistakes. *)
+module Native = struct
+  module T = Torch.Tensor
+  module Pytorch = Fox_torch.Pytorch
+
+  let data dims =
+    Tensor.init Float ~dims ~f:(fun index ->
+      let key = Iarray.fold index ~init:0 ~f:(fun acc i -> (acc * 11) + i) in
+      Float.of_int ((key % 29) - 14))
+  ;;
+
+  let permute tensor ~dims = Pytorch.of_tensor tensor |> T.permute ~dims
+
+  let check_spatial input ~axes ~f reference =
+    let expected = T.permute reference ~dims:axes |> T.contiguous |> Pytorch.to_tensor in
+    check input ~f ~expected
+  ;;
+
+  let%test_unit "batched multichannel temporal operations match native Torch" =
+    let signal = data [: 2; 9; 2 :] in
+    let kernel = data [: 3; 2; 3 :] in
+    let x = permute signal ~dims:[ 0; 2; 1 ] in
+    let weight = permute kernel ~dims:[ 2; 1; 0 ] in
+    let kernel = Value.of_tensor kernel in
+    let check = check_spatial signal ~axes:[ 0; 2; 1 ] in
+    check
+      ~f:(fun x ->
+        Value.conv1d x ~kernel ~stride:2 ~dilation:2 ~padding:(~before:1, ~after:2))
+      (T.conv1d
+         (T.constant_pad_nd x ~pad:[ 1; 2 ])
+         ~weight
+         ~bias:None
+         ~stride:[ 2 ]
+         ~padding:[ 0 ]
+         ~dilation:[ 2 ]
+         ~groups:1);
+    check
+      ~f:(fun x -> Value.max_pool1d x ~window:3 ~stride:2)
+      (T.max_pool1d
+         x
+         ~kernel_size:[ 3 ]
+         ~stride:[ 2 ]
+         ~padding:[ 0 ]
+         ~dilation:[ 1 ]
+         ~ceil_mode:false);
+    check
+      ~f:(fun x -> Value.avg_pool1d x ~window:3 ~stride:2)
+      (T.avg_pool1d
+         x
+         ~kernel_size:[ 3 ]
+         ~stride:[ 2 ]
+         ~padding:[ 0 ]
+         ~ceil_mode:false
+         ~count_include_pad:false)
+  ;;
+
+  let%test_unit "asymmetric spatial operations match native Torch" =
+    let image = data [: 2; 6; 7; 2 :] in
+    let kernel = data [: 2; 3; 2; 3 :] in
+    let x = permute image ~dims:[ 0; 3; 1; 2 ] in
+    let weight = permute kernel ~dims:[ 3; 2; 0; 1 ] in
+    let kernel = Value.of_tensor kernel in
+    let check = check_spatial image ~axes:[ 0; 2; 3; 1 ] in
+    let stride = ~height:2, ~width:1 in
+    let dilation = ~height:1, ~width:2 in
+    let window = ~height:2, ~width:3 in
+    let padding = ~height:(~before:1, ~after:0), ~width:(~before:0, ~after:2) in
+    check
+      ~f:(fun x -> Value.conv2d x ~kernel ~stride ~dilation ~padding)
+      (T.conv2d
+         (T.constant_pad_nd x ~pad:[ 0; 2; 1; 0 ])
+         weight
+         None
+         ~stride:(2, 1)
+         ~dilation:(1, 2));
+    check
+      ~f:(fun x -> Value.max_pool2d x ~window ~stride)
+      (T.max_pool2d x ~ksize:(2, 3) ~stride:(2, 1));
+    check
+      ~f:(fun x -> Value.avg_pool2d x ~window ~stride)
+      (T.avg_pool2d x ~ksize:(2, 3) ~stride:(2, 1));
+    check
+      ~f:(fun x -> Value.max_pool2d x ~window)
+      (T.max_pool2d x ~ksize:(2, 3) ~stride:(2, 3));
+    check
+      ~f:(fun x -> Value.avg_pool2d x ~window)
+      (T.avg_pool2d x ~ksize:(2, 3) ~stride:(2, 3))
+  ;;
+
+  let%test_unit "prefix sums along an inner axis match native Torch, including length \
+                 zero"
+    =
+    List.iter [ 0; 5 ] ~f:(fun size ->
+      let input = data [: 2; size; 3 :] in
+      let x = Pytorch.of_tensor input in
+      let expected = T.cumsum x ~dim:1 ~dtype:(T.kind x) |> Pytorch.to_tensor in
+      check input ~f:(Value.cumsum ~dim:1) ~expected)
+  ;;
+end
+
+let%expect_test "zero padding preserves dtype" =
+  show
+    (Tensor.indices [: 1; 2 :])
+    ~f:(fun x -> Value.pad x ~padding:[: ~before:1, ~after:2 :]);
+  [%expect {| (Tensor (0 1 2 0 0) (dims (5)) (type_ Int64)) |}];
+  show (Tensor.of_list Bool [ true ]) ~f:(fun x ->
+    Value.pad x ~padding:[: ~before:0, ~after:1 :]);
+  [%expect {| (Tensor (true false) (dims (2)) (type_ Bool)) |}]
+;;
+
+let%expect_test "cumulative sums and their transposes handle non-power-of-two lengths" =
+  let input = Tensor.of_list Float [ 1.; 2.; 3.; 4.; 5. ] in
+  show input ~f:(Value.cumsum ~dim:(-1));
+  [%expect {| (Tensor (1 3 6 10 15) (dims (5)) (type_ Float)) |}];
+  show input ~f:(fun x -> grad' ~x ~f:(fun x -> Value.sum (Value.cumsum x ~dim:0)));
+  [%expect {| (Tensor (5 4 3 2 1) (dims (5)) (type_ Float)) |}];
+  show (Tensor.indices [: 1; 2; 3 :]) ~f:(Value.cumsum ~dim:0);
+  [%expect {| (Tensor (1 3 6) (dims (3)) (type_ Int64)) |}]
+;;
