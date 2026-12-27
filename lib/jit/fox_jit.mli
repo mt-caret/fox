@@ -12,7 +12,14 @@ module Transfers : sig
       Donations count output buffers for which PJRT actually consumed an input. *)
   type t [@@deriving sexp_of]
 
-  val create : unit -> t
+  (** [measure_uploads] waits for fresh input uploads before each execution. Use this only
+      when profiling blocking calls. *)
+  val create : ?measure_uploads:bool -> unit -> t
+
+  (** Time spent preparing argument buffers and waiting for uploads on the last execution.
+      [None] unless measurement is enabled. *)
+  val last_upload : t -> Time_ns.Span.t option
+
   val uploads : t -> int
   val downloads : t -> int
   val uploaded_elements : t -> int
@@ -49,9 +56,16 @@ val release : Value.t -> unit
     [take_along_axis] and [scatter_add_along_axis] still clamp to the nearest endpoint of
     the indexed axis. Shape and type checks always run.
 
+    By default, each scalar has its own buffer, so feeding a floating-point scalar result
+    back as an input does not require a new executable. With [~pack_scalars:true], two or
+    more host floating-point scalars of the same type can share one upload. Device scalars
+    and donated values remain separate. Changing which scalars reside on the host can then
+    trigger another compilation. Fox limits the number of packing layouts and can fall
+    back to individual uploads.
+
     Donation choices and device index checks can select a different executable for the
-    same trace. Both host and device inputs are accepted. Device inputs and captured
-    values must belong to the same client as the program.
+    same trace. Device inputs and captured values must belong to the same client as the
+    program.
 
     Results stay on the device by default on both CPU and CUDA. Unreachable buffers are
     automatically collected. Use [release] for immediate cleanup or [~result:`Host] for
@@ -67,6 +81,7 @@ val jit
   -> ?client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?retrace:bool
+  -> ?pack_scalars:bool
   -> ?check_indices:bool
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)

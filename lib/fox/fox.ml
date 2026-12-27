@@ -154,6 +154,7 @@ let jit_uncurried
   ?client
   ?print_hlo
   ?retrace
+  ?pack_scalars
   ?check_indices
   ?result
   ?donate
@@ -166,6 +167,7 @@ let jit_uncurried
     ?client
     ?print_hlo
     ?retrace
+    ?pack_scalars
     ?check_indices
     ?result
     ?donate
@@ -180,6 +182,7 @@ let jit
   ?client
   ?print_hlo
   ?retrace
+  ?pack_scalars
   ?check_indices
   ?result
   ?donate
@@ -191,6 +194,7 @@ let jit
        ?client
        ?print_hlo
        ?retrace
+       ?pack_scalars
        ?check_indices
        ?result
        ?donate

@@ -103,6 +103,11 @@ end
     capturing them in it raises [Invalid_argument]. Inside [jit], call a helper with
     [(helper [@fox])] to trace it as part of the surrounding function.
 
+    [~pack_scalars:true] groups host floating-point scalars of the same type into one
+    upload. This can save transfers when the same scalars stay on the host. It defaults to
+    [false] because moving a scalar to the device can otherwise trigger another
+    compilation.
+
     The trace retains captured constants across calls with compatible inputs. Pass
     [~retrace:true] to read changing captures on every call. As in [Fox_jit.jit], results
     stay on the device unless [~result:`Host] is requested. [donate] receives the packed
@@ -113,6 +118,7 @@ val jit
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?retrace:bool
+  -> ?pack_scalars:bool
   -> ?check_indices:bool
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)
@@ -126,6 +132,7 @@ val jit_uncurried
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?retrace:bool
+  -> ?pack_scalars:bool
   -> ?check_indices:bool
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)

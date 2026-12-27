@@ -93,6 +93,12 @@ Pass changing weights, learning rates and random keys as inputs.
 If your function needs to read a reference on every call, use
 `~retrace:true`. Fox can still reuse compiled code for equivalent traces.
 
+By default, feeding a floating-point scalar result back into a loop reuses
+the same executable when only the scalar moves to the device. For inputs that
+stay on the host, `Fox.jit ~pack_scalars:true` can combine floating-point
+scalars of the same type into one upload. Changing which scalars stay on
+the host can then require another compilation.
+
 ### Compiled loops and branches
 
 `Fox.scan` compiles a `let%fox` step into a single XLA loop over the leading

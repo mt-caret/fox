@@ -533,10 +533,107 @@ let aliases_with_donors ~donate_captures expr donors =
       not (List.exists extra ~f:(fun paired -> paired.output = a.output)))
 ;;
 
+module Scalar_inputs = struct
+  type group =
+    { type_ : Type.Packed.t
+    ; positions : int list
+    }
+  [@@deriving compare, hash, sexp_of]
+
+  let matches type_ (shape : Shape.t) =
+    Iarray.is_empty shape.dims && Type.Packed.equal type_ shape.type_
+  ;;
+
+  let candidates parameters =
+    List.filter
+      Type.Packed.[ T Float32; T Float; T Bfloat16 ]
+      ~f:(fun type_ ->
+        List.count parameters ~f:(fun var -> matches type_ (Expr.Var.shape var)) >= 2)
+  ;;
+
+  (* Leave resident scalars and donors at their own physical positions. *)
+  let select candidates inputs ~donors =
+    List.filter_map candidates ~f:(fun type_ ->
+      let positions =
+        List.filter_mapi inputs ~f:(fun i value ->
+          Option.some_if
+            (matches type_ (Value.shape value)
+             && (not (is_device value))
+             && not (List.mem donors i ~equal:Int.equal))
+            i)
+      in
+      match positions with
+      | [] | [ _ ] -> None
+      | _ -> Some { type_; positions })
+  ;;
+
+  let vector type_ indices inputs =
+    let dims = [: Iarray.length indices :] in
+    let get i = inputs.:(indices.:(i)) in
+    match Type.Packed.float_exn type_ with
+    | Float32 ->
+      Tensor.Typed.F32.init_flat ~dims ~f:(fun i -> Value.to_f32_exn (get i))
+      |> Value.of_typed_tensor
+    | Float ->
+      Tensor.Typed.F64.init_flat ~dims ~f:(fun i -> Value.to_f64_exn (get i))
+      |> Value.of_typed_tensor
+    | Bfloat16 ->
+      Tensor.Typed.init Bfloat16 ~dims ~f:(fun i -> Value.to_bfloat16_exn (get i.:(0)))
+      |> Value.of_typed_tensor
+  ;;
+
+  (* Physical parameters are vectors, remaining inputs in their original order, then
+     captures. Only the boundary changes. The trace and its aliases use logical indices. *)
+  let lower builder (parameters : Expr.Var.t list) packed =
+    let count = List.length parameters in
+    let slices = Array.create ~len:count None in
+    let vectors =
+      List.mapi packed ~f:(fun index { type_; positions } ->
+        let indices = Iarray.of_list positions in
+        let shape = { Shape.dims = [: Iarray.length indices :]; type_ } in
+        let name = "scalars_" ^ Int.to_string index in
+        let packed, _ = parameter builder ~index ~name shape in
+        Iarray.iteri indices ~f:(fun offset i ->
+          let element =
+            Openxla.Op.slice_iarray packed ~starts:[: offset :] ~limits:[: offset + 1 :]
+          in
+          slices.(i) <- Some (Openxla.Op.reshape_iarray element [::]));
+        vector type_ indices)
+    in
+    let positions = Array.create ~len:count None in
+    let next = ref (List.length vectors) in
+    let arguments =
+      List.mapi parameters ~f:(fun i { name; shape } ->
+        match slices.(i) with
+        | Some scalar -> scalar, shape
+        | None ->
+          let index = !next in
+          Int.incr next;
+          positions.(i) <- Some index;
+          parameter builder ~index ~name shape)
+    in
+    (* Packed scalars cannot be alias candidates. Captures shift by the net number of
+       parameters removed. *)
+    let removed = count - !next in
+    let physical i = if i >= count then i - removed else Option.value_exn positions.(i) in
+    let pack =
+      match vectors with
+      | [] -> Fn.id
+      | _ ->
+        fun inputs ->
+          let values = Iarray.of_list inputs in
+          List.map vectors ~f:(fun make -> make values)
+          @ List.filteri inputs ~f:(fun i _ -> Option.is_some positions.(i))
+    in
+    ~arguments, ~physical, ~pack
+  ;;
+end
+
 let compile
   ?client
   ?(print_hlo = false)
   ?(donate_captures = true)
+  ?(packed = [])
   ~donors
   ~bounds
   (expr : Value.t Expr.t)
@@ -545,10 +642,7 @@ let compile
      it from every subsequent [build], so a single process-global builder would let one
      failed compilation poison every later (even unrelated, valid) one. *)
   let builder = Openxla.Builder.create "xla_call" in
-  let xla_params =
-    List.mapi expr.parameters ~f:(fun index { name; shape } ->
-      parameter builder ~index ~name shape)
-  in
+  let ~arguments, ~physical, ~pack = Scalar_inputs.lower builder expr.parameters packed in
   (* Remaining captures follow the inputs. Explicit retracing and [xla_callable] keep all
      captures here so the same executable accepts new values. *)
   let num_params = List.length expr.parameters in
@@ -558,23 +652,29 @@ let compile
       ( var
       , parameter
           builder
-          ~index:(num_params + i)
+          ~index:(physical (num_params + i))
           ~name:(Expr.Var.name var)
           (Expr.Var.shape var) ))
     |> Expr.Var.Map.of_alist_exn
   in
-  let aliases = aliases_with_donors ~donate_captures expr donors in
+  let aliases =
+    aliases_with_donors ~donate_captures expr donors
+    |> List.map ~f:(fun alias -> { alias with parameter = physical alias.parameter })
+  in
   let computation, out_shapes =
-    xla_subcomp ~aliases expr xla_params ~const_ops ~builder ~bounds
+    xla_subcomp ~aliases expr arguments ~const_ops ~builder ~bounds
   in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
-  Runtime.compile
-    ?client
-    ~out_shapes
-    ~checked:(not (Map.is_empty bounds))
-    ~donors
-    computation
+  let run =
+    Runtime.compile
+      ?client
+      ~out_shapes
+      ~checked:(not (Map.is_empty bounds))
+      ~donors:(List.map donors ~f:physical)
+      computation
+  in
+  fun ~transfers ~result inputs consts -> run ~transfers ~result (pack inputs) consts
 ;;
 
 (* Only device variables need the extra scalar result. Validate host captures once before
@@ -643,6 +743,7 @@ module Cache_key = struct
   type t =
     { donor_positions : int list
     ; device_index_checks : Expr.Var.t list
+    ; packed_scalars : Scalar_inputs.group list
     }
   [@@deriving compare, hash, sexp_of]
 end
@@ -663,6 +764,7 @@ let specialize
   ~transfers
   ~result
   ~retrace
+  ~pack_scalars
   ~check_indices
   cache
   (expr : Value.t Expr.t)
@@ -677,18 +779,41 @@ let specialize
     if retrace then expr else embed_small_captures expr |> snapshot ?client ~transfers
   in
   let consts = Map.data expr.consts in
+  let candidates =
+    match pack_scalars with
+    | false -> []
+    | true -> Scalar_inputs.candidates expr.parameters
+  in
   fun ~donors inputs ->
     let bounds =
       if Map.is_empty bounds
       then bounds
       else List.fold2_exn expr.parameters inputs ~init:bounds ~f:check_host_indices
     in
+    let packed = Scalar_inputs.select candidates inputs ~donors in
     let key : Cache_key.t =
-      { donor_positions = donors; device_index_checks = Map.keys bounds }
+      { donor_positions = donors
+      ; device_index_checks = Map.keys bounds
+      ; packed_scalars = packed
+      }
+    in
+    (* Host/device placements have exponentially many subsets. Once a trace has eight
+       executables, share the unpacked path for any new scalar layouts. *)
+    let key =
+      if List.is_empty packed || Hashtbl.length cache < 8 || Hashtbl.mem cache key
+      then key
+      else { key with packed_scalars = [] }
     in
     let callable =
       Hashtbl.find_or_add cache key ~default:(fun () ->
-        compile ?client ?print_hlo ~donate_captures:retrace ~donors ~bounds expr)
+        compile
+          ?client
+          ?print_hlo
+          ~donate_captures:retrace
+          ~packed:key.packed_scalars
+          ~donors
+          ~bounds
+          expr)
     in
     callable ~transfers ~result inputs consts, expr.out_tree_def
 ;;
@@ -704,6 +829,7 @@ let jit
   ?client
   ?print_hlo
   ?(retrace = false)
+  ?(pack_scalars = false)
   ?(check_indices = true)
   ?(result = `Device)
   ?(donate = fun _ -> [])
@@ -714,7 +840,7 @@ let jit
   =
   let trace in_tree_def = build_expr (module In) (module Out) ~f ~in_tree_def in
   let specialize =
-    specialize ?client ?print_hlo ~transfers ~result ~retrace ~check_indices
+    specialize ?client ?print_hlo ~transfers ~result ~retrace ~pack_scalars ~check_indices
   in
   let executables () = Hashtbl.create (module Cache_key) in
   let lookup =
@@ -824,9 +950,10 @@ let%expect_test "jit'" =
     }
     (Tensor 10 Float)
     |}];
-  (* Two-argument function *)
+  (* Two host scalars can share a packed buffer. *)
   Staged.unstage
     (jit
+       ~pack_scalars:true
        ~print_hlo:true
        (module Treeable.Tuple2 (Value) (Value))
        (module Value)
@@ -837,13 +964,16 @@ let%expect_test "jit'" =
   |> print_s;
   [%expect
     {|
-    HloModule xla_call.1, entry_computation_layout={(f64[], f64[])->(f64[])}
+    HloModule xla_call.1, entry_computation_layout={(f64[2]{0})->(f64[])}
 
     ENTRY xla_call.1 {
-      v_0.1 = f64[] parameter(0)
-      sine.1 = f64[] sine(v_0.1)
-      v_1.1 = f64[] parameter(1)
-      cosine.1 = f64[] cosine(v_1.1)
+      scalars_0.1 = f64[2]{0} parameter(0)
+      slice.2 = f64[1]{0} slice(scalars_0.1), slice={[0:1]}
+      reshape.2 = f64[] reshape(slice.2)
+      sine.1 = f64[] sine(reshape.2)
+      slice.3 = f64[1]{0} slice(scalars_0.1), slice={[1:2]}
+      reshape.3 = f64[] reshape(slice.3)
+      cosine.1 = f64[] cosine(reshape.3)
       multiply.1 = f64[] multiply(sine.1, cosine.1)
       ROOT tuple.1 = (f64[]) tuple(multiply.1)
     }
