@@ -14,27 +14,29 @@ all their gradient contributions.
 open! Core
 open! Fox_core
 
-let attention ~indices x =
-  let keys = Value.gather x ~dim:1 ~indices in
-  let scores = Value.matmul x (Value.transpose keys) in
-  Value.matmul (Value.softmax scores ~dim:(-1)) keys
+let%fox gradient
+  (x : (Value.t[@shape [ batch; tokens; features ]]))
+  (indices : (Value.t[@shape [ selected ]]))
+  : (Value.t[@shape [ batch; tokens; features ]])
+  =
+  let%fox objective (x : (Value.t[@shape [ batch; tokens; features ]]))
+    : (Value.t[@shape []])
+    =
+    let keys = Value.gather x ~dim:1 ~indices in
+    let scores = Value.matmul x (Value.transpose keys) in
+    Value.matmul (Value.softmax scores ~dim:(-1)) keys |> Value.sum
+  in
+  (Fox.grad objective [@fox]) x
 ;;
 
-let gradient (x, indices) =
-  grad' ~x ~f:(fun x -> Value.sum (attention ~indices x))
-;;
-
-let run =
-  Staged.unstage
-    (Fox_jit.jit (module Value.Tuple2) (module Value) ~f:gradient ())
-;;
+let run = Fox.jit gradient
 
 let x =
   Tensor.normal ~dims:[: 2; 4; 8 :] ~rng:(Splittable_random.of_int 42) ()
   |> Value.of_tensor
 ;;
 
-let dx = run (x, Value.indices [: 2; 0; 2 :])
+let dx = run x (Value.indices [: 2; 0; 2 :])
 ```
 
 `Value.indices` creates an Int64 vector. An index tensor of any rank replaces
@@ -387,7 +389,10 @@ the suffix. The manual equivalent is `Fox.Spec.tensor ~prefix:"prefix" [Var "inp
 Use `val%fox` in an `.mli` or a module type to expose a `let%fox` binding.
 Write the curried argument types, including labels. The exported value
 keeps its Fox descriptor, so clients can use `Fox.jit`, `[@fox]`, and AD
-just as they can inside the implementation.
+just as they can inside the implementation. The [shared layers](lib/nn/fox_nn.mli)
+and [losses](lib/loss/fox_loss.mli) use this convention. For example,
+`Fox.jit Fox_nn.relu` compiles a layer directly, and
+`Fox.jit (Fox.grad Fox_loss.mse)` computes gradients for both arguments.
 
 ```ocaml
 (* model.mli *)
@@ -443,10 +448,12 @@ let norm_squared =
 ```
 
 The PPX supports top-level and local nonrecursive bindings and anonymous
-functions with one to three dynamic arguments and explicit parameter and
-result types. Arguments can be positional, labelled or optional.
-Group larger inputs into records. It resolves `Value.t`, `Module.t` via
-`Module.fox_spec`, pairs and triples. Use `[@fox.spec my_spec]` for a custom
+functions with one or more dynamic arguments and explicit parameter and
+result types. Arguments can be positional, labelled or optional. Multiple
+arguments form a flat tuple in declaration order, preserving labels for
+`Fox.jit_uncurried`, gradients and donation callbacks. The PPX resolves
+`Value.t`, `Module.t` via `Module.fox_spec`, and tuples of any arity.
+Use `[@fox.spec my_spec]` for a custom
 type, including a legacy dictionary wrapped with
 `Fox.Spec.tree (module My_treeable)`. See [the frontend tests](test/test_fn.ml)
 for examples and [the inline expansions](ppx/test/test_deriving_fox.ml) for

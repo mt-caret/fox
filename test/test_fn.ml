@@ -456,6 +456,70 @@ let%test_unit "labels survive currying, aliases, reordered calls, JIT and gradie
   expect_value db (Value.of_float 1.)
 ;;
 
+let%test_unit "val%fox preserves five mixed arguments through JIT and gradients" =
+  let module M : sig
+    val%fox difference
+      :  ?bias:(Value.t[@shape []])
+      -> a:(Value.t[@shape []])
+      -> (Value.t[@shape []])
+      -> b:(Value.t[@shape []])
+      -> (Value.t[@shape []])
+      -> (Value.t[@shape []])
+  end = struct
+    let%fox difference
+      ?(bias : (Value.t[@shape []]) option)
+      ~(a : (Value.t[@shape []]))
+      (x : (Value.t[@shape []]))
+      ~(b : (Value.t[@shape []]))
+      (y : (Value.t[@shape []]))
+      : (Value.t[@shape []])
+      =
+      let d = Value.O.((a * x) - (b * y)) in
+      match bias with
+      | None -> d
+      | Some bias -> Value.add d bias
+    ;;
+  end
+  in
+  let a, x = Value.of_float 2., Value.of_float 3. in
+  let b, y = Value.of_float 5., Value.of_float 7. in
+  let bias = Value.of_float 11. in
+  let run = Fox.jit (Fox.grad_and_value M.difference) in
+  let partial = run ~b in
+  let value, (~bias:dbias, ~a:da, dx, ~b:db, dy) = partial ~bias x ~a y in
+  expect_value value (Value.of_float (-18.));
+  expect_value (Option.value_exn dbias) (Value.of_float 1.);
+  expect_value da x;
+  expect_value dx a;
+  expect_value db (Value.of_float (-7.));
+  expect_value dy (Value.of_float (-5.));
+  expect_value
+    (Fox.jit_uncurried M.difference (~bias:None, ~a, x, ~b, y))
+    (Value.of_float (-29.))
+;;
+
+let%test_unit "four positional arguments and a flat tuple result preserve order" =
+  let%fox rotate
+    (a : (Value.t[@shape []]))
+    (b : (Value.t[@shape []]))
+    (c : (Value.t[@shape []]))
+    (d : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+      * (Value.t[@shape []])
+      * (Value.t[@shape []])
+      * (Value.t[@shape []])
+    =
+    b, c, d, a
+  in
+  let a, b = Value.of_float 1., Value.of_float 2. in
+  let c, d = Value.of_float 3., Value.of_float 4. in
+  let w, x, y, z = Fox.jit rotate a b c d in
+  expect_value w b;
+  expect_value x c;
+  expect_value y d;
+  expect_value z a
+;;
+
 let%test_unit "labelled tuples round trip as a single argument and as a result" =
   let%fox swap ((~left, ~right) : left:Value.t * right:Value.t)
     : right:Value.t * left:Value.t
