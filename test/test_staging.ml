@@ -335,3 +335,18 @@ let%test_unit "a value that escaped a completed trace cannot be captured or read
   ignore (identity (Value.of_float 2.) : Value.t);
   expect_trace_error (fun () -> identity x)
 ;;
+
+let%test_unit "interpreting a trace can use values from the surrounding transformation" =
+  let f x =
+    let expr = build_expr' ~f:(fun y -> Value.mul x y) ~in_dims:[::] in
+    eval_expr' expr (Value.of_float 5.)
+  in
+  let x = Value.of_float 2. in
+  let check value expected = [%test_eq: float] (Value.to_float_exn value) expected in
+  eval ~f:(fun () ->
+    let value, tangent = jvp' ~f ~primal:x ~tangent:(Value.of_float 1.) in
+    check value 10.;
+    check tangent 5.;
+    check (grad' ~f ~x) 5.;
+    check (eval_expr' (build_expr' ~f ~in_dims:[::]) x) 10.)
+;;

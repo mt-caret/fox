@@ -28,7 +28,8 @@ let host_tensor_exn t =
   | Some tensor -> Tensor.T tensor
   | None ->
     invalid_arg
-      "Fox: expected a concrete tensor. A traced value cannot be used outside its trace"
+      "Fox: expected a concrete tensor. A traced value cannot be used outside its trace. \
+       Call compiled functions outside other transformations, as in jit (grad f)."
 ;;
 
 module Private = struct

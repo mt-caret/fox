@@ -37,7 +37,6 @@ let intern_value t value : Value.t Expr.Atom.t =
   match Map.find t.vars value with
   | Some var -> Var var
   | None ->
-    Value.Private.check_concrete value;
     let name = [%string "c_%{t.const_name_counter#Int}"] in
     t.const_name_counter <- t.const_name_counter + 1;
     let const : Expr.Var.t = { name; shape = Value.shape value } in
