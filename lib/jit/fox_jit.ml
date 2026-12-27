@@ -16,15 +16,18 @@ let constant builder (Tensor.T tensor) =
   | Int64 -> Openxla.Op.constant builder (Tensor.Private.to_int64_bigarray tensor)
 ;;
 
+let element_type type_ : Openxla.Element_type.t =
+  match (type_ : Type.Packed.t) with
+  | T Float -> F64
+  | T Float32 -> F32
+  | T Bool -> Pred
+  | T Int64 -> S64
+;;
+
 let parameter builder ~index ~name shape =
-  let element_type : Openxla.Element_type.t =
-    match Shape.type_ shape with
-    | T Float -> F64
-    | T Float32 -> F32
-    | T Bool -> Pred
-    | T Int64 -> S64
+  let xla_shape =
+    Openxla.Shape.create_iarray (element_type (Shape.type_ shape)) (Shape.dims shape)
   in
-  let xla_shape = Openxla.Shape.create_iarray element_type (Shape.dims shape) in
   Openxla.Op.parameter builder ~index ~name xla_shape, shape
 ;;
 
@@ -67,6 +70,10 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
         | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
         | _ -> None)
       |> Option.iter ~f:(offer var)
+    | Cast _
+    | Argmax _
+    | Take_along_axis _
+    | Scatter_add_along_axis _
     | Matmul _
     | Transpose _
     | Permute _
@@ -136,6 +143,83 @@ let indices_valid ~builder ~env bounds =
   |> List.reduce ~f:X.bit_and
 ;;
 
+let iota builder ~dims ~axis =
+  Openxla.Op.iota builder ~axis (Openxla.Shape.create_iarray S64 dims)
+;;
+
+(* Clamp before adding strides, so an invalid index cannot reach an adjacent row. *)
+let along_axis_offsets builder ~dims ~dim (indices, shape) =
+  let module X = Openxla.Op in
+  let dim = Op.normalize_dim dims dim |> ok_exn in
+  let output = Shape.dims shape in
+  if Iarray.mem output 0 ~equal:Int.equal
+  then X.reshape_iarray indices [: 0 :]
+  else (
+    let fill i =
+      X.scalar_s64 builder (I64.of_int i)
+      |> X.broadcast_in_dim_iarray ~dims:output ~axes:[::]
+    in
+    let clamped = X.max (fill 0) indices |> X.min (fill (dims.:(dim) - 1)) in
+    let offset =
+      Iarray.foldi dims ~init:None ~f:(fun axis acc n ->
+        if n = 1
+        then acc
+        else (
+          let i = if axis = dim then clamped else iota builder ~dims:output ~axis in
+          match acc with
+          | None -> Some i
+          | Some prev -> Some (X.add (X.mul prev (fill n)) i)))
+      |> Option.value ~default:clamped
+    in
+    fst (index_vector (offset, shape)))
+;;
+
+(* Avoid feeding NaNs or out-of-range values into a backend float-to-int conversion. The
+   upper bound is exclusive since 2^63 - 1 rounds to 2^63 as a float. *)
+let saturated_int64 builder value shape =
+  let module X = Openxla.Op in
+  let expand x = X.broadcast_in_dim_iarray x ~dims:(Shape.dims shape) ~axes:[::] in
+  let float x =
+    X.convert (X.scalar_f64 builder (F64.unbox x)) (element_type (Shape.type_ shape))
+    |> expand
+  in
+  let int x = expand (X.scalar_s64 builder (I64.unbox x)) in
+  let low = X.le value (float (-0x1p63)) in
+  let high = X.ge value (float 0x1p63) in
+  let invalid = X.bit_or (X.ne value value) (X.bit_or low high) in
+  let safe = X.select ~mask:invalid ~on_true:(float 0.) ~on_false:value in
+  let result =
+    X.select ~mask:low ~on_true:(int Int64.min_value) ~on_false:(X.convert safe S64)
+  in
+  X.select ~mask:high ~on_true:(int Int64.max_value) ~on_false:result
+;;
+
+let xla_argmax builder (value, shape) ~dim ~keep_dims =
+  let module X = Openxla.Op in
+  let dims = Shape.dims shape in
+  let axes = [: dim :] in
+  let expand t =
+    X.broadcast_in_dim_iarray t ~dims ~axes:(Iarray.init (Iarray.length dims) ~f:Fn.id)
+  in
+  let peak = X.reduce_max_iarray value ~axes ~keep_dims:true |> expand in
+  let maxima = X.eq value peak in
+  let mask =
+    match Shape.type_ shape with
+    | T Int64 -> maxima
+    | _ ->
+      (* A NaN anywhere on the axis takes precedence over finite maxima. *)
+      let nan = X.ne value value in
+      let any_nan = X.reduce_any_iarray nan ~axes ~keep_dims:true |> expand in
+      X.select ~mask:any_nan ~on_true:nan ~on_false:maxima
+  in
+  let sentinel =
+    X.scalar_s64 builder (I64.of_int dims.:(dim))
+    |> X.broadcast_in_dim_iarray ~dims ~axes:[::]
+  in
+  X.select ~mask ~on_true:(iota builder ~dims ~axis:dim) ~on_false:sentinel
+  |> X.reduce_min_iarray ~axes ~keep_dims
+;;
+
 let xla_subcomp
   ?(aliases = [])
   (expr : Value.t Expr.t)
@@ -186,13 +270,16 @@ let xla_subcomp
   in
   let reduce_extremum var (value, shape) ~dims ~keep_dims ~kind =
     let axes = reduction_axes shape dims in
-    let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
-    propagate_nan
-      var
-      ~valid
-      (match kind with
-       | `Max -> Openxla.Op.reduce_max_iarray value ~axes ~keep_dims
-       | `Min -> Openxla.Op.reduce_min_iarray value ~axes ~keep_dims)
+    let result =
+      match kind with
+      | `Max -> Openxla.Op.reduce_max_iarray value ~axes ~keep_dims
+      | `Min -> Openxla.Op.reduce_min_iarray value ~axes ~keep_dims
+    in
+    match Shape.type_ shape with
+    | T Int64 -> result
+    | _ ->
+      let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
+      propagate_nan var ~valid result
   in
   (* Constant folding also sees through broadcasts and other operations on literals. *)
   let constants = Hash_set.create (module Expr.Var) in
@@ -225,6 +312,34 @@ let xla_subcomp
       let op = Op.map op ~f:(read_atom ~env) in
       let xla_op =
         match op with
+        | Cast ((value, shape), T Int64) ->
+          (match Shape.type_ shape with
+           | T Bool | T Int64 -> Openxla.Op.convert value S64
+           | _ -> saturated_int64 builder value shape)
+        | Cast ((value, _), type_) -> Openxla.Op.convert value (element_type type_)
+        | Argmax { value; dim; keep_dims } -> xla_argmax builder value ~dim ~keep_dims
+        | Take_along_axis { value = value, shape; dim; indices } ->
+          let offsets =
+            along_axis_offsets builder ~dims:(Shape.dims shape) ~dim indices
+          in
+          let flat, _ = index_vector (value, shape) in
+          Openxla.Op.reshape_iarray
+            (Openxla.Op.index_select flat ~axis:0 ~indices:offsets)
+            (Expr.Var.dims var)
+        | Scatter_add_along_axis { value; dim; indices; size = _ } ->
+          let dims = Expr.Var.dims var in
+          let offsets = along_axis_offsets builder ~dims ~dim indices in
+          let updates, _ = index_vector value in
+          let size = Iarray.fold dims ~init:1 ~f:( * ) in
+          let zeros =
+            Openxla.Op.broadcast_in_dim_iarray
+              (scalar var #0.0)
+              ~dims:[: size :]
+              ~axes:[::]
+          in
+          Openxla.Op.reshape_iarray
+            (Openxla.Op.index_add zeros ~axis:0 ~indices:offsets ~updates)
+            dims
         | Unary (kind, (a, _)) ->
           let f =
             match kind with
@@ -239,7 +354,10 @@ let xla_subcomp
           f a
         | Binary (kind, (a, _), (b, _)) ->
           let extremum result =
-            propagate_nan var ~valid:(Openxla.Op.bit_and (not_nan a) (not_nan b)) result
+            match (Expr.Var.shape var).type_ with
+            | T Int64 -> result
+            | _ ->
+              propagate_nan var ~valid:(Openxla.Op.bit_and (not_nan a) (not_nan b)) result
           in
           (match kind with
            | Add -> Openxla.Op.add a b

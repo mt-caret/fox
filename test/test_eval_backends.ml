@@ -105,6 +105,14 @@ module Tensor = struct
   ;;
 end
 
+module Dtype = struct
+  type t = Type.Packed.t
+
+  let quickcheck_generator = Generator.of_list Type.Packed.all
+  let quickcheck_observer = Observer.unmap [%quickcheck.observer: int] ~f:Type.Packed.hash
+  let quickcheck_shrinker = Shrinker.atomic
+end
+
 module Op = struct
   module Unary = struct
     type t = Op.Unary.t =
@@ -143,6 +151,23 @@ module Op = struct
   type 'value t = 'value Op.t =
     | Unary of Unary.t * 'value
     | Binary of Binary.t * 'value * 'value
+    | Cast of 'value * Dtype.t
+    | Argmax of
+        { value : 'value
+        ; dim : int
+        ; keep_dims : bool
+        }
+    | Take_along_axis of
+        { value : 'value
+        ; dim : int
+        ; indices : 'value
+        }
+    | Scatter_add_along_axis of
+        { value : 'value
+        ; dim : int
+        ; indices : 'value
+        ; size : int
+        }
     | Select of
         { mask : 'value
         ; on_true : 'value
@@ -342,6 +367,29 @@ let op_generator ~values_by_shape =
         in
         let%map other = choose compatible >>| Map.find_exn values_by_shape >>= choose in
         Some (Op.Concat { values = [ value; other ]; dim }))
+    | Cast ((), type_) ->
+      let%bind values = choose (Map.data values_by_shape) in
+      let%map value = choose values in
+      Some (Op.Cast (value, type_))
+    | Argmax { value = (); dim = _; keep_dims } ->
+      with_axis (fun ~shape ~value ~dim ~size:_ ->
+        match shape.type_ with
+        | T Bool -> return None
+        | _ -> return (Some (Op.Argmax { value; dim; keep_dims })))
+    | Take_along_axis _ ->
+      with_axis (fun ~shape ~value ~dim ~size ->
+        let%bind length = Generator.int_inclusive 1 4 in
+        let axis = Fox_core.Op.normalize_dim shape.dims dim |> ok_exn in
+        let%map indices = index_tensor ~dims:(Iarray.set shape.dims axis length) ~size in
+        Some (Op.Take_along_axis { value; dim; indices }))
+    | Scatter_add_along_axis _ ->
+      with_axis (fun ~shape ~value ~dim ~size:_ ->
+        match shape.type_ with
+        | T Bool | T Int64 -> return None
+        | T Float | T Float32 ->
+          let%bind size = Generator.int_inclusive 1 4 in
+          let%map indices = index_tensor ~dims:shape.dims ~size in
+          Some (Op.Scatter_add_along_axis { value; dim; indices; size }))
     | Gather _ ->
       with_axis (fun ~shape:_ ~value ~dim ~size ->
         let%bind length = Generator.int_inclusive 1 4 in
@@ -430,28 +478,28 @@ let%expect_test "expr_generator" =
     --------------------------------
     arg[6]: float ->
     v_0[1,6]: float = scatter_add arg dim=0 indices=((dims())(type_ Int64)) size=1;
-    v_1[6]: float = reshape v_0 dims=[6];
+    v_1[1,6]: float = cast v_0 Float;
     ( v_1 )
     --------------------------------
-    arg[5]: float ->
-    v_0[3]: float = gather arg dim=0 indices=((dims(3))(type_ Int64));
-    v_1[2,4]: float = gather arg dim=0 indices=((dims(2 4))(type_ Int64));
-    v_2[5]: float = scatter_add arg dim=0 indices=((dims(5))(type_ Int64)) size=5;
+    arg[4]: float ->
+    v_0[8]: float = concat arg arg dim=0;
+    v_1[]: float = gather arg dim=0 indices=((dims())(type_ Int64));
+    v_2[8]: float32 = cast v_0 Float32;
     ( v_2 )
     --------------------------------
-    arg[6]: float ->
-    v_0[]: float = gather arg dim=-1 indices=((dims())(type_ Int64));
-    v_1[12]: float = concat arg arg dim=0;
-    v_2[]: float = gather arg dim=-1 indices=((dims())(type_ Int64));
-    v_3[]: float = matmul v_1 v_1;
+    arg[5]: float ->
+    v_0[]: int64 = argmax arg dim=-1 keep_dims=false;
+    v_1[5]: float = maximum arg arg;
+    v_2[4]: float = take_along_axis v_1 dim=0 indices=((dims(4))(type_ Int64));
+    v_3[7]: int64 = broadcast v_0 dims=[7];
     ( v_3 )
     --------------------------------
-    arg[2,1,3,1]: float ->
-    v_0[1,1,3,1]: float = slice arg dim=0 start=1 stop=2;
-    v_1[1,1,3,1]: float = sub v_0 v_0;
-    v_2[1,1,3,1]: float = gather v_0 dim=3 indices=((dims(1))(type_ Int64));
-    v_3[6]: float = reshape arg dims=[6];
-    v_4[]: float = sum arg dims=all keep_dims=false;
+    arg[6]: float ->
+    v_0[3]: float = scatter_add_along_axis arg dim=-1 indices=((dims(6))(type_ Int64)) size=3;
+    v_1[3,2]: float = reshape arg dims=[3, 2];
+    v_2[3]: float = select ((dims(3))(type_ Bool)) v_0 ((dims(3))(type_ Float));
+    v_3[2,3]: float = transpose v_1;
+    v_4[1,2]: int64 = argmax v_1 dim=-2 keep_dims=true;
     ( v_4 )
     --------------------------------
     |}]

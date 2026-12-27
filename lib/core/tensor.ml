@@ -737,17 +737,73 @@ let floating_point t : (module Floating_point) =
     end)
 ;;
 
+let cast_float_to_int64 x =
+  if Float.is_nan x
+  then 0L
+  else if Float.(x >= 0x1p63)
+  then Int64.max_value
+  else if Float.(x <= -0x1p63)
+  then Int64.min_value
+  else Int64.of_float x
+;;
+
+let cast_scalar (type a b) (from : a Type.t) (to_ : b Type.t) : a -> b =
+  match from, to_ with
+  | Float, Float -> Fn.id
+  | Float32, Float32 -> Fn.id
+  | Int64, Int64 -> Fn.id
+  | Bool, Bool -> Fn.id
+  | Float, Float32 -> fun x -> Float32.of_float x
+  | Float32, Float -> fun x -> Float32.to_float x
+  | Int64, Float -> fun x -> Int64.to_float x
+  | Int64, Float32 -> fun x -> Float32.of_int64 x
+  | Float, Int64 -> cast_float_to_int64
+  | Float32, Int64 -> fun x -> cast_float_to_int64 (Float32.to_float x)
+  | Bool, Float -> fun x -> if x then 1. else 0.
+  | Bool, Float32 -> fun x -> if x then 1.s else 0.s
+  | Bool, Int64 -> fun x -> if x then 1L else 0L
+  | Float, Bool -> fun x -> Float.(x <> 0.)
+  | Float32, Bool -> fun x -> Float32.(x <> 0.s)
+  | Int64, Bool -> fun x -> Int64.(x <> 0L)
+;;
+
+let argmax (T t) ~dim ~keep_dims =
+  let argmax (type a) (t : a Typed.t) ~greater =
+    let dims = Typed.dims t in
+    let n = dims.:(dim) in
+    let dims = Iarray.set dims dim 1 in
+    let result =
+      Typed.init Int64 ~dims ~f:(fun index ->
+        let best = ref 0 in
+        let candidate i = Typed.get t (Iarray.set index dim i) in
+        for i = 1 to n - 1 do
+          if greater (candidate i) (candidate !best) then best := i
+        done;
+        Int64.of_int !best)
+    in
+    if keep_dims
+    then T result
+    else T (Typed.reshape result ~dims:(Op.replace_dims dims ~dim ~length:1 ~with_:[::]))
+  in
+  match Typed.type_ t with
+  | Float -> argmax t ~greater:(fun x y -> Float.(x > y || (is_nan x && not (is_nan y))))
+  | Float32 ->
+    argmax t ~greater:(fun x y -> Float32.(x > y || (is_nan x && not (is_nan y))))
+  | Int64 -> argmax t ~greater:Int64.( > )
+  | Bool -> invalid_arg "argmax: expected a numeric tensor"
+;;
+
+let along_axis indices ~dim ~size =
+  let indices = to_typed_exn Int64 indices in
+  let max = Int64.of_int (size - 1) in
+  fun position ->
+    let i = Int64.clamp_exn (Typed.get indices position) ~min:0L ~max in
+    Iarray.set position dim (Int64.to_int_exn i)
+;;
+
 let eval_unchecked (op : t Op.t) =
   let reduce value ~kind ~dims ~keep_dims =
-    let module F = (val floating_point value) in
-    let t = to_typed_exn F.type_ value in
-    let identity, combine =
-      match kind with
-      | `Sum -> F.zero, F.add
-      | `Max -> F.neg_infinity, F.max
-      | `Min -> F.infinity, F.min
-    in
-    let rank = Typed.num_dims t in
+    let rank = num_dims value in
     (* Reducing in descending order preserves the remaining axis indices. *)
     let axes =
       match dims with
@@ -757,11 +813,44 @@ let eval_unchecked (op : t Op.t) =
         |> List.sort ~compare:(Comparable.reverse Int.compare)
       | `All -> List.init rank ~f:(fun i -> rank - 1 - i)
     in
-    T
-      (List.fold axes ~init:t ~f:(fun t axis ->
-         Typed.reduce_single_axis t ~axis ~keep_dim:keep_dims ~identity ~combine))
+    let reduce t (identity, combine) =
+      T
+        (List.fold axes ~init:t ~f:(fun t axis ->
+           Typed.reduce_single_axis t ~axis ~keep_dim:keep_dims ~identity ~combine))
+    in
+    match type_ value with
+    | T Int64 ->
+      reduce
+        (to_typed_exn Int64 value)
+        (match kind with
+         | `Sum -> 0L, fun x y -> Int64.(x + y)
+         | `Max -> Int64.min_value, Int64.max
+         | `Min -> Int64.max_value, Int64.min)
+    | _ ->
+      let module F = (val floating_point value) in
+      reduce
+        (to_typed_exn F.type_ value)
+        (match kind with
+         | `Sum -> F.zero, F.add
+         | `Max -> F.neg_infinity, F.max
+         | `Min -> F.infinity, F.min)
   in
   match op with
+  | Cast (T t, T type_) -> T (Typed.map type_ t ~f:(cast_scalar (Typed.type_ t) type_))
+  | Argmax { value; dim; keep_dims } -> argmax value ~dim ~keep_dims
+  | Take_along_axis { value = T t; dim; indices } ->
+    let locate = along_axis indices ~dim ~size:(Typed.dims t).:(dim) in
+    init (Typed.type_ t) ~dims:(dims indices) ~f:(fun p -> Typed.get t (locate p))
+  | Scatter_add_along_axis { value; dim; indices; size } ->
+    let module F = (val floating_point value) in
+    let locate = along_axis indices ~dim ~size in
+    let result = Typed.create F.type_ ~dims:(Iarray.set (dims indices) dim size) F.zero in
+    Typed.iteri (to_typed_exn F.type_ value) ~f:(fun p x ->
+      let dest = locate p in
+      Typed.set result dest (F.add (Typed.get result dest) x));
+    T result
+  | Unary (Neg, value) when Type.Packed.equal (type_ value) (T Int64) ->
+    T (Typed.I64.map (to_typed_exn Int64 value) ~f:I64.neg)
   | Unary (kind, value) ->
     let module F = (val floating_point value) in
     let t = to_typed_exn F.type_ value in
@@ -784,6 +873,19 @@ let eval_unchecked (op : t Op.t) =
     T (Typed.map (Typed.type_ t) t ~f)
   | Binary (Eq, a, b) when Type.Packed.equal (type_ a) (T Bool) ->
     T (Typed.map2 Bool (to_typed_exn Bool a) (to_typed_exn Bool b) ~f:Bool.equal)
+  | Binary (kind, a, b) when Type.Packed.equal (type_ a) (T Int64) ->
+    let a = to_typed_exn Int64 a in
+    let b = to_typed_exn Int64 b in
+    (match kind with
+     | Add -> T (Typed.I64.map2 a b ~f:I64.O.( + ))
+     | Sub -> T (Typed.I64.map2 a b ~f:I64.O.( - ))
+     | Mul -> T (Typed.I64.map2 a b ~f:I64.O.( * ))
+     | Maximum -> T (Typed.map2 Int64 a b ~f:Int64.max)
+     | Minimum -> T (Typed.map2 Int64 a b ~f:Int64.min)
+     | Eq -> T (Typed.map2 Bool a b ~f:(fun x y -> Int64.equal x y))
+     | Gt -> T (Typed.map2 Bool a b ~f:(fun x y -> Int64.(x > y)))
+     | Lt -> T (Typed.map2 Bool a b ~f:(fun x y -> Int64.(x < y)))
+     | Div -> invalid_arg "Integer division is unsupported")
   | Binary (kind, a, b) ->
     let module F = (val floating_point a) in
     let type_ = F.type_ in
