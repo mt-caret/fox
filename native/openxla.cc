@@ -25,6 +25,7 @@
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
+#include "xla/primitive_util.h"
 #include "xla/shape_util.h"
 
 namespace {
@@ -522,6 +523,45 @@ int DynamicUpdateSlice(void* operand, void* update, void* const* starts, int cou
     return SaveOp(x.builder, xla::DynamicUpdateSlice(x.value, patch.value, indices), out);
   });
 }
+int Iota(void* builder, const ox_shape* s, int axis, void** out) {
+  return Guard([&]() -> absl::Status {
+    const auto& b = *static_cast<BuilderRef*>(builder);
+    CHECK_STATUS(Active(b));
+    TRY(shape, Shape(*s));
+    if (axis < 0 || axis >= s->rank) return Invalid("Iota axis out of range");
+    if (shape.element_type() == xla::PRED) return Invalid("Iota requires a numeric type");
+    return SaveOp(b, xla::Iota(&b->value, shape, axis), out);
+  });
+}
+int Argsort(void* operand, int axis, int descending, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& a = *static_cast<Op*>(operand);
+    CHECK_STATUS(Active(a.builder));
+    TRY(shape, a.builder->value.GetShape(a.value));
+    if (axis < 0 || axis >= shape.dimensions().size()) return Invalid("Argsort axis out of range");
+    auto type = shape.element_type();
+    if (type == xla::PRED) return Invalid("Argsort requires a numeric type");
+    auto index_shape = xla::ShapeUtil::ChangeElementType(shape, xla::S64);
+    auto indices = xla::Iota(&a.builder->value, index_shape, axis);
+    if (shape.dimensions(axis) <= 1) return SaveOp(a.builder, indices, out);
+
+    // The comparator takes a pair of values per operand. Stable sort preserves
+    // the iota order for ties, including signed zeros and distinct NaN payloads.
+    xla::XlaBuilder compare("argsort");
+    auto scalar = xla::ShapeUtil::MakeShape(type, {});
+    auto lhs = xla::Parameter(&compare, 0, scalar, "lhs");
+    auto rhs = xla::Parameter(&compare, 1, scalar, "rhs");
+    auto index = xla::ShapeUtil::MakeShape(xla::S64, {});
+    xla::Parameter(&compare, 2, index, "lhs_index");
+    xla::Parameter(&compare, 3, index, "rhs_index");
+    auto direction = descending ? xla::ComparisonDirection::kGt : xla::ComparisonDirection::kLt;
+    auto order = xla::primitive_util::IsFloatingPointType(type)
+                     ? xla::ComparisonOrder::kWeak : xla::ComparisonOrder::kTotal;
+    TRY(comparator, compare.Build(xla::Compare(lhs, rhs, {}, direction, order)));
+    auto sorted = xla::Sort({a.value, indices}, comparator, axis, /*is_stable=*/true);
+    return SaveOp(a.builder, xla::GetTupleElement(sorted, 1), out);
+  });
+}
 int Gather(void* operand, int axis, void* indices, void** out) {
   return Guard([&]() -> absl::Status {
     auto& a = *static_cast<Op*>(operand);
@@ -947,7 +987,8 @@ const ox_api api = {
     sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientInfo, ClientDeviceCount,
     ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
     BufferDonatedParameter, BufferShape, BufferAwaitReady, BufferCopy, BuilderCreate,
-    Parameter, Constant, Binary, Dot, Unary, Select, Slice, Gather, IndexAdd, Concatenate, Reshape, Transpose,
+    Parameter, Constant, Binary, Dot, Unary, Select, Slice, Iota, Argsort, Gather,
+    IndexAdd, Concatenate, Reshape, Transpose,
     Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
     WhileLoop, TupleSize, Conditional, DynamicUpdateSlice};

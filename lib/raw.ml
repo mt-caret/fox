@@ -487,6 +487,26 @@ let dynamic_update_slice operand update (starts @ local) =
      : op value)]
 ;;
 
+let iota builder dtype (dims @ local) axis =
+  [%c.alloc
+    ({|
+    ox_shape shape = {.dtype = Int_val(%{dtype:int value})};
+    shape.rank = dimensions(%{dims:int iarray local_value}, shape.dims);
+    RETURN_OP(iota, get_handle(%{builder:builder value}, OX_BUILDER), &shape,
+              Int_val(%{axis:int value}));
+  |}
+     : op value)]
+;;
+
+let argsort operand axis descending =
+  [%c.alloc
+    ({|
+    RETURN_OP(argsort, OP(%{operand:op value}), Int_val(%{axis:int value}),
+              Bool_val(%{descending:bool value}));
+  |}
+     : op value)]
+;;
+
 let gather operand axis indices =
   [%c.alloc
     ({|
