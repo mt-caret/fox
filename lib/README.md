@@ -30,17 +30,10 @@ let mask ~step =
   |> Fox_random.dropout_mask ~rate ~dims:[: 32; 128 :]
 ;;
 
-module Batch = struct
-  type t =
-    { x : Value.t [@shape [ batch; inputs ]]
-    ; mask : Value.t [@shape [ batch; inputs ]]
-    ; labels : Value.t [@shape [ batch ]]
-    }
-  [@@deriving fox]
-end
-
 let%fox objective
-  ({ x; mask; labels } : Batch.t)
+  ~(x : (Value.t[@shape [ batch; inputs ]]))
+  ~(mask : (Value.t[@shape [ batch; inputs ]]))
+  ~(labels : (Value.t[@shape [ batch ]]))
   (weight : (Value.t[@shape [ inputs; classes ]]))
   : (Value.t[@shape []])
   =
