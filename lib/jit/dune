@@ -2,6 +2,6 @@
  (name fox_jit)
  (public_name fox.jit)
  (inline_tests)
- (libraries core fox_core openxla ox.kernel unique)
+ (libraries core core_unix fox_core openxla ox.kernel unique)
  (preprocess
   (pps ppx_jane)))

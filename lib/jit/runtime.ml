@@ -43,15 +43,17 @@ module Transfers = struct
     ; mutable uploaded_elements : int
     ; mutable downloaded_elements : int
     ; mutable donations : int
+    ; mutable last_upload : Time_ns.Span.t option [@sexp.option]
     }
   [@@deriving fields ~getters, sexp_of]
 
-  let create () =
+  let create ?(measure_uploads = false) () =
     { uploads = 0
     ; downloads = 0
     ; uploaded_elements = 0
     ; downloaded_elements = 0
     ; donations = 0
+    ; last_upload = Option.some_if measure_uploads Time_ns.Span.zero
     }
   ;;
 
@@ -186,23 +188,44 @@ let device_put ?client ?(transfers = Transfers.create ()) value =
   Device.create client ~shape:(Value.shape value) ~transfers buffer
 ;;
 
+let upload_time () = Or_error.ok_exn Core_unix.Clock.gettime Monotonic
+
 (* Prepare every argument before relinquishing any owner. Retaining an input keeps
    ordinary values live. For donated values the remaining handle belongs to the execution,
    so PJRT can reuse storage unless another owner still needs it. *)
-let arguments client ~transfers values ~donors =
-  let rec loop = function
+let arguments client ~(transfers : Transfers.t) values ~donors =
+  let start = Option.map transfers.last_upload ~f:(fun _ -> upload_time ()) in
+  let rec loop (wait @ local) = function
     | [] ->
+      (match start with
+       | None -> ()
+       | Some start ->
+         wait ();
+         let elapsed = Int63.(upload_time () - start) in
+         transfers.last_upload <- Some (Time_ns.Span.of_int63_ns elapsed));
       List.iter donors ~f:(Device.consume ~donate:true);
       ([] : Openxla.Executable.argument list @ unique)
     | value :: rest ->
       let buffer = prepare client ~transfers value in
-      (match loop rest with
+      (* In profiling mode, submit every copy before waiting on the new buffers. A failed
+         wait follows the same cleanup path as a failed upload. *)
+      (match
+         if Option.is_some start && not (is_device value)
+         then (
+           let b = borrow_ buffer in
+           loop
+             (fun () ->
+               Openxla.Buffer.await_ready b;
+               wait ())
+             rest)
+         else loop wait rest
+       with
        | tail -> Openxla.Executable.Donate buffer :: tail
        | exception exn ->
          Openxla.Buffer.release buffer;
          raise exn)
   in
-  loop values
+  loop ignore values
 ;;
 
 let rec release_buffers (buffers @ unique) =

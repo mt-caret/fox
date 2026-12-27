@@ -12,7 +12,14 @@ module Transfers : sig
       Donations count output buffers for which PJRT actually consumed an input. *)
   type t [@@deriving sexp_of]
 
-  val create : unit -> t
+  (** [measure_uploads] waits for fresh input uploads before each execution. Use this only
+      when profiling blocking calls. *)
+  val create : ?measure_uploads:bool -> unit -> t
+
+  (** Time spent preparing argument buffers and waiting for uploads on the last execution.
+      [None] unless measurement is enabled. *)
+  val last_upload : t -> Time_ns.Span.t option
+
   val uploads : t -> int
   val downloads : t -> int
   val uploaded_elements : t -> int

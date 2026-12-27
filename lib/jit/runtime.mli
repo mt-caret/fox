@@ -6,7 +6,8 @@ open! Fox_core
 module Transfers : sig
   type t [@@deriving sexp_of]
 
-  val create : unit -> t
+  val create : ?measure_uploads:bool -> unit -> t
+  val last_upload : t -> Time_ns.Span.t option
   val uploads : t -> int
   val downloads : t -> int
   val uploaded_elements : t -> int
