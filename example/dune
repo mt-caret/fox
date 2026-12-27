@@ -7,7 +7,10 @@
   fox_core
   fox_datasets
   fox_jit
+  fox_loss
   fox_models
+  fox_optim
+  fox_random
   (select
    check_torch.ml
    from

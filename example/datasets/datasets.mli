@@ -29,5 +29,5 @@ type mnist =
     row-major order and each label occupies one byte. *)
 val mnist : unit -> mnist
 
-(** The complete [cora.content] and [cora.cites] files, in that order. *)
-val cora : unit -> string * string
+(** The complete [cora.content] and [cora.cites] files. *)
+val cora : unit -> content:string * cites:string
