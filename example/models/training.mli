@@ -20,7 +20,10 @@ val%fox sparse_loss
   -> (Value.t[@shape prefix])
   -> (Value.t[@shape []])
 
-val sparse_accuracy : Value.t -> targets:Value.t -> Value.t
+val%fox sparse_accuracy
+  :  (Value.t[@shape prefix @ [ classes ]])
+  -> (Value.t[@shape prefix])
+  -> (Value.t[@shape []])
 
 (** Mean cross-entropy for the dense MNIST targets. *)
 val%fox cross_entropy

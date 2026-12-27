@@ -12,9 +12,16 @@ let token_ids tokens =
   |> Value.of_tensor
 ;;
 
-let forward ~params ~context ~heads (embedding, tokens) =
+let%fox forward
+  ~(params : (Layers.params[@static]))
+  ~(context : (int[@static]))
+  ~(heads : (int[@static]))
+  ((embedding, tokens) :
+    (Value.t[@shape [ vocabulary; width ]]) * (Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape [ batch; time; vocabulary ]])
+  =
   let time = (Value.dims tokens).:(1) in
-  let words = Value.gather embedding ~dim:0 ~indices:tokens in
+  let words = Fox_nn.embedding ~weight:embedding tokens in
   let positions =
     params ~seed:2 [: 1; context; (Value.dims embedding).:(1) :]
     |> Value.slice ~dim:1 ~start:0 ~stop:time
@@ -26,7 +33,8 @@ let forward ~params ~context ~heads (embedding, tokens) =
     |> Layers.norm ~params ~seed:40
   in
   (* Tying the weights sends gradients through both the lookup and the readout. *)
-  Value.matmul hidden (Value.transpose embedding)
+  Fox_nn.linear ~weight:(Value.transpose embedding) hidden
+[@@requires width mod heads = 0]
 ;;
 
 (* PyTorch float64 reference using causal scaled_dot_product_attention, layer_norm and
@@ -69,14 +77,14 @@ let expected =
 let example : (Value.t * Value.t) Model.t =
   { summary = "nanoGPT with causal self-attention and tied token embeddings"
   ; input = Layers.weight ~seed:1 [: vocab_size; width :], token_ids prompt
-  ; forward = forward ~params:Layers.weight ~context:8 ~heads:2
+  ; forward = forward ~params:Layers.weight ~context:8 ~heads:2 [@fox]
   ; expected
   }
 ;;
 
 let predict ~classes ~width ~context ~heads ~params tokens =
   let embedding = params ~seed:1 [: classes; width :] in
-  forward ~params ~context ~heads (embedding, tokens)
+  (forward ~params ~context ~heads [@fox]) (embedding, tokens)
 ;;
 
 let batch ~classes ~context ~size ~prompt_length ~token =

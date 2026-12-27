@@ -44,7 +44,9 @@ let%fox conv1d
   (Layers.linear ~seed ~width params [@fox]) windows |> Layers.gelu
 ;;
 
-let audio_positions x =
+let%fox audio_positions (x : (Value.t[@shape [ batch; frames; width ]]))
+  : (Value.t[@shape [ batch; frames; width ]])
+  =
   let dims = Value.dims x in
   let width = dims.:(2) in
   let half = width / 2 in
@@ -65,21 +67,35 @@ let audio_positions x =
   positions |> Value.of_tensor |> Value.broadcast ~dims
 ;;
 
-let encode ~params ~width ~heads features =
+let%fox encode
+  ~(params : (Layers.params[@static]))
+  ~(width : (int[@static]))
+  ~(heads : (int[@static]))
+  (features : (Value.t[@shape [ batch; frames; bands ]]))
+  : (Value.t[@shape [ batch; (frames + 1) / 2; width ]])
+  =
   let x =
     features
     |> (conv1d ~width ~seed:1 ~stride:1 params [@fox])
     |> (conv1d ~width ~seed:3 ~stride:2 params [@fox])
   in
-  Value.add x (audio_positions x)
+  Value.add x ((audio_positions [@fox]) x)
   |> (Layers.block ~key_bias:false ~seed:5 ~heads params [@fox])
   |> Layers.norm ~params ~seed:31
 ;;
 
-let decode ~params ~width ~heads ~vocab memory ~tokens =
+let%fox decode
+  ~(params : (Layers.params[@static]))
+  ~(width : (int[@static]))
+  ~(heads : (int[@static]))
+  ~(vocab : (int[@static]))
+  ~(tokens : (Value.t[@shape [ batch; time ]]))
+  (memory : (Value.t[@shape [ batch; source; width ]]))
+  : (Value.t[@shape [ batch; time; vocab ]])
+  =
   let embeddings = params ~seed:33 [: vocab; width :] in
   let time = (Value.dims tokens).:(1) in
-  let words = Value.gather embeddings ~dim:0 ~indices:tokens in
+  let words = Fox_nn.embedding ~weight:embeddings tokens in
   let positions =
     params ~seed:34 [: 1; time; width :] |> Value.broadcast ~dims:(Value.dims words)
   in
@@ -88,12 +104,23 @@ let decode ~params ~width ~heads ~vocab memory ~tokens =
     |> (Layers.block ~causal:true ~key_bias:false ~seed:35 ~heads params [@fox]) ~memory
     |> Layers.norm ~params ~seed:61
   in
-  Value.matmul hidden (Value.transpose embeddings)
+  Fox_nn.linear ~weight:(Value.transpose embeddings) hidden
 ;;
 
-let forward ~width ~heads ~vocab ~params (features, tokens) =
-  encode ~params ~width ~heads features |> decode ~params ~width ~heads ~vocab ~tokens
+let%fox forward
+  ~(width : (int[@static]))
+  ~(heads : (int[@static]))
+  ~(vocab : (int[@static]))
+  ~(params : (Layers.params[@static]))
+  ((features, tokens) :
+    (Value.t[@shape [ batch; frames; bands ]]) * (Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape [ batch; time; vocab ]])
+  =
+  (encode ~params ~width ~heads [@fox]) features
+  |> (decode ~params ~width ~heads ~vocab [@fox]) ~tokens
 ;;
+
+let forward ~width ~heads ~vocab ~params = forward ~width ~heads ~vocab ~params [@fox]
 
 (* Float64 logits from PyTorch 2.7.1 using conv1d and scaled_dot_product_attention. *)
 let expected =
@@ -205,12 +232,17 @@ let dataset () : (Value.t * Value.t) Training.t =
       train.(Splittable_random.int rng ~lo:0 ~hi:(Array.length train - 1)))
     |> batch
   in
-  let predict ~params input =
+  let%fox predict
+    ~(classes : (int[@static]))
+    ~(params : (Layers.params[@static]))
+    (input : (Value.t[@shape [ batch; frames; bands ]]) * (Value.t[@shape [ batch; 2 ]]))
+    : (Value.t[@shape [ batch; 1; classes ]])
+    =
     forward ~width:32 ~heads:4 ~vocab:(classes + 2) ~params input
     |> Value.slice ~dim:1 ~start:1 ~stop:2
     |> Value.slice ~dim:2 ~start:0 ~stop:classes
   in
-  { forward = predict
+  { forward = (fun ~params -> predict ~classes ~params [@fox])
   ; train = minibatch
   ; validation = batch (Array.of_list validation)
   ; steps = 300

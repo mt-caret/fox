@@ -28,7 +28,11 @@ let%fox sparse_loss
   Fox_loss.Sparse.cross_entropy ~ignore_index:(-1) ~targets logits
 ;;
 
-let sparse_accuracy logits ~targets =
+let%fox sparse_accuracy
+  (logits : (Value.t[@shape prefix @ [ classes ]]))
+  (targets : (Value.t[@shape prefix]))
+  : (Value.t[@shape []])
+  =
   Fox_loss.Sparse.accuracy ~ignore_index:(-1) ~targets logits
 ;;
 
@@ -93,7 +97,7 @@ let%test_unit "stable cross-entropy and accuracy ignore masked rows" =
   in
   assert (Float.(abs (Value.to_float_exn loss - log 2.) < 1e-6));
   [%test_eq: float]
-    (eval ~f:(fun () -> sparse_accuracy logits ~targets) |> Value.to_float_exn)
+    (eval ~f:(fun () -> (sparse_accuracy [@fox]) logits targets) |> Value.to_float_exn)
     0.5;
   let expected =
     Tensor.of_list2_exn Float32 [ [ -0.25s; 0.25s ]; [ 0.0s; 0.0s ]; [ 0.25s; -0.25s ] ]
