@@ -218,14 +218,15 @@ let%expect_test "operations and tangents reject mixed precisions" =
         ((dims (1 1)) (type_ Float32))
         ((dims (1 1)) (type_ Float)))))
     |}];
-  check Value.matmul;
+  check (fun x y -> Value.matmul ~precision:`Highest x y);
   [%expect
     {|
     ("infer_shape: Matmul: type mismatch" (
       op (
         Matmul
-        ((dims (1 1)) (type_ Float32))
-        ((dims (1 1)) (type_ Float)))))
+        (lhs ((dims (1 1)) (type_ Float32)))
+        (rhs ((dims (1 1)) (type_ Float)))
+        (precision Highest))))
     |}];
   check (fun on_true on_false -> Value.select ~mask ~on_true ~on_false);
   [%expect

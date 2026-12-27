@@ -56,6 +56,11 @@ the precision of `x`. Mixing precisions raises an error.
 scalars. For example, `Tensor.Typed.F32.of_iarray [: #1.0s; #2.0s :]` builds
 a vector and `Value.of_f32 #1.0s` builds a scalar.
 
+Matrix products accept an optional XLA precision request. Use
+``Value.matmul ~precision:`Highest x w`` for the highest available operand
+precision in the forward and backward passes. The default lets XLA choose
+and can use TF32 on NVIDIA GPUs. The setting leaves tensor types unchanged.
+
 ## JIT tracing
 
 Fox traces the OCaml function once per input tree structure, shape and

@@ -64,10 +64,62 @@ let check_indices client =
   List.iter [ loss; gradient ] ~f:Fox_jit.release
 ;;
 
+let check_highest client =
+  (* TF32 rounds 1 + 2^-12 to one. A diagonal product isolates that difference from any
+     rounding due to the order of accumulation. *)
+  let diagonal value =
+    Tensor.init Float32 ~dims:[: 64; 64 :] ~f:(fun i ->
+      if i.:(0) = i.:(1) then value else 0.s)
+  in
+  let%fox square (x : (Value.t[@shape [ n; n ]])) : (Value.t[@shape [ n; n ]]) =
+    Value.matmul ~precision:`Highest x x
+  in
+  let run = Fox.jit ~client ~result:`Host square in
+  check
+    (run (Value.of_tensor (diagonal 1.000244140625s)))
+    ~expected:(diagonal 1.00048828125s)
+;;
+
+let check_numeric client =
+  let f x =
+    grad_and_value' ~x ~f:(fun x ->
+      let ~values:selected, ~indices:_ = Value.top_k x ~k:2 in
+      let weights = Value.of_tensor (Tensor.of_list Float32 [ 2.s; 1.s ]) in
+      Value.sum (Value.matmul ~precision:`Highest selected weights))
+  in
+  let run =
+    Staged.unstage
+      (Fox_jit.jit
+         (module Value)
+         (module Value.With_gradient)
+         ~client
+         ~result:`Host
+         ~f
+         ())
+  in
+  let input =
+    Tensor.of_list2_exn
+      Float32
+      [ [ 1.00390625s; 1.01171875s; -1.s; 1.01171875s; 0.s ]
+      ; [ 2.s; 1.s; 0.s; 0.s; 0.s ]
+      ]
+  in
+  let ~value:total, ~gradient = run (Value.of_tensor input) in
+  check total ~expected:(Tensor.of_lit Float32 8.03515625s);
+  check
+    gradient
+    ~expected:
+      (Tensor.of_list2_exn
+         Float32
+         [ [ 0.s; 2.s; 0.s; 1.s; 0.s ]; [ 2.s; 1.s; 0.s; 0.s; 0.s ] ])
+;;
+
 let () =
   let client = Openxla.Client.gpu ~memory_fraction:0.1 () in
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
   Device.run client;
+  check_highest client;
+  check_numeric client;
   let module Pair = Treeable.Tuple2 (Value) (Value) in
   let predict =
     Staged.unstage

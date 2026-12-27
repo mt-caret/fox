@@ -1,8 +1,8 @@
 (executable
  (name smoke)
- (libraries core fox_core fox_jit openxla unboxed.float32)
+ (libraries core fox fox_core fox_jit openxla unboxed.float32)
  (preprocess
-  (pps ppx_jane)))
+  (pps ppx_jane ppx_fox)))
 
 (rule
  (alias runtest-gpu)

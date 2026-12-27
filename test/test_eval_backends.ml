@@ -184,7 +184,11 @@ module Op = struct
         ; on_true : 'value
         ; on_false : 'value
         }
-    | Matmul of 'value * 'value
+    | Matmul of
+        { lhs : 'value
+        ; rhs : 'value
+        ; precision : [ `Default | `High | `Highest ]
+        }
     | Transpose of 'value
     | Permute of
         { value : 'value
@@ -334,19 +338,19 @@ let op_generator ~values_by_shape =
         | _ -> choose values
       in
       Some (Op.Select { mask; on_true; on_false })
-    | Matmul ((), ()) ->
+    | Matmul { lhs = (); rhs = (); precision } ->
       let shapes = Map.keys values_by_shape in
       (match
          List.cartesian_product shapes shapes
          |> List.filter ~f:(fun (lhs, rhs) ->
-           Fox_core.Op.infer_shape (Matmul (lhs, rhs)) |> Or_error.is_ok)
+           Fox_core.Op.infer_shape (Matmul { lhs; rhs; precision }) |> Or_error.is_ok)
        with
        | [] -> return None
        | pairs ->
          let%bind lhs, rhs = choose pairs in
          let%map lhs = Map.find_exn values_by_shape lhs |> choose
          and rhs = Map.find_exn values_by_shape rhs |> choose in
-         Some (Op.Matmul (lhs, rhs)))
+         Some (Op.Matmul { lhs; rhs; precision }))
     | Transpose () ->
       (match
          Map.keys values_by_shape
@@ -516,10 +520,10 @@ let%expect_test "expr_generator" =
     --------------------------------
     arg[2,2]: float ->
     v_0[2,2]: float = gather arg dim=1 indices=((dims(2))(type_ Int64));
-    v_1[2,2]: float = matmul arg v_0;
-    v_2[1,1]: float = min v_1 dims=all keep_dims=true;
-    v_3[]: float = max v_2 dims=all keep_dims=false;
-    v_4[2,2]: float = broadcast v_2 dims=[2, 2];
+    v_1[2,2]: float = matmul arg v_0 precision=highest;
+    v_2[2,2]: float = transpose arg;
+    v_3[2,2]: float = transpose arg;
+    v_4[4,2]: float = take_along_axis v_1 dim=0 indices=((dims(4 2))(type_ Int64));
     ( v_4 )
     --------------------------------
     |}]

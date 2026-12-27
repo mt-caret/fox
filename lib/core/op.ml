@@ -62,7 +62,11 @@ type 'value t =
       ; on_true : 'value
       ; on_false : 'value
       }
-  | Matmul of 'value * 'value
+  | Matmul of
+      { lhs : 'value
+      ; rhs : 'value
+      ; precision : Matmul_precision.t
+      }
   | Transpose of 'value
   | Permute of
       { value : 'value
@@ -127,7 +131,7 @@ let map t ~f =
     Scatter_add_along_axis { value = f value; dim; indices = f indices; size }
   | Select { mask; on_true; on_false } ->
     Select { mask = f mask; on_true = f on_true; on_false = f on_false }
-  | Matmul (a, b) -> Matmul (f a, f b)
+  | Matmul { lhs; rhs; precision } -> Matmul { lhs = f lhs; rhs = f rhs; precision }
   | Transpose a -> Transpose (f a)
   | Permute { value; axes } -> Permute { value = f value; axes }
   | Sum { value; dims; keep_dims } -> Sum { value = f value; dims; keep_dims }
@@ -151,7 +155,7 @@ let to_list = function
   | Scatter_add_along_axis { value; dim = _; indices; size = _ } -> [ value; indices ]
   | Binary (_, a, b) -> [ a; b ]
   | Select { mask; on_true; on_false } -> [ mask; on_true; on_false ]
-  | Matmul (a, b) -> [ a; b ]
+  | Matmul { lhs; rhs; precision = _ } -> [ lhs; rhs ]
   | Transpose a -> [ a ]
   | Permute { value; axes = _ } -> [ value ]
   | Sum { value; dims = _; keep_dims = _ }
@@ -202,7 +206,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
   | Scatter_add_along_axis { value; dim; indices; size } ->
     M.scatter_add_along_axis value ~dim ~indices ~size
   | Select { mask; on_true; on_false } -> M.select ~mask ~on_true ~on_false
-  | Matmul (a, b) -> M.matmul a b
+  | Matmul { lhs; rhs; precision } -> M.matmul ~precision lhs rhs
   | Transpose a -> M.transpose a
   | Permute { value; axes } -> M.permute value ~axes
   | Sum { value; dims; keep_dims } -> M.sum value ~dims ~keep_dims
@@ -238,7 +242,14 @@ let to_string t ~f =
   | Binary (kind, a, b) -> [%string "%{kind#Binary} %{f a} %{f b}"]
   | Select { mask; on_true; on_false } ->
     [%string "select %{f mask} %{f on_true} %{f on_false}"]
-  | Matmul (a, b) -> [%string "matmul %{f a} %{f b}"]
+  | Matmul { lhs; rhs; precision } ->
+    let suffix =
+      match precision with
+      | `Default -> ""
+      | `High -> " precision=high"
+      | `Highest -> " precision=highest"
+    in
+    [%string "matmul %{f lhs} %{f rhs}%{suffix}"]
   | Transpose a -> [%string "transpose %{f a}"]
   | Permute { value; axes } -> [%string "permute %{f value} axes=[%{ints axes}]"]
   | Sum { value; dims; keep_dims }
@@ -452,7 +463,11 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     then Ok on_true
     else
       Or_error.error_s [%message "infer_dims: Select: mask mismatch" ~op:(t : Shape.t t)]
-  | Matmul ({ dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 }) ->
+  | Matmul
+      { lhs = { dims = dims1; type_ = type1 }
+      ; rhs = { dims = dims2; type_ = type2 }
+      ; precision = _
+      } ->
     let%bind.Or_error () =
       match type1, type2 with
       | T Float, T Float | T Float32, T Float32 -> Ok ()
@@ -668,7 +683,7 @@ module Make_operators (M : sig
   let gt a b = eval (Binary (Gt, a, b))
   let lt a b = eval (Binary (Lt, a, b))
   let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
-  let matmul a b = eval (Matmul (a, b))
+  let matmul ?(precision = `Default) lhs rhs = eval (Matmul { lhs; rhs; precision })
   let transpose a = eval (Transpose a)
   let permute value ~axes = eval (Permute { value; axes })
 

@@ -319,7 +319,7 @@ let%test_unit "integer operations still reject masks, mixed types and floating-p
     [ Op.Unary (Exp, value)
     ; Binary (Div, value, value)
     ; Binary (Add, value, f [: 2; 2 :])
-    ; Matmul (value, value)
+    ; Matmul { lhs = value; rhs = value; precision = `Default }
     ; Select { mask = value; on_true = value; on_false = value }
     ; Argmax { value = ids [: 2; 0 :]; dim = 1; keep_dims = false }
     ; Take_along_axis { value; dim = 1; indices = ids [: 1; 2 :] }
@@ -330,75 +330,89 @@ let%test_unit "integer operations still reject masks, mixed types and floating-p
 ;;
 
 let%expect_test "matmul: rank and contraction-dim checks" =
-  infer (Matmul (f [: 2; 3 :], f [: 3; 4 :]));
+  let check lhs rhs = infer (Matmul { lhs; rhs; precision = `Default }) in
+  check (f [: 2; 3 :]) (f [: 3; 4 :]);
   [%expect {| (Ok ((dims (2 4)) (type_ Float))) |}];
-  infer (Matmul (f [: 2; 3 :], f [: 3 :]));
+  check (f [: 2; 3 :]) (f [: 3 :]);
   [%expect {| (Ok ((dims (2)) (type_ Float))) |}];
   (* Contraction dim mismatch. *)
-  infer (Matmul (f [: 2; 3 :], f [: 4 :]));
+  check (f [: 2; 3 :]) (f [: 4 :]);
   [%expect
     {|
     (Error
      ("infer_dims: Matmul: dims mismatch"
-      (op (Matmul ((dims (2 3)) (type_ Float)) ((dims (4)) (type_ Float))))))
+      (op
+       (Matmul (lhs ((dims (2 3)) (type_ Float)))
+        (rhs ((dims (4)) (type_ Float))) (precision Default)))))
     |}];
-  infer (Matmul (f [: 2; 3 :], f [: 4; 5 :]));
+  check (f [: 2; 3 :]) (f [: 4; 5 :]);
   [%expect
     {|
     (Error
      ("infer_dims: Matmul: dims mismatch"
-      (op (Matmul ((dims (2 3)) (type_ Float)) ((dims (4 5)) (type_ Float))))))
+      (op
+       (Matmul (lhs ((dims (2 3)) (type_ Float)))
+        (rhs ((dims (4 5)) (type_ Float))) (precision Default)))))
     |}];
-  infer (Matmul (f [: 3 :], f [: 3 :]));
+  check (f [: 3 :]) (f [: 3 :]);
   [%expect {| (Ok ((dims ()) (type_ Float))) |}];
-  infer (Matmul (f [: 3 :], f [: 3; 4 :]));
+  check (f [: 3 :]) (f [: 3; 4 :]);
   [%expect {| (Ok ((dims (4)) (type_ Float))) |}];
-  infer (Matmul (f [: 2; 3; 4 :], f [: 4; 5 :]));
+  check (f [: 2; 3; 4 :]) (f [: 4; 5 :]);
   [%expect {| (Ok ((dims (2 3 5)) (type_ Float))) |}];
-  infer (Matmul (f [: 2; 3; 4 :], f [: 4 :]));
+  check (f [: 2; 3; 4 :]) (f [: 4 :]);
   [%expect {| (Ok ((dims (2 3)) (type_ Float))) |}];
-  infer (Matmul (f [: 3 :], f [: 2; 3; 4 :]));
+  check (f [: 3 :]) (f [: 2; 3; 4 :]);
   [%expect {| (Ok ((dims (2 4)) (type_ Float))) |}];
-  infer (Matmul (f [: 2; 1; 3; 4 :], f [: 1; 5; 4; 6 :]));
+  check (f [: 2; 1; 3; 4 :]) (f [: 1; 5; 4; 6 :]);
   [%expect {| (Ok ((dims (2 5 3 6)) (type_ Float))) |}];
-  infer (Matmul (f [: 2; 5; 3; 4 :], f [: 5; 4; 6 :]));
+  check (f [: 2; 5; 3; 4 :]) (f [: 5; 4; 6 :]);
   [%expect {| (Ok ((dims (2 5 3 6)) (type_ Float))) |}];
-  infer (Matmul (f [::], f [: 3 :]));
+  check (f [::]) (f [: 3 :]);
   [%expect
     {|
     (Error
      ("infer_dims: Matmul: scalar operand"
-      (op (Matmul ((dims ()) (type_ Float)) ((dims (3)) (type_ Float))))))
+      (op
+       (Matmul (lhs ((dims ()) (type_ Float))) (rhs ((dims (3)) (type_ Float)))
+        (precision Default)))))
     |}];
-  infer (Matmul (f [: 3 :], f [::]));
+  check (f [: 3 :]) (f [::]);
   [%expect
     {|
     (Error
      ("infer_dims: Matmul: scalar operand"
-      (op (Matmul ((dims (3)) (type_ Float)) ((dims ()) (type_ Float))))))
+      (op
+       (Matmul (lhs ((dims (3)) (type_ Float))) (rhs ((dims ()) (type_ Float)))
+        (precision Default)))))
     |}];
-  infer (Matmul (f [: 2; 3; 4 :], f [: 2; 1; 5 :]));
+  check (f [: 2; 3; 4 :]) (f [: 2; 1; 5 :]);
   [%expect
     {|
     (Error
      ("infer_dims: Matmul: dims mismatch"
-      (op (Matmul ((dims (2 3 4)) (type_ Float)) ((dims (2 1 5)) (type_ Float))))))
+      (op
+       (Matmul (lhs ((dims (2 3 4)) (type_ Float)))
+        (rhs ((dims (2 1 5)) (type_ Float))) (precision Default)))))
     |}];
-  infer (Matmul (f [: 2; 5; 3; 4 :], f [: 2; 4; 6 :]));
+  check (f [: 2; 5; 3; 4 :]) (f [: 2; 4; 6 :]);
   [%expect
     {|
     (Error
      ("infer_dims: Matmul: incompatible batch dimensions"
       (op
-       (Matmul ((dims (2 5 3 4)) (type_ Float)) ((dims (2 4 6)) (type_ Float))))))
+       (Matmul (lhs ((dims (2 5 3 4)) (type_ Float)))
+        (rhs ((dims (2 4 6)) (type_ Float))) (precision Default)))))
     |}];
   (* Bool operands are unsupported. *)
-  infer (Matmul (b [: 2; 3 :], f [: 3; 4 :]));
+  check (b [: 2; 3 :]) (f [: 3; 4 :]);
   [%expect
     {|
     (Error
      ("infer_shape: Matmul: type mismatch"
-      (op (Matmul ((dims (2 3)) (type_ Bool)) ((dims (3 4)) (type_ Float))))))
+      (op
+       (Matmul (lhs ((dims (2 3)) (type_ Bool)))
+        (rhs ((dims (3 4)) (type_ Float))) (precision Default)))))
     |}]
 ;;
 

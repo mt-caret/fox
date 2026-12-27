@@ -177,9 +177,10 @@ let handle t ~f =
       | Select { mask; on_true; on_false } ->
         masked_tangent on_true.tangent on_false.tangent ~f:(fun on_true on_false ->
           Value.select ~mask:mask.primal ~on_true ~on_false)
-      | Matmul (a, b) ->
-        Option.map2 a.tangent b.tangent ~f:(fun da db ->
-          Value.O.(Value.matmul da b.primal + Value.matmul a.primal db))
+      | Matmul { lhs; rhs; precision } ->
+        Option.map2 lhs.tangent rhs.tangent ~f:(fun da db ->
+          Value.O.(
+            Value.matmul ~precision da rhs.primal + Value.matmul ~precision lhs.primal db))
       | Transpose a -> Option.map a.tangent ~f:Value.transpose
       | Permute { value; axes } -> Option.map value.tangent ~f:(Value.permute ~axes)
       | Sum { value; dims; keep_dims } ->
