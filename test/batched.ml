@@ -65,3 +65,30 @@ let run client =
   invalid [| 2; 2; 3 |] [| 4; 3; 2 |];
   invalid [| 2; 2; 3 |] [| 2; 1; 2 |]
 ;;
+
+let bf16 client =
+  let builder = Builder.create "matmul_f32" in
+  let vector = Op.parameter builder ~index:0 (Shape.create_iarray BF16 [: 2 :]) in
+  let matrices = Op.broadcast_in_dim_iarray vector ~dims:[: 2; 1; 2 :] ~axes:[: 2 :] in
+  let outputs =
+    Computation.tuple_iarray
+      [: Op.matmul_f32 vector vector; Op.matmul_f32 matrices vector :]
+  in
+  let executable = Executable.compile client outputs in
+  (* 16 * 16 + 1 = 257, halfway between two adjacent BF16 values. *)
+  let bits = Array1.of_array int16_unsigned c_layout [| 0x4180; 0x3f80 |] in
+  let arg = Buffer.of_bf16_bits client (genarray_of_array1 bits) in
+  let result = Executable.run executable [| arg |] in
+  let scalar = Buffer.to_bigarray result.(0) ~kind:float32 in
+  [%test_eq: float] (Genarray.get scalar [||]) 257.;
+  let matrix = Buffer.to_bigarray result.(1) ~kind:float32 in
+  [%test_eq: int array] (Genarray.dims matrix) [| 2; 1 |];
+  [%test_eq: float] (Genarray.get matrix [| 0; 0 |]) 257.;
+  [%test_eq: float] (Genarray.get matrix [| 1; 0 |]) 257.;
+  let b = Builder.create "reject_mixed_matmul" in
+  let lhs = Op.parameter b ~index:0 (Shape.create_iarray F32 [: 2 :]) in
+  let rhs = Op.parameter b ~index:1 (Shape.create_iarray BF16 [: 2 :]) in
+  match Op.matmul_f32 lhs rhs with
+  | exception Error _ -> ()
+  | _ -> failwith "matmul_f32 accepted mixed operands"
+;;

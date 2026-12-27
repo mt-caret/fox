@@ -108,3 +108,49 @@ let run client =
   check 9 2 3 4 (fun i j k -> data.{i, j, k});
   [%test_eq: int array] (Shape.dims (Buffer.shape results.(10))) [| 2; 0; 4 |]
 ;;
+
+let dynamic_update client =
+  let builder = Builder.create "dynamic_update" in
+  let row = Op.parameter builder ~index:0 (Shape.create_iarray S64 [::]) in
+  let col = Op.scalar_s64 builder #1L in
+  let matrix kind data =
+    Op.constant builder (genarray_of_array2 (Array2.of_array kind c_layout data))
+  in
+  let x = matrix float32 [| [| 1.; 2.; 3. |]; [| 4.; 5.; 6. |] |] in
+  let numbers = matrix float32 [| [| -0.; 8. |] |] in
+  let mask =
+    matrix char [| [| '\001'; '\000'; '\000' |]; [| '\000'; '\001'; '\000' |] |]
+  in
+  let booleans = matrix char [| [| '\000'; '\001' |] |] in
+  let write operand update =
+    Op.dynamic_update_slice operand ~update ~starts:(stack_ [: row; col :]) [@nontail]
+  in
+  reject (fun () -> Op.dynamic_update_slice x ~update:numbers ~starts:[: row :]);
+  reject (fun () -> write x booleans);
+  reject (fun () -> write x row);
+  reject (fun () -> write numbers x);
+  let bad start =
+    reject (fun () -> Op.dynamic_update_slice x ~update:numbers ~starts:[: row; start :])
+  in
+  bad (Op.scalar_s32 builder #0l);
+  bad (Op.scalar_f32 builder #0.s);
+  bad (Op.constant builder (vector int64 [| 0L |]));
+  bad (Op.scalar_s64 (Builder.create "other") #0L);
+  let outputs = Computation.tuple_iarray [: write x numbers; write mask booleans :] in
+  let executable = Executable.compile client outputs in
+  let check start row =
+    let input = genarray_of_array0 (Array0.of_value int64 c_layout start) in
+    let out = Executable.run executable [| Buffer.of_bigarray client input |] in
+    let data = Buffer.to_bigarray out.(0) ~kind:float32 |> array2_of_genarray in
+    let bits = Buffer.to_bigarray out.(1) ~kind:char |> array2_of_genarray in
+    [%test_eq: int64] (Stdlib.Int64.bits_of_float data.{row, 1}) Int64.min_value;
+    [%test_eq: float] data.{row, 2} 8.;
+    [%test_eq: char] bits.{row, 1} '\000';
+    [%test_eq: char] bits.{row, 2} '\001';
+    [%test_eq: char] bits.{1 - row, 2} '\000';
+    [%test_eq: float] data.{1 - row, 2} (if row = 0 then 6. else 3.)
+  in
+  check (-3L) 0;
+  check 1L 1;
+  check 12L 1
+;;

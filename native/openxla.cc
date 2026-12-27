@@ -352,11 +352,20 @@ int Binary(int operation, void* lhs, void* rhs, void** out) {
       case OX_MIN: value = xla::Min(a.value, b.value); break;
       case OX_MAX: value = xla::Max(a.value, b.value); break;
       case OX_DOT: value = xla::Dot(a.value, b.value); break;
+      case OX_MATMUL_F32:
       case OX_BATCH_MATMUL: {
         // The OCaml side already broadcast both operands to the same batch shape.
         TRY(left, a.builder->value.GetShape(a.value));
         TRY(right, b.builder->value.GetShape(b.value));
         const int rank = left.dimensions().size();
+        if (operation == OX_MATMUL_F32) {
+          if (left.element_type() != xla::BF16 || right.element_type() != xla::BF16)
+            return Invalid("matmul_f32 expects two BF16 operands");
+          if (rank <= 2 && right.dimensions().size() <= 2) {
+            value = xla::Dot(a.value, b.value, nullptr, xla::F32);
+            break;
+          }
+        }
         if (rank < 3 || left.dimensions().size() != right.dimensions().size())
           return Invalid("Batched matrix multiplication requires matching ranks of at least three");
         xla::DotDimensionNumbers dims;
@@ -366,7 +375,9 @@ int Binary(int operation, void* lhs, void* rhs, void** out) {
         }
         dims.add_lhs_contracting_dimensions(rank - 1);
         dims.add_rhs_contracting_dimensions(rank - 2);
-        value = xla::DotGeneral(a.value, b.value, dims);
+        value = operation == OX_MATMUL_F32
+                    ? xla::DotGeneral(a.value, b.value, dims, nullptr, xla::F32)
+                    : xla::DotGeneral(a.value, b.value, dims);
         break;
       }
       case OX_EQ: value = xla::Eq(a.value, b.value); break;
@@ -404,6 +415,7 @@ int Unary(int operation, void* operand, void** out) {
       case OX_RSQRT: value = xla::Rsqrt(a.value); break;
       case OX_ERF: value = xla::Erf(a.value); break;
       case OX_ZEROS_LIKE: value = xla::ZerosLike(a.value); break;
+      case OX_OPTIMIZATION_BARRIER: value = xla::OptimizationBarrier(a.value); break;
       case OX_ONES_LIKE: value = xla::FullLike(a.value, 1); break;
       default: return Invalid("Unknown unary operation");
     }
@@ -428,6 +440,35 @@ int Slice(void* operand, int rank, const int64_t* starts, const int64_t* limits,
     CHECK_STATUS(Active(a.builder));
     const size_t n = static_cast<size_t>(rank);
     return SaveOp(a.builder, xla::Slice(a.value, {starts, n}, {limits, n}, {strides, n}), out);
+  });
+}
+int DynamicUpdateSlice(void* operand, void* update, void* const* starts, int count,
+                       void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& x = *static_cast<Op*>(operand);
+    auto& patch = *static_cast<Op*>(update);
+    if (x.builder != patch.builder) return Invalid("Slice update belongs to another builder");
+    CHECK_STATUS(Active(x.builder));
+    TRY(shape, x.builder->value.GetShape(x.value));
+    TRY(region, x.builder->value.GetShape(patch.value));
+    if (shape.element_type() != region.element_type() ||
+        shape.dimensions().size() != region.dimensions().size() ||
+        static_cast<int>(shape.dimensions().size()) != count)
+      return Invalid("Slice update must match the operand type and rank with one start per axis");
+    std::vector<xla::XlaOp> indices;
+    xla::PrimitiveType type = xla::PRIMITIVE_TYPE_INVALID;
+    for (int i = 0; i < count; ++i) {
+      if (region.dimensions(i) > shape.dimensions(i)) return Invalid("Slice update is too large");
+      auto& index = *static_cast<Op*>(starts[i]);
+      if (index.builder != x.builder) return Invalid("Slice start belongs to another builder");
+      TRY(s, x.builder->value.GetShape(index.value));
+      if (i == 0) type = s.element_type();
+      if (!xla::ShapeUtil::IsScalarWithElementType(s, type) ||
+          (type != xla::S8 && type != xla::S16 && type != xla::S32 && type != xla::S64))
+        return Invalid("Slice starts must be scalar integers of one signed type");
+      indices.push_back(index.value);
+    }
+    return SaveOp(x.builder, xla::DynamicUpdateSlice(x.value, patch.value, indices), out);
   });
 }
 int Gather(void* operand, int axis, void* indices, void** out) {
@@ -634,6 +675,104 @@ int ComputationBuild(void* const* roots, int count, int tuple,
     return absl::OkStatus();
   });
 }
+// XLA control flow takes one operand per branch. Adapt the existing flat
+// computations by unpacking one tuple parameter and calling them unmodified.
+struct Wrapped {
+  xla::XlaComputation callee;
+  xla::Shape input;
+  xla::Shape output;
+  std::vector<xla::XlaOp> operands;
+};
+
+absl::StatusOr<Wrapped> Wrap(const BuilderRef& builder, const char* name,
+                             const ox_branch& branch) {
+  const auto* computation = static_cast<Computation*>(branch.computation);
+  if (!computation->aliases.empty()) return Invalid("Only top-level computations can alias outputs");
+  TRY(shape, computation->value.GetProgramShape());
+  if (shape.parameters_size() != branch.count)
+    return Invalid("Control-flow argument count does not match the parameter count");
+  std::vector<xla::XlaOp> operands;
+  std::vector<xla::Shape> types;
+  for (int i = 0; i < branch.count; ++i) {
+    auto& operand = *static_cast<Op*>(branch.operands[i]);
+    if (operand.builder != builder) return Invalid("Control-flow operands belong to different builders");
+    TRY(actual, builder->value.GetShape(operand.value));
+    if (!xla::ShapeUtil::Compatible(shape.parameters(i), actual))
+      return Invalid("Control-flow operand shape differs from its parameter");
+    operands.push_back(operand.value);
+    types.push_back(std::move(actual));
+  }
+  auto input = xla::ShapeUtil::MakeTupleShape(types);
+  xla::XlaBuilder wrapper(name);
+  auto tuple = xla::Parameter(&wrapper, 0, input, "args");
+  std::vector<xla::XlaOp> args;
+  for (int i = 0; i < branch.count; ++i) args.push_back(xla::GetTupleElement(tuple, i));
+  TRY(callee, wrapper.Build(xla::Call(&wrapper, computation->value, args)));
+  return Wrapped{std::move(callee), std::move(input), shape.result(), std::move(operands)};
+}
+
+absl::Status Unpack(const BuilderRef& builder, xla::XlaOp tuple, int count, void** out) {
+  TRY(shape, builder->value.GetShape(tuple));
+  if (!shape.IsTuple() || shape.tuple_shapes_size() != count)
+    return Invalid("Expected tuple results from control flow");
+  std::vector<std::unique_ptr<Op>> results;
+  for (int i = 0; i < count; ++i) {
+    auto item = xla::GetTupleElement(tuple, i);
+    TRY(item_shape, builder->value.GetShape(item));
+    ox_shape checked;
+    CHECK_STATUS(ExportShape(item_shape, &checked));
+    results.emplace_back(new Op{builder, item});
+  }
+  for (int i = 0; i < count; ++i) out[i] = results[i].release();
+  return absl::OkStatus();
+}
+
+int WhileLoop(void* condition, const ox_branch* body, void** out) {
+  return Guard([&]() -> absl::Status {
+    if (body->count < 1) return Invalid("A loop needs at least one initial value");
+    const auto& b = static_cast<Op*>(body->operands[0])->builder;
+    CHECK_STATUS(Active(b));
+    ox_branch cond{condition, body->operands, body->count};
+    TRY(test, Wrap(b, "condition", cond));
+    if (!xla::ShapeUtil::IsScalarWithElementType(test.output, xla::PRED))
+      return Invalid("While condition must return one scalar predicate");
+    TRY(step, Wrap(b, "body", *body));
+    if (!xla::ShapeUtil::Compatible(step.input, step.output))
+      return Invalid("While body must return a tuple matching the initial values");
+    auto init = xla::Tuple(&b->value, step.operands);
+    return Unpack(b, xla::While(test.callee, step.callee, init), body->count, out);
+  });
+}
+
+int TupleSize(void* computation, int* out) {
+  return Guard([&]() -> absl::Status {
+    TRY(shape, static_cast<Computation*>(computation)->value.GetProgramShape());
+    if (!shape.result().IsTuple()) return Invalid("Expected tuple outputs from a branch");
+    *out = shape.result().tuple_shapes_size();
+    return absl::OkStatus();
+  });
+}
+
+int Conditional(void* predicate, const ox_branch* on_true, const ox_branch* on_false,
+                int count, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& p = *static_cast<Op*>(predicate);
+    const auto& b = p.builder;
+    CHECK_STATUS(Active(b));
+    TRY(shape, b->value.GetShape(p.value));
+    if (!xla::ShapeUtil::IsScalarWithElementType(shape, xla::PRED))
+      return Invalid("Conditional needs a scalar predicate");
+    TRY(yes, Wrap(b, "on_true", *on_true));
+    TRY(no, Wrap(b, "on_false", *on_false));
+    if (!yes.output.IsTuple() || yes.output.tuple_shapes_size() != count ||
+        !xla::ShapeUtil::Compatible(yes.output, no.output))
+      return Invalid("Conditional branches must return matching tuples");
+    auto lhs = xla::Tuple(&b->value, yes.operands);
+    auto rhs = xla::Tuple(&b->value, no.operands);
+    return Unpack(b, xla::Conditional(p.value, lhs, yes.callee, rhs, no.callee), count, out);
+  });
+}
+
 int HloText(void* computation, const char** out) {
   return Guard([&]() -> absl::Status {
     auto* c = static_cast<Computation*>(computation);
@@ -730,7 +869,8 @@ const ox_api api = {
     BufferDonatedParameter, BufferShape, BufferCopy, BuilderCreate, Parameter, Constant,
     Binary, Unary, Select, Slice, Gather, IndexAdd, Concatenate, Reshape, Transpose,
     Broadcast, Reduce, Convert, OpShape,
-    ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute};
+    ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
+    WhileLoop, TupleSize, Conditional, DynamicUpdateSlice};
 }  // namespace
 
 extern "C" const ox_api* ocaml_openxla_get_api(int version) {

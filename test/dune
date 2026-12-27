@@ -3,6 +3,7 @@
  (modules
   bindings
   batched
+  control_flow
   indexing
   reductions
   metadata

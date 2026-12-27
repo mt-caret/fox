@@ -326,6 +326,49 @@ SCALAR(s64, int64_t, OX_S64, Int64_val)
   CAMLreturn(result); \
 } while (0)
 
+/* For a while node, first is the condition, second is the body, and left is
+   the state. Conditional branches each get their own flat argument list. */
+static value control_flow(value predicate, value first, value left, value second, value right) {
+  CAMLparam5(predicate, first, left, second, right);
+  CAMLlocal2(outputs, item);
+  mlsize_t n = Wosize_val(left), m = Wosize_val(right);
+  if (n > INT_MAX || m > INT_MAX) caml_invalid_argument("Openxla: too many operands");
+  void *a = get_handle(first, OX_COMPUTATION);
+  void *b = get_handle(second, OX_COMPUTATION);
+  void *p = predicate == Val_unit ? NULL : OP(predicate);
+  int count = (int)n;
+  if (p) check(api->tuple_size(a, &count));
+  if (count < 1) caml_invalid_argument("Openxla: empty control-flow results");
+
+  /* Allocate every OCaml owner before issuing the single native call. */
+  outputs = caml_alloc_tuple(count);
+  for (int i = 0; i < count; ++i) {
+    item = allocate_handle(OX_OP, 1024);
+    Store_field(outputs, i, item);
+  }
+  for (mlsize_t i = 0; i < n; ++i) (void)OP(Field(left, i));
+  for (mlsize_t i = 0; i < m; ++i) (void)OP(Field(right, i));
+  void **args = malloc((n + m + count) * sizeof(void *));
+  if (!args) caml_raise_out_of_memory();
+  for (mlsize_t i = 0; i < n; ++i) args[i] = OP(Field(left, i));
+  for (mlsize_t i = 0; i < m; ++i) args[n + i] = OP(Field(right, i));
+  void **out = args + n + m;
+  int status;
+  if (p) {
+    ox_branch yes = {a, args, (int)n}, no = {b, args + n, (int)m};
+    status = api->conditional(p, &yes, &no, count, out);
+  } else {
+    ox_branch body = {b, args, (int)n};
+    status = api->while_loop(a, &body, out);
+  }
+  if (!status) {
+    for (int i = 0; i < count; ++i) Handle(Field(outputs, i))->pointer = out[i];
+  }
+  free(args);
+  check(status);
+  CAMLreturn(outputs);
+}
+
 static value axis_op(int (*field)(void *, int, const int64_t *, void **),
                      value operand, value axes) {
   CAMLparam2(operand, axes);
@@ -410,6 +453,19 @@ let slice operand (starts @ local) (limits @ local) (strides @ local) =
         dimensions(%{strides:int iarray local_value}, stride) != rank)
       caml_invalid_argument("Openxla: slice arrays must have equal lengths");
     RETURN_OP(slice, OP(%{operand:op value}), rank, start, limit, stride);
+  |}
+     : op value)]
+;;
+
+let dynamic_update_slice operand update (starts @ local) =
+  [%c.alloc
+    ({|
+    mlsize_t count = Wosize_val(%{starts:op iarray local_value});
+    if (count > OX_MAX_RANK) caml_invalid_argument("Openxla: too many slice starts");
+    void *indices[OX_MAX_RANK];
+    for (mlsize_t i = 0; i < count; ++i) indices[i] = OP(Field(%{starts}, i));
+    RETURN_OP(dynamic_update_slice, OP(%{operand:op value}), OP(%{update:op value}),
+              indices, (int)count);
   |}
      : op value)]
 ;;
@@ -536,6 +592,26 @@ let computation (roots @ local) tuple (aliases @ local) =
     CAMLreturn(result);
   |}
      : computation value)]
+;;
+
+let while_loop (condition @ local) (body @ local) (init @ local) =
+  [%c.alloc
+    ({|
+    CAMLreturn(control_flow(Val_unit, %{condition:computation local_value},
+                            %{init:op iarray local_value}, %{body:computation local_value},
+                            Atom(0)));
+  |}
+     : op iarray value)]
+;;
+
+let conditional predicate (yes @ local) (left @ local) (no @ local) (right @ local) =
+  [%c.alloc
+    ({|
+    CAMLreturn(control_flow(%{predicate:op value}, %{yes:computation local_value},
+                            %{left:op iarray local_value}, %{no:computation local_value},
+                            %{right:op iarray local_value}));
+  |}
+     : op iarray value)]
 ;;
 
 let hlo_text computation =

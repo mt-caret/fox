@@ -546,8 +546,11 @@ let () =
       [ ("vector addition and executable reuse", fun () -> vector_add client)
       ; ("matrix multiplication, transpose and reductions", fun () -> matrix_math client)
       ; ("batched matrix products and vectors", fun () -> Batched.run client)
+      ; ("BF16 matrix products with F32 results", fun () -> Batched.bf16 client)
+      ; ("structured control flow", fun () -> Control_flow.run client)
       ; ( "slicing, concatenation, index selection and addition"
         , fun () -> Indexing.run client )
+      ; ("dynamic slice updates", fun () -> Indexing.dynamic_update client)
       ; ("reductions and stable softmax", fun () -> Reductions.run client)
       ; ("immutable metadata and borrowed arguments", fun () -> Metadata.run client)
       ; ("buffer scopes, retain and release", fun () -> Ownership.run client)

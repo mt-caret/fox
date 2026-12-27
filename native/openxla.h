@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 6
+#define OX_ABI_VERSION 7
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -28,12 +28,12 @@ static inline int ox_width(int dtype) {
 enum ox_binary {
   OX_ADD, OX_SUB, OX_MUL, OX_DIV, OX_MIN, OX_MAX, OX_DOT,
   OX_EQ, OX_NE, OX_LT, OX_LE, OX_GT, OX_GE, OX_AND, OX_OR, OX_XOR, OX_POW,
-  OX_BATCH_MATMUL
+  OX_BATCH_MATMUL, OX_MATMUL_F32
 };
 enum ox_unary {
   OX_NEG, OX_EXP, OX_LOG, OX_TANH, OX_SQRT, OX_ABS,
   OX_SIN, OX_COS, OX_NOT, OX_EXPM1, OX_LOG1P, OX_RSQRT, OX_ERF,
-  OX_ZEROS_LIKE, OX_ONES_LIKE
+  OX_ZEROS_LIKE, OX_ONES_LIKE, OX_OPTIMIZATION_BARRIER
 };
 
 typedef struct {
@@ -44,6 +44,8 @@ typedef struct {
 
 typedef struct { int64_t parameter, output; } ox_alias;
 typedef struct { void *buffer; int donate; } ox_argument;
+
+typedef struct { void *computation; void *const *operands; int count; } ox_branch;
 
 /* Fallible calls return 0 on success, otherwise error() describes the failure.
    Error strings belong to the calling thread and last until its next call. */
@@ -92,6 +94,12 @@ typedef struct {
   int (*executable_counts)(void *executable, int *inputs, int *outputs);
   int (*executable_output_shape)(void *executable, int index, ox_shape *out);
   int (*execute)(void *executable, const ox_argument *arguments, int count, void **outputs);
+  int (*while_loop)(void *condition, const ox_branch *body, void **outputs);
+  int (*tuple_size)(void *computation, int *out);
+  int (*conditional)(void *predicate, const ox_branch *on_true, const ox_branch *on_false,
+                     int count, void **outputs);
+  int (*dynamic_update_slice)(void *operand, void *update, void *const *starts,
+                              int count, void **out);
 } ox_api;
 
 #ifdef __cplusplus

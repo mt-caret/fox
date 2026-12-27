@@ -51,6 +51,7 @@ val binary : int -> op -> op -> op
 val unary : int -> op -> op
 val select : op -> op -> op -> op
 val slice : op -> int iarray @ local -> int iarray @ local -> int iarray @ local -> op
+val dynamic_update_slice : op -> op -> op iarray @ local -> op
 val gather : op -> int -> op -> op
 val index_add : op -> int -> op -> op -> op
 val concatenate : op iarray @ local -> int -> op
@@ -61,6 +62,21 @@ val broadcast : op -> int iarray @ local -> int iarray @ local -> op
 val convert : op -> int -> op
 val op_shape : op @ local -> shape
 val computation : op iarray @ local -> bool -> alias iarray @ local -> computation
+
+val while_loop
+  :  computation @ local
+  -> computation @ local
+  -> op iarray @ local
+  -> op iarray
+
+val conditional
+  :  op
+  -> computation @ local
+  -> op iarray @ local
+  -> computation @ local
+  -> op iarray @ local
+  -> op iarray
+
 val hlo_text : computation -> string
 val compile : client -> computation -> executable
 val execute : executable -> buffer iarray @ local -> argument list @ local -> buffer array

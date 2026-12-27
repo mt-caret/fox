@@ -44,7 +44,10 @@ static int try_library(const char *path, char *error, size_t error_size) {
   }
   const ox_api *loaded = get_api(OX_ABI_VERSION);
   if (!loaded || loaded->size != sizeof(ox_api)) {
-    snprintf(error, error_size, "OpenXLA backend ABI mismatch: %s", path);
+    snprintf(error, error_size,
+             "OpenXLA backend ABI mismatch: expected ABI %d. "
+             "Rebuild the adapter and bindings from the same revision. Library: %s",
+             OX_ABI_VERSION, path);
     return -1;
   }
   api = loaded;

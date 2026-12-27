@@ -321,6 +321,7 @@ module Op = struct
   let erf = Raw.unary 12
   let zeros_like = Raw.unary 13
   let ones_like = Raw.unary 14
+  let optimization_barrier = Raw.unary 15
 
   let sigmoid x =
     (match Shape.element_type (shape x) with
@@ -368,6 +369,10 @@ module Op = struct
     let axis = if axis < 0 then axis + rank else axis in
     if axis < 0 || axis >= rank then invalid_arg "Openxla.Op: axis out of range";
     axis
+  ;;
+
+  let dynamic_update_slice operand ~update ~(starts @ local) =
+    Raw.dynamic_update_slice operand update starts
   ;;
 
   let indexed_shape input ~axis ~indices =
@@ -585,7 +590,7 @@ module Op = struct
   let softmax = normalize ~logarithmic:false
   let log_softmax = normalize ~logarithmic:true
 
-  let matmul lhs rhs =
+  let matmul_with ~dot ~batched lhs rhs =
     let left = Shape.dims_iarray (shape lhs)
     and right = Shape.dims_iarray (shape rhs) in
     let l = Iarray.length left
@@ -629,12 +634,19 @@ module Op = struct
          the synthetic matrix dimension is removed afterwards. *)
       let a = expand lhs left m k ~vector_axis:(rank - 1) in
       let b = expand rhs right k n ~vector_axis:(rank - 2) in
-      let result = Raw.binary 17 a b in
+      let result = batched a b in
       if l = 1
       then reshape_iarray result (Iarray.append batch [: n :])
       else if r = 1
       then reshape_iarray result (Iarray.append batch [: m :])
       else result)
+  ;;
+
+  let matmul = matmul_with ~dot ~batched:(Raw.binary 17)
+
+  let matmul_f32 =
+    let dot = Raw.binary 18 in
+    matmul_with ~dot ~batched:dot
   ;;
 end
 
@@ -647,6 +659,15 @@ module Computation = struct
     }
 
   let to_hlo_text = Raw.hlo_text
+  let while_loop ~(init @ local) ~condition ~body = Raw.while_loop condition body init
+
+  let conditional
+    ~predicate
+    ~on_true:((yes, left) @ local)
+    ~on_false:((no, right) @ local)
+    =
+    Raw.conditional predicate yes left no right
+  ;;
 
   let build ?(aliases = []) root =
     Raw.computation (stack_ [: root :]) false (Iarray.Local.of_list aliases) [@nontail]
