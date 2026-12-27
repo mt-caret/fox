@@ -871,16 +871,8 @@ const ox_api api = {
     Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
     WhileLoop, TupleSize, Conditional, DynamicUpdateSlice};
-
-// ABI 6 and 7 share the complete original prefix. Old bindings check its exact size.
-const ox_api legacy_api = [] {
-  ox_api legacy = api;
-  legacy.size = offsetof(ox_api, while_loop);
-  return legacy;
-}();
 }  // namespace
 
 extern "C" const ox_api* ocaml_openxla_get_api(int version) {
-  if (version == 6) return &legacy_api;
   return version == OX_ABI_VERSION ? &api : nullptr;
 }

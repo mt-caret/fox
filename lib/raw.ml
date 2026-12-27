@@ -331,7 +331,6 @@ SCALAR(s64, int64_t, OX_S64, Int64_val)
 static value control_flow(value predicate, value first, value left, value second, value right) {
   CAMLparam5(predicate, first, left, second, right);
   CAMLlocal2(outputs, item);
-  require_abi7();
   mlsize_t n = Wosize_val(left), m = Wosize_val(right);
   if (n > INT_MAX || m > INT_MAX) caml_invalid_argument("Openxla: too many operands");
   void *a = get_handle(first, OX_COMPUTATION);
@@ -424,9 +423,7 @@ let scalar_pred builder x =
 let binary operation lhs rhs =
   [%c.alloc
     ({|
-    int operation = Int_val(%{operation:int value});
-    if (operation == OX_MATMUL_F32) require_abi7();
-    RETURN_OP(binary, operation, OP(%{lhs:op value}), OP(%{rhs:op value}));
+    RETURN_OP(binary, Int_val(%{operation:int value}), OP(%{lhs:op value}), OP(%{rhs:op value}));
   |}
      : op value)]
 ;;
@@ -434,9 +431,7 @@ let binary operation lhs rhs =
 let unary operation operand =
   [%c.alloc
     ({|
-    int operation = Int_val(%{operation:int value});
-    if (operation == OX_OPTIMIZATION_BARRIER) require_abi7();
-    RETURN_OP(unary, operation, OP(%{operand:op value}));
+    RETURN_OP(unary, Int_val(%{operation:int value}), OP(%{operand:op value}));
   |}
      : op value)]
 ;;
@@ -465,7 +460,6 @@ let slice operand (starts @ local) (limits @ local) (strides @ local) =
 let dynamic_update_slice operand update (starts @ local) =
   [%c.alloc
     ({|
-    require_abi7();
     mlsize_t count = Wosize_val(%{starts:op iarray local_value});
     if (count > OX_MAX_RANK) caml_invalid_argument("Openxla: too many slice starts");
     void *indices[OX_MAX_RANK];

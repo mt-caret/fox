@@ -94,7 +94,6 @@ typedef struct {
   int (*executable_counts)(void *executable, int *inputs, int *outputs);
   int (*executable_output_shape)(void *executable, int index, ox_shape *out);
   int (*execute)(void *executable, const ox_argument *arguments, int count, void **outputs);
-  /* ABI 7 additions. These fields must stay after all ABI 6 operations. */
   int (*while_loop)(void *condition, const ox_branch *body, void **outputs);
   int (*tuple_size)(void *computation, int *out);
   int (*conditional)(void *predicate, const ox_branch *on_true, const ox_branch *on_false,

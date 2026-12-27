@@ -43,30 +43,16 @@ static int try_library(const char *path, char *error, size_t error_size) {
     return -1;
   }
   const ox_api *loaded = get_api(OX_ABI_VERSION);
-  size_t expected_size = sizeof(ox_api);
-  if (!loaded) {
-    /* Permit existing operations on ABI 6 runtimes. Never read past the old
-       table, and leave the new entry points null. */
-    static ox_api compatible;
-    const ox_api *old = get_api(6);
-    expected_size = offsetof(ox_api, while_loop);
-    if (old && old->size == expected_size) {
-      memcpy(&compatible, old, old->size);
-      loaded = &compatible;
-    }
-  }
-  if (!loaded || loaded->size != expected_size) {
-    snprintf(error, error_size, "OpenXLA backend ABI mismatch: %s", path);
+  if (!loaded || loaded->size != sizeof(ox_api)) {
+    snprintf(error, error_size,
+             "OpenXLA backend ABI mismatch: expected ABI %d. "
+             "Rebuild the adapter and bindings from the same revision. Library: %s",
+             OX_ABI_VERSION, path);
     return -1;
   }
   api = loaded;
   if (!realpath(path, loaded_path)) snprintf(loaded_path, sizeof(loaded_path), "%s", path);
   return 1;
-}
-
-static void require_abi7(void) {
-  if (api->size < sizeof(ox_api))
-    raise_error("This operation requires OpenXLA adapter ABI 7");
 }
 
 static int try_directory(const char *dir, const char *suffix, char *error, size_t size) {
