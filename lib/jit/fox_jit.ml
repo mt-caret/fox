@@ -74,6 +74,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
         | _ -> None)
       |> Option.iter ~f:(offer var)
     | Argsort _
+    | Random_bits _
     | Cast _
     | Argmax _
     | Take_along_axis _
@@ -171,6 +172,32 @@ let indices_valid ~builder ~env bounds =
 
 let iota builder ~dims ~axis =
   Openxla.Op.iota builder ~axis (Openxla.Shape.create_iarray S64 dims)
+;;
+
+let random_bits builder ~key ~dims =
+  let module X = Openxla.Op in
+  let fill x = X.broadcast_in_dim_iarray x ~dims ~axes:[::] in
+  let constant x = fill (X.scalar_s64 builder (I64.unbox x)) in
+  (* Reshape a single counter so the random stream follows row-major order. *)
+  let length = Iarray.fold dims ~init:1 ~f:( * ) in
+  let index = X.reshape_iarray (iota builder ~axis:0 ~dims:[: length :]) dims in
+  let shift_right_logical x n =
+    (* The adapter has signed integer division and no shift instruction. Shift the low 63
+       bits with a positive divisor and put the sign bit back. *)
+    let low = X.bit_and x (constant Int64.max_value) in
+    let high = X.convert (X.lt x (constant 0L)) S64 in
+    X.add
+      (X.div low (constant Int64.(1L lsl n)))
+      (X.mul high (constant (Int64.shift_left 1L (63 - n))))
+  in
+  Private.Splitmix64.sample
+    ~constant
+    ~add:X.add
+    ~mul:X.mul
+    ~logxor:X.bit_xor
+    ~shift_right_logical
+    ~key:(fill key)
+    ~index
 ;;
 
 (* Clamp before adding strides, so an invalid index cannot reach an adjacent row. *)
@@ -335,6 +362,7 @@ let lower (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
           (match Shape.type_ shape with
            | T Bool | T Int64 -> Openxla.Op.convert value S64
            | _ -> saturated_int64 builder value shape)
+        | Random_bits { key = key, _; dims } -> random_bits builder ~key ~dims
         | Argsort { value = value, _; dim; descending } ->
           Openxla.Op.argsort value ~axis:dim ~descending
         | Cast ((value, _), type_) -> Openxla.Op.convert value (element_type type_)

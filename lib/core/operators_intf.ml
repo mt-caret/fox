@@ -12,6 +12,11 @@ module type S = sig
       convert to true. Only casts between floats propagate derivatives. *)
   val cast : t -> 'a Type.t -> t
 
+  (** [random_bits ~dims key] draws an Int64 tensor from SplitMix64, starting at the
+      scalar Int64 seed [key]. The stream fills the tensor in row-major order. Reusing the
+      same key reproduces the same bits. *)
+  val random_bits : dims:int iarray -> t -> t
+
   (** For numeric inputs, return the Int64 index of the first maximum on [dim]. If a slice
       contains NaNs, return the first NaN's index. [dim] must be nonempty. *)
   val argmax : ?keep_dims:bool -> t -> dim:int -> t

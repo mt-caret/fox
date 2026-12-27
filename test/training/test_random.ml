@@ -106,3 +106,110 @@ let%expect_test "normal parameters and zero-rate Float32 dropout" =
   print_s [%message (mean : float) (y : Value.t)];
   [%expect {| ((mean 2) (y (Tensor (2 2 2 2) (dims (4)) (type_ Float32)))) |}]
 ;;
+
+let%expect_test "SplitMix64 stream from seed zero fills rows consecutively" =
+  let key = Value.of_i64 #0L in
+  let f = Value.random_bits ~dims:[: 2; 2 :] in
+  let run = Staged.unstage (Fox_jit.jit' ~f ~result:`Host ()) in
+  let bits = run key |> Value.to_tensor_exn in
+  require (Tensor.allclose bits (Value.to_tensor_exn (eval ~f:(fun () -> f key))));
+  let hex = sprintf "%016Lx" in
+  Tensor.Typed.iteri (Tensor.to_typed_exn Int64 bits) ~f:(fun index word ->
+    print_s [%sexp ((index, hex word) : int iarray * string)]);
+  [%expect
+    {|
+    ((0 0) e220a8397b1dcdaf)
+    ((0 1) 6e789e6aa1b965f4)
+    ((1 0) 06c45d188009454f)
+    ((1 1) f88bb8a8724c81ec)
+    |}];
+  let split = Fox.jit ~result:`Host Fox_random.split_device_key in
+  let ~left, ~right = split key in
+  let word value = Value.to_tensor_exn value |> Tensor.item_exn Int64 in
+  print_s
+    [%message "" ~left:(hex (word left) : string) ~right:(hex (word right) : string)];
+  [%expect {|
+    ((left  e220a8397b1dcdaf)
+     (right 6e789e6aa1b965f4))
+    |}];
+  require_does_raise (fun () -> split (Value.of_float 0.));
+  [%expect {| "random_bits: expected a scalar Int64 key" |}]
+;;
+
+let%expect_test "a scalar dropout key determines the mask and gradient without retracing" =
+  let dims = [: 2; 16; 128 :] in
+  let rate = 0.5 in
+  let traces = ref 0 in
+  let transfers = Fox_jit.Transfers.create () in
+  let%fox step ~(key : (Value.t[@shape []])) (x : (Value.t[@shape [ 2; 16; 128 ]]))
+    : mask:(Value.t[@shape [ 2; 16; 128 ]]) * gradient:(Value.t[@shape [ 2; 16; 128 ]])
+    =
+    Int.incr traces;
+    let mask = (Fox_random.dropout_mask_from_key ~rate ~dims [@fox]) key in
+    let gradient =
+      grad' ~x ~f:(fun x -> (Fox_random.dropout ~rate [@fox]) ~mask x |> Value.sum)
+    in
+    ~mask, ~gradient
+  in
+  let run = Fox.jit ~transfers ~result:`Host step in
+  let ones = Tensor.Typed.ones ~dims |> Value.of_typed_tensor in
+  let check step =
+    let key = Fox_random.fold_in (Fox_random.key 42) step |> Fox_random.device_key in
+    let ~mask, ~gradient = run ~key ones in
+    let expected =
+      eval ~f:(fun () -> (Fox_random.dropout_mask_from_key ~rate ~dims [@fox]) key)
+      |> Value.to_typed_tensor_exn Bool
+    in
+    assert (Tensor.allclose (Tensor.of_typed expected) (Value.to_tensor_exn mask));
+    let kept = ref 0 in
+    Tensor.Typed.iteri expected ~f:(fun i keep ->
+      if keep then Int.incr kept;
+      [%test_eq: float]
+        (Tensor.get_exn Float (Value.to_tensor_exn gradient) i)
+        (if keep then 2. else 0.));
+    assert (Int.between !kept ~low:1800 ~high:2300);
+    Value.to_tensor_exn mask
+  in
+  let first = check 41 in
+  assert (not (Tensor.allclose first (check 42)));
+  assert (Tensor.allclose first (check 41));
+  let uploaded_elements = Fox_jit.Transfers.uploaded_elements transfers in
+  print_s [%message "" ~traces:(!traces : int) (uploaded_elements : int)];
+  [%expect {|
+    ((traces            1)
+     (uploaded_elements 12291))
+    |}]
+;;
+
+let%test_unit "zero dropout keeps even scalar activations and accepts empty batches" =
+  List.iter
+    [ [::]; [: 2; 0; 3 :]; [: 16 :] ]
+    ~f:(fun dims ->
+      let run = Fox.jit ~result:`Host (Fox_random.dropout_mask_from_key ~rate:0. ~dims) in
+      let mask = run (Value.of_i64 #0L) |> Value.to_tensor_exn in
+      assert (Tensor.allclose mask (Tensor.Typed.create Bool ~dims true |> Tensor.of_typed)))
+;;
+
+let%test_unit "split device keys give distinct reproducible masks in one compiled call" =
+  let%fox masks (key : (Value.t[@shape []]))
+    : left:(Value.t[@shape [ 128 ]]) * right:(Value.t[@shape [ 128 ]])
+    =
+    let ~left, ~right = (Fox_random.split_device_key [@fox]) key in
+    let mask = Fox_random.dropout_mask_from_key ~rate:0.5 ~dims:[: 128 :] [@fox] in
+    ~left:(mask left), ~right:(mask right)
+  in
+  let run = Fox.jit ~result:`Host masks in
+  let sample key =
+    let ~left, ~right = run key in
+    ~left:(Value.to_tensor_exn left), ~right:(Value.to_tensor_exn right)
+  in
+  let key = Value.of_i64 #0L in
+  let ~left, ~right = sample key in
+  assert (not (Tensor.allclose left right));
+  let ~left:next_left, ~right:next_right = sample (Value.of_i64 #1L) in
+  assert (not (Tensor.allclose left next_left));
+  assert (not (Tensor.allclose right next_right));
+  let ~left:again_left, ~right:again_right = sample key in
+  assert (Tensor.allclose left again_left);
+  assert (Tensor.allclose right again_right)
+;;

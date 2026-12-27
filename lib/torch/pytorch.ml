@@ -122,6 +122,26 @@ module Eval = struct
       Tt.broadcast_to scalar ~size:(Iarray.to_list out.dims)
     in
     match op with
+    | Random_bits { key; dims } ->
+      let constant x = of_tensor (Tensor.of_lit Int64 x) in
+      let shift_right_logical x n =
+        (* Torch sign-extends right shifts. Discard those high bits. *)
+        Tt.bitwise_right_shift_tensor_scalar x (Torch.Scalar.int n)
+        |> fun x -> Tt.bitwise_and_tensor x (constant Int64.(-1L lsr n))
+      in
+      let length = Iarray.fold dims ~init:1 ~f:( * ) in
+      let index =
+        Tt.arange ~end_:(Torch.Scalar.int length) ~options:(Kind.T Int64, Tt.device key)
+        |> Tt.reshape ~shape:(Iarray.to_list dims)
+      in
+      Private.Splitmix64.sample
+        ~constant
+        ~add:(fun x y -> Tt.add x y)
+        ~mul:Tt.mul
+        ~logxor:Tt.bitwise_xor_tensor
+        ~shift_right_logical
+        ~key
+        ~index
     | Argsort { value; dim; descending } ->
       Tt.argsort_stable value ~stable:true ~dim ~descending
     | Cast (value, type_) ->

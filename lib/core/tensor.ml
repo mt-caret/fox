@@ -963,6 +963,18 @@ let eval_unchecked (op : t Op.t) =
          | `Min -> F.infinity, F.min)
   in
   match op with
+  | Random_bits { key; dims } ->
+    let key = Typed.I64.item (to_typed_exn Int64 key) in
+    T
+      (Typed.I64.init_flat ~dims ~f:(fun i ->
+         (Splitmix64.sample [@kind bits64])
+           ~constant:I64.unbox
+           ~add:I64.O.( + )
+           ~mul:I64.O.( * )
+           ~logxor:I64.O.( lxor )
+           ~shift_right_logical:I64.O.( lsr )
+           ~key
+           ~index:(I64.of_int i)))
   | Argsort { value; dim; descending } -> argsort value ~dim ~descending
   | Cast (T t, T type_) -> T (Typed.map type_ t ~f:(cast_scalar (Typed.type_ t) type_))
   | Argmax { value; dim; keep_dims } -> argmax value ~dim ~keep_dims

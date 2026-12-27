@@ -62,6 +62,17 @@ let%expect_test "casts round, truncate and saturate consistently" =
   [%expect {| (Tensor (16777216 3.25) (dims (2)) (type_ Float)) |}]
 ;;
 
+let%test_unit "random bits agree across eager, JIT and Torch with runtime keys" =
+  let f = Value.random_bits ~dims:[: 3; 5; 7 :] in
+  let run = Staged.unstage (Fox_jit.jit' ~f ~result:`Host ()) in
+  Quickcheck.test [%quickcheck.generator: int64] ~trials:32 ~f:(fun seed ->
+    let key = Tensor.of_lit Int64 seed |> Value.of_tensor in
+    let expected = eval ~f:(fun () -> f key) |> Value.to_tensor_exn in
+    let torch = Fox_torch.Pytorch.handle ~f:(fun () -> f key) |> Value.to_tensor_exn in
+    assert (Tensor.allclose expected torch);
+    assert (Tensor.allclose expected (Value.to_tensor_exn (run key))))
+;;
+
 let%expect_test "integer operations preserve all bits and wrap at 64 bits" =
   let data = Tensor.of_list Int64 [ 9_007_199_254_740_993L; Int64.max_value; -1L ] in
   let ones = Value.indices [: 1; 1; 1 :] in

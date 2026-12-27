@@ -41,6 +41,15 @@ let check_attention client input ~is_finite =
   List.iter [ result; gradient ] ~f:Fox_jit.release
 ;;
 
+let check_dropout client =
+  let mask = Fox_random.dropout_mask_from_key ~rate:0.1 ~dims:[: 8; 64; 384 :] in
+  let run = Fox.jit ~client ~result:`Host mask in
+  List.iter [ 1; 2; 1 ] ~f:(fun step ->
+    let key = Fox_random.fold_in (Fox_random.key 43) step |> Fox_random.device_key in
+    let expected = eval ~f:(fun () -> (mask [@fox]) key) |> Value.to_tensor_exn in
+    check (run key) ~expected)
+;;
+
 let check_indices client =
   let module Input = Treeable.Tuple2 (Value) (Value.Tuple2) in
   let f (table, (mask, ids)) =
@@ -166,6 +175,7 @@ let () =
   in
   let y, positive = predict (x, w) in
   check_indices client;
+  check_dropout client;
   check y ~expected:(Tensor.of_list2_exn Float [ [ -2.; 6. ]; [ 3.; -3. ] ]);
   check positive ~expected:(Tensor.of_list2_exn Bool [ [ false; true ]; [ true; false ] ]);
   let gradient =
