@@ -4,12 +4,18 @@
  (libraries
   core
   expect_test_helpers_core
+  core_unix
+  core_unix.filename_unix
+  core_unix.sys_unix
+  fox_checkpoint
   fox
   fox_core
   fox_jit
   fox_loss
   fox_nn
   fox_optim
-  fox_random)
+  fox_random
+  ox.kernel
+  unboxed.float32)
  (preprocess
   (pps ppx_jane ppx_fox)))

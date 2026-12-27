@@ -10,6 +10,7 @@ for the checked shape declarations in the example below.
 | [fox.loss](loss/fox_loss.mli) | Dense and sparse classification, binary cross-entropy and squared error |
 | [fox.random](random/fox_random.mli) | Splittable keys, Gaussian and Xavier initialization, dropout |
 | [fox.optim](optim/fox_optim.mli) | SGD, Adam, AdamW, global gradient clipping and cosine decay |
+| [fox.checkpoint](checkpoint/fox_checkpoint.mli) | Atomic snapshots of parameter and optimizer trees |
 
 ## Layers and losses as Fox functions
 
@@ -23,7 +24,7 @@ pass it before `()`. The weight, bias and input are dynamic tensors.
 
 Use `[@fox]` when calling a layer inside another Fox function. Eager calls
 and JIT tracing both check the layer's input and output shapes. Host-side
-initializers and schedules are ordinary OCaml functions.
+initializers, schedules and checkpoint operations are ordinary OCaml functions.
 
 ## A classifier with dropout
 
@@ -77,3 +78,10 @@ Compile AdamW using
 `let update = Fox.jit (Opt.adamw ~weight_decay:0.1 ())`. Pass the tensors
 to `update ~learning_rate ~corrections ~gradients state`. Each
 update returns a new state that can replace a donated input.
+
+To resume, save the state with its completed step count and seed. On load,
+pass a template tree as `~like` so the loader can validate field names,
+shapes and types. Restored leaves are fresh host tensors. Reuse the same
+model configuration, data order, optimizer settings and seed. For a
+completed count of `n`, the next zero-based schedule and mask index is
+`n`, and the next Adam correction step is `n + 1`.
