@@ -106,3 +106,19 @@ let%test_unit "linear supports vectors, matrices and empty dimensions" =
       check (eval ~f:(fun () -> f inputs)) (zeros output);
       check (run inputs) (zeros output))
 ;;
+
+let%test_unit "linear and both attention products preserve their requested precision" =
+  let weight = matrix [ [ 1.; 0. ]; [ 0.; 1. ] ] in
+  let f x =
+    let x = Fox_nn.linear ~precision:`High ~weight x in
+    Fox_nn.scaled_dot_product_attention ~precision:`Highest ~query:x ~key:x ~value:x ()
+  in
+  let expr = build_expr' ~f ~in_dims:[: 2; 3; 2 :] in
+  let products =
+    List.filter_map expr.equations ~f:(fun eq ->
+      match eq.op with
+      | Matmul { precision; lhs = _; rhs = _ } -> Some precision
+      | _ -> None)
+  in
+  [%test_eq: Matmul_precision.t list] products [ `High; `Highest; `Highest ]
+;;

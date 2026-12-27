@@ -8,6 +8,7 @@ let affine x param ~f =
 ;;
 
 let%fox linear
+  ~(precision : (Matmul_precision.t[@static]))
   ?(bias : (Value.t[@shape [ outputs ]]) option)
   ~(weight : (Value.t[@shape [ inputs; outputs ]]))
   (x : (Value.t[@shape prefix @ [ inputs ]]))
@@ -17,7 +18,7 @@ let%fox linear
   let rank = Iarray.length dims in
   let y =
     if rank <= 2
-    then Value.matmul x weight
+    then Value.matmul ~precision x weight
     else (
       (* A shared matrix needs one product for all rows. Count rows explicitly because an
          inferred dimension would be ambiguous at zero input width. *)
@@ -26,12 +27,13 @@ let%fox linear
       let inputs = Iarray.last_exn dims in
       let outputs = Iarray.last_exn (Value.dims weight) in
       let flat = Value.reshape x ~dims:[: rows; inputs :] in
-      Value.matmul flat weight |> Value.reshape ~dims:(Iarray.append prefix [: outputs :]))
+      Value.matmul ~precision flat weight
+      |> Value.reshape ~dims:(Iarray.append prefix [: outputs :]))
   in
   affine y bias ~f:Value.add
 ;;
 
-let linear = (linear [@fox])
+let linear ?(precision = `Default) = linear ~precision [@fox]
 
 let%fox embedding
   ~(weight : (Value.t[@shape [ vocabulary; width ]]))
@@ -65,6 +67,7 @@ let%fox layer_norm
 let layer_norm ?(eps = 1e-5) = layer_norm ~eps [@fox]
 
 let%fox attention_weights
+  ~(precision : (Matmul_precision.t[@static]))
   ~(causal : (bool[@static]))
   ~(query : (Value.t[@shape batch @ [ queries; depth ]]))
   ~(key : (Value.t[@shape batch @ [ keys; depth ]]))
@@ -76,7 +79,7 @@ let%fox attention_weights
   let keys = (Value.dims key).:(axis) in
   let depth = Iarray.last_exn dims in
   if depth = 0 || keys = 0 then invalid_arg "Fox_nn: empty attention depth or keys";
-  let scores = Value.matmul query (Value.transpose key) in
+  let scores = Value.matmul ~precision query (Value.transpose key) in
   let scores = Value.scale scores (1. /. Float.sqrt (Float.of_int depth)) in
   let scores =
     match causal with
@@ -98,21 +101,32 @@ let%fox attention_weights
 ;;
 
 let%fox scaled_dot_product_attention
+  ~(precision : (Matmul_precision.t[@static]))
   ~(causal : (bool[@static]))
   ~(query : (Value.t[@shape batch @ [ queries; depth ]]))
   ~(key : (Value.t[@shape batch @ [ keys; depth ]]))
   ~(value : (Value.t[@shape batch @ [ keys; width ]]))
   : (Value.t[@shape batch @ [ queries; width ]])
   =
-  Value.matmul ((attention_weights ~causal [@fox]) ~query ~key) value
+  Value.matmul
+    ~precision
+    ((attention_weights ~precision ~causal [@fox]) ~query ~key)
+    value
 ;;
 
-let attention_weights ?(causal = false) ~query ~key () =
-  (attention_weights ~causal [@fox]) ~query ~key
+let attention_weights ?(precision = `Default) ?(causal = false) ~query ~key () =
+  (attention_weights ~precision ~causal [@fox]) ~query ~key
 ;;
 
-let scaled_dot_product_attention ?(causal = false) ~query ~key ~value () =
-  (scaled_dot_product_attention ~causal [@fox]) ~query ~key ~value
+let scaled_dot_product_attention
+  ?(precision = `Default)
+  ?(causal = false)
+  ~query
+  ~key
+  ~value
+  ()
+  =
+  (scaled_dot_product_attention ~precision ~causal [@fox]) ~query ~key ~value
 ;;
 
 let%fox relu (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =

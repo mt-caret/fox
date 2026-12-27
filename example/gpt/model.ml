@@ -33,12 +33,13 @@ module Block = struct
   ;;
 
   let%fox forward
+    ~(precision : (Matmul_precision.t[@static]))
     ({ qkv; project; expand; contract } : t)
     (x : (Value.t[@shape [ batch; 64; 384 ]]))
     : (Value.t[@shape [ batch; 64; 384 ]])
     =
     let batch = (Value.dims x).:(0) in
-    let qkv = Fox_nn.layer_norm x |> Fox_nn.linear ~weight:qkv in
+    let qkv = Fox_nn.layer_norm x |> Fox_nn.linear ~precision ~weight:qkv in
     let split i =
       Value.slice qkv ~dim:2 ~start:(i * width) ~stop:((i + 1) * width)
       |> Value.reshape ~dims:[: batch; context; heads; depth :]
@@ -46,6 +47,7 @@ module Block = struct
     in
     let attended =
       Fox_nn.scaled_dot_product_attention
+        ~precision
         ~causal:true
         ~query:(split 0)
         ~key:(split 1)
@@ -53,13 +55,13 @@ module Block = struct
         ()
       |> Value.permute ~axes:[: 0; 2; 1; 3 :]
       |> Value.reshape ~dims:[: batch; context; width :]
-      |> Fox_nn.linear ~weight:project
+      |> Fox_nn.linear ~precision ~weight:project
     in
     let x = Value.add x attended in
     Fox_nn.layer_norm x
-    |> Fox_nn.linear ~weight:expand
+    |> Fox_nn.linear ~precision ~weight:expand
     |> Fox_nn.gelu
-    |> Fox_nn.linear ~weight:contract
+    |> Fox_nn.linear ~precision ~weight:contract
     |> Value.add x
   ;;
 end
@@ -102,6 +104,7 @@ let create ~vocabulary ~seed =
 ;;
 
 let%fox forward
+  ~(precision : (Matmul_precision.t[@static]))
   ?(mask : (Value.t[@shape [ batch; 64; 384 ]]) option)
   ({ tokens; positions; blocks } : t)
   (ids : (Value.t[@shape [ batch; 64 ]]))
@@ -114,8 +117,9 @@ let%fox forward
     | None -> h
     | Some mask -> Fox_random.dropout ~rate:dropout ~mask h
   in
-  let h = Iarray.fold blocks ~init:h ~f:(fun h b -> (Block.forward [@fox]) b h) in
-  Fox_nn.linear ~weight:(Value.transpose tokens) (Fox_nn.layer_norm h)
+  let block = Block.forward ~precision [@fox] in
+  let h = Iarray.fold blocks ~init:h ~f:(fun h b -> block b h) in
+  Fox_nn.linear ~precision ~weight:(Value.transpose tokens) (Fox_nn.layer_norm h)
 ;;
 
-let forward = (forward [@fox])
+let forward ?(precision = `Default) = forward ~precision [@fox]
