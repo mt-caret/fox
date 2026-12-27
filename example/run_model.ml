@@ -80,7 +80,7 @@ let check_inference input_type ~split (model : _ Model.t) ~client =
     check_logits backend logits;
     check_tensor ~backend ~name:"gradient" ~expected:gradient actual_gradient
   in
-  check "Torch" (Fox_torch.Pytorch.handle ~f:(fun () -> f model.input));
+  Check_torch.run ~check ~f:(fun () -> f model.input);
   let jit = Staged.unstage (Fox_jit.jit input_type (module Value.Tuple2) ~client ~f ()) in
   check "JIT" (jit model.input);
   let features, forward = bind_indices model.input in
@@ -89,7 +89,7 @@ let check_inference input_type ~split (model : _ Model.t) ~client =
   print_endline model.summary;
   print_s
     [%message
-      "Eager, Torch and JIT checks passed"
+      "Inference checks passed"
         ~jit_device:(Openxla.Client.device_kind client : string)
         ~logits:(Value.to_tensor_exn logits : Tensor.t)
         (gradient_norm : float)
