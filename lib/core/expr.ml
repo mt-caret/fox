@@ -39,20 +39,6 @@ module Atom = struct
     | Value value -> value_to_string value
   ;;
 
-  let of_value
-    (T { value = x; type_id; shape; id = _ } as value : Value.t)
-    ~(vars : Var.Set.t)
-    : Value.t t
-    =
-    match Type_equal.Id.same_witness type_id Var.type_id with
-    | Some T ->
-      [%test_eq: Shape.t] shape (Var.shape x);
-      (match Set.mem vars x with
-       | true -> Var x
-       | false -> Value value)
-    | None -> Value value
-  ;;
-
   let shape : Value.t t -> Shape.t = function
     | Var var -> Var.shape var
     | Value value -> Value.shape value

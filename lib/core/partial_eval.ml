@@ -10,15 +10,6 @@ module Partial_value = struct
     | Known value -> Value.shape value
     | Unknown var -> Expr.Var.shape var
   ;;
-
-  let to_atom t ~vars =
-    match t with
-    | Known value -> Expr.Atom.of_value value ~vars
-    | Unknown var -> Expr.Atom.Var var
-  ;;
-
-  let type_id = Type_equal.Id.create ~name:"Partial_value" [%sexp_of: t]
-  let to_value value = Value.create ~value ~type_id ~shape:(shape value)
 end
 
 (* The partial-evaluation tracer. [Known] inputs are evaluated through; an op with any
@@ -27,25 +18,37 @@ module Tracer = struct
   type t =
     { mutable equations : Value.t Expr.Eq.t list
     ; mutable name_counter : int
-    ; mutable vars : Expr.Var.Set.t
+    ; type_id : Partial_value.t Type_equal.Id.t
     }
 
-  let create () = { equations = []; name_counter = 0; vars = Expr.Var.Set.empty }
+  let create () =
+    { equations = []
+    ; name_counter = 0
+    ; type_id = Type_equal.Id.create ~name:"Partial_value" [%sexp_of: Partial_value.t]
+    }
+  ;;
 
   let fresh_var t ~shape =
     let name = [%string "p_%{t.name_counter#Int}"] in
     t.name_counter <- t.name_counter + 1;
-    let var : Expr.Var.t = { name; shape } in
-    t.vars <- Set.add t.vars var;
-    var
+    { Expr.Var.name; shape }
   ;;
 
-  let lift value =
-    Value.coerce value ~type_id:Partial_value.type_id
+  (* Every trace reuses the same variable names. Give its wrappers a fresh type ID so that
+     values captured from an enclosing trace remain known to the inner one. *)
+  let to_value t value =
+    Value.create ~value ~type_id:t.type_id ~shape:(Partial_value.shape value)
+  ;;
+
+  let lift t value =
+    Value.coerce value ~type_id:t.type_id
     |> Option.value ~default:(Partial_value.Known value)
   ;;
 
-  let value_to_atom t value = Partial_value.to_atom value ~vars:t.vars
+  let value_to_atom = function
+    | Partial_value.Unknown var -> Expr.Atom.Var var
+    | Known value -> Value value
+  ;;
 
   let known_operands op =
     With_return.with_return (fun r ->
@@ -55,30 +58,28 @@ module Tracer = struct
           | Unknown _ -> r.return None)))
   ;;
 
-  let custom rule value =
-    (* An outer JVP needs its own dual number, without our [Known] wrapper. If no
-       transformation handles the rule, keep tracing the ordinary primal operations. *)
-    match lift value with
+  let custom t rule value =
+    match lift t value with
     | Unknown _ -> None
     | Known x ->
+      (* The enclosing JVP needs its own dual number without our [Known] wrapper. *)
       Option.map (Fox_effect.Private.forward_jvp rule x) ~f:(fun y ->
-        Partial_value.to_value (Known y))
+        to_value t (Known y))
   ;;
 
-  let handle t ~f =
-    Fox_effect.Private.handle_jvp ~f ~custom ~handle:(fun op ->
-      let op = Op.map op ~f:lift in
+  let handle (t : t) ~f =
+    Fox_effect.Private.handle_jvp ~f ~custom:(custom t) ~handle:(fun op ->
+      let op = Op.map op ~f:(lift t) in
       let result : Partial_value.t =
         match known_operands op with
         | Some known -> Known (Op.eval (module Value) known)
         | None ->
           let shape = Op.map op ~f:Partial_value.shape |> Op.infer_shape_exn in
           let binder = fresh_var t ~shape in
-          t.equations
-          <- { var = binder; op = Op.map op ~f:(value_to_atom t) } :: t.equations;
+          t.equations <- { var = binder; op = Op.map op ~f:value_to_atom } :: t.equations;
           Unknown binder
       in
-      Partial_value.to_value result)
+      to_value t result)
   ;;
 
   let equations t = List.rev t.equations
@@ -91,11 +92,11 @@ let partially_apply_expr_flat
   =
   let partial = Tracer.create () in
   let known_outputs, traced_outputs, out_tree_def =
-    Tracer.handle partial ~f:(fun () -> List.map inputs ~f:Partial_value.to_value |> f)
+    Tracer.handle partial ~f:(fun () -> List.map inputs ~f:(Tracer.to_value partial) |> f)
   in
   let known_outputs =
     List.map known_outputs ~f:(fun output ->
-      match Tracer.lift output with
+      match Tracer.lift partial output with
       | Known value -> value
       | Unknown _ as output ->
         raise_s
@@ -106,7 +107,7 @@ let partially_apply_expr_flat
   in
   let return_vals =
     List.map traced_outputs ~f:(fun output : Value.t Expr.Atom.t ->
-      match Tracer.lift output with
+      match Tracer.lift partial output with
       | Known value -> Value value
       | Unknown var -> Var var)
   in
