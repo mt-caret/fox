@@ -36,6 +36,7 @@ type 'a t = private
   { parameters : Var.t list
   ; consts : 'a Map.M(Var).t
   ; equations : 'a Eq.t list
+  ; replay_blocks : int Map.M(Var).t
   ; return_vals : 'a Atom.t Nonempty_list.t
   ; out_tree_def : Value_tree.Def.t
   }
@@ -48,6 +49,14 @@ val create
   -> return_vals:Value.t Atom.t Nonempty_list.t
   -> out_tree_def:Value_tree.Def.t
   -> Value.t t
+
+(** Group consecutive equations of a checkpoint's linear map or transpose, including the
+    residuals they recompute. Each contiguous run with the same label gets a fresh block
+    number in evaluation order. Structural equality includes these boundaries. *)
+val with_replay_blocks : 'a t -> int Var.Map.t -> 'a t
+
+(** The variables that each block reads from outside. Blocks without any are omitted. *)
+val replay_inputs : 'a t -> Var.Set.t Int.Map.t
 
 val map : 'a t -> f:('a -> 'b) -> 'b t
 

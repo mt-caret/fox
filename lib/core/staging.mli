@@ -15,6 +15,12 @@ val intern_value : t -> Value.t -> Value.t Expr.Atom.t
 
 val handle : t -> f:(unit -> 'a) -> 'a
 
+(** Create once per invocation of a checkpointed function's linear map or pullback. When
+    staging, [f]'s equations join [block] in the active trace. *)
+val replayer : unit -> block:int -> f:(unit -> 'a) -> 'a
+
+val replay_blocks : t -> int Expr.Var.Map.t
+
 (** The recorded equations, in evaluation order. *)
 val equations : t -> Value.t Expr.Eq.t list
 

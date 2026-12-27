@@ -213,3 +213,33 @@ let%test_unit "split device keys give distinct reproducible masks in one compile
   assert (Tensor.allclose left again_left);
   assert (Tensor.allclose right again_right)
 ;;
+
+let%test_unit "rematerializing dropout regenerates the forward mask in the pullback" =
+  let%fox step ~(key : (Value.t[@shape []])) (x : (Value.t[@shape [ n ]]))
+    : value:(Value.t[@shape [ n ]]) * cotangent:(Value.t[@shape [ n ]])
+    =
+    let%fox apply (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+      let ~left, .. = (Fox_random.split_device_key [@fox]) key in
+      let mask =
+        (Fox_random.dropout_mask_from_key ~rate:0.5 ~dims:(Value.dims x) [@fox]) left
+      in
+      (Fox_random.dropout ~rate:0.5 [@fox]) ~mask x
+    in
+    (Fox.vjp (Fox.remat apply) [@fox]) x ~cotangents:x
+  in
+  let key = Fox_random.device_key (Fox_random.key 42) in
+  let x = Tensor.Typed.ones ~dims:[: 128 :] |> Value.of_typed_tensor in
+  let in_tree_def =
+    Fox.Spec.tree_of_t (Fox.Fn.input step) (~key, x) |> Value_tree.to_def
+  in
+  let expr = Fox.Fn.trace step ~in_tree_def in
+  assert (
+    List.exists expr.equations ~f:(fun { var; op } ->
+      match op with
+      | Random_bits { key = _; dims = [: 128 :] } -> Map.mem expr.replay_blocks var
+      | _ -> false));
+  (* With equal inputs and cotangents, inverted dropout applies the same elementwise
+     multiplier in both directions. *)
+  let ~value, ~cotangent = Fox.jit ~result:`Host step ~key x in
+  assert (Tensor.allclose (Value.to_tensor_exn value) (Value.to_tensor_exn cotangent))
+;;

@@ -66,6 +66,7 @@ type 'a t =
   { parameters : Var.t list
   ; consts : 'a Map.M(Var).t
   ; equations : 'a Eq.t list
+  ; replay_blocks : int Map.M(Var).t
   ; return_vals : 'a Atom.t Nonempty_list.t
   ; out_tree_def : Value_tree.Def.t
   }
@@ -107,7 +108,7 @@ let inline_consts t ~f =
 ;;
 
 let to_string_hum
-  { parameters; consts; equations; return_vals; out_tree_def = _ }
+  { parameters; consts; equations; return_vals; out_tree_def = _; replay_blocks = _ }
   ~value_to_string
   =
   let parameters = String.concat ~sep:" " (List.map parameters ~f:Var.to_string) in
@@ -134,7 +135,10 @@ let to_string_hum
   [%string "%{parameters#String} ->%{consts}\n%{equations#String}\n( %{return_vals} )"]
 ;;
 
-let validate ({ parameters; consts; equations; return_vals; out_tree_def = _ } as t) =
+let validate
+  ({ parameters; consts; equations; return_vals; out_tree_def = _; replay_blocks = _ } as
+   t)
+  =
   let env = Var.Set.of_list (parameters @ Map.keys consts) in
   let validate_atoms ~env (atoms : Value.t Atom.t list) =
     match
@@ -160,7 +164,55 @@ let validate ({ parameters; consts; equations; return_vals; out_tree_def = _ } a
 ;;
 
 let create ~parameters ~consts ~equations ~return_vals ~out_tree_def =
-  let t = { parameters; consts; equations; return_vals; out_tree_def } in
+  let t =
+    { parameters
+    ; consts
+    ; equations
+    ; return_vals
+    ; out_tree_def
+    ; replay_blocks = Var.Map.empty
+    }
+  in
   validate t;
   t
+;;
+
+let with_replay_blocks t groups =
+  match Map.is_empty groups with
+  | true -> t
+  | false ->
+    (* A common barrier needs every input in scope at the first equation. A gap can
+       introduce new inputs, so a later run of the same group starts a fresh block. *)
+    let _, _, replay_blocks =
+      List.fold
+        t.equations
+        ~init:(None, -1, Var.Map.empty)
+        ~f:(fun (previous, index, blocks) { var; op = _ } ->
+          match Map.find groups var with
+          | None -> None, index, blocks
+          | Some group ->
+            let index =
+              match previous with
+              | Some last when last = group -> index
+              | Some _ | None -> index + 1
+            in
+            Some group, index, Map.add_exn blocks ~key:var ~data:index)
+    in
+    { t with replay_blocks }
+;;
+
+let replay_inputs t =
+  List.fold t.equations ~init:Int.Map.empty ~f:(fun inputs { var; op } ->
+    match Map.find t.replay_blocks var with
+    | None -> inputs
+    | Some block ->
+      List.fold (Op.to_list op) ~init:inputs ~f:(fun inputs atom ->
+        match atom with
+        | Atom.Value _ -> inputs
+        | Var input ->
+          (match Map.find t.replay_blocks input with
+           | Some origin when origin = block -> inputs
+           | Some _ | None ->
+             Map.update inputs block ~f:(fun vars ->
+               Set.add (Option.value vars ~default:Var.Set.empty) input))))
 ;;

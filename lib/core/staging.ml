@@ -2,6 +2,7 @@ open! Core
 
 type t =
   { mutable equations : Value.t Expr.Eq.t list
+  ; mutable replay_blocks : int Expr.Var.Map.t
   ; mutable var_name_counter : int
   ; mutable const_name_counter : int
   ; mutable vars : Expr.Var.t Value.On_id.Map.t
@@ -10,6 +11,7 @@ type t =
 
 let create () =
   { equations = []
+  ; replay_blocks = Expr.Var.Map.empty
   ; var_name_counter = 0
   ; const_name_counter = 0
   ; vars = Value.On_id.Map.empty
@@ -45,7 +47,47 @@ let intern_value t value : Value.t Expr.Atom.t =
     Var const
 ;;
 
-let handle t ~f =
+type _ Effect.t += Current : t Effect.t
+
+(* Record all equations emitted by [f], including those from intervening transformation
+   handlers. Use the position of the first emitted equation as a trace-local label. *)
+let replay t ~blocks ~block ~f =
+  let start = t.var_name_counter in
+  let result = f () in
+  let emitted = t.var_name_counter - start in
+  if emitted > 0
+  then (
+    let block = Hashtbl.find_or_add blocks block ~default:(fun () -> start) in
+    List.take t.equations emitted
+    |> List.iter ~f:(fun eq ->
+      t.replay_blocks <- Map.set t.replay_blocks ~key:eq.var ~data:block));
+  result
+;;
+
+let replayer () =
+  (* Each invocation can have a different cotangent, even when it reuses a pullback from
+     the same forward pass. Scope the block renaming to this invocation. *)
+  let staging =
+    lazy
+      (match Effect.perform Current with
+       | exception Effect.Unhandled Current -> None
+       | t -> Some (t, Int.Table.create ()))
+  in
+  fun ~block ~f ->
+    match Lazy.force staging with
+    | None -> f ()
+    | Some (t, blocks) -> replay t ~blocks ~block ~f
+;;
+
+let replay_blocks t = t.replay_blocks
+
+let handle (t : t) ~f =
+  let effc : type a. a Effect.t -> ((a, _) Effect.Deep.continuation -> _) option
+    = function
+    | Current -> Some (fun k -> Effect.Deep.continue k t)
+    | _ -> None
+  in
+  let f () = Effect.Deep.try_with f () { effc } in
   Fox_effect.handle ~f ~handle:(fun op ->
     let shape = Op.map op ~f:Value.shape |> Op.infer_shape_exn in
     let binder = fresh_var t ~shape in
