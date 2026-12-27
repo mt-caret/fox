@@ -334,11 +334,43 @@ SCALAR(s64, int64_t, OX_S64, Int64_val)
   CAMLreturn(result); \
 } while (0)
 
+/* Install all OCaml owners before asking the adapter for a tuple of results. */
+static value allocate_ops(mlsize_t count) {
+  CAMLparam0();
+  CAMLlocal2(outputs, item);
+  outputs = caml_alloc_tuple(count);
+  for (mlsize_t i = 0; i < count; ++i) {
+    item = allocate_handle(OX_OP, 1024);
+    Store_field(outputs, i, item);
+  }
+  CAMLreturn(outputs);
+}
+
+/* Validate handles before allocating native storage for inputs and outputs. */
+static void **tuple_storage(value left, value right, mlsize_t count) {
+  mlsize_t n = Wosize_val(left), m = Wosize_val(right);
+  for (mlsize_t i = 0; i < n; ++i) (void)OP(Field(left, i));
+  for (mlsize_t i = 0; i < m; ++i) (void)OP(Field(right, i));
+  void **args = malloc((n + m + count) * sizeof(void *));
+  if (!args) caml_raise_out_of_memory();
+  for (mlsize_t i = 0; i < n; ++i) args[i] = OP(Field(left, i));
+  for (mlsize_t i = 0; i < m; ++i) args[n + i] = OP(Field(right, i));
+  return args;
+}
+
+static void finish_tuple(int status, void **args, void **out, value outputs) {
+  if (!status) {
+    for (mlsize_t i = 0; i < Wosize_val(outputs); ++i) Handle(Field(outputs, i))->pointer = out[i];
+  }
+  free(args);
+  check(status);
+}
+
 /* For a while node, first is the condition, second is the body, and left is
    the state. Conditional branches each get their own flat argument list. */
 static value control_flow(value predicate, value first, value left, value second, value right) {
   CAMLparam5(predicate, first, left, second, right);
-  CAMLlocal2(outputs, item);
+  CAMLlocal1(outputs);
   mlsize_t n = Wosize_val(left), m = Wosize_val(right);
   if (n > INT_MAX || m > INT_MAX) caml_invalid_argument("Openxla: too many operands");
   void *a = get_handle(first, OX_COMPUTATION);
@@ -347,19 +379,8 @@ static value control_flow(value predicate, value first, value left, value second
   int count = (int)n;
   if (p) check(api->tuple_size(a, &count));
   if (count < 1) caml_invalid_argument("Openxla: empty control-flow results");
-
-  /* Allocate every OCaml owner before issuing the single native call. */
-  outputs = caml_alloc_tuple(count);
-  for (int i = 0; i < count; ++i) {
-    item = allocate_handle(OX_OP, 1024);
-    Store_field(outputs, i, item);
-  }
-  for (mlsize_t i = 0; i < n; ++i) (void)OP(Field(left, i));
-  for (mlsize_t i = 0; i < m; ++i) (void)OP(Field(right, i));
-  void **args = malloc((n + m + count) * sizeof(void *));
-  if (!args) caml_raise_out_of_memory();
-  for (mlsize_t i = 0; i < n; ++i) args[i] = OP(Field(left, i));
-  for (mlsize_t i = 0; i < m; ++i) args[n + i] = OP(Field(right, i));
+  outputs = allocate_ops(count);
+  void **args = tuple_storage(left, right, count);
   void **out = args + n + m;
   int status;
   if (p) {
@@ -369,11 +390,7 @@ static value control_flow(value predicate, value first, value left, value second
     ox_branch body = {b, args, (int)n};
     status = api->while_loop(a, &body, out);
   }
-  if (!status) {
-    for (int i = 0; i < count; ++i) Handle(Field(outputs, i))->pointer = out[i];
-  }
-  free(args);
-  check(status);
+  finish_tuple(status, args, out, outputs);
   CAMLreturn(outputs);
 }
 
@@ -451,6 +468,23 @@ let unary operation operand =
     RETURN_OP(unary, Int_val(%{operation:int value}), OP(%{operand:op value}));
   |}
      : op value)]
+;;
+
+let optimization_barrier_many (operands @ local) =
+  [%c.alloc
+    ({|
+    CAMLlocal1(outputs);
+    mlsize_t count = Wosize_val(%{operands:op iarray local_value});
+    if (count == 0) CAMLreturn(Atom(0));
+    if (count > INT_MAX) caml_invalid_argument("Openxla: too many barrier operands");
+    outputs = allocate_ops(count);
+    void **args = tuple_storage(%{operands}, Atom(0), count);
+    void **out = args + count;
+    int status = api->optimization_barrier_many(args, (int)count, out);
+    finish_tuple(status, args, out, outputs);
+    CAMLreturn(outputs);
+  |}
+     : op iarray value)]
 ;;
 
 let select mask on_true on_false =

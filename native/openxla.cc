@@ -805,17 +805,36 @@ absl::StatusOr<Wrapped> Wrap(const BuilderRef& builder, const char* name,
 absl::Status Unpack(const BuilderRef& builder, xla::XlaOp tuple, int count, void** out) {
   TRY(shape, builder->value.GetShape(tuple));
   if (!shape.IsTuple() || shape.tuple_shapes_size() != count)
-    return Invalid("Expected tuple results from control flow");
+    return Invalid("Unexpected result tuple size");
+  // Publish no handles until every result has been checked and allocated.
   std::vector<std::unique_ptr<Op>> results;
+  results.reserve(count);
   for (int i = 0; i < count; ++i) {
     auto item = xla::GetTupleElement(tuple, i);
     TRY(item_shape, builder->value.GetShape(item));
     ox_shape checked;
     CHECK_STATUS(ExportShape(item_shape, &checked));
-    results.emplace_back(new Op{builder, item});
+    results.push_back(std::make_unique<Op>(Op{builder, item}));
   }
   for (int i = 0; i < count; ++i) out[i] = results[i].release();
   return absl::OkStatus();
+}
+
+int OptimizationBarrierMany(void* const* operands, int count, void** out) {
+  return Guard([&]() -> absl::Status {
+    if (count < 1) return Invalid("An optimization barrier needs at least one operand");
+    const auto& b = static_cast<Op*>(operands[0])->builder;
+    CHECK_STATUS(Active(b));
+    std::vector<xla::XlaOp> values;
+    values.reserve(count);
+    for (int i = 0; i < count; ++i) {
+      const auto& op = *static_cast<Op*>(operands[i]);
+      if (op.builder != b) return Invalid("Barrier operands belong to different builders");
+      values.push_back(op.value);
+    }
+    auto tuple = xla::Tuple(&b->value, values);
+    return Unpack(b, xla::OptimizationBarrier(tuple), count, out);
+  });
 }
 
 int WhileLoop(void* condition, const ox_branch* body, void** out) {
@@ -987,7 +1006,8 @@ const ox_api api = {
     sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientInfo, ClientDeviceCount,
     ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
     BufferDonatedParameter, BufferShape, BufferAwaitReady, BufferCopy, BuilderCreate,
-    Parameter, Constant, Binary, Dot, Unary, Select, Slice, Iota, Argsort, Gather,
+    Parameter, Constant, Binary, Dot, Unary, OptimizationBarrierMany, Select, Slice,
+    Iota, Argsort, Gather,
     IndexAdd, Concatenate, Reshape, Transpose,
     Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,

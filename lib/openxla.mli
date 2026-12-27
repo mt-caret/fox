@@ -281,6 +281,11 @@ module Op : sig
   (** Identity in the graph. Prevents XLA from optimizing across this operation. *)
   val optimization_barrier : t -> t
 
+  (** Put all operands behind a single optimization barrier. Each result depends on every
+      operand and retains its own shape and element type. All operands must belong to the
+      same builder. Empty input returns an empty array. *)
+  val optimization_barrier_many : t iarray @ local -> t iarray
+
   (** Select a static half-open interval on each axis, taking every [stride]th element
       starting at [start]. Each axis requires [0 <= start <= limit <= size] and a positive
       stride (default one). *)

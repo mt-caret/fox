@@ -51,6 +51,7 @@ val scalar_pred : builder -> bool -> op
 val binary : int -> op -> op -> op
 val dot : precision:int -> batched:bool -> f32_output:bool -> op -> op -> op
 val unary : int -> op -> op
+val optimization_barrier_many : op iarray @ local -> op iarray
 val select : op -> op -> op -> op
 val slice : op -> int iarray @ local -> int iarray @ local -> int iarray @ local -> op
 val dynamic_update_slice : op -> op -> op iarray @ local -> op
