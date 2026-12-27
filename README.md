@@ -153,6 +153,11 @@ nesting it inside `jit` are unsupported.
 
 ## Examples
 
+The [training libraries](lib/README.md) provide neural network layers, optimizers,
+losses, random keys and checkpoints. The [six-layer GPT](example/gpt/README.md)
+trains 10.7 million parameters and can resume training or generate text from
+a saved checkpoint.
+
 After [building](#building), train a small model from scratch. The first run
 downloads and verifies the selected dataset. Append `-cuda` to run on the GPU.
 
@@ -679,7 +684,8 @@ you can pass a pending result directly to the next call. Reading it on
 the host or calling `Fox_jit.block_until_ready` waits and reports any
 execution errors. Donation still invalidates the old owner at submission.
 Host results and checks that need a device bounds flag still wait inside
-the call. Keep the number of pending steps bounded.
+the call. Keep the number of pending steps bounded, as in the
+[GPT training loop](example/gpt/train.ml).
 
 For training loops, donate the old weights and optimizer state when the next
 step replaces them. OpenXLA can reuse their allocations, which reduces both
