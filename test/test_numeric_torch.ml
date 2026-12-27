@@ -578,3 +578,122 @@ let%expect_test "cumulative sums and their transposes handle non-power-of-two le
   show (Tensor.indices [: 1; 2; 3 :]) ~f:(Value.cumsum ~dim:0);
   [%expect {| (Tensor (1 3 6) (dims (3)) (type_ Int64)) |}]
 ;;
+
+let%expect_test "a descending sort orders each row" =
+  show
+    (Tensor.of_list2_exn Float [ [ 1.; 3.; 2. ]; [ 5.; 4.; 6. ] ])
+    ~f:(fun x -> Value.sort x ~dim:1 ~descending:true);
+  [%expect
+    {|
+    (Tensor
+      ((3 2 1)
+       (6 5 4))
+      (dims (2 3))
+      (type_ Float))
+    |}]
+;;
+
+let%expect_test "top_k reports both k and the axis size" =
+  let data = Tensor.of_list Float [ 1.; 2.; 3.; 4.; 5. ] in
+  require_does_raise (fun () -> Tensor.top_k data ~k:(-1));
+  [%expect {| (Invalid_argument "top_k: k = -1 is outside 0..5") |}];
+  require_does_raise (fun () -> Tensor.top_k data ~k:6);
+  [%expect {| (Invalid_argument "top_k: k = 6 is outside 0..5") |}]
+;;
+
+let%expect_test "stable argsort places NaNs after numbers, even on non-power-of-two axes" =
+  let data = Tensor.of_list Float [ Float.nan; 1.; -2.; 1.; Float.nan ] in
+  show data ~f:(fun x -> Value.argsort x ~dim:(-1));
+  [%expect {| (Tensor (2 1 3 0 4) (dims (5)) (type_ Int64)) |}];
+  show data ~f:(fun x -> Value.argsort x ~dim:0 ~descending:true);
+  [%expect {| (Tensor (0 4 1 3 2) (dims (5)) (type_ Int64)) |}];
+  show data ~f:(fun x -> Value.sort x ~dim:0);
+  [%expect {| (Tensor (-2 1 1 NAN NAN) (dims (5)) (type_ Float)) |}];
+  show (Tensor.indices [::]) ~f:(fun x -> Value.argsort x ~dim:0);
+  [%expect {| (Tensor ((dims (0))) (dims (0)) (type_ Int64)) |}];
+  show
+    (Tensor.of_list2_exn Int64 [ [ 2L; 1L ]; [ 4L; 2L ]; [ 1L; 2L ] ])
+    ~f:(fun x -> Value.sort x ~dim:0);
+  [%expect
+    {|
+    (Tensor
+      ((1 1)
+       (2 2)
+       (4 2))
+      (dims (3 2))
+      (type_ Int64))
+    |}]
+;;
+
+let%expect_test "top_k returns descending values and stable IDs, and transposes by \
+                 scattering"
+  =
+  let data = Tensor.of_list Float [ 1.; 3.; 1.; 2.; 2. ] in
+  let values x =
+    let ~values, ~indices:_ = Value.top_k x ~k:2 in
+    values
+  in
+  let indices x =
+    let ~values:_, ~indices = Value.top_k x ~k:2 in
+    indices
+  in
+  show data ~f:values;
+  show data ~f:indices;
+  [%expect
+    {|
+    (Tensor (3 2) (dims (2)) (type_ Float))
+    (Tensor (1 3) (dims (2)) (type_ Int64))
+    |}];
+  show data ~f:(fun x ->
+    grad' ~x ~f:(fun x ->
+      let weights = Value.of_tensor (Tensor.of_list Float [ 3.; 7. ]) in
+      Value.mul weights (values x) |> Value.sum));
+  [%expect {| (Tensor (0 3 0 7 0) (dims (5)) (type_ Float)) |}]
+;;
+
+let%test_unit "sort and zero-length top-k handle empty axes and batches" =
+  List.iter
+    [ [: 2; 0 :]; [: 0; 3 :] ]
+    ~f:(fun dims ->
+      let input = Tensor.zeros ~dims in
+      check input ~f:(fun x -> Value.sort x ~dim:1) ~expected:input;
+      check
+        input
+        ~f:(fun x ->
+          let ~values, ~indices:_ = Value.top_k x ~k:0 in
+          values)
+        ~expected:(Tensor.zeros ~dims:[: dims.:(0); 0 :]))
+;;
+
+let%expect_test "stable top-k orders NaNs and signed zeros along a non-last axis" =
+  let input =
+    Tensor.of_list2_exn Float32 [ [ -0.s; 1.s ]; [ 0.s; Float32.nan ]; [ -1.s; 2.s ] ]
+  in
+  show input ~f:(fun x ->
+    let ~indices, ~values:_ = Value.top_k x ~dim:0 ~k:2 in
+    indices);
+  [%expect
+    {|
+      (Tensor
+        ((0 1)
+         (1 2))
+        (dims (2 2))
+        (type_ Int64))
+      |}];
+  show
+    (Tensor.of_list Int64 [ Int64.min_value; Int64.max_value; 42L ])
+    ~f:(fun x ->
+      let ~values, ~indices:_ = Value.top_k x ~k:2 in
+      values);
+  [%expect {| (Tensor (9223372036854775807 42) (dims (2)) (type_ Int64)) |}];
+  require_does_raise (fun () -> Tensor.top_k (Tensor.of_list Bool [ true ]) ~k:1);
+  [%expect
+    {|
+    ("infer_shape: Argsort: Bool not supported" (
+      op (
+        Argsort
+        (value ((dims (1)) (type_ Bool)))
+        (dim        0)
+        (descending true))))
+    |}]
+;;

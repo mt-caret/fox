@@ -70,6 +70,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
         | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
         | _ -> None)
       |> Option.iter ~f:(offer var)
+    | Argsort _
     | Cast _
     | Argmax _
     | Take_along_axis _
@@ -96,17 +97,33 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
 (* The same IDs may occur in a gather and its transpose. Check them once against the
    smallest axis size, including on cache hits. *)
 let index_bounds (expr : Value.t Expr.t) =
+  (* Argsort and argmax produce indices into their input axis. Even a one-element slice
+     can contain any index from that original range. *)
+  let limits = Hashtbl.create (module Expr.Var) in
   let add bounds indices size =
     match (indices : Value.t Expr.Atom.t) with
     | Var var ->
-      Map.update bounds var ~f:(function
-        | None -> size
-        | Some n -> Int.min size n)
+      (match Hashtbl.find limits var with
+       | Some limit when limit <= size -> bounds
+       | _ ->
+         Map.update bounds var ~f:(function
+           | None -> size
+           | Some n -> Int.min size n))
     | Value value ->
       Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
       bounds
   in
-  List.fold expr.equations ~init:Expr.Var.Map.empty ~f:(fun bounds { op; var = _ } ->
+  List.fold expr.equations ~init:Expr.Var.Map.empty ~f:(fun bounds { op; var } ->
+    let record limit = Hashtbl.set limits ~key:var ~data:limit in
+    (match op with
+     | Argsort { value; dim; descending = _ } | Argmax { value; dim; keep_dims = _ } ->
+       let dims = Expr.Atom.dims value in
+       let axis = Op.normalize_dim dims dim |> ok_exn in
+       record dims.:(axis)
+     | Slice { value = Var source; dim = _; start = _; stop = _ }
+     | Reshape { value = Var source; dims = _ } ->
+       Option.iter (Hashtbl.find limits source) ~f:record
+     | _ -> ());
     match Op.index_bound op ~dims:Expr.Atom.dims with
     | Some (indices, size) -> add bounds indices size
     | None -> bounds)
@@ -316,6 +333,8 @@ let xla_subcomp
           (match Shape.type_ shape with
            | T Bool | T Int64 -> Openxla.Op.convert value S64
            | _ -> saturated_int64 builder value shape)
+        | Argsort { value = value, _; dim; descending } ->
+          Openxla.Op.argsort value ~axis:dim ~descending
         | Cast ((value, _), type_) -> Openxla.Op.convert value (element_type type_)
         | Argmax { value; dim; keep_dims } -> xla_argmax builder value ~dim ~keep_dims
         | Take_along_axis { value = value, shape; dim; indices } ->

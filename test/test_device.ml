@@ -487,3 +487,100 @@ let%expect_test "a broadcast literal divisor retains division rounding" =
   print_s [%message (y : Tensor.t) (bits : Int64.Hex.t)];
   [%expect {| ((y (1 2)) (bits 0x3ff0000000000000)) |}]
 ;;
+
+let%expect_test "proved sort, top-k and argmax ranges avoid scalar downloads" =
+  let x = vector [ 2.; 3.; 1. ] in
+  let run f =
+    let transfers = Transfers.create () in
+    let jit = Staged.unstage (Fox_jit.jit' ~transfers ~f ()) in
+    let result = jit x in
+    let downloads = Transfers.downloads transfers in
+    print_s [%message (downloads : int) (result : Value.t)];
+    Fox_jit.release result
+  in
+  run (fun x -> Value.sort x ~dim:0);
+  [%expect {| ((downloads 0) (result (Tensor (1 2 3) (dims (3)) (type_ Float)))) |}];
+  run (fun x ->
+    grad' ~x ~f:(fun x ->
+      let ~values, ~indices:_ = Value.top_k x ~k:2 in
+      Value.sum values));
+  [%expect {| ((downloads 0) (result (Tensor (1 1 0) (dims (3)) (type_ Float)))) |}];
+  run (fun x ->
+    let indices = Value.argmax x ~dim:0 ~keep_dims:true in
+    Value.take_along_axis x ~dim:0 ~indices);
+  [%expect {| ((downloads 0) (result (Tensor (3) (dims (1)) (type_ Float)))) |}]
+;;
+
+let%expect_test "a smaller consumer axis still checks computed indices on cache hits" =
+  let table = vector [ 10.; 20. ] in
+  let check_range indices =
+    let f x = Value.take_along_axis table ~dim:0 ~indices:(indices x) in
+    let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
+    check (run (vector [ 0.; 2.; 1. ])) [ 20. ];
+    require_does_raise (fun () -> run (vector [ 0.; 1.; 2. ]));
+    check (run (vector [ 2.; 1.; 0. ])) [ 10. ]
+  in
+  check_range (fun x ->
+    let ~indices, ~values:_ = Value.top_k x ~k:1 in
+    indices);
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  check_range (Value.argmax ~dim:0 ~keep_dims:true);
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}]
+;;
+
+let%expect_test "negative axes in raw argsort expressions are normalized" =
+  let data = Tensor.of_list Float [ 3.; 1.; 2. ] in
+  let input : Expr.Var.t = { name = "input"; shape = Tensor.shape data } in
+  let output : Expr.Var.t =
+    { name = "indices"; shape = { dims = [: 3 :]; type_ = T Int64 } }
+  in
+  let argsort value = Op.Argsort { value; dim = -1; descending = false } in
+  let expr =
+    Expr.create
+      ~parameters:[ input ]
+      ~consts:Expr.Var.Map.empty
+      ~equations:[ { var = output; op = argsort (Expr.Atom.Var input) } ]
+      ~return_vals:[ Var output ]
+      ~out_tree_def:(Value_tree.Def.leaf_of_shape output.shape)
+  in
+  let run = Staged.unstage (Fox_jit.xla_callable expr) in
+  let eager = Tensor.For_testing.eval_unchecked (argsort data) in
+  let compiled = Nonempty_list.hd (run [ data ] []) in
+  print_s [%message (eager : Tensor.t) (compiled : Tensor.t)];
+  [%expect {|
+    ((eager    (1 2 0))
+     (compiled (1 2 0)))
+    |}]
+;;
+
+let%expect_test "vocabulary-sized top-k uses one stable sort and preserves tied indices" =
+  let%fox best (scores : (Value.t[@shape [ batch; vocab ]]))
+    : values:(Value.t[@shape [ batch; 50 ]]) * indices:(Value.t[@shape [ batch; 50 ]])
+    =
+    Value.top_k scores ~k:50
+  in
+  (* The largest score occurs at 50 positions in each row. Shift those positions between
+     rows to exercise the row offsets in take_along_axis as well. *)
+  let scores =
+    Tensor.init Float32 ~dims:[: 8; 50_257 :] ~f:(fun i ->
+      Float32.of_int ((1000 * i.:(0)) + ((i.:(1) + i.:(0)) % 1000)))
+    |> Value.of_tensor
+  in
+  let ~values, ~indices = Fox.jit ~result:`Host ~print_hlo:true best scores in
+  let hlo = [%expect.output] in
+  let sorts =
+    String.split_lines hlo |> List.filter ~f:(String.is_substring ~substring:" sort(")
+  in
+  let stable = List.map sorts ~f:(String.is_substring ~substring:"is_stable=true") in
+  print_s [%message (stable : bool list)];
+  [%expect {| (stable (true)) |}];
+  let values = Value.to_typed_tensor_exn Float32 values in
+  let indices = Value.to_typed_tensor_exn Int64 indices in
+  Tensor.Typed.iteri indices ~f:(fun i index ->
+    let row = i.:(0) in
+    let rank = i.:(1) in
+    [%test_eq: int64] index (Int64.of_int (999 - row + (1000 * rank)));
+    [%test_eq: Float32.t]
+      (Tensor.Typed.get values i)
+      (Float32.of_int ((1000 * row) + 999)))
+;;

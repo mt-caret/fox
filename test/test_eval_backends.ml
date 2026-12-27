@@ -5,6 +5,9 @@ open! Base_quickcheck
 module Dims = struct
   type t = int iarray [@@deriving sexp_of, compare]
 
+  (* Bigarray limits the rank of both inputs and intermediate results. *)
+  let fits_bigarray dims = Iarray.length dims <= 16
+
   (* The generator builds a valid (positive, exactly-multiplying) dims array and freezes
      it; the observer and shrinker defer to the [int array] instances. *)
   let quickcheck_generator =
@@ -21,6 +24,7 @@ module Dims = struct
            let%map dims = Generator.with_size quickcheck_generator ~size:remaining_size in
            Array.append dims [| this_dim |]))
     |> Generator.map ~f:Iarray.of_array
+    |> Generator.filter ~f:fits_bigarray
   ;;
 
   let quickcheck_observer =
@@ -154,6 +158,11 @@ module Op = struct
     | Unary of Unary.t * 'value
     | Binary of Binary.t * 'value * 'value
     | Cast of 'value * Dtype.t
+    | Argsort of
+        { value : 'value
+        ; dim : int
+        ; descending : bool
+        }
     | Argmax of
         { value : 'value
         ; dim : int
@@ -369,6 +378,11 @@ let op_generator ~values_by_shape =
         in
         let%map other = choose compatible >>| Map.find_exn values_by_shape >>= choose in
         Some (Op.Concat { values = [ value; other ]; dim }))
+    | Argsort { value = (); dim = _; descending } ->
+      with_axis (fun ~shape ~value ~dim ~size:_ ->
+        match shape.type_ with
+        | T Bool -> return None
+        | _ -> return (Some (Op.Argsort { value; dim; descending })))
     | Cast ((), type_) ->
       let%bind values = choose (Map.data values_by_shape) in
       let%map value = choose values in
@@ -444,9 +458,13 @@ let expr_generator ~(type_ : Type.Precision.t) ~op_nums =
          ~init:(return (Shape.Map.singleton arg.shape [ Expr.Atom.Var arg ], []))
          ~f:(fun accum i ->
            let%bind values_by_shape, equations = accum in
-           let%map op = op_generator ~values_by_shape in
-           let shape =
-             Fox_core.Op.map op ~f:Expr.Atom.shape |> Fox_core.Op.infer_shape_exn
+           let%map op, shape =
+             op_generator ~values_by_shape
+             |> Generator.filter_map ~f:(fun op ->
+               let shape =
+                 Fox_core.Op.map op ~f:Expr.Atom.shape |> Fox_core.Op.infer_shape_exn
+               in
+               Option.some_if (Dims.fits_bigarray shape.dims) (op, shape))
            in
            let var : Expr.Var.t = { name = [%string "v_%{i#Int}"]; shape } in
            ( Map.add_multi values_by_shape ~key:shape ~data:(Expr.Atom.Var var)
@@ -475,33 +493,33 @@ let%expect_test "expr_generator" =
   [%expect
     {|
     arg[4]: float ->
-    v_0[8]: float = concat arg arg dim=0;
+    v_0[1]: float = slice arg dim=0 start=3 stop=4;
     ( v_0 )
     --------------------------------
-    arg[6]: float ->
-    v_0[1,6]: float = scatter_add arg dim=0 indices=((dims())(type_ Int64)) size=1;
-    v_1[1,6]: float = cast v_0 Float;
+    arg[5]: float ->
+    v_0[10]: float = concat arg arg dim=0;
+    v_1[10]: float = sqrt v_0;
     ( v_1 )
     --------------------------------
-    arg[4]: float ->
-    v_0[8]: float = concat arg arg dim=0;
-    v_1[]: float = gather arg dim=0 indices=((dims())(type_ Int64));
-    v_2[8]: float32 = cast v_0 Float32;
+    arg[6]: float ->
+    v_0[4]: float = scatter_add arg dim=0 indices=((dims(6))(type_ Int64)) size=4;
+    v_1[4]: float = select ((dims(4))(type_ Bool)) v_0 ((dims(4))(type_ Float));
+    v_2[8]: float = concat v_1 v_1 dim=0;
     ( v_2 )
     --------------------------------
-    arg[5]: float ->
-    v_0[]: int64 = argmax arg dim=-1 keep_dims=false;
-    v_1[5]: float = maximum arg arg;
-    v_2[4]: float = take_along_axis v_1 dim=0 indices=((dims(4))(type_ Int64));
-    v_3[7]: int64 = broadcast v_0 dims=[7];
+    arg[3,2]: float ->
+    v_0[3,4]: float = concat arg arg dim=1;
+    v_1[3,1]: float = take_along_axis arg dim=-1 indices=((dims(3 1))(type_ Int64));
+    v_2[3,1]: float = take_along_axis v_0 dim=-1 indices=((dims(3 1))(type_ Int64));
+    v_3[2,3,1]: float = reshape arg dims=[2, 3, 1];
     ( v_3 )
     --------------------------------
-    arg[6]: float ->
-    v_0[3]: float = scatter_add_along_axis arg dim=-1 indices=((dims(6))(type_ Int64)) size=3;
-    v_1[3,2]: float = reshape arg dims=[3, 2];
-    v_2[3]: float = select ((dims(3))(type_ Bool)) v_0 ((dims(3))(type_ Float));
-    v_3[2,3]: float = transpose v_1;
-    v_4[1,2]: int64 = argmax v_1 dim=-2 keep_dims=true;
+    arg[2,2]: float ->
+    v_0[2,2]: float = gather arg dim=1 indices=((dims(2))(type_ Int64));
+    v_1[2,2]: float = matmul arg v_0;
+    v_2[1,1]: float = min v_1 dims=all keep_dims=true;
+    v_3[]: float = max v_2 dims=all keep_dims=false;
+    v_4[2,2]: float = broadcast v_2 dims=[2, 2];
     ( v_4 )
     --------------------------------
     |}]

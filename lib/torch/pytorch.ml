@@ -107,6 +107,8 @@ module Eval = struct
       Tt.broadcast_to scalar ~size:(Iarray.to_list out.dims)
     in
     match op with
+    | Argsort { value; dim; descending } ->
+      Tt.argsort_stable value ~stable:true ~dim ~descending
     | Cast (value, type_) ->
       let type_ =
         match type_ with

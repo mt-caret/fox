@@ -404,3 +404,15 @@ let%expect_test "convolution and pooling gradients" =
   check ~name:"avg_pool" ~f:(fun x -> sum (Value.avg_pool2d x ~window ~stride)) image;
   [%expect {| (avg_pool (ok true)) |}]
 ;;
+
+let%expect_test "finite-difference gradients through stable permutations" =
+  check ~name:"sort" ~f:(fun x -> sum Value.O.(Value.sort x ~dim:0 * v3)) v3;
+  [%expect {| (sort (ok true)) |}];
+  check
+    ~name:"top_k"
+    ~f:(fun x ->
+      let ~values, ~indices:_ = Value.top_k x ~dim:0 ~k:2 in
+      sum values)
+    v3;
+  [%expect {| (top_k (ok true)) |}]
+;;

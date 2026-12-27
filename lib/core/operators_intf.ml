@@ -16,6 +16,17 @@ module type S = sig
       contains NaNs, return the first NaN's index. [dim] must be nonempty. *)
   val argmax : ?keep_dims:bool -> t -> dim:int -> t
 
+  (** Stable numeric sorting. NaNs sort after numbers in ascending order, before numbers
+      in descending order. [argsort] returns the Int64 permutation. *)
+  val argsort : ?descending:bool -> t -> dim:int -> t
+
+  val sort : ?descending:bool -> t -> dim:int -> t
+
+  (** The [k] largest values and their Int64 indices, in stable descending order. The
+      default axis is the last. The JIT currently sorts the full axis before selecting the
+      first [k] entries, even when [k] is small. *)
+  val top_k : ?dim:int -> t -> k:int -> values:t * indices:t
+
   (** [neg], [add], [sub], [mul], comparisons, extrema and [sum] also accept Int64 inputs.
       Integer arithmetic wraps modulo 2^64. *)
   val neg : t -> t

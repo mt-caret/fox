@@ -796,6 +796,43 @@ let argmax (T t) ~dim ~keep_dims =
   | Bool -> invalid_arg "argmax: expected a numeric tensor"
 ;;
 
+let argsort (T t) ~dim ~descending =
+  let run (type a) (t : a Typed.t) ~compare =
+    let dims = Typed.dims t in
+    let dim = Op.normalize_dim dims dim |> ok_exn in
+    let n = dims.:(dim) in
+    let result = Typed.create Int64 ~dims 0L in
+    if n > 0
+    then
+      Typed.iter_indices (Iarray.set dims dim 1) ~f:(fun _ position ->
+        let index i = Iarray.set position dim i in
+        let row = Array.init n ~f:(fun i -> i, Typed.get t (index i)) in
+        Array.sort row ~compare:(fun (i, x) (j, y) ->
+          let c = if descending then compare y x else compare x y in
+          if c = 0 then Int.compare i j else c);
+        Array.iteri row ~f:(fun i (j, _) -> Typed.set result (index i) (Int64.of_int j)));
+    T result
+  in
+  let nan_last ~is_nan ~compare a b =
+    match is_nan a, is_nan b with
+    | true, true -> 0
+    | true, false -> 1
+    | false, true -> -1
+    | false, false -> compare a b
+  in
+  match Typed.type_ t with
+  | Int64 -> run t ~compare:(fun a b -> Int64.compare a b)
+  | Float -> run t ~compare:(nan_last ~is_nan:Float.is_nan ~compare:Float.compare)
+  | Float32 ->
+    run
+      t
+      ~compare:
+        (nan_last
+           ~is_nan:(fun x -> Float32.is_nan x)
+           ~compare:(fun x y -> Float32.compare x y))
+  | Bool -> invalid_arg "argsort: expected numeric input"
+;;
+
 let along_axis indices ~dim ~size =
   let indices = to_typed_exn Int64 indices in
   let max = Int64.of_int (size - 1) in
@@ -839,6 +876,7 @@ let eval_unchecked (op : t Op.t) =
          | `Min -> F.infinity, F.min)
   in
   match op with
+  | Argsort { value; dim; descending } -> argsort value ~dim ~descending
   | Cast (T t, T type_) -> T (Typed.map type_ t ~f:(cast_scalar (Typed.type_ t) type_))
   | Argmax { value; dim; keep_dims } -> argmax value ~dim ~keep_dims
   | Take_along_axis { value = T t; dim; indices } ->
