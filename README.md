@@ -368,6 +368,44 @@ which is 3. A capture is fixed for the inner derivative. If the captured
 value is an input of an enclosing Fox function, differentiating that
 outer function can still propagate gradients through the capture.
 
+### Activation checkpointing
+
+Use `Fox.remat` on each block of a deep model so the backward pass can
+recompute and release one block at a time. A single checkpoint around the
+whole loss can leave peak memory unchanged or even increase it, since
+replay can keep all the intermediate tensors live together.
+
+```ocaml
+let%fox block
+  ~(weight : (Value.t[@shape [width; width]]))
+  (x : (Value.t[@shape [batch; width]]))
+  : (Value.t[@shape [batch; width]])
+  =
+  Value.add x (Value.tanh (Value.matmul x weight))
+;;
+
+let checkpointed = Fox.remat block
+
+let%fox forward
+  ~(first : (Value.t[@shape [width; width]]))
+  ~(second : (Value.t[@shape [width; width]]))
+  (x : (Value.t[@shape [batch; width]]))
+  : (Value.t[@shape [batch; width]])
+  =
+  let apply = checkpointed [@fox] in
+  x |> apply ~weight:first |> apply ~weight:second
+;;
+```
+
+For a plain OCaml function, use `Fox_core.remat ~f:block x`. Only the
+innermost reverse pass drops intermediate results. When differentiating
+a gradient, checkpoint the gradient function as well to save memory.
+
+Fox records tensor operations within the block. Each pullback recomputes
+the intermediate values it needs from the block inputs and captures.
+Keep those values unchanged until the pullback finishes. Nested checkpoints
+share the outer block.
+
 ### Shape contracts
 
 Each call binds dimension names from input axes in a fresh environment.
