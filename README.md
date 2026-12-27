@@ -87,6 +87,8 @@ Matrix products accept an optional XLA precision request. Use
 ``Value.matmul ~precision:`Highest x w`` for the highest available operand
 precision in the forward and backward passes. The default lets XLA choose
 and can use TF32 on NVIDIA GPUs. The setting leaves tensor types unchanged.
+The [GPT benchmark](benchmarks/gpt/README.md) requests the highest precision
+on every backend.
 
 ## JIT tracing
 
