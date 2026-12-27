@@ -445,6 +445,140 @@ let%expect_test "in a chain of checkpoints, each block waits for the one after i
     |}]
 ;;
 
+let%expect_test "the transpose and replay share one barrier even after unrelated work" =
+  let%fox pullback
+    ~(x : (Value.t[@shape []]))
+    ~(scale : (Value.t[@shape []]))
+    ~(seed : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+    =
+    let f x = Value.mul scale (Value.exp x) in
+    let _, pull = vjp' ~f:(remat ~f) ~primal:x in
+    let cotangent = Value.neg seed in
+    ignore (Value.sin x : Value.t);
+    pull cotangent
+  in
+  let run = Fox.jit ~result:`Host ~retrace:true ~print_hlo:true pullback in
+  let call seed =
+    let dx = run ~x:(scalar 0.) ~scale:(scalar 2.) ~seed:(scalar seed) in
+    let hlo = [%expect.output] in
+    print_s [%message (seed : float) (dx : Value.t)];
+    hlo
+  in
+  let hlo = call 3. in
+  (* The transpose multiplies the cotangent by [scale]. It must use the same barrier as
+     the operation that recomputes [exp x]. *)
+  String.split_lines hlo
+  |> List.filter ~f:(fun line ->
+    List.exists [ " tuple("; " opt-barrier("; "get-tuple-element" ] ~f:(fun substring ->
+      String.is_substring line ~substring))
+  |> List.iter ~f:print_endline;
+  [%expect
+    {|
+    ((seed 3) (dx (Tensor -6 Float)))
+      tuple.2 = (f64[], f64[], f64[]) tuple(v_0.1, v_1.1, negate.1)
+      opt-barrier.1 = (f64[], f64[], f64[]) opt-barrier(tuple.2)
+      get-tuple-element.3 = f64[] get-tuple-element(opt-barrier.1), index=0
+      exponential.3 = f64[] exponential(get-tuple-element.3)
+      get-tuple-element.4 = f64[] get-tuple-element(opt-barrier.1), index=1
+      get-tuple-element.5 = f64[] get-tuple-element(opt-barrier.1), index=2
+      multiply.6 = f64[] multiply(get-tuple-element.4, get-tuple-element.5)
+      ROOT tuple.3 = (f64[]) tuple(multiply.7)
+    |}];
+  (* The second call reuses the compiled program. *)
+  print_string (call 5.);
+  [%expect {| ((seed 5) (dx (Tensor -10 Float))) |}]
+;;
+
+let%expect_test "barriers protect replay inputs and allow executable reuse" =
+  let twice x =
+    let y = block x in
+    Value.mul y y
+  in
+  let show ?(retrace = true) f =
+    let run =
+      Fox_jit.jit
+        (module Value)
+        (module Value.With_gradient)
+        ~f:(fun x -> grad_and_value' ~f ~x)
+        ~retrace
+        ~print_hlo:true
+        ~result:`Host
+        ()
+      |> Staged.unstage
+    in
+    let call () =
+      let ~value:y, ~gradient:dx = run (scalar 0.) in
+      ~value:(as_float y), ~gradient:(as_float dx), ~hlo:[%expect.output]
+    in
+    let ~value, ~gradient, ~hlo = call () in
+    let compilations =
+      String.split_lines hlo |> List.count ~f:(String.is_prefix ~prefix:"HloModule ")
+    in
+    let barriers =
+      String.split_lines hlo
+      |> List.count ~f:(String.is_substring ~substring:" opt-barrier(")
+    in
+    let ~hlo:cached, .. = call () in
+    let round = Float.round_significant ~significant_digits:6 in
+    let value = round value in
+    let gradient = round gradient in
+    print_s
+      [%message (compilations : int) (barriers : int) (value : float) (gradient : float)];
+    print_string cached
+  in
+  show twice;
+  [%expect
+    {|
+    ((compilations 1)
+     (barriers     0)
+     (value        1)
+     (gradient     4))
+    |}];
+  let bias = scalar 0. in
+  let shifted x = twice (Value.add (Value.add x bias) bias) in
+  show ~retrace:false (remat ~f:shifted);
+  [%expect
+    {|
+    ((compilations 1)
+     (barriers     1)
+     (value        1)
+     (gradient     4))
+    |}];
+  show (remat ~f:twice);
+  [%expect
+    {|
+    ((compilations 1)
+     (barriers     1)
+     (value        1)
+     (gradient     4))
+    |}];
+  show (fun x -> Value.add (remat ~f:twice x) (remat ~f:twice x));
+  [%expect
+    {|
+    ((compilations 1)
+     (barriers     2)
+     (value        2)
+     (gradient     8))
+    |}];
+  show (fun x -> remat ~f:block (remat ~f:block x));
+  [%expect
+    {|
+    ((compilations 1)
+     (barriers     2)
+     (value        7.38906)
+     (gradient     29.5562))
+    |}];
+  show (remat ~f:(fun x -> Value.exp (Value.mul x (Value.sin x))));
+  [%expect
+    {|
+    ((compilations 1)
+     (barriers     1)
+     (value        1)
+     (gradient     0))
+    |}]
+;;
+
 let%expect_test "every equation emitted by a replayed operation joins its block" =
   let first x = grad' ~x ~f:(remat ~f:block) in
   let trace = build_expr' ~in_dims:[::] ~f:(fun x -> derivative ~x ~f:first) in
