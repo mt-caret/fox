@@ -1,6 +1,13 @@
 (library
  (name fox_training_test)
  (inline_tests)
- (libraries core expect_test_helpers_core fox fox_core fox_jit fox_nn)
+ (libraries
+  core
+  expect_test_helpers_core
+  fox
+  fox_core
+  fox_jit
+  fox_nn
+  fox_random)
  (preprocess
   (pps ppx_jane ppx_fox)))
