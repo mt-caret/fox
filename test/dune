@@ -42,6 +42,7 @@
   fox_torch
   openxla
   ox.kernel
+  torch
   unboxed.float32)
  (preprocess
   (pps ppx_jane ppx_fox)))

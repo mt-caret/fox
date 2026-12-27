@@ -4,18 +4,48 @@ open! Effect.Deep
 
 type _ Effect.t += Op : Value0.t Op.t -> Value0.t t
 
-let handle ~f ~(handle : Value0.t Op.t -> Value0.t) =
-  let effc : type a. a Effect.t -> ((a, _) continuation -> _) option =
-    fun eff ->
-    match eff with
-    | Op op ->
-      Some
-        (fun k ->
-          match handle op with
-          | value -> continue k value
-          | exception exn ->
-            discontinue_with_backtrace k exn (Backtrace.Exn.most_recent ()))
-    | _ -> None
-  in
-  Effect.Deep.try_with f () { effc }
-;;
+module Private = struct
+  module Unary_rule = struct
+    type t =
+      { primal : Value0.t -> Value0.t
+      ; tangent : primal:Value0.t -> Value0.t -> Value0.t
+      }
+  end
+
+  type _ Effect.t += Custom_jvp : Unary_rule.t * Value0.t -> Value0.t option t
+
+  let forward_jvp rule value =
+    match perform (Custom_jvp (rule, value)) with
+    | exception Effect.Unhandled (Custom_jvp _) -> None
+    | result -> result
+  ;;
+
+  let rec custom_jvp ~primal ~tangent value =
+    (* An outer JVP must see the same rule when differentiating the primal again. *)
+    match forward_jvp { primal = custom_jvp ~primal ~tangent; tangent } value with
+    | None -> primal value
+    | Some result -> result
+  ;;
+
+  let handle_jvp
+    ~f
+    ~(handle : Value0.t Op.t -> Value0.t)
+    ~(custom : Unary_rule.t -> Value0.t -> Value0.t option)
+    =
+    let run k f arg =
+      match f arg with
+      | value -> continue k value
+      | exception exn -> discontinue_with_backtrace k exn (Backtrace.Exn.most_recent ())
+    in
+    let effc : type a. a Effect.t -> ((a, _) continuation -> _) option =
+      fun eff ->
+      match eff with
+      | Op op -> Some (fun k -> run k handle op)
+      | Custom_jvp (rule, value) -> Some (fun k -> run k (custom rule) value)
+      | _ -> None
+    in
+    Effect.Deep.try_with f () { effc }
+  ;;
+end
+
+let handle ~f ~handle = Private.handle_jvp ~f ~handle ~custom:(fun _ _ -> None)

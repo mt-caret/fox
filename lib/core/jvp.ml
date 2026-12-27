@@ -69,6 +69,14 @@ let unary_tangent kind ~input ~primal tangent =
     | Sqrt -> Value.div tangent (Value.scale primal 2.)
     | Exp -> Value.mul primal tangent
     | Log -> Value.div tangent input
+    | Tanh ->
+      let one = Value.broadcast (Value.scalar_like primal 1.) ~dims in
+      Value.O.((one - (primal * primal)) * tangent)
+    | Erf ->
+      let factor =
+        Value.scale (Value.exp Value.O.(-(input * input))) (2. /. Float.sqrt Float.pi)
+      in
+      Value.mul factor tangent
     | Sigmoid ->
       let one = Value.broadcast (Value.scalar_like primal 1.) ~dims in
       Value.O.(primal * (one - primal) * tangent))
@@ -117,7 +125,13 @@ let division_tangent ~a ~b ~quotient da db =
 ;;
 
 let handle t ~f =
-  Fox_effect.handle ~f ~handle:(fun op ->
+  let custom ({ primal; tangent } : Fox_effect.Private.Unary_rule.t) x =
+    let x = lift_value t ~operand:true x in
+    let primal = primal x.primal in
+    let tangent = Option.map x.tangent ~f:(tangent ~primal) in
+    Some (dual_number t ~primal ~tangent |> Dual_number.to_value)
+  in
+  Fox_effect.Private.handle_jvp ~f ~custom ~handle:(fun op ->
     let op = Op.map op ~f:(lift_value t ~operand:true) in
     (* Evaluate the primal first. If the caller catches an error, [linearize] must not
        record a tangent equation that replays the failed operation. *)

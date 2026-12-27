@@ -9,6 +9,8 @@ module Unary : sig
     | Exp
     | Log
     | Sigmoid
+    | Tanh
+    | Erf
   [@@deriving sexp, enumerate, compare, hash]
 end
 

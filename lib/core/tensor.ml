@@ -704,6 +704,8 @@ module type Floating_point = sig
   val neg : t -> t
   val sin : t -> t
   val cos : t -> t
+  val tanh : t -> t
+  val erf : t -> t
   val sqrt : t -> t
   val exp : t -> t
   val log : t -> t
@@ -726,6 +728,7 @@ let floating_point t : (module Floating_point) =
 
       let mul = ( *. )
       let div = ( /. )
+      let erf x = Stdlib.Float.erf x
       let type_ = Type.Float
     end)
   | Float32 ->
@@ -859,6 +862,8 @@ let eval_unchecked (op : t Op.t) =
       | Neg -> F.neg
       | Sin -> F.sin
       | Cos -> F.cos
+      | Tanh -> F.tanh
+      | Erf -> F.erf
       | Sqrt -> F.sqrt
       | Exp -> F.exp
       | Log -> F.log

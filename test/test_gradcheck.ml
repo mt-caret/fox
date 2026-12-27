@@ -352,3 +352,23 @@ let%expect_test "finite differences for both matmul operands" =
     ("crossed rhs" (ok true))
     |}]
 ;;
+
+let%expect_test "finite-difference gradient checks for activations and log reductions" =
+  let check_activation name f = check ~name ~f:(fun x -> sum (f x)) m23 in
+  check_activation "gelu" Value.gelu;
+  [%expect {| (gelu (ok true)) |}];
+  check_activation "silu" Value.silu;
+  [%expect {| (silu (ok true)) |}];
+  check_activation "tanh" Value.tanh;
+  [%expect {| (tanh (ok true)) |}];
+  check_activation "erf" Value.erf;
+  [%expect {| (erf (ok true)) |}];
+  check_activation "logsumexp" (Value.logsumexp ~dims:(`Just [ 1 ]) ~keep_dims:false);
+  [%expect {| (logsumexp (ok true)) |}];
+  check_activation
+    "multi-axis logsumexp"
+    (Value.logsumexp ~dims:(`Just [ -1; 0 ]) ~keep_dims:true);
+  [%expect {| ("multi-axis logsumexp" (ok true)) |}];
+  check_activation "log_softmax" (Value.log_softmax ~dim:(-1));
+  [%expect {| (log_softmax (ok true)) |}]
+;;

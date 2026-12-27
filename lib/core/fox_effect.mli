@@ -7,3 +7,31 @@ type _ Effect.t += Op : Value0.t Op.t -> Value0.t t
 (** Runs [f], interpreting each [Op] effect it performs with [handle]. If [handle] raises,
     the exception is raised at the operation's call site in [f]. *)
 val handle : f:(unit -> 'a) -> handle:(Value0.t Op.t -> Value0.t) -> 'a
+
+module Private : sig
+  (** Attach a linearization to a composite unary function. Ordinary handlers evaluate
+      [primal] with their usual primitive operations. [tangent] must be linear in the
+      input tangent so the existing transpose rules can compute the pullback. *)
+  val custom_jvp
+    :  primal:(Value0.t -> Value0.t)
+    -> tangent:(primal:Value0.t -> Value0.t -> Value0.t)
+    -> Value0.t
+    -> Value0.t
+
+  module Unary_rule : sig
+    type t =
+      { primal : Value0.t -> Value0.t
+      ; tangent : primal:Value0.t -> Value0.t -> Value0.t
+      }
+  end
+
+  (** Ask an enclosing transformation to apply a rule. On [None] the original caller
+      evaluates the primal under its own handlers. *)
+  val forward_jvp : Unary_rule.t -> Value0.t -> Value0.t option
+
+  val handle_jvp
+    :  f:(unit -> 'a)
+    -> handle:(Value0.t Op.t -> Value0.t)
+    -> custom:(Unary_rule.t -> Value0.t -> Value0.t option)
+    -> 'a
+end

@@ -26,6 +26,13 @@ module type S = sig
   val exp : t -> t
   val log : t -> t
   val sigmoid : t -> t
+  val tanh : t -> t
+  val erf : t -> t
+
+  (** Exact Gaussian error linear unit. *)
+  val gelu : t -> t
+
+  val silu : t -> t
   val add : t -> t -> t
   val sub : t -> t -> t
   val mul : t -> t -> t
@@ -120,6 +127,18 @@ module type S = sig
     -> t
 
   val softmax : dim:int -> t -> t
+
+  (** Compute log probabilities directly to avoid underflow. *)
+  val log_softmax : t -> dim:int -> t
+
+  (** Compute the log of the sum of exponentials over [dims] (all axes by default), using
+      a stable shift. Empty slices give negative infinity with a zero tangent. *)
+  val logsumexp
+    :  ?dims:[ `Just of int Nonempty_list.t | `All ]
+    -> ?keep_dims:bool
+    -> t
+    -> t
+
   val broadcast : t -> dims:int iarray -> t
   val scale : t -> float -> t
 

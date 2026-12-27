@@ -137,6 +137,37 @@ include Op.Make_operators (struct
     let shape = shape
   end)
 
+let normalize ~logarithmic ~dim x =
+  let primal =
+    match logarithmic with
+    | true -> log_softmax ~dim
+    | false -> softmax ~dim
+  in
+  if Iarray.mem (dims x) 0 ~equal:Int.equal
+  then primal x
+  else
+    (* The maximum shifts every logit by the same amount. Its derivative cancels,
+       including at ties. Only the weighted mean of the incoming tangent is needed. *)
+    Fox_effect.Private.custom_jvp ~primal x ~tangent:(fun ~primal dx ->
+      let probabilities =
+        match logarithmic with
+        | true -> exp primal
+        | false -> primal
+      in
+      let mean =
+        mul probabilities dx
+        |> sum ~dims:(`Just [ dim ]) ~keep_dims:true
+        |> broadcast ~dims:(dims primal)
+      in
+      let centered = sub dx mean in
+      match logarithmic with
+      | true -> centered
+      | false -> mul probabilities centered)
+;;
+
+let softmax ~dim x = normalize ~logarithmic:false ~dim x
+let log_softmax x ~dim = normalize ~logarithmic:true ~dim x
+
 module Tuple2 = struct
   include Treeable.Tuple2 (T) (T)
 

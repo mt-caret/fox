@@ -2,6 +2,10 @@ open! Core
 open! Fox_core
 open! Expect_test_helpers_core
 
+let torch_reference input ~f =
+  Fox_torch.Pytorch.of_tensor input |> f |> Fox_torch.Pytorch.to_tensor
+;;
+
 let evaluate ~f input =
   let input = Value.of_tensor input in
   let eager = eval ~f:(fun () -> f input) |> Value.to_tensor_exn in
@@ -203,4 +207,187 @@ let%test_unit "empty per-row reads and updates preserve the requested shapes" =
       empty
       ~f:(fun x -> Value.scatter_add_along_axis x ~indices ~dim:1 ~size)
       ~expected:data)
+;;
+
+let%test_unit "stable logarithmic reductions handle large and infinite inputs" =
+  let logits = Tensor.of_list2_exn Float [ [ 1000.; 0. ]; [ 1000.; 1000. ] ] in
+  let log_two = Float.log 2. in
+  check
+    logits
+    ~f:(Value.log_softmax ~dim:(-1))
+    ~expected:(Tensor.of_list2_exn Float [ [ 0.; -1000. ]; [ -.log_two; -.log_two ] ]);
+  check
+    logits
+    ~f:(Value.logsumexp ~dims:(`Just [ 1 ]) ~keep_dims:true)
+    ~expected:(Tensor.of_list2_exn Float [ [ 1000. ]; [ 1000. +. log_two ] ]);
+  let infinite =
+    Tensor.of_list2_exn
+      Float
+      [ [ Float.infinity; 0. ]; [ Float.neg_infinity; Float.neg_infinity ] ]
+  in
+  check
+    infinite
+    ~f:(Value.logsumexp ~dims:(`Just [ 1 ]))
+    ~expected:(Tensor.of_list Float [ Float.infinity; Float.neg_infinity ]);
+  check
+    (Tensor.zeros ~dims:[: 2; 0 :])
+    ~f:(Value.logsumexp ~dims:(`Just [ 1 ]))
+    ~expected:(Tensor.of_list Float [ Float.neg_infinity; Float.neg_infinity ])
+;;
+
+let%test_unit "logsumexp reduces nonadjacent axes or all axes by default" =
+  let input =
+    Tensor.of_list
+      Float
+      [ 1000.; 999.; 2.; 3.; -1000.; -1001.; 998.; 999.; 4.; 5.; -999.; -998. ]
+    |> Tensor.reshape ~dims:[: 2; 3; 2 :]
+  in
+  List.iter [ false; true ] ~f:(fun keep_dims ->
+    let expected dim =
+      torch_reference input ~f:(Torch.Tensor.logsumexp ~dim ~keepdim:keep_dims)
+    in
+    check
+      input
+      ~f:(Value.logsumexp ~dims:(`Just [ -1; 0 ]) ~keep_dims)
+      ~expected:(expected [ 0; 2 ]);
+    check input ~f:(Value.logsumexp ~keep_dims) ~expected:(expected [ 0; 1; 2 ]));
+  let scalar = Tensor.of_lit Float 1000. in
+  check scalar ~f:(fun x -> Value.logsumexp x) ~expected:scalar
+;;
+
+let%test_unit "softmax and log-softmax linearize along the requested axis" =
+  let matrix = Tensor.of_list2_exn Float in
+  let input = matrix [ [ 1000.; 0. ]; [ 1000.; Float.neg_infinity ] ] in
+  let tangent = matrix [ [ 3.; 5. ]; [ 1.; 7. ] ] |> Value.of_tensor in
+  let check_both f ~jvp ~vjp =
+    check
+      input
+      ~f:(fun primal ->
+        let ~value:_, ~tangent = jvp' ~f ~primal ~tangent in
+        tangent)
+      ~expected:(matrix jvp);
+    check input ~f:(fun primal -> snd (vjp' ~f ~primal) tangent) ~expected:(matrix vjp)
+  in
+  (* The first column splits its mass evenly. The second masks the lower row. *)
+  let expected = [ [ 0.5; 0. ]; [ -0.5; 0. ] ] in
+  check_both (Value.softmax ~dim:(-2)) ~jvp:expected ~vjp:expected;
+  check_both
+    (Value.log_softmax ~dim:0)
+    ~jvp:[ [ 1.; 0. ]; [ -1.; 2. ] ]
+    ~vjp:[ [ 1.; -7. ]; [ -1.; 7. ] ];
+  let undefined =
+    matrix [ [ Float.infinity; 0. ]; [ Float.neg_infinity; Float.neg_infinity ] ]
+  in
+  let expected = matrix [ [ Float.nan; Float.nan ]; [ Float.nan; Float.nan ] ] in
+  List.iter
+    [ Value.softmax ~dim:1; Value.log_softmax ~dim:1 ]
+    ~f:(fun f ->
+      check
+        undefined
+        ~f:(fun primal ->
+          let ~value:_, ~tangent = jvp' ~f ~primal ~tangent in
+          tangent)
+        ~expected)
+;;
+
+let%test_unit "a nested JVP differentiates through the softmax probabilities" =
+  let tangent = Tensor.of_list Float [ 1.; 0. ] |> Value.of_tensor in
+  let differentiate f primal =
+    let ~value:_, ~tangent = jvp' ~f ~primal ~tangent in
+    tangent
+  in
+  (* At probabilities [3/4, 1/4], the first component's second derivative is p (1 - p)
+     (1 - 2p). *)
+  check
+    (Tensor.of_list Float [ Float.log 3.; 0. ])
+    ~f:(differentiate (differentiate (Value.softmax ~dim:0)))
+    ~expected:(Tensor.of_list Float [ -0.09375; 0.09375 ])
+;;
+
+let%test_unit "softmax pullbacks use the custom derivative through nested transforms" =
+  let input = Tensor.of_list Float [ Float.log 3.; 0. ] in
+  let direction = Value.of_tensor (Tensor.of_list Float [ 1.; 0. ]) in
+  let first x = Value.sum (Value.mul direction x) in
+  let check_rule f expected =
+    let expected = Tensor.of_list Float [ expected; -.expected ] in
+    let pullback primal = snd (vjp' ~f ~primal) direction in
+    let forward_over_reverse primal =
+      let ~value:_, ~tangent = jvp' ~f:pullback ~primal ~tangent:direction in
+      tangent
+    in
+    let reverse_over_reverse x =
+      grad' ~x ~f:(fun x -> first (grad' ~x ~f:(fun x -> first (f x))))
+    in
+    List.iter [ forward_over_reverse; reverse_over_reverse ] ~f:(fun f ->
+      check input ~f ~expected;
+      (* Differentiating the stabilizing maximum builds a tie mask. Its derivative cancels
+         algebraically, so ordinary finite inputs can hide the fallback. *)
+      let expr = build_expr' ~in_dims:[: 2 :] ~f in
+      List.iter expr.equations ~f:(fun eq ->
+        match eq.op with
+        | Binary (Eq, _, _) -> failwith "Differentiated the stabilizing maximum"
+        | _ -> ()))
+  in
+  check_rule (Value.softmax ~dim:0) (-0.09375);
+  check_rule (Value.log_softmax ~dim:0) (-0.1875)
+;;
+
+let%test_unit "logsumexp on an empty reduced axis is constant" =
+  let input = Tensor.zeros ~dims:[: 2; 0 :] in
+  let tangent = Value.of_tensor input in
+  List.iter [ false; true ] ~f:(fun keep_dims ->
+    let f x = Value.logsumexp x ~dims:(`Just [ -1 ]) ~keep_dims in
+    let dims = if keep_dims then [: 2; 1 :] else [: 2 :] in
+    check
+      input
+      ~f:(fun primal ->
+        let ~value:_, ~tangent = jvp' ~f ~primal ~tangent in
+        tangent)
+      ~expected:(Tensor.zeros ~dims);
+    check input ~f:(fun x -> grad' ~x ~f:(fun x -> Value.sum (f x))) ~expected:input);
+  check
+    (Tensor.zeros ~dims:[: 0; 2 :])
+    ~f:(Value.logsumexp ~dims:(`Just [ 1 ]))
+    ~expected:(Tensor.zeros ~dims:[: 0 :]);
+  let input = Tensor.zeros ~dims:[: 2; 3; 0 :] in
+  let f x = Value.logsumexp x ~dims:(`Just [ 0; -1 ]) in
+  check input ~f ~expected:(Tensor.of_list Float (List.create ~len:3 Float.neg_infinity));
+  check
+    input
+    ~f:(fun primal ->
+      let ~value:_, ~tangent = jvp' ~f ~primal ~tangent:(Value.of_tensor input) in
+      tangent)
+    ~expected:(Tensor.zeros ~dims:[: 3 :]);
+  check
+    input
+    ~f:(fun x -> Value.logsumexp x)
+    ~expected:(Tensor.of_lit Float Float.neg_infinity)
+;;
+
+let%test_unit "Float32 logsumexp shares the gradient at ties and ignores masked entries" =
+  let matrix = Tensor.of_list2_exn Float32 in
+  let inf = Float32.neg_infinity in
+  let input = matrix [ [ 1000.s; 1000.s ]; [ 0.s; inf ]; [ inf; inf ] ] in
+  check
+    input
+    ~f:(fun x ->
+      grad' ~x ~f:(fun x -> Value.logsumexp x ~dims:(`Just [ 1 ]) |> Value.sum))
+    ~expected:(matrix [ [ 0.5s; 0.5s ]; [ 1.s; 0.s ]; [ Float32.nan; Float32.nan ] ])
+;;
+
+let%test_unit "GELU and SiLU match PyTorch at ordinary inputs" =
+  let input = Tensor.of_list Float [ -2.; -0.5; 0.; 0.5; 2. ] in
+  check
+    input
+    ~f:Value.gelu
+    ~expected:(torch_reference input ~f:(Torch.Tensor.gelu ~approximate:"none"));
+  check input ~f:Value.silu ~expected:(torch_reference input ~f:Torch.Tensor.silu)
+;;
+
+let%test_unit "smooth activations handle large magnitudes" =
+  let input = Tensor.of_list Float [ -1000.; 0.; 1000. ] in
+  List.iter [ Value.gelu; Value.silu ] ~f:(fun f ->
+    check input ~f ~expected:(Tensor.of_list Float [ 0.; 0.; 1000. ]));
+  List.iter [ Value.tanh; Value.erf ] ~f:(fun f ->
+    check input ~f ~expected:(Tensor.of_list Float [ -1.; 0.; 1. ]))
 ;;
