@@ -1,6 +1,7 @@
 open! Core
 module Expr = Expr
 module Fox_effect = Fox_effect
+module Matmul_precision = Matmul_precision
 module Op = Op
 module Operators_intf = Operators_intf
 module Shape = Shape

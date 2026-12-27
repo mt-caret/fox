@@ -171,7 +171,7 @@ module Eval = struct
        | Lt -> Tt.lt_tensor a b)
     | Select { mask; on_true; on_false } ->
       Tt.where_self ~condition:(Tt.to_type mask ~type_:Kind.(T Bool)) on_true on_false
-    | Matmul (a, b) -> Tt.matmul a b
+    | Matmul { lhs; rhs; precision = _ } -> Tt.matmul lhs rhs
     | Transpose a -> Tt.transpose a ~dim0:(-2) ~dim1:(-1)
     | Permute { value; axes } -> Tt.permute value ~dims:(Iarray.to_list axes)
     | Sum { value; dims; keep_dims } ->

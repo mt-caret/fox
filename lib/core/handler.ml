@@ -253,7 +253,8 @@ let sum_to_dims cotangent ~dims =
     Value.sum cotangent ~dims:(`Just axes) ~keep_dims:true |> reshape_if_needed ~dims
 ;;
 
-let transpose_matmul ~side var v cotangent =
+let transpose_matmul ~precision ~side var v cotangent =
+  let matmul = Value.matmul ~precision in
   let dims = Expr.Var.dims var in
   let lhs, rhs =
     match side with
@@ -262,8 +263,8 @@ let transpose_matmul ~side var v cotangent =
   in
   match side, lhs, rhs with
   (* A single matrix acting on a vector needs no temporary axes. *)
-  | `Left, [: _ :], [: _; _ :] -> Value.matmul cotangent (Value.transpose v)
-  | `Right, [: _; _ :], [: _ :] -> Value.matmul (Value.transpose v) cotangent
+  | `Left, [: _ :], [: _; _ :] -> matmul cotangent (Value.transpose v)
+  | `Right, [: _; _ :], [: _ :] -> matmul (Value.transpose v) cotangent
   | _ ->
     (* Restore the row and column axes of vector operands before applying dA = dY @ B^T or
        dB = A^T @ dY over the broadcast batch. *)
@@ -272,10 +273,10 @@ let transpose_matmul ~side var v cotangent =
     (match side with
      | `Left ->
        let b = reshape_if_needed v ~dims:shape.rhs in
-       Value.matmul dy (Value.transpose b) |> sum_to_dims ~dims:shape.lhs
+       matmul dy (Value.transpose b) |> sum_to_dims ~dims:shape.lhs
      | `Right ->
        let a = reshape_if_needed v ~dims:shape.lhs in
-       Value.matmul (Value.transpose a) dy |> sum_to_dims ~dims:shape.rhs)
+       matmul (Value.transpose a) dy |> sum_to_dims ~dims:shape.rhs)
     |> reshape_if_needed ~dims
 ;;
 
@@ -348,10 +349,16 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~checkpointed 
                ~ct_env
                var
                (Value.select ~mask ~on_true:zero ~on_false:cotangent))
-        | Matmul (Var var, Value v) ->
-          accum_gradient ~ct_env var (transpose_matmul ~side:`Left var v cotangent)
-        | Matmul (Value v, Var var) ->
-          accum_gradient ~ct_env var (transpose_matmul ~side:`Right var v cotangent)
+        | Matmul { lhs = Var var; rhs = Value v; precision } ->
+          accum_gradient
+            ~ct_env
+            var
+            (transpose_matmul ~precision ~side:`Left var v cotangent)
+        | Matmul { lhs = Value v; rhs = Var var; precision } ->
+          accum_gradient
+            ~ct_env
+            var
+            (transpose_matmul ~precision ~side:`Right var v cotangent)
         | Transpose (Var var) -> accum_gradient ~ct_env var (Value.transpose cotangent)
         | Permute { value = Var var; axes } ->
           Value.permute cotangent ~axes:(Op.inverse_permutation_exn axes)

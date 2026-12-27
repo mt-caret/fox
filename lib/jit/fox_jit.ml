@@ -326,7 +326,7 @@ let xla_subcomp
            | Lt -> Openxla.Op.lt a b)
         | Select { mask = mask, _; on_true = on_true, _; on_false = on_false, _ } ->
           Openxla.Op.select ~mask ~on_true ~on_false
-        | Matmul ((a, _), (b, _)) -> Openxla.Op.matmul a b
+        | Matmul { lhs = a, _; rhs = b, _; precision } -> Openxla.Op.matmul ~precision a b
         | Transpose (a, shape) ->
           let rank = Iarray.length (Shape.dims shape) in
           Openxla.Op.transpose_iarray a (Op.transpose_axes ~rank)

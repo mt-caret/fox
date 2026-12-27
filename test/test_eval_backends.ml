@@ -181,7 +181,11 @@ module Op = struct
         ; on_true : 'value
         ; on_false : 'value
         }
-    | Matmul of 'value * 'value
+    | Matmul of
+        { lhs : 'value
+        ; rhs : 'value
+        ; precision : [ `Default | `High | `Highest ]
+        }
     | Transpose of 'value
     | Permute of
         { value : 'value
@@ -331,19 +335,19 @@ let op_generator ~values_by_shape =
         | _ -> choose values
       in
       Some (Op.Select { mask; on_true; on_false })
-    | Matmul ((), ()) ->
+    | Matmul { lhs = (); rhs = (); precision } ->
       let shapes = Map.keys values_by_shape in
       (match
          List.cartesian_product shapes shapes
          |> List.filter ~f:(fun (lhs, rhs) ->
-           Fox_core.Op.infer_shape (Matmul (lhs, rhs)) |> Or_error.is_ok)
+           Fox_core.Op.infer_shape (Matmul { lhs; rhs; precision }) |> Or_error.is_ok)
        with
        | [] -> return None
        | pairs ->
          let%bind lhs, rhs = choose pairs in
          let%map lhs = Map.find_exn values_by_shape lhs |> choose
          and rhs = Map.find_exn values_by_shape rhs |> choose in
-         Some (Op.Matmul (lhs, rhs)))
+         Some (Op.Matmul { lhs; rhs; precision }))
     | Transpose () ->
       (match
          Map.keys values_by_shape

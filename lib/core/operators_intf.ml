@@ -63,16 +63,20 @@ module type S = sig
 
   (** Multiplies matrices on their last two axes. Leading axes broadcast from the right. A
       vector on the left acts as a row, and one on the right as a column. The temporary
-      axes are removed from the result, so two vectors give a scalar. *)
-  val matmul : t -> t -> t
+      axes are removed from the result, so two vectors give a scalar.
+
+      [precision] defaults to [`Default]. It controls the XLA dot in both the forward and
+      differentiated computations. Input and output types are unchanged. Eager and Torch
+      execution use their usual arithmetic for all settings. *)
+  val matmul : ?precision:Matmul_precision.t -> t -> t -> t
 
   (** Round Float32 to bfloat16 precision, nearest with ties to even. Storage and tangents
       are Float32. Differentiation treats rounding as the identity. *)
   val round_bf16 : t -> t
 
   (** Round both inputs with [round_bf16] before a Float32 matmul. Accumulation and
-      results remain Float32. The backend chooses the physical dot kernel. *)
-  val matmul_bf16 : t -> t -> t
+      results remain Float32. [precision] applies to the dot as in [matmul]. *)
+  val matmul_bf16 : ?precision:Matmul_precision.t -> t -> t -> t
 
   (** Swaps the final two axes, preserving any leading batch axes. Requires rank >= 2. *)
   val transpose : t -> t
