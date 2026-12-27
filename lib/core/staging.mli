@@ -9,8 +9,8 @@ val create : unit -> t
 val fresh_var : t -> shape:Shape.t -> Expr.Var.t
 val value_of_var : t -> Expr.Var.t -> Value.t
 
-(** Resolve a value by identity, hoisting concrete constants and rejecting traced values
-    from other scopes. *)
+(** Resolve local bindings by identity. Hoist other values as captures, including
+    values from an enclosing transformation when interpreting the expression. *)
 val intern_value : t -> Value.t -> Value.t Expr.Atom.t
 
 val handle : t -> f:(unit -> 'a) -> 'a
