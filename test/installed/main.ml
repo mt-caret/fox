@@ -15,3 +15,12 @@ let () =
   [%test_eq: float] (Value.to_float_exn compiled.x) 6.;
   assert (not (Fox_jit.is_device compiled.x))
 ;;
+
+let () =
+  let vector xs = Tensor.of_list Float xs |> Value.of_tensor in
+  let weight = Tensor.of_list2_exn Float [ [ 2. ]; [ 3. ] ] |> Value.of_tensor in
+  let project = Fox.jit ~result:`Host (Fox_nn.linear ()) in
+  let x = vector [ 1.; 2. ] in
+  let projected = project ~weight ~bias:(vector [ 1. ]) x in
+  [%test_eq: float] (Tensor.get_exn Float (Value.to_tensor_exn projected) [: 0 :]) 9.
+;;

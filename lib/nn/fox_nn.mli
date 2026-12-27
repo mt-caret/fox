@@ -1,0 +1,72 @@
+(** Neural network layers with explicit parameter tensors. All functions support eager
+    execution, automatic differentiation and JIT tracing. Apply static options and [()]
+    before passing a layer to a transformation, as in [Fox.jit (Fox_nn.linear ())]. *)
+
+open! Core
+open! Fox_core
+
+(** Project the last axis using a matrix of shape [input_width, output_width] and
+    optionally add a vector of length [output_width]. The projection shares one matrix
+    across all leading axes. [out_type] and [precision] are forwarded to [Value.matmul].
+    The bias must match the result type. *)
+val%fox linear
+  :  ?out_type:(Type.Packed.t[@static])
+  -> ?precision:(Matmul_precision.t[@static])
+  -> (unit[@static])
+  -> ?bias:(Value.t[@shape [ outputs ]])
+  -> weight:(Value.t[@shape [ inputs; outputs ]])
+  -> (Value.t[@shape prefix @ [ inputs ]])
+  -> (Value.t[@shape prefix @ [ outputs ]])
+
+(** Look up rows of a [vocabulary, width] matrix with an Int64 tensor of any rank.
+    Repeated rows accumulate their gradients. *)
+val%fox embedding
+  :  weight:(Value.t[@shape [ vocabulary; width ]])
+  -> (Value.t[@shape prefix])
+  -> (Value.t[@shape prefix @ [ width ]])
+
+(** Normalize each row over the last axis, using population variance and [eps] (default
+    1e-5) inside the square root. Optional gain and bias are vectors matching the last
+    axis. *)
+val%fox layer_norm
+  :  ?eps:(float[@static])
+  -> (unit[@static])
+  -> ?weight:(Value.t[@shape [ width ]])
+  -> ?bias:(Value.t[@shape [ width ]])
+  -> (Value.t[@shape prefix @ [ width ]])
+  -> (Value.t[@shape prefix @ [ width ]])
+
+(** Normalized attention weights before multiplying by the values. *)
+val%fox attention_weights
+  :  ?precision:(Matmul_precision.t[@static])
+  -> ?causal:(bool[@static])
+  -> (unit[@static])
+  -> query:(Value.t[@shape batch @ [ queries; depth ]])
+  -> key:(Value.t[@shape batch @ [ keys; depth ]])
+  -> (Value.t[@shape batch @ [ queries; keys ]])
+
+(** Attention over the penultimate axis. The leading dimensions, including any head
+    dimension, must match. Query and key have the same depth. Key and value have the same
+    sequence length. With [causal=true], query [i] attends to keys [0..i]. [precision]
+    applies to both matrix products. *)
+val%fox scaled_dot_product_attention
+  :  ?precision:(Matmul_precision.t[@static])
+  -> ?causal:(bool[@static])
+  -> (unit[@static])
+  -> query:(Value.t[@shape batch @ [ queries; depth ]])
+  -> key:(Value.t[@shape batch @ [ keys; depth ]])
+  -> value:(Value.t[@shape batch @ [ keys; width ]])
+  -> (Value.t[@shape batch @ [ queries; width ]])
+
+(** Preserve NaNs and use a zero derivative at both zero and NaN. *)
+val%fox relu : (Value.t[@shape dims]) -> (Value.t[@shape dims])
+
+(** Use the tanh approximation by default. [~approximate:false] uses the erf formula from
+    [Value.gelu]. *)
+val%fox gelu
+  :  ?approximate:(bool[@static])
+  -> (unit[@static])
+  -> (Value.t[@shape dims])
+  -> (Value.t[@shape dims])
+
+val%fox silu : (Value.t[@shape dims]) -> (Value.t[@shape dims])

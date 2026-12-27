@@ -57,7 +57,8 @@ the precision of `x`. Mixing precisions raises an error.
 Use `Value.cast x Bfloat16` to store weights in two bytes per element on the
 host and device. With two Bfloat16 inputs, `Value.matmul` accumulates in
 Float32 and returns Bfloat16 by default. Request a Float32 result explicitly
-to keep the extra precision.
+to keep the extra precision. `Fox_nn.linear` also accepts `~out_type`, and
+its bias must match the output type.
 
 ```ocaml
 Value.matmul ~out_type:(T Float32) (Value.cast x Bfloat16) (Value.cast w Bfloat16)

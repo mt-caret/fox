@@ -6,6 +6,11 @@
   `val%fox` in the interface. Give tensor inputs and results `[@shape ...]`
   contracts. Reuse dimension names to express relationships between arguments.
   Use `[@shape []]` for scalars and a named prefix for arbitrary leading axes.
+- Label arguments of the same type by role, especially where swapping them
+  would silently change the result. For tuples with multiple fields of the
+  same type, label those fields in the type, value and destructuring pattern.
+  For example, use `~values, ~indices` for the result of `Value.top_k`.
+  Both `let%fox` and `val%fox` support labelled arguments and tuple fields.
 - Use `[@static]` for configuration fixed before tracing. Keep weights, batches,
   random masks and changing scalars explicit inputs. If optional static
   arguments need a positional argument to resolve defaults, use a static `()`.

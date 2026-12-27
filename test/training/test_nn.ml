@@ -1,0 +1,298 @@
+open! Core
+open! Fox_core
+open! Expect_test_helpers_core
+
+let vector xs = Value.of_tensor (Tensor.of_list Float xs)
+let matrix xs = Value.of_tensor (Tensor.of_list2_exn Float xs)
+
+let check actual expected =
+  if not
+       (Tensor.allclose
+          ~equal_nan:true
+          (Value.to_tensor_exn actual)
+          (Value.to_tensor_exn expected))
+  then raise_s [%message (expected : Value.t) (actual : Value.t)]
+;;
+
+let show_pair ~eager ~jit =
+  check jit eager;
+  print_s [%sexp (jit : Value.t)]
+;;
+
+let%expect_test "a tied embedding matrix receives gradients from repeated row lookups" =
+  let weight = matrix [ [ 0.; 1. ]; [ 2.; 3. ] ] in
+  let indices = Value.indices [: 0; 1; 0 :] in
+  let gradient =
+    eval ~f:(fun () ->
+      grad' ~x:weight ~f:(fun weight ->
+        (Fox_nn.embedding [@fox]) ~weight indices |> Value.sum))
+  in
+  print_s [%sexp (Value.to_tensor_exn gradient : Tensor.t)];
+  [%expect {|
+    ((2 2)
+     (1 1))
+    |}]
+;;
+
+let%expect_test "causal attention shares a mask but respects per-head values" =
+  let dims = [: 1; 2; 2; 1 :] in
+  let query = Value.of_tensor (Tensor.zeros ~dims) in
+  let attention = Fox_nn.scaled_dot_product_attention ~causal:true () in
+  let run = Fox.jit ~result:`Host attention in
+  let reshape xs = Tensor.reshape (Tensor.of_list Float xs) ~dims |> Value.of_tensor in
+  let x = reshape [ 2.; 4.; -5.; 1. ] in
+  show_pair
+    ~eager:(eval ~f:(fun () -> (attention [@fox]) ~query ~key:query ~value:x))
+    ~jit:(run ~query ~key:query ~value:x);
+  [%expect
+    {|
+    (Tensor
+      ((
+        ((2)  (3))
+        ((-5) (-2))))
+      (dims (1 2 2 1))
+      (type_ Float))
+    |}]
+;;
+
+let%expect_test "linear and layer norm validate their feature dimensions" =
+  let x = vector [ 2.; 4. ] in
+  let invalid f = require_does_raise (fun () -> eval ~f) in
+  invalid (fun () -> (Fox_nn.linear () [@fox]) ~weight:x x);
+  [%expect
+    {|
+    (src/exn.ml.Reraised "Fox function linear" (
+      "Fox rank mismatch"
+      (path weight)
+      (prefix ())
+      (expected (
+        (Var inputs)
+        (Var outputs)))
+      (actual (2))))
+    |}];
+  invalid (fun () -> (Fox_nn.layer_norm () [@fox]) ~bias:(vector [ 1. ]) x);
+  [%expect
+    {|
+    (src/exn.ml.Reraised
+     "Fox function layer_norm"
+     ("Fox shape mismatch"
+       (path x)
+       (axis 0)
+       (dim (Var width))
+       (expected 1)
+       (actual   2)))
+    |}]
+;;
+
+let%expect_test "the ReLU gradient is zero at and below zero" =
+  let gradient =
+    eval ~f:(fun () ->
+      grad' ~x:(vector [ -1.; 0.; 1. ]) ~f:(fun x -> (Fox_nn.relu [@fox]) x |> Value.sum))
+  in
+  print_s [%message "" ~relu_gradient:(Value.to_tensor_exn gradient : Tensor.t)];
+  [%expect {| (relu_gradient (0 0 1)) |}]
+;;
+
+let%expect_test "linear uses one matrix product across all leading dimensions" =
+  let weight = matrix [ [ 1.; 0.; 1. ]; [ 0.; 2.; 1. ] ] in
+  let f x = (Fox_nn.linear () [@fox]) ~weight x in
+  let expr = build_expr' ~f ~in_dims:[: 2; 3; 4; 2 :] in
+  let products =
+    List.filter_map expr.equations ~f:(fun eq ->
+      match eq.op with
+      | Matmul _ -> Some (List.map (Op.to_list eq.op) ~f:Expr.Atom.dims)
+      | _ -> None)
+  in
+  print_s [%sexp (products : int iarray list list)];
+  [%expect {|
+    ((
+      (24 2)
+      (2  3)))
+    |}]
+;;
+
+let%expect_test "linear restores leading axes and sums shared parameter gradients" =
+  let module Input = Treeable.Tuple2 (Value) (Value.Tuple2) in
+  let module Out = Treeable.Tuple2 (Value) (Input) in
+  let reshape dims xs =
+    Tensor.reshape (Tensor.of_list Float xs) ~dims |> Value.of_tensor
+  in
+  let dims = [: 2; 1; 2; 2 :] in
+  let x = reshape dims [ 1.; 2.; 3.; 4.; 5.; 6.; 7.; 8. ] in
+  let weight = matrix [ [ 1.; 0.; 1. ]; [ 0.; 2.; 1. ] ] in
+  let bias = vector [ 1.; 2.; -1. ] in
+  let f primals =
+    let f (x, (weight, bias)) = (Fox_nn.linear () [@fox]) ~weight ~bias x in
+    let y, pullback = vjp (module Input) (module Value) ~f ~primals in
+    y, pullback (Value.broadcast (Value.of_float 1.) ~dims:(Value.dims y))
+  in
+  let run =
+    Fox_jit.jit (module Input) (module Out) ~result:`Host ~f () |> Staged.unstage
+  in
+  let inputs = x, (weight, bias) in
+  let y, (dx, (dw, db)) = run inputs in
+  let y', (dx', (dw', db')) = eval ~f:(fun () -> f inputs) in
+  check y y';
+  check dx dx';
+  check dw dw';
+  check db db';
+  print_s [%message (y : Value.t) (dx : Value.t) (dw : Value.t) (db : Value.t)];
+  [%expect
+    {|
+    ((y (
+       Tensor
+       ((((2 6  2)  (4 10 6)))
+        (((6 14 10) (8 18 14))))
+       (dims (2 1 2 3))
+       (type_ Float)))
+     (dx (
+       Tensor
+       ((((2 3) (2 3)))
+        (((2 3) (2 3))))
+       (dims (2 1 2 2))
+       (type_ Float)))
+     (dw (
+       Tensor
+       ((16 16 16)
+        (20 20 20))
+       (dims (2 3))
+       (type_ Float)))
+     (db (Tensor (4 4 4) (dims (3)) (type_ Float))))
+    |}]
+;;
+
+let%expect_test "linear supports vectors, matrices and empty dimensions" =
+  let zeros dims = Value.of_tensor (Tensor.zeros ~dims) in
+  let f (x, weight) = (Fox_nn.linear () [@fox]) ~weight x in
+  let run =
+    Fox_jit.jit (module Value.Tuple2) (module Value) ~result:`Host ~f () |> Staged.unstage
+  in
+  let show ~dims ~weight =
+    let inputs = zeros dims, zeros weight in
+    let y = run inputs in
+    let eager = eval ~f:(fun () -> f inputs) in
+    let expected = Tensor.zeros ~dims:(Value.dims y) in
+    List.iter [ y; eager ] ~f:(fun result ->
+      require (Tensor.allclose (Value.to_tensor_exn result) expected));
+    print_s
+      [%message
+        (dims : int iarray) (weight : int iarray) ~output:(Value.dims y : int iarray)]
+  in
+  show ~dims:[: 2 :] ~weight:[: 2; 3 :];
+  [%expect {| ((dims (2)) (weight (2 3)) (output (3))) |}];
+  show ~dims:[: 4; 2 :] ~weight:[: 2; 3 :];
+  [%expect {|
+    ((dims   (4 2))
+     (weight (2 3))
+     (output (4 3)))
+    |}];
+  show ~dims:[: 2; 0; 2 :] ~weight:[: 2; 3 :];
+  [%expect {| ((dims (2 0 2)) (weight (2 3)) (output (2 0 3))) |}];
+  show ~dims:[: 2; 4; 0 :] ~weight:[: 0; 3 :];
+  [%expect {| ((dims (2 4 0)) (weight (0 3)) (output (2 4 3))) |}];
+  show ~dims:[: 2; 4; 2 :] ~weight:[: 2; 0 :];
+  [%expect {| ((dims (2 4 2)) (weight (2 0)) (output (2 4 0))) |}]
+;;
+
+let%expect_test "linear and both attention products preserve their requested precision" =
+  let weight = matrix [ [ 1.; 0. ]; [ 0.; 1. ] ] in
+  let f x =
+    let x = (Fox_nn.linear ~precision:`High () [@fox]) ~weight x in
+    (Fox_nn.scaled_dot_product_attention ~precision:`Highest () [@fox])
+      ~query:x
+      ~key:x
+      ~value:x
+  in
+  let expr = build_expr' ~f ~in_dims:[: 2; 3; 2 :] in
+  let products =
+    List.filter_map expr.equations ~f:(fun eq ->
+      match eq.op with
+      | Matmul { precision; lhs = _; rhs = _; out_type = _ } -> Some precision
+      | _ -> None)
+  in
+  print_s [%sexp (products : Matmul_precision.t list)];
+  [%expect {| (High Highest Highest) |}]
+;;
+
+let%expect_test "exact and approximate GELU and SiLU" =
+  let x = Value.of_float 2. in
+  let show activation =
+    let value = Fox.jit ~result:`Host activation x |> Value.to_float_exn in
+    printf "%.10f\n" value
+  in
+  show (Fox_nn.gelu ());
+  [%expect {| 1.9545976941 |}];
+  show (Fox_nn.gelu ~approximate:false ());
+  [%expect {| 1.9544997361 |}];
+  show Fox_nn.silu;
+  [%expect {| 1.7615941560 |}]
+;;
+
+let%expect_test "ReLU propagates NaNs in Float32 while the tangent stays zero" =
+  let x = Value.of_float ~type_:Float32 Float.nan in
+  let run = Fox.jit ~result:`Host Fox_nn.relu in
+  show_pair ~eager:(eval ~f:(fun () -> (Fox_nn.relu [@fox]) x)) ~jit:(run x);
+  [%expect {| (Tensor NAN Float32) |}];
+  let grad = Fox.jit ~result:`Host (Fox.grad Fox_nn.relu) in
+  print_s [%message "" ~gradient:(grad x : Value.t)];
+  [%expect {| (gradient (Tensor 0 Float32)) |}]
+;;
+
+let%expect_test "layer norm normalizes the final axis and validates epsilon at input \
+                 precision"
+  =
+  let x = matrix [ [ 1.; 3. ]; [ -4.; -4. ] ] in
+  let norm = Fox_nn.layer_norm ~eps:3. () in
+  let run = Fox.jit ~result:`Host norm in
+  show_pair ~eager:(eval ~f:(fun () -> (norm [@fox]) x)) ~jit:(run x);
+  [%expect
+    {|
+    (Tensor
+      ((-0.5 0.5)
+       (0    0))
+      (dims (2 2))
+      (type_ Float))
+    |}];
+  let x =
+    Value.of_float ~type_:Float32 0.
+    |> fun x -> eval ~f:(fun () -> Value.broadcast x ~dims:[: 2 :])
+  in
+  List.iter [ 1e-46; 1e39 ] ~f:(fun eps ->
+    require_does_raise (fun () ->
+      eval ~f:(fun () -> (Fox_nn.layer_norm ~eps () [@fox]) x));
+    [%expect
+      {| (Invalid_argument "Fox_nn.layer_norm: eps must be finite and positive") |}])
+;;
+
+let%expect_test "cross attention scales logits by the square root of key depth" =
+  let query = matrix [ [ 1.; 1. ] ] in
+  let key = matrix [ [ 0.; 0. ]; [ Float.sqrt 2.; 0. ] ] in
+  let value = matrix [ [ 0. ]; [ 1. ] ] in
+  let run = Fox.jit ~result:`Host (Fox_nn.scaled_dot_product_attention ()) in
+  let result = run ~query ~key ~value |> Value.to_tensor_exn in
+  printf "%.11f\n" (Tensor.get_exn Float result [: 0; 0 :]);
+  [%expect {| 0.73105857863 |}]
+;;
+
+let%expect_test "linear keeps Float32 products and bias for Bfloat16 matrices and batches"
+  =
+  let values dims =
+    Tensor.of_list Bfloat16 (List.map [ 1.; 1.015625 ] ~f:Bfloat16.of_float)
+    |> Tensor.reshape ~dims
+    |> Value.of_tensor
+  in
+  let weight = values [: 2; 1 :] in
+  let bias = Value.of_tensor (Tensor.of_list Float32 [ 0.5s ]) in
+  let linear = Fox_nn.linear ~out_type:(T Float32) () in
+  let run = Fox.jit ~result:`Host linear in
+  let show dims =
+    let x = values dims in
+    show_pair
+      ~eager:(eval ~f:(fun () -> (linear [@fox]) ~bias ~weight x))
+      ~jit:(run ~bias ~weight x)
+  in
+  show [: 1; 2 :];
+  [%expect {| (Tensor ((2.53149414)) (dims (1 1)) (type_ Float32)) |}];
+  show [: 1; 1; 2 :];
+  [%expect {| (Tensor (((2.53149414))) (dims (1 1 1)) (type_ Float32)) |}]
+;;
