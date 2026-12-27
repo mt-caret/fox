@@ -1,6 +1,6 @@
 (library
  (name fox_datasets)
  (inline_tests)
- (libraries core core_unix)
+ (libraries core expect_test_helpers_core core_unix)
  (preprocess
   (pps ppx_jane)))

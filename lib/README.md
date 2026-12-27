@@ -80,7 +80,8 @@ and `second_moment`. The two bias corrections carry the same moment labels.
 Compile AdamW using
 `let update = Fox.jit (Opt.adamw ~weight_decay:0.1 ())`. Pass the tensors
 to `update ~learning_rate ~corrections ~gradients state`. Each
-update returns a new state that can replace a donated input.
+update returns a new state that can replace a donated input. The
+[example runner](../example/run_training.ml) shows the full loop.
 
 To resume, save the state with its completed step count and seed. On load,
 pass a template tree as `~like` so the loader can validate field names,

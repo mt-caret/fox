@@ -1,7 +1,6 @@
 open! Core
 open! Fox_core
 open! Fox_datasets
-open! Fox_models
 
 module Dataset = struct
   type t =
@@ -34,8 +33,8 @@ module Dataset = struct
         ; test_labels = read "mnist/t10k-labels-idx1-ubyte" 8
         }
     in
-    ( of_bytes ~images:data.train_images ~labels:data.train_labels
-    , of_bytes ~images:data.test_images ~labels:data.test_labels )
+    ( ~train:(of_bytes ~images:data.train_images ~labels:data.train_labels)
+    , ~test:(of_bytes ~images:data.test_images ~labels:data.test_labels) )
   ;;
 
   let print { x; y } ~i =
@@ -69,15 +68,15 @@ module Model = struct
   [@@deriving fox, sexp_of]
 
   let create ~rng =
-    let weights inputs outputs =
+    let weights ~inputs ~outputs =
       let std = Float.sqrt (2. /. Float.of_int (inputs + outputs)) in
       Tensor.normal ~dims:[: inputs; outputs :] ~std ~rng () |> Value.of_tensor
     in
-    { h1 = weights 784 128
+    { h1 = weights ~inputs:784 ~outputs:128
     ; b1 = Tensor.zeros ~dims:[: 128 :] |> Value.of_tensor
-    ; h2 = weights 128 64
+    ; h2 = weights ~inputs:128 ~outputs:64
     ; b2 = Tensor.zeros ~dims:[: 64 :] |> Value.of_tensor
-    ; h3 = weights 64 10
+    ; h3 = weights ~inputs:64 ~outputs:10
     ; b3 = Tensor.zeros ~dims:[: 10 :] |> Value.of_tensor
     }
   ;;
@@ -123,11 +122,24 @@ end
 
 let%fox loss
   (model : Model.t)
-  (x : (Value.t[@shape [ batch; 784 ]]))
-  (y : (Value.t[@shape [ batch; 10 ]]))
+  ~(x : (Value.t[@shape [ batch; 784 ]]))
+  ~(y : (Value.t[@shape [ batch; 10 ]]))
   : (Value.t[@shape []])
   =
-  (Training.cross_entropy [@fox]) ((Model.run [@fox]) model ~x) y
+  (Fox_loss.cross_entropy [@fox]) ~targets:y ((Model.run [@fox]) model ~x)
+;;
+
+let%fox evaluate
+  (model : Model.t)
+  ~(x : (Value.t[@shape [ batch; 784 ]]))
+  ~(y : (Value.t[@shape [ batch; 10 ]]))
+  : loss:(Value.t[@shape []]) * accuracy:(Value.t[@shape []])
+  =
+  let logits = (Model.run [@fox]) model ~x in
+  let targets = Value.argmax y ~dim:(-1) in
+  let loss = (Fox_loss.cross_entropy [@fox]) ~targets:y logits in
+  let accuracy = (Fox_loss.Sparse.accuracy () [@fox]) ~targets logits in
+  ~loss, ~accuracy
 ;;
 
 let seed = 42
@@ -143,7 +155,7 @@ let%fox loss_and_grad
   let step =
     Fox.grad_and_value
       [%fox
-        fun [@name "objective"] (params : Model.t) : Value.t -> (loss [@fox]) params x y]
+        fun [@name "objective"] (params : Model.t) : Value.t -> (loss [@fox]) params ~x ~y]
   in
   let ~value:loss, ~gradient = (step [@fox]) model in
   ~loss, ~gradient
@@ -157,7 +169,7 @@ let%fox train_step
   (model : Model.t)
   ~(x : (Value.t[@shape [ batch; 784 ]]))
   ~(y : (Value.t[@shape [ batch; 10 ]]))
-  : Model.t * ((Value.t[@shape []]) * (Value.t[@shape []]))
+  : model:Model.t * loss:(Value.t[@shape []]) * mean_squared_gradient:(Value.t[@shape []])
   =
   let ~loss, ~gradient = (loss_and_grad [@fox]) model ~x ~y in
   let means =
@@ -167,7 +179,7 @@ let%fox train_step
     List.reduce_exn means ~f:Value.add
     |> Value.scale _ (1. /. Float.of_int (List.length means))
   in
-  update model ~gradient, (loss, mean_squared_gradient)
+  ~model:(update model ~gradient), ~loss, ~mean_squared_gradient
 ;;
 
 let with_training ~client initial ~f =
@@ -192,14 +204,16 @@ let with_training ~client initial ~f =
       List.iter !uploaded ~f:Fox_jit.release;
       raise exn
   in
-  let step (x, y) =
-    let next, (loss, mean_squared_gradient) = run !model ~x ~y in
+  let step (~x, ~y) =
+    let ~model:next, ~loss, ~mean_squared_gradient = run !model ~x ~y in
     model := next;
     Exn.protect
       ~finally:(fun () ->
         Fox_jit.release loss;
         Fox_jit.release mean_squared_gradient)
-      ~f:(fun () -> Value.to_float_exn loss, Value.to_float_exn mean_squared_gradient)
+      ~f:(fun () ->
+        ( ~loss:(Value.to_float_exn loss)
+        , ~mean_squared_gradient:(Value.to_float_exn mean_squared_gradient) ))
   in
   Exn.protect
     ~finally:(fun () -> List.iter (Model.to_list !model) ~f:Fox_jit.release)
@@ -217,13 +231,20 @@ let check_updates ~client initial =
     Tensor.init Float ~dims:[: 8; 10 :] ~f:(fun i -> if i.:(0) = i.:(1) then 1. else 0.)
     |> Value.of_tensor
   in
+  (* Tied logits predict class zero, the first of the eight labels above. *)
+  let uniform =
+    Model.map initial ~f:(fun w -> Tensor.zeros ~dims:(Value.dims w) |> Value.of_tensor)
+  in
+  let ~loss, ~accuracy = Fox.jit ~client ~result:`Host evaluate uniform ~x ~y in
+  assert (Float.(abs (Value.to_float_exn loss - log 10.) < 1e-8));
+  [%test_eq: float] (Value.to_float_exn accuracy) 0.125;
   with_training ~client initial ~f:(fun ~model ~step ~transfers ->
     let initial_elements = Fox_jit.Transfers.uploaded_elements transfers in
     let reference = ref initial in
     for _ = 1 to 3 do
       let ~loss:expected, ~gradient = host_grad !reference ~x ~y in
       reference := eval ~f:(fun () -> update !reference ~gradient);
-      let loss, mean_squared_gradient = step (x, y) in
+      let ~loss, ~mean_squared_gradient = step (~x, ~y) in
       assert (Float.is_finite mean_squared_gradient);
       assert (Float.(abs (loss - Value.to_float_exn expected) < 1e-8))
     done;
@@ -243,7 +264,7 @@ let check_updates ~client initial =
 ;;
 
 let train ~client ~download initial =
-  let train, test = Dataset.load ~download in
+  let ~train, ~test = Dataset.load ~download in
   print_s [%sexp (train : Dataset.t)];
   print_s [%sexp (test : Dataset.t)];
   Dataset.print train ~i:0;
@@ -263,25 +284,18 @@ let train ~client ~download initial =
           if label = index.:(1) then 1. else 0.)
       |> Value.of_typed_tensor
     in
-    x, y
-  in
-  let%fox evaluate
-    (model : Model.t)
-    ~(x : (Value.t[@shape [ batch; 784 ]]))
-    ~(y : (Value.t[@shape [ batch; 10 ]]))
-    : (Value.t[@shape []]) * (Value.t[@shape [ batch; 10 ]])
-    =
-    let logits = (Model.run [@fox]) model ~x in
-    (Training.cross_entropy [@fox]) logits y, logits
+    ~x, ~y
   in
   let evaluate = Fox.jit ~client ~result:`Host evaluate in
-  let eval_x, eval_y = batch_values ~images:test.x ~labels:test.y in
+  let ~x:eval_x, ~y:eval_y = batch_values ~images:test.x ~labels:test.y in
   with_training ~client initial ~f:(fun ~model ~step ~transfers:_ ->
     let print_dataset_loss () =
-      let loss, logits = evaluate !model ~x:eval_x ~y:eval_y in
-      let accuracy = Training.accuracy logits ~targets:eval_y in
+      let ~loss, ~accuracy = evaluate !model ~x:eval_x ~y:eval_y in
       print_s
-        [%message "MNIST test" ~loss:(Value.to_float_exn loss : float) (accuracy : float)]
+        [%message
+          "MNIST test"
+            ~loss:(Value.to_float_exn loss : float)
+            ~accuracy:(Value.to_float_exn accuracy : float)]
     in
     let n = Dataset.length train in
     for i = 0 to ((n + batch_size - 1) / batch_size) - 1 do
@@ -293,7 +307,7 @@ let train ~client ~download initial =
           ~images:(Tensor.sub_left train.x ~pos ~len)
           ~labels:(Tensor.sub_left train.y ~pos ~len)
       in
-      let loss, mean_squared_gradient = step batch in
+      let ~loss, ~mean_squared_gradient = step batch in
       print_s [%message (loss : float) (mean_squared_gradient : float)]
     done;
     print_dataset_loss ())

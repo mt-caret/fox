@@ -54,37 +54,41 @@ let check_direction ~forward ~features ~gradient =
         "Gradient disagrees with central differences"
           (derivative : float)
           (finite_difference : float)];
-  derivative, finite_difference
+  ~derivative, ~finite_difference
 ;;
 
-let check_inference input_type ~split (model : _ Model.t) ~client =
+let check_inference (type a) ~split (model : a Model.t) ~client =
   let bind_indices input =
-    let features, pack = split input in
-    features, Fn.compose model.forward pack
+    let ~features, ~pack = split input in
+    ~features, ~forward:(Fn.compose (model.forward [@fox]) pack)
   in
-  let f input =
+  let input_spec = Fox.Fn.input model.forward in
+  let output_spec = Fox.Fn.output model.forward in
+  let%fox f (input : (a[@fox.spec input_spec]))
+    : logits:(Value.t[@fox.spec output_spec]) * gradient:Value.t
+    =
     (* Bind the indices inside the trace so they remain runtime inputs to the JIT. Pulling
        back ones differentiates the sum of all logits. *)
-    let primal, forward = bind_indices input in
+    let ~features:primal, ~forward = bind_indices input in
     let logits, pullback = vjp' ~primal ~f:forward in
     let ones = Value.broadcast (Value.of_float 1.) ~dims:(Value.dims logits) in
-    logits, pullback ones
+    ~logits, ~gradient:(pullback ones)
   in
-  let logits, gradient = eval ~f:(fun () -> f model.input) in
+  let ~logits, ~gradient = eval ~f:(fun () -> (f [@fox]) model.input) in
   let check_logits backend =
     check_tensor ~backend ~name:"logits" ~expected:model.expected
   in
   check_logits "eager" logits;
   let gradient = Value.to_tensor_exn gradient in
-  let check backend (logits, actual_gradient) =
+  let check backend (~logits, ~gradient:actual_gradient) =
     check_logits backend logits;
     check_tensor ~backend ~name:"gradient" ~expected:gradient actual_gradient
   in
-  Check_torch.run ~check ~f:(fun () -> f model.input);
-  let jit = Staged.unstage (Fox_jit.jit input_type (module Value.Tuple2) ~client ~f ()) in
+  Check_torch.run ~check ~f:(fun () -> (f [@fox]) model.input);
+  let jit = Fox.jit ~client ~result:`Host f in
   check "JIT" (jit model.input);
-  let features, forward = bind_indices model.input in
-  let derivative, finite_difference = check_direction ~features ~forward ~gradient in
+  let ~features, ~forward = bind_indices model.input in
+  let ~derivative, ~finite_difference = check_direction ~features ~forward ~gradient in
   let gradient_norm = Float.sqrt (dot gradient gradient) in
   print_endline model.summary;
   print_s
@@ -97,7 +101,7 @@ let check_inference input_type ~split (model : _ Model.t) ~client =
         (finite_difference : float)]
 ;;
 
-let make_command input_type ~split ~training (model : _ Model.t) =
+let make_command ~split ~training (model : _ Model.t) =
   Command.basic ~summary:model.summary
   @@
   let%map_open.Command cuda =
@@ -121,11 +125,12 @@ let make_command input_type ~split ~training (model : _ Model.t) =
     then (
       print_endline model.summary;
       Run_training.run training ~client ~steps ~check)
-    else check_inference input_type ~split model ~client
+    else check_inference ~split model ~client
 ;;
 
-let command = make_command (module Value) ~split:(fun x -> x, Fn.id)
+let command = make_command ~split:(fun features -> ~features, ~pack:Fn.id)
 
 let indexed_command =
-  make_command (module Value.Tuple2) ~split:(fun (x, indices) -> x, fun x -> x, indices)
+  make_command ~split:(fun (~features, ~indices) ->
+    ~features, ~pack:(fun features -> ~features, ~indices))
 ;;

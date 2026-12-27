@@ -20,7 +20,15 @@ let%fox patchify
 [@@requires height mod size = 0 && width mod size = 0]
 ;;
 
-let classify ~patch_size ~width ~heads ~classes ~params images =
+let%fox classify
+  ~(patch_size : (int[@static]))
+  ~(width : (int[@static]))
+  ~(heads : (int[@static]))
+  ~(classes : (int[@static]))
+  ~(params : (Layers.params[@static]))
+  (images : (Value.t[@shape [ batch; rows; columns; channels ]]))
+  : (Value.t[@shape [ batch; classes ]])
+  =
   let patches =
     (patchify ~size:patch_size [@fox]) images
     |> (Layers.linear ~seed:1 ~width params [@fox])
@@ -29,14 +37,18 @@ let classify ~patch_size ~width ~heads ~classes ~params images =
   let cls =
     params ~seed:3 [: 1; 1; width :] |> Value.broadcast ~dims:[: batch; 1; width :]
   in
-  let tokens = Value.concat [ cls; patches ] ~dim:1 in
+  let tokens
+    : (Value.t[@shape [ batch; 1 + (rows / patch_size * (columns / patch_size)); width ]])
+    =
+    Value.concat [ cls; patches ] ~dim:1
+  in
   let positions =
     params ~seed:4 [: 1; (Value.dims tokens).:(1); width :]
     |> Value.broadcast ~dims:(Value.dims tokens)
   in
   Value.add tokens positions
   |> (Layers.block ~seed:5 ~heads params [@fox])
-  |> Layers.norm ~params ~seed:31
+  |> (Layers.norm ~params ~seed:31 [@fox])
   |> Value.slice ~dim:1 ~start:0 ~stop:1
   |> Value.reshape ~dims:[: batch; width :]
   |> (Layers.linear ~seed:33 ~width:classes params [@fox])
@@ -104,7 +116,7 @@ let textures ~seed =
   let labels =
     Tensor.init Int64 ~dims:[: count :] ~f:(fun i -> Int64.of_int (label i.:(0)))
   in
-  Value.of_tensor images, Training.labels ~classes:3 labels
+  ~inputs:(Value.of_tensor images), ~targets:(Training.labels ~classes:3 labels)
 ;;
 
 let training =
@@ -122,7 +134,7 @@ let dataset () =
     Datasets.mnist ()
   in
   let pixels = Iarray.init 256 ~f:(fun i -> Float32.of_float (Int.to_float i /. 255.)) in
-  let batch images labels ~count ~sample =
+  let batch ~images ~labels ~count ~sample =
     let x =
       Tensor.init Float32 ~dims:[: count; 28; 28; 1 :] ~f:(fun i ->
         let offset = (((sample i.:(0) * 28) + i.:(1)) * 28) + i.:(2) in
@@ -132,7 +144,7 @@ let dataset () =
       Tensor.init Int64 ~dims:[: count :] ~f:(fun i ->
         Char.to_int labels.[sample i.:(0)] |> Int64.of_int)
     in
-    Value.of_tensor x, Training.labels ~classes:10 y
+    ~inputs:(Value.of_tensor x), ~targets:(Training.labels ~classes:10 y)
   in
   (* One deterministic shuffle visits all 60,000 training images once. *)
   let count = 120 in
@@ -140,13 +152,18 @@ let dataset () =
   let order = Array.init size ~f:Fn.id in
   Array.permute order ~random_state:(Random.State.make [| 42 |]);
   let train step =
-    batch train_images train_labels ~count ~sample:(fun i ->
+    batch ~images:train_images ~labels:train_labels ~count ~sample:(fun i ->
       order.(((step * count) + i) % size))
   in
-  { Training.forward = classify ~patch_size:7 ~width:32 ~heads:4 ~classes:10
+  let forward = classify ~patch_size:7 ~width:32 ~heads:4 ~classes:10 in
+  { Training.forward
   ; train
   ; validation =
-      batch test_images test_labels ~count:(String.length test_labels) ~sample:Fn.id
+      batch
+        ~images:test_images
+        ~labels:test_labels
+        ~count:(String.length test_labels)
+        ~sample:Fn.id
   ; steps = size / count
   ; learning_rate = 0.003
   }
@@ -175,7 +192,7 @@ let%expect_test "patches and the RGB pixels within each patch are in row-major o
 
 let%test_unit "classifying images together gives the same logits as separate calls" =
   let classify images =
-    eval ~f:(fun () -> example.forward images) |> Value.to_tensor_exn
+    eval ~f:(fun () -> (example.forward [@fox]) images) |> Value.to_tensor_exn
   in
   let logits = classify input in
   List.iter [ 0; 1 ] ~f:(fun pos ->
@@ -184,16 +201,36 @@ let%test_unit "classifying images together gives the same logits as separate cal
     assert (Tensor.allclose (classify image) (one logits)))
 ;;
 
-let%test_unit "patchify rejects partial patches on either axis" =
-  List.iter
-    [ [: 1; 5; 4; 3 :]; [: 1; 4; 5; 3 :] ]
-    ~f:(fun dims ->
-      let image = Layers.weight ~seed:1 dims in
-      match
-        Or_error.try_with (fun () -> eval ~f:(fun () -> (patchify ~size:2 [@fox]) image))
-      with
-      | Ok _ -> failwith "accepted incomplete patches"
-      | Error e ->
-        assert (
-          String.is_substring (Error.to_string_hum e) ~substring:"Fox requirement failed"))
+let%expect_test "patchify rejects partial patches on either axis" =
+  let invalid ~height ~width =
+    let image = Layers.weight ~seed:1 [: 1; height; width; 3 :] in
+    Expect_test_helpers_core.require_does_raise (fun () ->
+      eval ~f:(fun () -> (patchify ~size:2 [@fox]) image))
+  in
+  invalid ~height:5 ~width:4;
+  [%expect
+    {|
+    (src/exn.ml.Reraised "Fox function patchify" (
+      "Fox requirement failed"
+      (lhs (
+        Mod
+        (Var   height)
+        (Const 2)))
+      (rhs (Const 0))
+      (left  1)
+      (right 0)))
+    |}];
+  invalid ~height:4 ~width:5;
+  [%expect
+    {|
+    (src/exn.ml.Reraised "Fox function patchify" (
+      "Fox requirement failed"
+      (lhs (
+        Mod
+        (Var   width)
+        (Const 2)))
+      (rhs (Const 0))
+      (left  1)
+      (right 0)))
+    |}]
 ;;
