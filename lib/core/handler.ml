@@ -119,6 +119,7 @@ let build_expr
     ~equations:(Staging.equations staging)
     ~return_vals
     ~out_tree_def:(Set_once.get_exn out_tree_def)
+  |> fun expr -> Expr.with_replay_blocks expr (Staging.replay_blocks staging)
 ;;
 
 let build_expr' ~f ~in_dims =
@@ -131,12 +132,23 @@ let materializer ~blocks =
   | false -> Partial_eval.materializer ()
 ;;
 
-let eval_expr_flat
-  ?(blocks = Expr.Var.Map.empty)
-  (expr : Value.t Expr.t)
-  (input : Value.t list)
-  =
+(* Stage everything that a checkpointed equation emits in one block, including the
+   residuals it recomputes. *)
+let replayer ~blocks =
+  match Map.is_empty blocks with
+  | true -> fun _ ~f -> f ()
+  | false ->
+    let replay = Staging.replayer () in
+    fun var ~f ->
+      (match Map.find blocks var with
+       | None -> f ()
+       | Some block -> replay ~block ~f)
+;;
+
+let eval_expr_flat ?blocks (expr : Value.t Expr.t) (input : Value.t list) =
+  let blocks = Option.value blocks ~default:expr.replay_blocks in
   let materialize = materializer ~blocks in
+  let replay = replayer ~blocks in
   let eval_atom (atom : Value.t Expr.Atom.t) ~env =
     match atom with
     | Var var -> Map.find_exn env var
@@ -155,7 +167,9 @@ let eval_expr_flat
   in
   let env =
     List.fold expr.equations ~init:env ~f:(fun env { var; op } ->
-      let result = Op.map op ~f:(eval_atom ~env) |> Op.eval (module Value) in
+      let result =
+        replay var ~f:(fun () -> Op.map op ~f:(eval_atom ~env) |> Op.eval (module Value))
+      in
       Map.add_exn env ~key:var ~data:result)
   in
   Nonempty_list.map expr.return_vals ~f:(eval_atom ~env) |> Nonempty_list.to_list
@@ -287,6 +301,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
   (* Only replay values read by the transpose. For example, the tangent of [x @ w] can
      contain a known [x @ zero] summand whose value the pullback never needs. *)
   let materialize = materializer ~blocks in
+  let replay = replayer ~blocks in
   let accum_gradient ~ct_env var value =
     Map.update ct_env var ~f:(function
       | None -> value
@@ -308,165 +323,168 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
       (* An unused result has no path to the output. Transposing it with a numerical zero
          could replay a failed operation or introduce a NaN. *)
       Option.value_map (Map.find ct_env var) ~default:ct_env ~f:(fun cotangent ->
-        (* All uses of this result have contributed their cotangents. Keep only the
-           gradients still needed by earlier equations. *)
-        let ct_env = Map.remove ct_env var in
-        match op with
-        | Unary (Neg, Var var) -> accum_gradient ~ct_env var (Value.neg cotangent)
-        | Binary (Add, Var var, Value _) | Binary (Add, Value _, Var var) ->
-          accum_gradient ~ct_env var cotangent
-        | Binary (Add, Var v1, Var v2) ->
-          let ct_env = accum_gradient ~ct_env v1 cotangent in
-          accum_gradient ~ct_env v2 cotangent
-        | Binary (Sub, Var var, Value _) -> accum_gradient ~ct_env var cotangent
-        | Binary (Sub, Value _, Var var) ->
-          accum_gradient ~ct_env var (Value.neg cotangent)
-        | Binary (Sub, Var v1, Var v2) ->
-          let ct_env = accum_gradient ~ct_env v1 cotangent in
-          accum_gradient ~ct_env v2 (Value.neg cotangent)
-        | Binary (Mul, Var var, Value v) | Binary (Mul, Value v, Var var) ->
-          accum_gradient ~ct_env var (Value.mul (materialize v) cotangent)
-        | Binary (Div, Var var, Value v) ->
-          accum_gradient ~ct_env var (Value.div cotangent (materialize v))
-        | Select { mask = Value mask; on_true; on_false } ->
-          let mask = materialize mask in
-          (* The mask depends only on the primals. Each branch receives its selected
-             entries of the cotangent, even if both branches refer to the same var. *)
-          let zero =
-            Value.scalar_like cotangent 0. |> Value.broadcast ~dims:(Value.dims cotangent)
-          in
-          let ct_env =
-            match on_true with
-            | Value _ -> ct_env
-            | Var var ->
-              accum_gradient
-                ~ct_env
-                var
-                (Value.select ~mask ~on_true:cotangent ~on_false:zero)
-          in
-          (match on_false with
-           | Value _ -> ct_env
-           | Var var ->
-             accum_gradient
-               ~ct_env
-               var
-               (Value.select ~mask ~on_true:zero ~on_false:cotangent))
-        | Matmul { lhs = Var var; rhs = Value v; precision; out_type = _ } ->
-          accum_gradient
-            ~ct_env
-            var
-            (transpose_matmul ~precision ~side:`Left var (materialize v) cotangent)
-        | Matmul { lhs = Value v; rhs = Var var; precision; out_type = _ } ->
-          accum_gradient
-            ~ct_env
-            var
-            (transpose_matmul ~precision ~side:`Right var (materialize v) cotangent)
-        | Transpose (Var var) -> accum_gradient ~ct_env var (Value.transpose cotangent)
-        | Permute { value = Var var; axes } ->
-          Value.permute cotangent ~axes:(Op.inverse_permutation_exn axes)
-          |> accum_gradient ~ct_env var
-        | Sum { value = Var var; dims = _; keep_dims = _ }
-          when Iarray.mem (Expr.Var.dims var) 0 ~equal:Int.equal ->
-          (* An empty slice or gather contributes nothing. *)
-          ct_env
-        | Sum { value = Var var; dims; keep_dims } ->
-          let var_shape = Expr.Var.shape var in
-          (match keep_dims with
-           | true -> cotangent
-           | false ->
-             (* When dims aren't kept, there are situations where broadcasting to the
-                input dimension doesn't work e.g. a sum s.t. [ 2; 3 ] -> [ 2 ] *)
-             let shape_if_dims_were_kept =
-               Op.infer_shape_exn (Op.Sum { value = var_shape; dims; keep_dims = true })
-             in
-             Value.reshape cotangent ~dims:(Shape.dims shape_if_dims_were_kept))
-          |> Value.broadcast ~dims:(Shape.dims var_shape)
-          |> accum_gradient ~ct_env var
-        | Broadcast { value = Var var; dims = _ } ->
-          sum_to_dims cotangent ~dims:(Expr.Var.dims var) |> accum_gradient ~ct_env var
-        | Reshape { value = Var var; dims = _ } ->
-          Value.reshape cotangent ~dims:(Expr.Var.dims var) |> accum_gradient ~ct_env var
-        | Slice { value = Var var; dim; start; stop } ->
-          let dims = Expr.Var.dims var in
-          let pad size =
-            Value.broadcast
-              (Value.scalar_like cotangent 0.)
-              ~dims:(Iarray.set dims dim size)
-          in
-          if Iarray.mem (Value.dims cotangent) 0 ~equal:Int.equal
-          then ct_env
-          else (
-            let padded =
-              match start, dims.:(dim) - stop with
-              | 0, 0 -> cotangent
-              | 0, after -> Value.concat [ cotangent; pad after ] ~dim
-              | before, 0 -> Value.concat [ pad before; cotangent ] ~dim
-              | before, after -> Value.concat [ pad before; cotangent; pad after ] ~dim
+        replay var ~f:(fun () ->
+          (* All uses of this result have contributed their cotangents. Keep only the
+             gradients still needed by earlier equations. *)
+          let ct_env = Map.remove ct_env var in
+          match op with
+          | Unary (Neg, Var var) -> accum_gradient ~ct_env var (Value.neg cotangent)
+          | Binary (Add, Var var, Value _) | Binary (Add, Value _, Var var) ->
+            accum_gradient ~ct_env var cotangent
+          | Binary (Add, Var v1, Var v2) ->
+            let ct_env = accum_gradient ~ct_env v1 cotangent in
+            accum_gradient ~ct_env v2 cotangent
+          | Binary (Sub, Var var, Value _) -> accum_gradient ~ct_env var cotangent
+          | Binary (Sub, Value _, Var var) ->
+            accum_gradient ~ct_env var (Value.neg cotangent)
+          | Binary (Sub, Var v1, Var v2) ->
+            let ct_env = accum_gradient ~ct_env v1 cotangent in
+            accum_gradient ~ct_env v2 (Value.neg cotangent)
+          | Binary (Mul, Var var, Value v) | Binary (Mul, Value v, Var var) ->
+            accum_gradient ~ct_env var (Value.mul (materialize v) cotangent)
+          | Binary (Div, Var var, Value v) ->
+            accum_gradient ~ct_env var (Value.div cotangent (materialize v))
+          | Select { mask = Value mask; on_true; on_false } ->
+            let mask = materialize mask in
+            (* The mask depends only on the primals. Each branch receives its selected
+               entries of the cotangent, even if both branches refer to the same var. *)
+            let zero =
+              Value.scalar_like cotangent 0.
+              |> Value.broadcast ~dims:(Value.dims cotangent)
             in
-            accum_gradient ~ct_env var padded)
-        | Concat { values; dim } ->
-          (* Even a constant operand consumes its segment of the cotangent. *)
-          Nonempty_list.fold values ~init:(ct_env, 0) ~f:(fun (ct_env, start) atom ->
-            let stop = start + (Expr.Atom.dims atom).:(dim) in
             let ct_env =
-              match atom with
+              match on_true with
               | Value _ -> ct_env
               | Var var ->
-                Value.slice cotangent ~dim ~start ~stop |> accum_gradient ~ct_env var
+                accum_gradient
+                  ~ct_env
+                  var
+                  (Value.select ~mask ~on_true:cotangent ~on_false:zero)
             in
-            ct_env, stop)
-          |> fst
-        | Cast (Var var, _) ->
-          let (T type_) = (Expr.Var.shape var).type_ in
-          Value.cast cotangent type_ |> accum_gradient ~ct_env var
-        | Take_along_axis { value = Var var; dim; indices = Value indices } ->
-          Value.scatter_add_along_axis
-            cotangent
-            ~dim
-            ~indices:(materialize indices)
-            ~size:(Expr.Var.dims var).:(dim)
-          |> accum_gradient ~ct_env var
-        | Scatter_add_along_axis
-            { value = Var var; dim; indices = Value indices; size = _ } ->
-          Value.take_along_axis cotangent ~dim ~indices:(materialize indices)
-          |> accum_gradient ~ct_env var
-        | Gather { value = Var var; dim; indices = Value indices } ->
-          Value.scatter_add
-            cotangent
-            ~dim
-            ~indices:(materialize indices)
-            ~size:(Expr.Var.dims var).:(dim)
-          |> accum_gradient ~ct_env var
-        | Scatter_add { value = Var var; dim; indices = Value indices; size = _ } ->
-          Value.gather cotangent ~dim ~indices:(materialize indices)
-          |> accum_gradient ~ct_env var
-        (* Nonlinear primitives are differentiated by JVP before this pass. Only their
-           linear tangent equations have a transpose. *)
-        | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), _)
-        | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
-        | Argsort _
-        | Random_bits _
-        | Cast _
-        | Argmax _
-        | Take_along_axis _
-        | Scatter_add_along_axis _
-        | Select _
-        | Matmul _
-        | Transpose _
-        | Permute _
-        | Sum _
-        | Max _
-        | Min _
-        | Broadcast _
-        | Reshape _
-        | Slice _
-        | Gather _
-        | Scatter_add _ ->
-          raise_s
-            [%message
-              "Invalid var/val op combination"
-                (op : Value.t Expr.Atom.t Op.t)
-                ~expr:(Expr.to_string_hum expr ~value_to_string:Value.to_string)]))
+            (match on_false with
+             | Value _ -> ct_env
+             | Var var ->
+               accum_gradient
+                 ~ct_env
+                 var
+                 (Value.select ~mask ~on_true:zero ~on_false:cotangent))
+          | Matmul { lhs = Var var; rhs = Value v; precision; out_type = _ } ->
+            accum_gradient
+              ~ct_env
+              var
+              (transpose_matmul ~precision ~side:`Left var (materialize v) cotangent)
+          | Matmul { lhs = Value v; rhs = Var var; precision; out_type = _ } ->
+            accum_gradient
+              ~ct_env
+              var
+              (transpose_matmul ~precision ~side:`Right var (materialize v) cotangent)
+          | Transpose (Var var) -> accum_gradient ~ct_env var (Value.transpose cotangent)
+          | Permute { value = Var var; axes } ->
+            Value.permute cotangent ~axes:(Op.inverse_permutation_exn axes)
+            |> accum_gradient ~ct_env var
+          | Sum { value = Var var; dims = _; keep_dims = _ }
+            when Iarray.mem (Expr.Var.dims var) 0 ~equal:Int.equal ->
+            (* An empty slice or gather contributes nothing. *)
+            ct_env
+          | Sum { value = Var var; dims; keep_dims } ->
+            let var_shape = Expr.Var.shape var in
+            (match keep_dims with
+             | true -> cotangent
+             | false ->
+               (* When dims aren't kept, there are situations where broadcasting to the
+                  input dimension doesn't work e.g. a sum s.t. [ 2; 3 ] -> [ 2 ] *)
+               let shape_if_dims_were_kept =
+                 Op.infer_shape_exn (Op.Sum { value = var_shape; dims; keep_dims = true })
+               in
+               Value.reshape cotangent ~dims:(Shape.dims shape_if_dims_were_kept))
+            |> Value.broadcast ~dims:(Shape.dims var_shape)
+            |> accum_gradient ~ct_env var
+          | Broadcast { value = Var var; dims = _ } ->
+            sum_to_dims cotangent ~dims:(Expr.Var.dims var) |> accum_gradient ~ct_env var
+          | Reshape { value = Var var; dims = _ } ->
+            Value.reshape cotangent ~dims:(Expr.Var.dims var)
+            |> accum_gradient ~ct_env var
+          | Slice { value = Var var; dim; start; stop } ->
+            let dims = Expr.Var.dims var in
+            let pad size =
+              Value.broadcast
+                (Value.scalar_like cotangent 0.)
+                ~dims:(Iarray.set dims dim size)
+            in
+            if Iarray.mem (Value.dims cotangent) 0 ~equal:Int.equal
+            then ct_env
+            else (
+              let padded =
+                match start, dims.:(dim) - stop with
+                | 0, 0 -> cotangent
+                | 0, after -> Value.concat [ cotangent; pad after ] ~dim
+                | before, 0 -> Value.concat [ pad before; cotangent ] ~dim
+                | before, after -> Value.concat [ pad before; cotangent; pad after ] ~dim
+              in
+              accum_gradient ~ct_env var padded)
+          | Concat { values; dim } ->
+            (* Even a constant operand consumes its segment of the cotangent. *)
+            Nonempty_list.fold values ~init:(ct_env, 0) ~f:(fun (ct_env, start) atom ->
+              let stop = start + (Expr.Atom.dims atom).:(dim) in
+              let ct_env =
+                match atom with
+                | Value _ -> ct_env
+                | Var var ->
+                  Value.slice cotangent ~dim ~start ~stop |> accum_gradient ~ct_env var
+              in
+              ct_env, stop)
+            |> fst
+          | Cast (Var var, _) ->
+            let (T type_) = (Expr.Var.shape var).type_ in
+            Value.cast cotangent type_ |> accum_gradient ~ct_env var
+          | Take_along_axis { value = Var var; dim; indices = Value indices } ->
+            Value.scatter_add_along_axis
+              cotangent
+              ~dim
+              ~indices:(materialize indices)
+              ~size:(Expr.Var.dims var).:(dim)
+            |> accum_gradient ~ct_env var
+          | Scatter_add_along_axis
+              { value = Var var; dim; indices = Value indices; size = _ } ->
+            Value.take_along_axis cotangent ~dim ~indices:(materialize indices)
+            |> accum_gradient ~ct_env var
+          | Gather { value = Var var; dim; indices = Value indices } ->
+            Value.scatter_add
+              cotangent
+              ~dim
+              ~indices:(materialize indices)
+              ~size:(Expr.Var.dims var).:(dim)
+            |> accum_gradient ~ct_env var
+          | Scatter_add { value = Var var; dim; indices = Value indices; size = _ } ->
+            Value.gather cotangent ~dim ~indices:(materialize indices)
+            |> accum_gradient ~ct_env var
+          (* Nonlinear primitives are differentiated by JVP before this pass. Only their
+             linear tangent equations have a transpose. *)
+          | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), _)
+          | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
+          | Argsort _
+          | Random_bits _
+          | Cast _
+          | Argmax _
+          | Take_along_axis _
+          | Scatter_add_along_axis _
+          | Select _
+          | Matmul _
+          | Transpose _
+          | Permute _
+          | Sum _
+          | Max _
+          | Min _
+          | Broadcast _
+          | Reshape _
+          | Slice _
+          | Gather _
+          | Scatter_add _ ->
+            raise_s
+              [%message
+                "Invalid var/val op combination"
+                  (op : Value.t Expr.Atom.t Op.t)
+                  ~expr:(Expr.to_string_hum expr ~value_to_string:Value.to_string)])))
   in
   List.map args ~f:(fun var ->
     Map.find ct_env var

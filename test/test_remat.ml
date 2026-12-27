@@ -333,3 +333,175 @@ let%expect_test "Fox.remat preserves labels, contracts and staged replay" =
      ("Fox rank mismatch" (path x) (prefix ()) (expected ((Var n))) (actual ())))
     |}]
 ;;
+
+let print_replay_inputs trace =
+  Expr.replay_inputs trace
+  |> Map.map ~f:(fun inputs -> Set.to_list inputs |> List.map ~f:Expr.Var.name)
+  |> [%sexp_of: string list Int.Map.t]
+  |> print_s
+;;
+
+let%expect_test "separated runs of a replay block can depend on intervening equations" =
+  let trace =
+    build_expr' ~in_dims:[::] ~f:(fun x ->
+      let a = Value.neg x in
+      let b = Value.add x x in
+      Value.mul a b)
+  in
+  let var i = (List.nth_exn trace.equations i).var in
+  let groups = Expr.Var.Map.of_alist_exn [ var 0, 7; var 2, 7 ] in
+  let trace = Expr.with_replay_blocks trace groups in
+  print_replay_inputs trace;
+  [%expect {| ((0 (v_0)) (1 (v_1 v_2))) |}];
+  let run = Staged.unstage (Fox_jit.xla_callable trace) in
+  let result = Nonempty_list.hd (run [ Tensor.of_float 3. ] []) in
+  print_s [%message (result : Tensor.t)];
+  let again = build_expr' ~in_dims:[::] ~f:(eval_expr' trace) in
+  [%test_eq: unit Expr.t] (Expr.map trace ~f:ignore) (Expr.map again ~f:ignore);
+  [%expect {| (result -18) |}]
+;;
+
+let%expect_test "each invocation of a saved pullback keeps its own replay dependency" =
+  let%fox twice (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let _, pull = vjp' ~f:(remat ~f:Value.exp) ~primal:x in
+    let first = pull (Value.sin x) in
+    let second = pull (Value.neg x) in
+    Value.add first second
+  in
+  let trace = Fox.Fn.trace twice ~in_tree_def:(Value.tree_def ~dims:[::]) in
+  print_replay_inputs trace;
+  [%expect {|
+    ((0 (v_0 v_2))
+     (1 (v_0 v_5)))
+    |}];
+  let again = build_expr' ~in_dims:[::] ~f:(eval_expr' trace) in
+  [%test_eq: unit Expr.t] (Expr.map trace ~f:ignore) (Expr.map again ~f:ignore)
+;;
+
+let%expect_test "a block waits for the cotangents of all its outputs" =
+  let show ~block ~loss =
+    let f x =
+      let ~next, ~auxiliary = remat ~f:block x in
+      loss ~next ~auxiliary
+    in
+    print_replay_inputs (build_expr' ~in_dims:[: 2 :] ~f:(fun x -> grad' ~f ~x))
+  in
+  let activations x =
+    let a = Value.tanh x in
+    ~next:(Value.sin a), ~auxiliary:(Value.mean (Value.mul a a))
+  in
+  (* The reverse pass reads the activations for the auxiliary output first, and its
+     cotangent is a constant. *)
+  show ~block:activations ~loss:(fun ~next ~auxiliary ->
+    Value.add (Value.sum (Value.exp next)) auxiliary);
+  [%expect {| ((0 (c_0 c_1 c_5 v_0 v_26))) |}];
+  show ~block:activations ~loss:(fun ~next ~auxiliary ->
+    Value.add (Value.sum (Value.exp next)) (Value.exp auxiliary));
+  [%expect {| ((0 (c_0 c_1 v_0 v_27 v_28))) |}];
+  (* The cotangent of a linear or unchanged state reaches the input without a replay. *)
+  show
+    ~block:(fun x -> ~next:(Value.scale x 2.), ~auxiliary:(Value.sum (Value.sin x)))
+    ~loss:(fun ~next ~auxiliary -> Value.add (Value.sum (Value.exp next)) auxiliary);
+  [%expect {| ((0 (c_0 c_2 v_0 v_13))) |}];
+  show
+    ~block:(fun x -> ~next:x, ~auxiliary:(Value.sum (Value.sin x)))
+    ~loss:(fun ~next ~auxiliary -> Value.add (Value.sum (Value.exp next)) auxiliary);
+  [%expect {| ((0 (c_0 v_0 v_9))) |}]
+;;
+
+let%expect_test "in a chain of checkpoints, each block waits for the one after it" =
+  let block = remat ~f:(fun x -> Value.exp (Value.sin x)) in
+  let trace =
+    build_expr' ~in_dims:[::] ~f:(fun x -> grad' ~f:(fun x -> block (block x)) ~x)
+  in
+  print_endline (Expr.to_string_hum trace ~value_to_string:Value.to_string);
+  [%expect
+    {|
+    v_0[]: float ->
+    consts:
+      c_0[]: float = (Tensor 1 Float)
+    v_1[]: float = sin v_0;
+    v_2[]: float = cos v_0;
+    v_3[]: float = exp v_1;
+    v_4[]: float = sin v_3;
+    v_5[]: float = cos v_3;
+    v_6[]: float = exp v_4;
+    v_7[]: float = sin v_3;
+    v_8[]: float = exp v_7;
+    v_9[]: float = mul v_8 c_0;
+    v_10[]: float = cos v_3;
+    v_11[]: float = mul v_10 v_9;
+    v_12[]: float = sin v_0;
+    v_13[]: float = exp v_12;
+    v_14[]: float = mul v_13 v_11;
+    v_15[]: float = cos v_0;
+    v_16[]: float = mul v_15 v_14;
+    ( v_16 )
+    |}];
+  print_replay_inputs trace;
+  [%expect {|
+    ((0 (c_0 v_3))
+     (1 (v_0 v_11)))
+    |}]
+;;
+
+let%expect_test "every equation emitted by a replayed operation joins its block" =
+  let first x = grad' ~x ~f:(remat ~f:block) in
+  let trace = build_expr' ~in_dims:[::] ~f:(fun x -> derivative ~x ~f:first) in
+  List.iter trace.equations ~f:(fun { var; op } ->
+    match Map.find trace.replay_blocks var with
+    | None -> ()
+    | Some block ->
+      let op = Op.to_string op ~f:(Fn.const "_") in
+      print_s [%message (block : int) (op : string)]);
+  [%expect
+    {|
+    ((block 0)
+     (op    "exp _"))
+    ((block 0)
+     (op    "mul _ _"))
+    ((block 0)
+     (op    "mul _ _"))
+    ((block 0)
+     (op    "mul _ _"))
+    ((block 0)
+     (op    "mul _ _"))
+    ((block 0)
+     (op    "add _ _"))
+    ((block 0)
+     (op    "mul _ _"))
+    ((block 0)
+     (op    "mul _ _"))
+    ((block 0)
+     (op    "mul _ _"))
+    ((block 0)
+     (op    "add _ _"))
+    ((block 0)
+     (op    "add _ _"))
+    ((block 0)
+     (op    "add _ _"))
+    ((block 0)
+     (op    "mul _ _"))
+    ((block 0)
+     (op    "mul _ _"))
+    ((block 0)
+     (op    "mul _ _"))
+    ((block 0)
+     (op    "add _ _"))
+    |}]
+;;
+
+let%expect_test "re-staging preserves replay boundaries under higher-order \
+                 differentiation"
+  =
+  let first x = grad' ~x ~f:(remat ~f:block) in
+  let second x = derivative ~x ~f:first in
+  let trace = build_expr' ~in_dims:[::] ~f:second in
+  print_replay_inputs trace;
+  [%expect {| ((0 (c_0 c_1 c_2 c_3 v_0))) |}];
+  let again = build_expr' ~in_dims:[::] ~f:(eval_expr' trace) in
+  [%test_eq: unit Expr.t] (Expr.map trace ~f:ignore) (Expr.map again ~f:ignore);
+  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f:(eval_expr' trace) ()) in
+  print_s [%sexp (run (scalar 0.) : Value.t)];
+  [%expect {| (Tensor 4 Float) |}]
+;;
