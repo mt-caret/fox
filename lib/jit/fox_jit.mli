@@ -7,7 +7,8 @@ open! Fox_core
 
 module Transfers : sig
   (** Optional cumulative counters for calls sharing this tracker. Uploads and downloads
-      count tensors, including constants, scalar bounds checks and explicit host reads.
+      count physical transfers, including scalar bounds checks and explicit host reads.
+      Embedded literals do not count. Larger host captures count once per cached trace.
       Donations count output buffers for which PJRT actually consumed an input. *)
   type t [@@deriving sexp_of]
 
@@ -26,14 +27,22 @@ val device_put : ?client:Openxla.Client.t -> ?transfers:Transfers.t -> Value.t -
 (** Tests storage location, including released or donated device values. *)
 val is_device : Value.t -> bool
 
+(** Wait for an upload to finish without downloading the data. Host tensors are already
+    ready. A released or donated device value raises [Invalid_argument]. *)
+val block_until_ready : Value.t -> unit
+
 (** Release a device owner immediately. Repeated calls and host values are harmless.
     Reading a released or donated value raises [Invalid_argument]. *)
 val release : Value.t -> unit
 
 (** [jit] traces [f] once per input tree structure, dimensions and element types. The
-    trace holds its captured values. Treat [f] as pure and pass changing values as inputs.
-    With [~retrace:true], Fox runs [f] on each call and reuses compiled code for
-    equivalent expressions.
+    trace snapshots each captured host tensor once. Fox embeds captures of at most 1024
+    bytes as XLA constants and uploads larger captures to the device. Mutating the host
+    tensor later has no effect on that trace. Each trace keeps its own device copy of
+    larger host captures until the compiled function is collected. Call [device_put] first
+    to share one copy across input shapes. Captured device values must remain live. Treat
+    [f] as pure and pass changing values as inputs. With [~retrace:true], Fox runs [f] on
+    each call and reuses compiled code for equivalent expressions.
 
     Donation choices and device index checks can select a different executable for the
     same trace. Both host and device inputs are accepted. Device inputs and captured

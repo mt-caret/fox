@@ -93,6 +93,32 @@ let map t ~f =
   }
 ;;
 
+let map_consts t ~f = { t with consts = Map.map t.consts ~f }
+
+let inline_consts t ~f =
+  let literals, consts =
+    Map.partition_map t.consts ~f:(fun x ->
+      match f x with
+      | None -> Second x
+      | Some value -> First value)
+  in
+  if Map.is_empty literals
+  then t
+  else (
+    let embed (atom : _ Atom.t) =
+      match atom with
+      | Value _ -> atom
+      | Var var ->
+        (match Map.find literals var with
+         | None -> atom
+         | Some value -> Atom.Value value)
+    in
+    let equations =
+      List.map t.equations ~f:(fun eq -> { eq with op = Op.map eq.op ~f:embed })
+    in
+    { t with consts; equations; return_vals = Nonempty_list.map t.return_vals ~f:embed })
+;;
+
 let to_string_hum
   { parameters; consts; equations; return_vals; out_tree_def = _ }
   ~value_to_string

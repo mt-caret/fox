@@ -16,9 +16,28 @@
   management. Keep the primitive implementation in `fox.core` independent of
   the higher-level `fox` library.
 
+## Tests
+
+- Prefer `let%expect_test` for examples with deterministic results. Show what
+  the caller observes with `print_s [%sexp (result : Value.t)]` or
+  `print_s [%message (loss : Value.t) (gradient : Value.t)]`. Keep the
+  `[%expect]` block close to the call so the example doubles as documentation.
+  When a test covers several cases, put a separate `[%expect]` after each
+  case. This makes it clear which call wrote each line to stdout.
+- For expected exceptions, open `Expect_test_helpers_core` and call
+  `require_does_raise (fun () -> ...)`. Record the full diagnostic, including
+  the exception and any shape or argument information. Avoid catching errors
+  just to check for a substring. Use `~hide_positions:true` for unstable
+  source locations and sanitize only the parts that vary between runs.
+- Keep property checks, tolerance comparisons and resource bounds where
+  individual outputs would be noisy or uninformative. Show enough context
+  to reproduce a failure.
+- Read the generated diff before running `dune promote`. Check the output
+  against the intended behavior and rerun the test after promotion.
+
 ## Style and checks
 
 Use the existing Jane Street conventions, including `open! Core` or `open! Base`,
 `ppx_jane` and OCamlformat. Run `dune build @default @install @runtest @fmt`.
 For changes to device execution, run `dune build @runtest-gpu --force` when a
-CUDA runtime is available. Review expect-test diffs before promoting them.
+CUDA runtime is available.

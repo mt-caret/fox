@@ -999,6 +999,16 @@ module For_testing = struct
 end
 
 module Private = struct
+  let copy_if_small (T (T { bigarray; mapping; dims = _; flat = _ })) ~max_bytes =
+    let module B = Bigarray.Genarray in
+    if B.size_in_bytes bigarray > max_bytes
+    then None
+    else (
+      let copy = B.create (B.kind bigarray) Bigarray.c_layout (B.dims bigarray) in
+      B.blit bigarray copy;
+      Some (T (Typed.of_bigarray mapping copy)))
+  ;;
+
   let to_bigarray (T { dims = _; bigarray; flat = _; mapping = Float } : float Typed.t)
     : (float, Bigarray.float64_elt, _) Bigarray.Genarray.t
     =

@@ -16,6 +16,7 @@ end
 
 val device_put : ?client:Openxla.Client.t -> ?transfers:Transfers.t -> Value.t -> Value.t
 val is_device : Value.t -> bool
+val block_until_ready : Value.t -> unit
 val release : Value.t -> unit
 
 (** [donors] are parameter positions. If [checked], the last output is the bounds

@@ -50,4 +50,12 @@ val create
   -> Value.t t
 
 val map : 'a t -> f:('a -> 'b) -> 'b t
+
+(** Map only hoisted constants, leaving literal atoms in the graph unchanged. *)
+val map_consts : 'a t -> f:('a -> 'a) -> 'a t
+
+(** [Some value] replaces a hoisted constant with a literal of the same shape at every
+    use, including direct returns. [None] keeps the constant as a parameter. *)
+val inline_consts : 'a t -> f:('a -> 'a option) -> 'a t
+
 val to_string_hum : 'a t -> value_to_string:('a -> string) -> string

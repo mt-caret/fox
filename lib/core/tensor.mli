@@ -138,6 +138,9 @@ module For_testing : sig
 end
 
 module Private : sig
+  (** An independent, bit-preserving snapshot if the tensor fits in [max_bytes]. *)
+  val copy_if_small : t -> max_bytes:int -> t option
+
   val to_bigarray
     :  float Typed.t
     -> (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Genarray.t

@@ -5,6 +5,7 @@ module Transfers = Runtime.Transfers
 
 let device_put = Runtime.device_put
 let is_device = Runtime.is_device
+let block_until_ready = Runtime.block_until_ready
 let release = Runtime.release
 
 let constant builder (Tensor.T tensor) =
@@ -30,7 +31,7 @@ let parameter builder ~index ~name shape =
 (* Forward a possible input buffer along shape-preserving elementwise operations.
    Requiring one consumer per step prevents two outputs claiming the same buffer and
    avoids forcing copies when another branch still needs the original data. *)
-let donation_aliases (expr : _ Expr.t) =
+let infer_aliases ~donate_captures (expr : _ Expr.t) =
   let uses = Hashtbl.create (module Expr.Var) in
   let count = function
     | Expr.Atom.Var var -> Hashtbl.incr uses var
@@ -50,12 +51,15 @@ let donation_aliases (expr : _ Expr.t) =
     | Some 1 -> Hashtbl.set donors ~key:var ~data:parameter
     | _ -> ()
   in
-  List.iteri
-    (expr.parameters @ Map.keys expr.consts)
-    ~f:(fun parameter var ->
-      let dims = Expr.Var.dims var in
-      if not (Iarray.is_empty dims || Iarray.mem dims 0 ~equal:Int.equal)
-      then offer var parameter);
+  (* Cached captures must remain live for the next call. Only per-call uploads can give
+     their buffers to a result. *)
+  let candidates =
+    if donate_captures then expr.parameters @ Map.keys expr.consts else expr.parameters
+  in
+  List.iteri candidates ~f:(fun parameter var ->
+    let dims = Expr.Var.dims var in
+    if not (Iarray.is_empty dims || Iarray.mem dims 0 ~equal:Int.equal)
+    then offer var parameter);
   List.iter expr.equations ~f:(fun { var; op } ->
     match op with
     | Unary _ | Binary _ | Select _ ->
@@ -146,12 +150,18 @@ let xla_subcomp
     |> Expr.Var.Map.of_alist_exn
     |> Map.merge_disjoint_exn const_ops
   in
+  let literals = ref Value.On_id.Map.empty in
   let read_atom (atom : Value.t Expr.Atom.t) ~env =
     match atom with
     | Var var -> Map.find_exn env var
     | Value value ->
-      let tensor = Value.to_tensor_exn value in
-      constant builder tensor, Tensor.shape tensor
+      (match Map.find !literals value with
+       | Some literal -> literal
+       | None ->
+         let tensor = Value.to_tensor_exn value in
+         let literal = constant builder tensor, Tensor.shape tensor in
+         literals := Map.add_exn !literals ~key:value ~data:literal;
+         literal)
   in
   let reduction_axes shape = function
     | `All -> exclave_ Iarray.Local.init (Iarray.length (Shape.dims shape)) ~f:Fn.id
@@ -184,8 +194,34 @@ let xla_subcomp
        | `Max -> Openxla.Op.reduce_max_iarray value ~axes ~keep_dims
        | `Min -> Openxla.Op.reduce_min_iarray value ~axes ~keep_dims)
   in
+  (* Constant folding also sees through broadcasts and other operations on literals. *)
+  let constants = Hash_set.create (module Expr.Var) in
+  let divisors = Hash_set.create (module Expr.Var) in
+  List.iter equations ~f:(fun { op; _ } ->
+    match op with
+    | Binary (Div, _, Var var) -> Hash_set.add divisors var
+    | _ -> ());
+  let is_constant (atom : Value.t Expr.Atom.t) =
+    match atom with
+    | Value _ -> true
+    | Var var -> Hash_set.mem constants var
+  in
   let env =
     List.fold equations ~init:env ~f:(fun env { var; op } ->
+      let constant = List.for_all (Op.to_list op) ~f:is_constant in
+      (* A barrier after a broadcast forces XLA to materialize the expanded tensor.
+         Protect the smaller operand and let XLA fuse the broadcast with division. *)
+      let protect_broadcast =
+        match op with
+        | Broadcast _ -> constant && Hash_set.mem divisors var
+        | _ -> false
+      in
+      if constant && not protect_broadcast then Hash_set.add constants var;
+      let constant_divisor =
+        match op with
+        | Binary (Div, _, divisor) -> is_constant divisor
+        | _ -> false
+      in
       let op = Op.map op ~f:(read_atom ~env) in
       let xla_op =
         match op with
@@ -209,7 +245,11 @@ let xla_subcomp
            | Add -> Openxla.Op.add a b
            | Sub -> Openxla.Op.sub a b
            | Mul -> Openxla.Op.mul a b
-           | Div -> Openxla.Op.div a b
+           | Div ->
+             (* A rounded reciprocal can turn [x / x] into a value just below one and
+                amplify the error in the derivative at small [x]. *)
+             let b = if constant_divisor then Openxla.Op.optimization_barrier b else b in
+             Openxla.Op.div a b
            | Maximum -> extremum (Openxla.Op.max a b)
            | Minimum -> extremum (Openxla.Op.min a b)
            | Eq -> Openxla.Op.eq a b
@@ -232,6 +272,9 @@ let xla_subcomp
         | Min { value; dims; keep_dims } ->
           reduce_extremum var value ~dims ~keep_dims ~kind:`Min
         | Broadcast { value = value, in_shape; dims = out_dims } ->
+          let value =
+            if protect_broadcast then Openxla.Op.optimization_barrier value else value
+          in
           let rank = Iarray.length (Shape.dims in_shape) in
           let padding = Iarray.length out_dims - rank in
           let axes = Iarray.Local.init rank ~f:(fun i -> padding + i) in
@@ -294,10 +337,12 @@ let xla_subcomp
   Openxla.Computation.tuple_iarray ~aliases (Iarray.Local.of_list ops), shapes
 ;;
 
+let donation_aliases expr = infer_aliases ~donate_captures:true expr
+
 (* An explicit weight update can reuse its input even when differentiation reads that
    weight on several paths. The compiler decides when reuse is safe. *)
-let aliases_with_donors expr donors =
-  let inferred = donation_aliases expr in
+let aliases_with_donors ~donate_captures expr donors =
+  let inferred = infer_aliases ~donate_captures expr in
   let rec assign donors available =
     match donors with
     | [] -> []
@@ -335,7 +380,14 @@ let aliases_with_donors expr donors =
       not (List.exists extra ~f:(fun paired -> paired.output = a.output)))
 ;;
 
-let compile ?client ?(print_hlo = false) ~donors ~bounds (expr : Value.t Expr.t) =
+let compile
+  ?client
+  ?(print_hlo = false)
+  ?(donate_captures = true)
+  ~donors
+  ~bounds
+  (expr : Value.t Expr.t)
+  =
   (* A fresh builder per compilation. An XLA builder records its first error and replays
      it from every subsequent [build], so a single process-global builder would let one
      failed compilation poison every later (even unrelated, valid) one. *)
@@ -344,10 +396,8 @@ let compile ?client ?(print_hlo = false) ~donors ~bounds (expr : Value.t Expr.t)
     List.mapi expr.parameters ~f:(fun index { name; shape } ->
       parameter builder ~index ~name shape)
   in
-  (* Hoisted constants become XLA parameters (after the real parameters), supplied per
-     call at execution time rather than baked in, so one compiled executable serves any
-     constant values of the same structure. Their shapes come from the const vars, so
-     compilation depends only on the structure, not the values. *)
+  (* Remaining captures follow the inputs. Explicit retracing and [xla_callable] keep all
+     captures here so the same executable accepts new values. *)
   let num_params = List.length expr.parameters in
   let const_ops =
     Map.to_alist expr.consts
@@ -360,7 +410,7 @@ let compile ?client ?(print_hlo = false) ~donors ~bounds (expr : Value.t Expr.t)
           (Expr.Var.shape var) ))
     |> Expr.Var.Map.of_alist_exn
   in
-  let aliases = aliases_with_donors expr donors in
+  let aliases = aliases_with_donors ~donate_captures expr donors in
   let computation, out_shapes =
     xla_subcomp ~aliases expr xla_params ~const_ops ~builder ~bounds
   in
@@ -374,22 +424,45 @@ let compile ?client ?(print_hlo = false) ~donors ~bounds (expr : Value.t Expr.t)
     computation
 ;;
 
-(* Validate host IDs before any upload or donation. Only device variables need the extra
-   scalar result. The locations of those checks are part of the program key. *)
-let check_host_indices (expr : Value.t Expr.t) ~bounds inputs =
-  if Map.is_empty bounds
-  then bounds
-  else (
-    let remove_checked bounds var value =
-      match Map.find bounds var with
-      | Some size when not (is_device value) ->
-        Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
-        Map.remove bounds var
-      | None | Some _ -> bounds
-    in
-    let bounds = List.fold2_exn expr.parameters inputs ~init:bounds ~f:remove_checked in
-    Map.fold expr.consts ~init:bounds ~f:(fun ~key ~data bounds ->
-      remove_checked bounds key data))
+(* Only device variables need the extra scalar result. Validate host captures once before
+   snapshotting them, and host arguments on every invocation. *)
+let check_host_indices bounds var value =
+  match Map.find bounds var with
+  | Some size when not (is_device value) ->
+    Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
+    Map.remove bounds var
+  | None | Some _ -> bounds
+;;
+
+(* Replace small host captures with literal atoms before selecting executable variants.
+   Each variant must see the same bits, even if the original host data later changes.
+   Removing their variables also keeps donation aliases aligned with XLA parameters. *)
+let embed_small_captures expr =
+  Expr.inline_consts expr ~f:(fun value ->
+    if is_device value
+    then None
+    else
+      Tensor.Private.copy_if_small (Value.to_tensor_exn value) ~max_bytes:1024
+      |> Option.map ~f:Value.of_tensor)
+;;
+
+(* Device captures keep their original owner so explicit release and donation remain
+   observable. The trace owns only the uploads it made itself. *)
+let snapshot ?client ~transfers expr =
+  let uploaded = ref [] in
+  match
+    Expr.map_consts expr ~f:(fun value ->
+      if is_device value
+      then value
+      else (
+        let device = device_put ?client ~transfers value in
+        uploaded := device :: !uploaded;
+        device))
+  with
+  | expr -> expr
+  | exception exn ->
+    List.iter !uploaded ~f:release;
+    raise exn
 ;;
 
 let compile_for_host ?client ?print_hlo ~bounds expr =
@@ -433,17 +506,35 @@ let donor_positions inputs selected =
 
 (* A single trace may need several executables. Donation and the location of index tensors
    can change without changing the function's typed inputs. *)
-let specialize ?client ?print_hlo ~transfers ~result cache (expr : Value.t Expr.t) =
+let specialize
+  ?client
+  ?print_hlo
+  ~transfers
+  ~result
+  ~retrace
+  cache
+  (expr : Value.t Expr.t)
+  =
+  let bounds =
+    Map.fold expr.consts ~init:(index_bounds expr) ~f:(fun ~key ~data bounds ->
+      check_host_indices bounds key data)
+  in
+  let expr =
+    if retrace then expr else embed_small_captures expr |> snapshot ?client ~transfers
+  in
   let consts = Map.data expr.consts in
-  let bounds = index_bounds expr in
   fun ~donors inputs ->
-    let bounds = check_host_indices expr ~bounds inputs in
+    let bounds =
+      if Map.is_empty bounds
+      then bounds
+      else List.fold2_exn expr.parameters inputs ~init:bounds ~f:check_host_indices
+    in
     let key : Cache_key.t =
       { donor_positions = donors; device_index_checks = Map.keys bounds }
     in
     let callable =
       Hashtbl.find_or_add cache key ~default:(fun () ->
-        compile ?client ?print_hlo ~donors ~bounds expr)
+        compile ?client ?print_hlo ~donate_captures:retrace ~donors ~bounds expr)
     in
     callable ~transfers ~result inputs consts, expr.out_tree_def
 ;;
@@ -467,7 +558,7 @@ let jit
   : (in_ -> out) Staged.t
   =
   let trace in_tree_def = build_expr (module In) (module Out) ~f ~in_tree_def in
-  let specialize = specialize ?client ?print_hlo ~transfers ~result in
+  let specialize = specialize ?client ?print_hlo ~transfers ~result ~retrace in
   let executables () = Hashtbl.create (module Cache_key) in
   let lookup =
     if retrace
@@ -522,12 +613,12 @@ let%expect_test "jit'" =
   |> print_s;
   [%expect
     {|
-    HloModule xla_call.1, entry_computation_layout={(f64[], f64[])->(f64[])}
+    HloModule xla_call.1, entry_computation_layout={(f64[])->(f64[])}
 
     ENTRY xla_call.1 {
       v_0.1 = f64[] parameter(0)
-      c_0.1 = f64[] parameter(1)
-      add.1 = f64[] add(v_0.1, c_0.1)
+      constant.1 = f64[] constant(3)
+      add.1 = f64[] add(v_0.1, constant.1)
       multiply.1 = f64[] multiply(v_0.1, add.1)
       ROOT tuple.1 = (f64[]) tuple(multiply.1)
     }
@@ -670,10 +761,7 @@ let%expect_test "jit caches the compiled executable per input structure" =
     |}]
 ;;
 
-let%expect_test "distinct constants are fed as separate runtime parameters" =
-  (* [x * 3 + 5] hoists two constants, so the HLO has two const parameters. Each must
-     receive its own value: for x = 2 the result is 11, whereas feeding the constants in a
-     swapped order ([x * 5 + 3]) would give 13. *)
+let%expect_test "small captured constants do not require runtime parameters" =
   Staged.unstage
     (jit'
        ~print_hlo:true
@@ -684,14 +772,14 @@ let%expect_test "distinct constants are fed as separate runtime parameters" =
   |> print_s;
   [%expect
     {|
-    HloModule xla_call.1, entry_computation_layout={(f64[], f64[], f64[])->(f64[])}
+    HloModule xla_call.1, entry_computation_layout={(f64[])->(f64[])}
 
     ENTRY xla_call.1 {
       v_0.1 = f64[] parameter(0)
-      c_0.1 = f64[] parameter(1)
-      multiply.1 = f64[] multiply(v_0.1, c_0.1)
-      c_1.1 = f64[] parameter(2)
-      add.1 = f64[] add(multiply.1, c_1.1)
+      constant.2 = f64[] constant(3)
+      multiply.1 = f64[] multiply(v_0.1, constant.2)
+      constant.3 = f64[] constant(5)
+      add.1 = f64[] add(multiply.1, constant.3)
       ROOT tuple.1 = (f64[]) tuple(add.1)
     }
     (Tensor 11 Float)

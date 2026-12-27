@@ -176,9 +176,12 @@ let%expect_test "tree definitions retain element types across staging and evalua
   let ids = Value.indices [: 3; 2 :] in
   let tree = Value.Tuple2.tree_of_t (mask, ids) in
   let in_tree_def = Value_tree.to_def tree in
-  (match Value_tree.unflatten [ ids; mask ] ~def:in_tree_def with
-   | exception Invalid_argument _ -> ()
-   | _ -> failwith "swapped tensor types were accepted");
+  require_does_raise (fun () -> Value_tree.unflatten [ ids; mask ] ~def:in_tree_def);
+  [%expect
+    {|
+    (Invalid_argument
+     "(\"Value_tree.unflatten: unexpected tensor shape\"\n (expected ((dims (2)) (type_ Bool))) (actual ((dims (2)) (type_ Int64))))")
+    |}];
   let inputs =
     Value_tree.unflatten (Value_tree.flatten tree) ~def:in_tree_def
     |> Value.Tuple2.t_of_tree
@@ -212,7 +215,7 @@ let%expect_test "tree definitions retain element types across staging and evalua
     |}]
 ;;
 
-let%test_unit "cache keys track captured index shapes across value changes" =
+let%expect_test "cache keys track captured index shapes across value changes" =
   let structure indices =
     build_expr' ~in_dims:[: 4 :] ~f:(fun x ->
       Value.gather x ~dim:0 ~indices:(Value.indices indices))
@@ -220,12 +223,20 @@ let%test_unit "cache keys track captured index shapes across value changes" =
   in
   let key = structure [: 0; 1 :] in
   let repeated = structure [: 2; 2 :] in
-  [%test_eq: unit Expr.t] key repeated;
-  [%test_eq: int] ([%hash: unit Expr.t] key) ([%hash: unit Expr.t] repeated);
-  assert (not ([%compare.equal: unit Expr.t] key (structure [: 0 :])))
+  let equal = [%compare.equal: unit Expr.t] in
+  let same_hash = [%hash: unit Expr.t] key = [%hash: unit Expr.t] repeated in
+  let shorter = structure [: 0 :] in
+  print_s
+    [%message (equal key repeated : bool) (same_hash : bool) (equal key shorter : bool)];
+  [%expect
+    {|
+    (("equal key repeated" true)
+     (same_hash            true)
+     ("equal key shorter"  false))
+    |}]
 ;;
 
-let%test_unit "a trace captures constants once per typed input tree" =
+let%expect_test "a trace captures constants once per typed input tree" =
   let traces = ref 0 in
   let scale = ref 2. in
   let f x =
@@ -233,19 +244,46 @@ let%test_unit "a trace captures constants once per typed input tree" =
     Value.scale x !scale
   in
   let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
-  let check x expected = [%test_eq: float] (run x |> Value.to_float_exn) expected in
-  check (Value.of_float 3.) 6.;
+  let show x =
+    let y = run x in
+    print_s [%message (x : Value.t) (y : Value.t) ~traces:(!traces : int)]
+  in
+  show (Value.of_float 3.);
+  [%expect {|
+    ((x (Tensor 3 Float))
+     (y (Tensor 6 Float))
+     (traces 1))
+    |}];
   scale := 5.;
-  check (Value.of_float 4.) 8.;
-  check (Value.of_float32 4.0s) 20.;
-  let vector = Value.of_tensor (Tensor.of_list Float [ 1.; 2. ]) in
-  assert (
-    Tensor.allclose (Value.to_tensor_exn (run vector)) (Tensor.of_list Float [ 5.; 10. ]));
-  check (Value.of_float 1.) 2.;
-  [%test_eq: int] !traces 3
+  show (Value.of_float 4.);
+  [%expect {|
+    ((x (Tensor 4 Float))
+     (y (Tensor 8 Float))
+     (traces 1))
+    |}];
+  show (Value.of_float32 4.0s);
+  [%expect
+    {|
+    ((x (Tensor 4  Float32))
+     (y (Tensor 20 Float32))
+     (traces 2))
+    |}];
+  show (Value.of_tensor (Tensor.of_list Float [ 1.; 2. ]));
+  [%expect
+    {|
+    ((x (Tensor (1 2) (dims (2)) (type_ Float)))
+     (y (Tensor (5 10) (dims (2)) (type_ Float)))
+     (traces 3))
+    |}];
+  show (Value.of_float 1.);
+  [%expect {|
+    ((x (Tensor 1 Float))
+     (y (Tensor 2 Float))
+     (traces 3))
+    |}]
 ;;
 
-let%test_unit "failed traces can be retried and later calls use the new input data" =
+let%expect_test "failed traces can be retried and later calls use the new input data" =
   let attempts = ref 0 in
   let f (x, scale) =
     Int.incr attempts;
@@ -256,12 +294,83 @@ let%test_unit "failed traces can be retried and later calls use the new input da
     Staged.unstage (Fox_jit.jit (module Value.Tuple2) (module Value) ~result:`Host ~f ())
   in
   let call scale = run (Value.of_float 2., Value.of_float scale) |> Value.to_float_exn in
-  (match call 3. with
-   | exception Invalid_argument _ -> ()
-   | _ -> failwith "Expected the first trace to fail");
-  [%test_eq: float] (call 3.) 6.;
-  [%test_eq: float] (call 10.) 20.;
-  [%test_eq: int] !attempts 2
+  require_does_raise (fun () -> call 3.);
+  [%expect {| (Invalid_argument "trace failed") |}];
+  let first = call 3. in
+  let second = call 10. in
+  print_s [%message (first : float) (second : float) ~attempts:(!attempts : int)];
+  [%expect {|
+    ((first    6)
+     (second   20)
+     (attempts 2))
+    |}]
+;;
+
+let%expect_test "a broadcast divisor keeps the rounding barrier scalar" =
+  let f x =
+    let divisor = Value.broadcast (Value.of_float 49.) ~dims:(Value.dims x) in
+    Value.div x divisor
+  in
+  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~print_hlo:true ~f ()) in
+  let x = Value.of_tensor (Tensor.of_list Float [ 49.; 98. ]) in
+  let result = run x in
+  let barriers =
+    String.split_lines [%expect.output]
+    |> List.filter ~f:(String.is_substring ~substring:" opt-barrier(")
+  in
+  let scalar_barriers =
+    List.map barriers ~f:(String.is_substring ~substring:"f64[] opt-barrier(")
+  in
+  print_s [%message (result : Value.t) (scalar_barriers : bool list)];
+  [%expect
+    {| ((result (Tensor (1 2) (dims (2)) (type_ Float))) (scalar_barriers (true))) |}]
+;;
+
+let%expect_test "a cached weight never takes the donation slot of the fresh upload" =
+  let transfers = Fox_jit.Transfers.create () in
+  let x = Value.of_tensor (Tensor.zeros ~dims:[: 256 :]) in
+  let w = Value.of_tensor (Tensor.zeros ~dims:[: 256 :]) in
+  let run = Staged.unstage (Fox_jit.jit' ~transfers ~result:`Host ~f:(Value.add w) ()) in
+  for _ = 1 to 2 do
+    ignore (run x : Value.t)
+  done;
+  print_s
+    [%message
+      ""
+        ~uploads:(Fox_jit.Transfers.uploads transfers : int)
+        ~donations:(Fox_jit.Transfers.donations transfers : int)];
+  [%expect {|
+    ((uploads   3)
+     (donations 2))
+    |}]
+;;
+
+let%expect_test "retracing can donate a fresh upload of a captured weight" =
+  let transfers = Fox_jit.Transfers.create () in
+  let weight = Value.of_tensor (Tensor.zeros ~dims:[: 256 :]) in
+  let run =
+    Fox_jit.jit' ~transfers ~retrace:true ~result:`Host ~f:(fun _ -> Value.neg weight) ()
+    |> Staged.unstage
+  in
+  for _ = 1 to 2 do
+    ignore (run (Value.of_float 0.) : Value.t)
+  done;
+  print_s [%message "" ~donations:(Fox_jit.Transfers.donations transfers : int)];
+  [%expect {| (donations 2) |}]
+;;
+
+let%expect_test "repeated uses of a captured literal share one builder constant" =
+  let bias = Value.of_float 3. in
+  let f x = Value.add (Value.mul x bias) bias in
+  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~print_hlo:true ~f ()) in
+  let result = run (Value.of_float 2.) in
+  let literals =
+    [%expect.output]
+    |> String.split_lines
+    |> List.count ~f:(String.is_substring ~substring:" constant(")
+  in
+  print_s [%message (result : Value.t) (literals : int)];
+  [%expect {| ((result (Tensor 9 Float)) (literals 1)) |}]
 ;;
 
 let%expect_test "one trace selects different executables for host and device bounds" =
@@ -290,17 +399,16 @@ let%expect_test "one trace selects different executables for host and device bou
   [%expect {| (1 (1 1 0 0)) |}]
 ;;
 
-let%test_unit "a trace does not keep a released device capture usable" =
+let%expect_test "a trace does not keep a released device capture usable" =
   let weight = Fox_jit.device_put (Value.of_float 3.) in
   let f x = Value.mul x weight in
   let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
   let x = Value.of_float 2. in
-  [%test_eq: float] (Value.to_float_exn (run x)) 6.;
+  print_s [%sexp (run x : Value.t)];
+  [%expect {| (Tensor 6 Float) |}];
   Fox_jit.release weight;
-  match run x with
-  | exception Invalid_argument message ->
-    assert (String.is_substring message ~substring:"released")
-  | _ -> failwith "Read a released capture"
+  require_does_raise (fun () -> run x);
+  [%expect {| (Invalid_argument "Fox: device value has been released") |}]
 ;;
 
 let%expect_test "nested jit cannot capture an outer parameter with the same name and \

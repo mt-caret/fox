@@ -1,4 +1,5 @@
 open! Core
+open! Expect_test_helpers_core
 open! Fox_core
 module Transfers = Fox_jit.Transfers
 
@@ -11,13 +12,28 @@ let check value expected =
   then raise_s [%message (expected : Tensor.t) (actual : Tensor.t)]
 ;;
 
-let reject ~substring f =
-  match f () with
-  | exception Invalid_argument message -> assert (String.is_substring message ~substring)
-  | _ -> failwith "Expected an invalid device operation"
+let show value = print_s [%sexp (Value.to_tensor_exn value : Tensor.t)]
+
+let%expect_test "waiting for an upload does not copy the result or consume the owner" =
+  let transfers = Transfers.create () in
+  let host = vector [ 1.; 2. ] in
+  Fox_jit.block_until_ready host;
+  let input = Fox_jit.device_put ~transfers host in
+  Fox_jit.block_until_ready input;
+  print_s [%message "" ~uploads:(Transfers.uploads transfers : int)];
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {|
+    (uploads 1)
+    (downloads 0)
+    |}];
+  show input;
+  [%expect {| (1 2) |}];
+  Fox_jit.release input;
+  require_does_raise (fun () -> Fox_jit.block_until_ready input);
+  [%expect {| (Invalid_argument "Fox: device value has been released") |}]
 ;;
 
-let%test_unit "only the descriptor that wrapped a buffer can recover its payload" =
+let%expect_test "only the descriptor that wrapped a buffer can recover its payload" =
   let shape = Value.shape (vector [ 0. ]) in
   let backend () =
     Value.Private.Backend.create
@@ -27,15 +43,21 @@ let%test_unit "only the descriptor that wrapped a buffer can recover its payload
   let owner = backend () in
   let buffer = ref 3. in
   let device = Value.Private.of_buffer owner buffer in
-  assert (phys_equal buffer (Option.value_exn (Value.Private.buffer owner device)));
-  assert (Option.is_none (Value.Private.buffer owner (vector [ 1. ])));
-  reject ~substring:"incompatible device backend" (fun () ->
-    Value.Private.buffer (backend ()) device);
-  reject ~substring:"incompatible device backend" (fun () -> Fox_jit.device_put device);
-  check device [ 3. ]
+  let same_owner =
+    phys_equal buffer (Option.value_exn (Value.Private.buffer owner device))
+  in
+  let host = Value.Private.buffer owner (vector [ 1. ]) in
+  print_s [%message (same_owner : bool) (host : float ref option)];
+  [%expect {| ((same_owner true) (host ())) |}];
+  require_does_raise (fun () -> Value.Private.buffer (backend ()) device);
+  [%expect {| (Invalid_argument "Fox: incompatible device backend") |}];
+  require_does_raise (fun () -> Fox_jit.device_put device);
+  [%expect {| (Invalid_argument "Fox: incompatible device backend") |}];
+  show device;
+  [%expect {| (3) |}]
 ;;
 
-let%test_unit "device downloads must match the declared dimensions and element type" =
+let%expect_test "device downloads must match the declared dimensions and element type" =
   let shape = Value.shape (vector [ 0. ]) in
   List.iter
     [ Tensor.of_float 1.; Tensor.of_list Bool [ true ] ]
@@ -44,21 +66,27 @@ let%test_unit "device downloads must match the declared dimensions and element t
         Value.Private.Backend.create ~shape:(fun () -> shape) ~download:(fun () -> tensor)
       in
       let device = Value.Private.of_buffer backend () in
-      let reject f = reject ~substring:"shape or element type mismatch" f in
-      reject (fun () -> Value.to_tensor_exn device);
-      reject (fun () -> Value.to_string device))
+      require_does_raise (fun () -> Value.to_tensor_exn device);
+      [%expect
+        {| (Invalid_argument "Fox: downloaded tensor shape or element type mismatch") |}];
+      require_does_raise (fun () -> Value.to_string device);
+      [%expect
+        {| (Invalid_argument "Fox: downloaded tensor shape or element type mismatch") |}])
 ;;
 
-let%test_unit "the existential cannot repackage a device owner with another shape" =
+let%expect_test "the existential cannot repackage a device owner with another shape" =
   let x = Fox_jit.device_put (vector [ 1.; 2. ]) in
   let (Value.T { value; type_id; shape = _; id = _ }) = x in
-  reject ~substring:"cannot repackage" (fun () ->
+  require_does_raise (fun () ->
     Value.create ~value ~type_id ~shape:(Value.shape (Value.of_float 0.)));
-  check x [ 1.; 2. ];
+  [%expect {| (Invalid_argument "Fox: cannot repackage a device buffer") |}];
+  show x;
+  [%expect {| (1 2) |}];
   Fox_jit.release x
 ;;
 
-let%test_unit "resident updates agree with host execution without any intermediate copies"
+let%expect_test "resident updates agree with host execution without any intermediate \
+                 copies"
   =
   let transfers = Transfers.create () in
   let f x = Value.O.(x * x) in
@@ -69,23 +97,32 @@ let%test_unit "resident updates agree with host execution without any intermedia
     | 0 -> x, y
     | n ->
       let y' = step y in
-      reject ~substring:"donated" (fun () -> Value.to_tensor_exn y);
-      reject ~substring:"donated" (fun () -> step y);
+      require_does_raise (fun () -> Value.to_tensor_exn y);
+      [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
+      require_does_raise (fun () -> step y);
+      [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
       train (host x) y' (n - 1)
   in
   let expected, actual = train initial (Fox_jit.device_put ~transfers initial) 32 in
   assert (Fox_jit.is_device actual && not (Fox_jit.is_device expected));
-  [%test_eq: int] (Transfers.uploads transfers) 1;
-  [%test_eq: int] (Transfers.downloads transfers) 0;
-  [%test_eq: int] (Transfers.donations transfers) 32;
+  print_s [%message "" ~uploads:(Transfers.uploads transfers : int)];
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  print_s [%message "" ~donations:(Transfers.donations transfers : int)];
+  [%expect {|
+    (uploads 1)
+    (downloads 0)
+    (donations 32)
+    |}];
   assert (Tensor.allclose (Value.to_tensor_exn actual) (Value.to_tensor_exn expected));
-  [%test_eq: int] (Transfers.downloads transfers) 1;
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {| (downloads 1) |}];
   Fox_jit.release actual;
   Fox_jit.release actual;
-  reject ~substring:"released" (fun () -> Value.to_string actual)
+  require_does_raise (fun () -> Value.to_string actual);
+  [%expect {| (Invalid_argument "Fox: device value has been released") |}]
 ;;
 
-let%test_unit "mixed inputs, retained owners, captured weights and eager reads" =
+let%expect_test "mixed inputs, retained owners, captured weights and eager reads" =
   let transfers = Transfers.create () in
   let x = Fox_jit.device_put ~transfers (vector [ 1.; 2. ]) in
   let other = Fox_jit.device_put ~transfers x in
@@ -93,25 +130,39 @@ let%test_unit "mixed inputs, retained owners, captured weights and eager reads" 
     Staged.unstage (Fox_jit.jit' ~transfers ~donate:List.return ~f:Value.neg ())
   in
   let y = neg x in
-  [%test_eq: int] (Transfers.donations transfers) 0;
+  print_s [%message "" ~donations:(Transfers.donations transfers : int)];
+  [%expect {| (donations 0) |}];
   let add =
     Staged.unstage (Fox_jit.jit' ~transfers ~result:`Host ~f:(Value.add other) ())
   in
-  check (add y) [ 0.; 0. ];
-  check (add (vector [ 3.; 4. ])) [ 4.; 6. ];
-  [%test_eq: int] (Transfers.uploads transfers) 2;
-  [%test_eq: int] (Transfers.downloads transfers) 2;
-  check (eval ~f:(fun () -> Value.add other y)) [ 0.; 0. ];
-  [%test_eq: int] (Transfers.downloads transfers) 4;
+  show (add y);
+  [%expect {| (0 0) |}];
+  show (add (vector [ 3.; 4. ]));
+  [%expect {| (4 6) |}];
+  print_s [%message "" ~uploads:(Transfers.uploads transfers : int)];
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {|
+    (uploads 2)
+    (downloads 2)
+    |}];
+  show (eval ~f:(fun () -> Value.add other y));
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {|
+    (0 0)
+    (downloads 4)
+    |}];
   ignore (Value.to_string y : string);
-  [%test_eq: int] (Transfers.downloads transfers) 5;
-  reject ~substring:"donated" (fun () -> eval ~f:(fun () -> Value.neg x));
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {| (downloads 5) |}];
+  require_does_raise (fun () -> eval ~f:(fun () -> Value.neg x));
+  [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
   Fox_jit.release other;
-  reject ~substring:"released" (fun () -> add y);
+  require_does_raise (fun () -> add y);
+  [%expect {| (Invalid_argument "Fox: device value has been released") |}];
   Fox_jit.release y
 ;;
 
-let%test_unit "linearize does not replay a caught read of a released device value" =
+let%expect_test "linearize does not replay a caught read of a released device value" =
   let released = Fox_jit.device_put (Value.of_float 3.) in
   Fox_jit.release released;
   let f x =
@@ -120,49 +171,73 @@ let%test_unit "linearize does not replay a caught read of a released device valu
   in
   eval ~f:(fun () ->
     let y, pushforward = linearize' ~f ~primals:(Value.of_float 2.) in
-    [%test_eq: float] (Value.to_float_exn y) (-2.);
-    [%test_eq: float] (Value.to_float_exn (pushforward (Value.of_float 4.))) (-4.))
+    let tangent = pushforward (Value.of_float 4.) in
+    print_s [%message (y : Value.t) (tangent : Value.t)]);
+  [%expect {|
+    ((y       (Tensor -2 Float))
+     (tangent (Tensor -4 Float)))
+    |}]
 ;;
 
-let%test_unit "type and shape errors need no download" =
+let%expect_test "type and shape errors need no download" =
   let transfers = Transfers.create () in
   let x = Fox_jit.device_put ~transfers (vector [ 1.; 2. ]) in
-  assert (Exn.does_raise (fun () -> Value.to_typed_tensor_exn Float32 x));
-  assert (Exn.does_raise (fun () -> Value.to_float_exn x));
+  require_does_raise (fun () -> Value.to_typed_tensor_exn Float32 x);
+  [%expect
+    {|
+    ("Value.to_typed_tensor_exn: type mismatch"
+      (expected Float32)
+      (actual   Float))
+    |}];
+  require_does_raise (fun () -> Value.to_float_exn x);
+  [%expect {| ("Value: expected a scalar" (dims (2))) |}];
   let scalar = Fox_jit.device_put ~transfers (Value.of_float 1.) in
   let single =
     Fox_jit.device_put ~transfers (Value.of_tensor (Tensor.of_list Float32 [ 1.0s ]))
   in
-  assert (Exn.does_raise (fun () -> Value.to_float32_exn scalar));
-  assert (Exn.does_raise (fun () -> Value.to_float32_exn single));
-  [%test_eq: int] (Transfers.downloads transfers) 0;
+  require_does_raise (fun () -> Value.to_float32_exn scalar);
+  [%expect
+    {|
+    ("Value.to_typed_tensor_exn: type mismatch"
+      (expected Float32)
+      (actual   Float))
+    |}];
+  require_does_raise (fun () -> Value.to_float32_exn single);
+  [%expect {| ("Value: expected a scalar" (dims (1))) |}];
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {| (downloads 0) |}];
   List.iter [ x; scalar; single ] ~f:Fox_jit.release
 ;;
 
-let%test_unit "the zero tangent of a captured device operand uploads only a scalar" =
+let%expect_test "zero tangents and unit cotangents are embedded in the executable" =
   let transfers = Transfers.create () in
   let input = Tensor.Typed.create Float32 ~dims:[: 128 :] 2.0s |> Tensor.of_typed in
   let weights = Value.of_tensor input |> Fox_jit.device_put ~transfers in
   let f x = grad' ~x ~f:(fun x -> Value.sum (Value.mul x weights)) in
   let run = Staged.unstage (Fox_jit.jit' ~transfers ~f ()) in
   let gradient = run weights in
-  (* The weights, a zero for their captured tangent and a unit cotangent. *)
-  [%test_eq: int] (Transfers.uploaded_elements transfers) (Tensor.length input + 2);
-  [%test_eq: int] (Transfers.downloads transfers) 0;
+  print_s [%message "" ~uploaded_elements:(Transfers.uploaded_elements transfers : int)];
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {|
+    (uploaded_elements 128)
+    (downloads 0)
+    |}];
   assert (Tensor.allclose input (Value.to_tensor_exn gradient));
   List.iter [ weights; gradient ] ~f:Fox_jit.release
 ;;
 
-let%test_unit "constant device outputs can be differentiated without an outer handler" =
+let%expect_test "constant device outputs can be differentiated without an outer handler" =
   let scalar = Fox_jit.device_put (Value.of_float 1.) in
   let array = Fox_jit.device_put (vector [ 2.; 3. ]) in
-  check (grad' ~x:array ~f:(fun _ -> scalar)) [ 0.; 0. ];
+  show (grad' ~x:array ~f:(fun _ -> scalar));
+  [%expect {| (0 0) |}];
   let _, tangent = jvp' ~primal:scalar ~tangent:scalar ~f:(fun _ -> array) in
-  check tangent [ 0.; 0. ];
+  show tangent;
+  [%expect {| (0 0) |}];
   List.iter [ scalar; array ] ~f:Fox_jit.release
 ;;
 
-let%test_unit "invalid calls preserve donors before execution" =
+let%expect_test "invalid calls preserve donors before execution" =
   let other = Openxla.Client.cpu () in
   let x = Fox_jit.device_put (vector [ 1.; 2. ]) in
   let y = Fox_jit.device_put ~client:other (vector [ 1.; 2. ]) in
@@ -175,17 +250,25 @@ let%test_unit "invalid calls preserve donors before execution" =
          ~f:(fun (x, y) -> Value.add x y)
          ())
   in
-  reject ~substring:"different OpenXLA client" (fun () -> run (x, y));
-  reject ~substring:"different OpenXLA client" (fun () -> Fox_jit.device_put y);
-  reject ~substring:"device value" (fun () -> run (vector [ 3.; 4. ], x));
+  require_does_raise (fun () -> run (x, y));
+  [%expect
+    {| (Invalid_argument "Fox: device value belongs to a different OpenXLA client") |}];
+  require_does_raise (fun () -> Fox_jit.device_put y);
+  [%expect
+    {| (Invalid_argument "Fox: device value belongs to a different OpenXLA client") |}];
+  require_does_raise (fun () -> run (vector [ 3.; 4. ], x));
+  [%expect {| (Invalid_argument "Fox: donation requires a device value") |}];
   let bad = Staged.unstage (Fox_jit.jit' ~donate:(fun _ -> [ y ]) ~f:Fn.id ()) in
-  reject ~substring:"only inputs" (fun () -> bad x);
-  check x [ 1.; 2. ];
-  check y [ 1.; 2. ];
+  require_does_raise (fun () -> bad x);
+  [%expect {| (Invalid_argument "Fox: only inputs can be donated") |}];
+  show x;
+  [%expect {| (1 2) |}];
+  show y;
+  [%expect {| (1 2) |}];
   List.iter [ x; y ] ~f:Fox_jit.release
 ;;
 
-let%test_unit "device indices stay on device, invalid outputs are discarded" =
+let%expect_test "device indices stay on device, invalid outputs are discarded" =
   let transfers = Transfers.create () in
   let put = Fox_jit.device_put ~transfers in
   let ids = put (Value.indices [: 0; 2; 2 :]) in
@@ -199,16 +282,25 @@ let%test_unit "device indices stay on device, invalid outputs are discarded" =
          ~f:(fun indices -> Value.gather table ~dim:0 ~indices)
          ())
   in
-  reject ~substring:"index out of bounds" (fun () -> lookup bad);
+  require_does_raise (fun () -> lookup bad);
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
   let out = lookup ids in
-  [%test_eq: int] (Transfers.uploads transfers) 3;
-  (* Only the two scalar check results crossed back to the host. *)
-  [%test_eq: int] (Transfers.downloads transfers) 2;
-  check out [ 1.; 3.; 3. ];
+  print_s [%message "" ~uploads:(Transfers.uploads transfers : int)];
+  (* Both device bounds checks return one scalar. *)
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  print_s
+    [%message "" ~downloaded_elements:(Transfers.downloaded_elements transfers : int)];
+  [%expect {|
+    (uploads 3)
+    (downloads 2)
+    (downloaded_elements 2)
+    |}];
+  show out;
+  [%expect {| (1 3 3) |}];
   List.iter [ ids; bad; table; out ] ~f:Fox_jit.release
 ;;
 
-let%test_unit "donation decisions change aliases for multi-use inputs" =
+let%expect_test "donation decisions change aliases for multi-use inputs" =
   let transfers = Transfers.create () in
   let donate = ref false in
   let run =
@@ -223,16 +315,24 @@ let%test_unit "donation decisions change aliases for multi-use inputs" =
          ())
   in
   let x = Fox_jit.device_put (vector [ 2.; 3. ]) in
-  check (run x) [ 6.; 12. ];
-  check x [ 2.; 3. ];
-  [%test_eq: int] (Transfers.donations transfers) 0;
+  show (run x);
+  show x;
+  print_s [%message "" ~donations:(Transfers.donations transfers : int)];
+  [%expect {|
+    (6 12)
+    (2 3)
+    (donations 0)
+    |}];
   donate := true;
-  check (run x) [ 6.; 12. ];
-  reject ~substring:"donated" (fun () -> Value.to_tensor_exn x);
-  [%test_eq: int] (Transfers.donations transfers) 1
+  show (run x);
+  [%expect {| (6 12) |}];
+  require_does_raise (fun () -> Value.to_tensor_exn x);
+  [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
+  print_s [%message "" ~donations:(Transfers.donations transfers : int)];
+  [%expect {| (donations 1) |}]
 ;;
 
-let%test_unit "host checks precede donation, device checks run after donation" =
+let%expect_test "host checks precede donation, device checks run after donation" =
   let transfers = Transfers.create () in
   let run =
     Staged.unstage
@@ -247,11 +347,143 @@ let%test_unit "host checks precede donation, device checks run after donation" =
   in
   let x = Fox_jit.device_put (vector [ 2.; 3. ]) in
   let bad = Value.indices [: 2 :] in
-  reject ~substring:"out of bounds" (fun () -> run (x, bad));
-  check x [ 2.; 3. ];
-  [%test_eq: int] (Transfers.uploads transfers) 0;
+  require_does_raise (fun () -> run (x, bad));
+  [%expect {| (Invalid_argument "index 2 out of bounds for size 2") |}];
+  show x;
+  print_s [%message "" ~uploads:(Transfers.uploads transfers : int)];
+  [%expect {|
+    (2 3)
+    (uploads 0)
+    |}];
   let ids = Fox_jit.device_put bad in
-  reject ~substring:"out of bounds" (fun () -> run (x, ids));
-  reject ~substring:"donated" (fun () -> Value.to_tensor_exn x);
+  require_does_raise (fun () -> run (x, ids));
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  require_does_raise (fun () -> Value.to_tensor_exn x);
+  [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
   Fox_jit.release ids
+;;
+
+let%expect_test "small host captures become literals unless retracing" =
+  let bias = Tensor.Typed.of_list Float [ 1.; 2. ] in
+  let capture = Value.of_typed_tensor bias in
+  let x = Fox_jit.device_put (vector [ 3.; 4. ]) in
+  let run ~retrace =
+    let transfers = Transfers.create () in
+    let f x = Value.add x capture in
+    let call = Staged.unstage (Fox_jit.jit' ~result:`Host ~transfers ~retrace ~f ()) in
+    Tensor.Typed.set bias [: 0 :] 1.;
+    let before = call x in
+    Tensor.Typed.set bias [: 0 :] 7.;
+    let after = call x in
+    let uploads = Transfers.uploads transfers in
+    print_s
+      [%message (retrace : bool) (before : Value.t) (after : Value.t) (uploads : int)]
+  in
+  run ~retrace:false;
+  [%expect
+    {|
+    ((retrace false)
+     (before (Tensor (4 6) (dims (2)) (type_ Float)))
+     (after (Tensor (4 6) (dims (2)) (type_ Float)))
+     (uploads 0))
+    |}];
+  run ~retrace:true;
+  [%expect
+    {|
+    ((retrace true)
+     (before (Tensor (4 6) (dims (2)) (type_ Float)))
+     (after (Tensor (10 6) (dims (2)) (type_ Float)))
+     (uploads 2))
+    |}];
+  Fox_jit.release x
+;;
+
+let%expect_test "cached indices are validated against the captured snapshot" =
+  let ids = Tensor.Typed.of_list Int64 [ 1L ] in
+  let indices = Value.of_typed_tensor ids in
+  let f x = Value.gather x ~indices ~dim:0 in
+  let call = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
+  let input = vector [ 1.; 2. ] in
+  show (call input);
+  [%expect {| (2) |}];
+  Tensor.Typed.set ids [: 0 :] 2L;
+  show (call input);
+  [%expect {| (2) |}];
+  require_does_raise (fun () -> call (vector [ 1. ]));
+  [%expect {| (Invalid_argument "index 2 out of bounds for size 1") |}];
+  Tensor.Typed.set ids [: 0 :] 0L;
+  show (call (vector [ 1. ]));
+  [%expect {| (1) |}]
+;;
+
+let%expect_test "donation variants share literal, uploaded and device captures" =
+  let transfers = Transfers.create () in
+  let small = Tensor.Typed.create Float ~dims:[: 128 :] 1. in
+  let large = Tensor.Typed.create Float ~dims:[: 129 :] 2. in
+  let bias = Value.of_typed_tensor small in
+  let weights = Value.of_typed_tensor large in
+  let device = Fox_jit.device_put (Value.of_float 3.) in
+  let donate = ref false in
+  let f x =
+    let shift = Value.add (Value.sum weights) device in
+    let y = Value.add x bias in
+    Value.add y (Value.broadcast shift ~dims:(Value.dims x)), bias
+  in
+  let run =
+    Fox_jit.jit
+      (module Value)
+      (module Value.Tuple2)
+      ~transfers
+      ~result:`Host
+      ~donate:(fun x -> if !donate then [ x ] else [])
+      ~f
+      ()
+    |> Staged.unstage
+  in
+  let x = Fox_jit.device_put (Value.of_tensor (Tensor.zeros ~dims:[: 128 :])) in
+  let verify (y, original) =
+    Tensor.Typed.iter (Value.to_typed_tensor_exn Float y) ~f:(fun v ->
+      [%test_eq: float] v 262.);
+    Tensor.Typed.iter (Value.to_typed_tensor_exn Float original) ~f:(fun v ->
+      [%test_eq: float] v 1.)
+  in
+  verify (run x);
+  Tensor.Typed.fill small 10.;
+  Tensor.Typed.fill large 20.;
+  donate := true;
+  verify (run x);
+  require_does_raise (fun () -> Value.to_tensor_exn x);
+  [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
+  print_s [%message "" ~uploads:(Transfers.uploads transfers : int)];
+  print_s [%message "" ~uploaded_elements:(Transfers.uploaded_elements transfers : int)];
+  print_s [%message "" ~donations:(Transfers.donations transfers : int)];
+  [%expect {|
+    (uploads 1)
+    (uploaded_elements 129)
+    (donations 1)
+    |}];
+  Fox_jit.release device;
+  donate := false;
+  require_does_raise (fun () -> run bias);
+  [%expect {| (Invalid_argument "Fox: device value has been released") |}]
+;;
+
+let%expect_test "xla_callable takes even scalar captures from the caller" =
+  let expr = build_expr' ~f:(fun x -> Value.add x (Value.of_float 3.)) ~in_dims:[::] in
+  let run = Staged.unstage (Fox_jit.xla_callable expr) in
+  let actual = Nonempty_list.hd (run [ Tensor.of_float 2. ] [ Tensor.of_float 7. ]) in
+  print_s [%sexp (actual : Tensor.t)];
+  [%expect {| 9 |}]
+;;
+
+let%expect_test "a broadcast literal divisor retains division rounding" =
+  let f x =
+    let divisor = Value.broadcast (Value.of_float 1e-18) ~dims:(Value.dims x) in
+    Value.div x divisor
+  in
+  let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
+  let y = run (vector [ 1e-18; 2e-18 ]) |> Value.to_tensor_exn in
+  let bits = Int64.bits_of_float (Tensor.get_exn Float y [: 0 :]) in
+  print_s [%message (y : Tensor.t) (bits : Int64.Hex.t)];
+  [%expect {| ((y (1 2)) (bits 0x3ff0000000000000)) |}]
 ;;

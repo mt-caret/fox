@@ -60,7 +60,9 @@ a vector and `Value.of_f32 #1.0s` builds a scalar.
 
 Fox traces the OCaml function once per input tree structure, shape and
 element type. Later calls reuse that trace and its captured values, so
-side effects in the function run only when Fox traces it.
+side effects in the function run only when Fox traces it. Fox embeds host
+captures of up to 1,024 bytes as literals. It uploads larger captures once
+per trace. Keep captured device values live while the trace needs them.
 
 Pass changing weights, learning rates and random keys as inputs.
 If your function needs to read a reference on every call, use
