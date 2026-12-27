@@ -1,4 +1,4 @@
-(** Owns the OpenXLA clients, device buffers and transfers for blocking execution. *)
+(** Owns the OpenXLA clients, device buffers and transfers for JIT execution. *)
 
 open! Core
 open! Fox_core
@@ -31,6 +31,7 @@ val release : Value.t -> unit
     predicate. It is read by the runtime and never returned to the caller. *)
 val compile
   :  ?client:Openxla.Client.t
+  -> ?dispatch:[ `Blocking | `Async ]
   -> out_shapes:Shape.t list
   -> checked:bool
   -> donors:int list

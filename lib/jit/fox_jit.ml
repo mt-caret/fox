@@ -601,6 +601,7 @@ let compile
   ?client
   ?(print_hlo = false)
   ?(donate_captures = true)
+  ?dispatch
   ~donors
   ~bounds
   (expr : Value.t Expr.t)
@@ -635,6 +636,7 @@ let compile
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
   Runtime.compile
     ?client
+    ?dispatch
     ~out_shapes
     ~checked:(not (Map.is_empty bounds))
     ~donors
@@ -761,6 +763,7 @@ let specialize
   ~result
   ~retrace
   ~check_indices
+  ~dispatch
   cache
   (expr : Value.t Expr.t)
   =
@@ -802,7 +805,7 @@ let specialize
         let bounds =
           if device_index_checks then fallback_bounds else Expr.Var.Map.empty
         in
-        compile ?client ?print_hlo ~donate_captures:retrace ~donors ~bounds expr)
+        compile ?client ?print_hlo ~dispatch ~donate_captures:retrace ~donors ~bounds expr)
     in
     callable ~transfers ~result inputs consts, expr.out_tree_def
 ;;
@@ -819,6 +822,7 @@ let jit
   ?print_hlo
   ?(retrace = false)
   ?(check_indices = true)
+  ?(dispatch = `Blocking)
   ?(result = `Device)
   ?(donate = fun _ -> [])
   ?(transfers = Transfers.create ())
@@ -828,7 +832,7 @@ let jit
   =
   let trace in_tree_def = build_expr (module In) (module Out) ~f ~in_tree_def in
   let specialize =
-    specialize ?client ?print_hlo ~transfers ~result ~retrace ~check_indices
+    specialize ?client ?print_hlo ~transfers ~result ~retrace ~check_indices ~dispatch
   in
   let executables () = Hashtbl.create (module Cache_key) in
   let lookup =
@@ -860,7 +864,18 @@ let jit
       raise exn)
 ;;
 
-let jit' ?client ?print_hlo ?retrace ?check_indices ?result ?donate ?transfers ~f () =
+let jit'
+  ?client
+  ?print_hlo
+  ?retrace
+  ?check_indices
+  ?dispatch
+  ?result
+  ?donate
+  ?transfers
+  ~f
+  ()
+  =
   jit
     (module Value)
     (module Value)
@@ -868,6 +883,7 @@ let jit' ?client ?print_hlo ?retrace ?check_indices ?result ?donate ?transfers ~
     ?print_hlo
     ?retrace
     ?check_indices
+    ?dispatch
     ?result
     ?donate
     ?transfers

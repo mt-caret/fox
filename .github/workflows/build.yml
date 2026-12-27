@@ -3,8 +3,8 @@ name: Build and Test
 on:
   push:
     branches: [main, master]
-  pull_request:
-    branches: [main, master]
+  # A stacked PR can change the OpenXLA pin before its parent reaches main.
+  pull_request: {}
 
 jobs:
   openxla:

@@ -668,6 +668,13 @@ on the host even when the JIT targets CUDA. Use ``~result:`Host`` to request hos
 results directly. To track copies, create a counter with `Fox_jit.Transfers.create ()`
 and pass it as `~transfers`.
 
+Dispatch waits for completion by default. With ``Fox.jit ~dispatch:`Async``
+you can pass a pending result directly to the next call. Reading it on
+the host or calling `Fox_jit.block_until_ready` waits and reports any
+execution errors. Donation still invalidates the old owner at submission.
+Host results and checks that need a device bounds flag still wait inside
+the call. Keep the number of pending steps bounded.
+
 For training loops, donate the old weights and optimizer state when the next
 step replaces them. OpenXLA can reuse their allocations, which reduces both
 peak memory and GC work. Call `Fox_jit.release` for immediate cleanup of other

@@ -159,6 +159,7 @@ let jit_uncurried
   ?print_hlo
   ?retrace
   ?check_indices
+  ?dispatch
   ?result
   ?donate
   ?transfers
@@ -171,6 +172,7 @@ let jit_uncurried
     ?print_hlo
     ?retrace
     ?check_indices
+    ?dispatch
     ?result
     ?donate
     ?transfers
@@ -185,6 +187,7 @@ let jit
   ?print_hlo
   ?retrace
   ?check_indices
+  ?dispatch
   ?result
   ?donate
   ?transfers
@@ -196,6 +199,7 @@ let jit
        ?print_hlo
        ?retrace
        ?check_indices
+       ?dispatch
        ?result
        ?donate
        ?transfers
