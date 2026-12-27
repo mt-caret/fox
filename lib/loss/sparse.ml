@@ -4,13 +4,9 @@ open! Fox_core
 
 let prepare ?ignore_index ~targets logits =
   let dims = Value.dims targets in
-  let scores = Value.dims logits in
-  let rank = Iarray.length dims in
-  if Iarray.length scores <> rank + 1
-     || scores.:(rank) < 1
-     || (not ([%equal: int iarray] (Iarray.sub scores ~pos:0 ~len:rank) dims))
+  if Iarray.last_exn (Value.dims logits) < 1
      || not (Type.Packed.equal (Value.type_ targets) (T Int64))
-  then invalid_arg "Fox_loss.Sparse: expected one Int64 label per row of logits";
+  then invalid_arg "Fox_loss.Sparse: expected Int64 labels and at least one class";
   let cast x =
     match Type.Packed.float_exn (Value.type_ logits) with
     | Float -> Value.cast x Float
@@ -31,7 +27,12 @@ let prepare ?ignore_index ~targets logits =
     clean, cast, fun x -> Value.div (Value.sum (exclude x)) (Value.maximum one count)
 ;;
 
-let cross_entropy ?ignore_index ~targets logits =
+let%fox cross_entropy
+  ~(ignore_index : (int option[@static]))
+  ~(targets : (Value.t[@shape rows]))
+  (logits : (Value.t[@shape rows @ [ classes ]]))
+  : (Value.t[@shape []])
+  =
   let targets, _, mean = prepare ?ignore_index ~targets logits in
   let dims = Value.dims targets in
   let indices = Value.reshape targets ~dims:(Iarray.append dims [: 1 :]) in
@@ -43,7 +44,20 @@ let cross_entropy ?ignore_index ~targets logits =
   mean (Value.sub log_z chosen)
 ;;
 
-let accuracy ?ignore_index ~targets logits =
+let%fox accuracy
+  ~(ignore_index : (int option[@static]))
+  ~(targets : (Value.t[@shape rows]))
+  (logits : (Value.t[@shape rows @ [ classes ]]))
+  : (Value.t[@shape []])
+  =
   let targets, cast, mean = prepare ?ignore_index ~targets logits in
   Value.eq (Value.argmax logits ~dim:(-1)) targets |> cast |> mean
+;;
+
+let cross_entropy ?ignore_index ~targets logits =
+  (cross_entropy ~ignore_index [@fox]) ~targets logits
+;;
+
+let accuracy ?ignore_index ~targets logits =
+  (accuracy ~ignore_index [@fox]) ~targets logits
 ;;

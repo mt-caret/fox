@@ -1,6 +1,6 @@
 (library
  (name fox_loss)
  (public_name fox.loss)
- (libraries core fox_core)
+ (libraries core fox_core fox)
  (preprocess
-  (pps ppx_jane)))
+  (pps ppx_jane ppx_fox)))

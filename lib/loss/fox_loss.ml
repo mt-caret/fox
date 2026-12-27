@@ -1,7 +1,11 @@
 open! Core
 open! Fox_core
 
-let cross_entropy ~targets logits =
+let%fox cross_entropy
+  ~(targets : (Value.t[@shape rows @ [ classes ]]))
+  (logits : (Value.t[@shape rows @ [ classes ]]))
+  : (Value.t[@shape []])
+  =
   let dims = `Just (Nonempty_list.singleton (-1)) in
   let expand = Value.broadcast ~dims:(Value.dims logits) in
   let open Value.O in
@@ -10,7 +14,11 @@ let cross_entropy ~targets logits =
   Value.sum (targets * (expand log_z - shifted)) / Value.sum targets
 ;;
 
-let binary_cross_entropy ~targets logits =
+let%fox binary_cross_entropy
+  ~(targets : (Value.t[@shape dims]))
+  (logits : (Value.t[@shape dims]))
+  : (Value.t[@shape []])
+  =
   let constant x =
     Value.scalar_like logits x |> Value.broadcast ~dims:(Value.dims logits)
   in
@@ -22,9 +30,15 @@ let binary_cross_entropy ~targets logits =
   Value.mean (positive - (targets * logits) + Value.log (constant 1. + Value.exp (-abs)))
 ;;
 
-let mse ~targets predictions =
+let%fox mse ~(targets : (Value.t[@shape dims])) (predictions : (Value.t[@shape dims]))
+  : (Value.t[@shape []])
+  =
   let error = Value.sub predictions targets in
   Value.mean (Value.mul error error)
 ;;
+
+let cross_entropy = (cross_entropy [@fox])
+let binary_cross_entropy = (binary_cross_entropy [@fox])
+let mse = (mse [@fox])
 
 module Sparse = Sparse

@@ -51,12 +51,17 @@ let dropout_mask ~rate ~dims t =
   Tensor.Private.of_char_bigarray mask |> Value.of_typed_tensor
 ;;
 
-let dropout ~rate ~mask x =
+let%fox dropout
+  ~(rate : (float[@static]))
+  ~(mask : (Value.t[@shape dims]))
+  (x : (Value.t[@shape dims]))
+  : (Value.t[@shape dims])
+  =
   check_rate rate;
   let dims = Value.dims x in
-  if not ([%equal: int iarray] dims (Value.dims mask))
-  then invalid_arg "Fox_random.dropout: mask and input shapes differ";
   let on_true = Value.scale x (1. /. (1. -. rate)) in
   let on_false = Value.broadcast (Value.scalar_like x 0.) ~dims in
   Value.select ~mask ~on_true ~on_false
 ;;
+
+let dropout ~rate = dropout ~rate [@fox]
