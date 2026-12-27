@@ -10,7 +10,7 @@
     accounting to the result.
 
     Compilation, transfers and execution release the OCaml runtime lock. Execution waits
-    for completion. Input donation is opt-in. *)
+    for completion by default. Asynchronous dispatch and input donation are opt-in. *)
 
 open! Base
 open! Ox_kernel
@@ -135,7 +135,8 @@ module Buffer : sig @@ portable
   val shape : t @ local -> Shape.t
 
   (** Wait for pending work, including asynchronous uploads, without copying data back to
-      the host. The runtime lock is released while waiting. *)
+      the host. Reports execution failures from this buffer's producer and its inputs. The
+      runtime lock is released while waiting. *)
   val await_ready : t @ local -> unit
 
   (** Acquire an independent owner of the same device buffer without copying tensor data.
@@ -451,6 +452,14 @@ module Executable : sig @@ portable
       protected. [Borrow b] always preserves [b]. Pattern match on the returned list as
       for [run_owned]. *)
   val run_donating : t -> argument list @ local unique -> Buffer.t list @ unique
+
+  (** Submit with the ownership rules of [run_donating] and return without waiting for
+      execution to finish. PJRT may limit the number of outstanding submissions. Results
+      can immediately be borrowed, donated to another execution, retained or released.
+      Submission errors raise here. [Buffer.await_ready] and host copies report deferred
+      execution errors, including those from earlier steps in a chain. Releasing a buffer
+      alone does not check for errors. *)
+  val run_donating_async : t -> argument list @ local unique -> Buffer.t list @ unique
 
   (** Register every output with the scope. Use [Buffer.retain] to keep selected results.
       Inputs are borrowed for the duration of execution. *)

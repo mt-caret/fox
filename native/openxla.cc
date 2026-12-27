@@ -1,5 +1,6 @@
 #include "openxla.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "absl/status/status.h"
+#include "xla/future.h"
 #include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -27,7 +29,31 @@
 
 namespace {
 thread_local char last_error[4096];
-using Client = std::shared_ptr<xla::PjRtClient>;
+struct ClientState {
+  explicit ClientState(std::unique_ptr<xla::PjRtClient> c) : value(std::move(c)) {}
+  std::unique_ptr<xla::PjRtClient> value;
+  std::mutex mutex;
+  std::vector<xla::Future<>> pending;
+
+  // PJRT keeps device memory and executable code alive after submission. The
+  // client owns the worker threads themselves. Drain outstanding executions
+  // only when the last client, executable and buffer handles are gone, never
+  // by destroying the client from one of its own completion callbacks.
+  void Track(const xla::Future<>& done) {
+    if (done.IsKnownReady()) return;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (pending.size() == pending.capacity()) {
+      pending.erase(std::remove_if(pending.begin(), pending.end(),
+                                   [](const auto& f) { return f.IsKnownReady(); }),
+                    pending.end());
+    }
+    pending.push_back(done);
+  }
+  ~ClientState() {
+    for (const auto& done : pending) (void)done.Await();
+  }
+};
+using Client = std::shared_ptr<ClientState>;
 struct Builder {
   explicit Builder(const char* name) : value(name) {}
   xla::XlaBuilder value;
@@ -49,6 +75,8 @@ struct Storage {
   std::atomic<int64_t> references{1};
   Client client;
   std::unique_ptr<xla::PjRtBuffer> value;
+  // All outputs (and their retained handles) share the dispatch status.
+  std::shared_ptr<const xla::Future<>> completion;
   int donated_parameter = -1;
   Storage(Client c, std::unique_ptr<xla::PjRtBuffer> buffer)
       : client(std::move(c)), value(std::move(buffer)) {
@@ -181,7 +209,7 @@ void Destroy(int kind, void* handle) {
 int ClientCreate(void** out) {
   return Guard([&]() -> absl::Status {
     TRY(client, xla::GetXlaPjrtCpuClient(xla::CpuClientOptions()));
-    *out = new Client(std::move(client));
+    *out = new Client(std::make_shared<ClientState>(std::move(client)));
     return absl::OkStatus();
   });
 }
@@ -214,30 +242,30 @@ int GpuCreate(const char* plugin, int device, float fraction, int preallocate, v
     if (client->addressable_devices().size() != 1 ||
         client->addressable_devices()[0]->local_hardware_id().value() != device)
       return Invalid("The selected CUDA device is not available");
-    *out = new Client(std::move(client));
+    *out = new Client(std::make_shared<ClientState>(std::move(client)));
     return absl::OkStatus();
   });
 }
 int ClientInfo(void* client, char* platform, char* device, size_t size) {
   return Guard([&]() -> absl::Status {
     const auto& c = *static_cast<Client*>(client);
-    if (c->addressable_devices().empty()) return Invalid("Client has no addressable device");
-    std::snprintf(platform, size, "%s", std::string(c->platform_name()).c_str());
-    std::snprintf(device, size, "%s", std::string(c->addressable_devices()[0]->device_kind()).c_str());
+    if (c->value->addressable_devices().empty()) return Invalid("Client has no addressable device");
+    std::snprintf(platform, size, "%s", std::string(c->value->platform_name()).c_str());
+    std::snprintf(device, size, "%s", std::string(c->value->addressable_devices()[0]->device_kind()).c_str());
     return absl::OkStatus();
   });
 }
 int ClientDeviceCount(void* client, int* out) {
   return Guard([&]() -> absl::Status {
-    *out = (*static_cast<Client*>(client))->addressable_device_count();
+    *out = (*static_cast<Client*>(client))->value->addressable_device_count();
     return absl::OkStatus();
   });
 }
 int ClientBytesInUse(void* client, int64_t* out) {
   return Guard([&]() -> absl::Status {
     const auto& c = *static_cast<Client*>(client);
-    if (c->addressable_devices().empty()) return Invalid("Client has no addressable device");
-    auto stats = c->addressable_devices()[0]->GetAllocatorStats();
+    if (c->value->addressable_devices().empty()) return Invalid("Client has no addressable device");
+    auto stats = c->value->addressable_devices()[0]->GetAllocatorStats();
     if (!stats.ok() && !absl::IsUnimplemented(stats.status())) return stats.status();
     *out = stats.ok() ? stats->bytes_in_use : -1;
     return absl::OkStatus();
@@ -281,9 +309,9 @@ int BufferCreate(void* client, const ox_shape* s, const void* data, size_t bytes
     if (bytes != static_cast<size_t>(xla::ShapeUtil::ByteSizeOf(shape)))
       return Invalid("Host data size does not match its shape");
     const auto& c = *static_cast<Client*>(client);
-    if (c->addressable_devices().empty()) return Invalid("Client has no addressable device");
-    TRY(memory, c->addressable_devices()[0]->default_memory_space());
-    TRY(buffer, c->BufferFromHostBuffer(data, shape.element_type(), shape.dimensions(),
+    if (c->value->addressable_devices().empty()) return Invalid("Client has no addressable device");
+    TRY(memory, c->value->addressable_devices()[0]->default_memory_space());
+    TRY(buffer, c->value->BufferFromHostBuffer(data, shape.element_type(), shape.dimensions(),
         std::nullopt, xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
         nullptr, memory, nullptr));
     *out = new BufferSlot(Buffer(new Storage(c, std::move(buffer))));
@@ -299,12 +327,14 @@ int BufferShape(void* handle, ox_shape* out) {
 int BufferAwaitReady(void* handle) {
   return Guard([&]() -> absl::Status {
     TRY(buffer, Borrow(handle));
+    if (buffer->completion) CHECK_STATUS(buffer->completion->Await());
     return buffer->value->GetReadyFuture().Await();
   });
 }
 int BufferCopy(void* handle, void* data, size_t bytes) {
   return Guard([&]() -> absl::Status {
     TRY(buffer, Borrow(handle));
+    if (buffer->completion) CHECK_STATUS(buffer->completion->Await());
     TRY(literal, buffer->value->ToLiteralSync());
     auto shape = xla::ShapeUtil::MakeShape(literal->shape().element_type(), literal->shape().dimensions());
     auto row_major = literal->Relayout(shape);
@@ -813,7 +843,7 @@ int Compile(void* client, void* computation, void** out) {
     const auto& c = *static_cast<Client*>(client);
     const auto* program = static_cast<Computation*>(computation);
     TRY(shape, program->value.GetProgramShape());
-    TRY(executable, c->CompileAndLoad(program->value, xla::CompileOptions()));
+    TRY(executable, c->value->CompileAndLoad(program->value, xla::CompileOptions()));
     if (executable->addressable_devices().size() != 1) return Invalid("Only single-device execution is supported");
     *out = new Executable{c, std::move(executable), std::move(shape), program->aliases};
     return absl::OkStatus();
@@ -835,7 +865,8 @@ int ExecutableOutputShape(void* executable, int index, ox_shape* out) {
     return ExportShape(result.IsTuple() ? result.tuple_shapes(index) : result, out);
   });
 }
-int Execute(void* executable, const ox_argument* arguments, int count, void** outputs) {
+int Execute(void* executable, const ox_argument* arguments, int count,
+            int asynchronous, void** outputs) {
   return Guard([&]() -> absl::Status {
     auto* e = static_cast<Executable*>(executable);
     if (count != e->shape.parameters_size()) return Invalid("Incorrect number of executable arguments");
@@ -844,6 +875,8 @@ int Execute(void* executable, const ox_argument* arguments, int count, void** ou
     std::vector<Buffer> borrowed;
     borrowed.reserve(count);
     xla::ExecuteOptions options;
+    if (asynchronous)
+      options.execution_mode = xla::ExecuteOptions::ExecutionMode::kAsynchronous;
     options.strict_shape_checking = true;
     options.non_donatable_input_indices.reserve(count);
     auto* device = e->value->addressable_devices().front();
@@ -869,19 +902,37 @@ int Execute(void* executable, const ox_argument* arguments, int count, void** ou
       if (arguments[p].donate && borrowed[p]->references.load() == 1)
         options.non_donatable_input_indices.erase(p);
     }
-    // Execute supplies one completion event per device. Await the whole dispatch
-    // once, including its error status, before publishing any of the results.
+    // Execute supplies one completion event per device. PJRT tracks input
+    // buffer dependencies, but buffer readiness alone need not convey all
+    // execution errors. Join earlier dispatches without waiting on the host.
     std::optional<std::vector<xla::Future<>>> completed(std::in_place);
     TRY(results, e->value->Execute(inputs, options, completed));
+    if (asynchronous && completed) {
+      for (const auto& done : *completed) e->client->Track(done);
+    }
     if (results.size() != 1 || !completed || completed->size() != 1 ||
         results[0].size() != static_cast<size_t>(OutputCount(e)))
       return absl::InternalError("Unexpected number of execution results");
-    CHECK_STATUS(completed->front().Await());
+    const xla::Future<>* previous = nullptr;
+    for (const auto& input : borrowed) {
+      const auto* done = input->completion.get();
+      if (done && done != previous) {
+        completed->push_back(*done);
+        previous = done;
+      }
+    }
+    std::shared_ptr<const xla::Future<>> completion;
+    if (asynchronous) {
+      completion = std::make_shared<xla::Future<>>(xla::JoinFutures(*completed));
+    } else {
+      CHECK_STATUS(xla::JoinFutures(*completed).Await());
+    }
     std::vector<std::unique_ptr<BufferSlot>> owned;
     owned.reserve(results[0].size());
     for (auto& result : results[0]) {
       owned.push_back(std::make_unique<BufferSlot>(
           Buffer(new Storage(e->client, std::move(result)))));
+      owned.back()->buffer->completion = completion;
     }
     for (const auto& [p, o] : e->aliases) {
       if (!options.non_donatable_input_indices.contains(p) && inputs[0][p]->IsDeleted())

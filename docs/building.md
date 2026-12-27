@@ -179,6 +179,12 @@ let first_output client executable host : Buffer.t @ unique =
   when copying a batch of results back to the host.
 - `Executable.run_owned` returns a unique list. Pattern match on it to
   obtain individual owners that you can borrow, release or pass on.
+- `Executable.run_donating_async` takes the same inputs and returns the same
+  owners as `run_donating`, without waiting for device execution. PJRT may
+  apply backpressure when too many computations are pending. Use each
+  pending result directly in another call, even as a donor. A host copy
+  or `Buffer.await_ready` checks for errors in the dispatch and its input
+  dependencies. Releasing the last result discards any unchecked errors.
 - `Executable.run` and `run_iarray` return GC-managed arrays. Indexing
   yields an alias. To migrate code that released individual array elements,
   use `run_owned`, `run_map` or `run_in` instead.
@@ -249,11 +255,14 @@ stub unpacks it. Both allocate an operation handle.
 
 Buffers and executables retain their client. Each operation retains its
 builder. Use a fresh builder for each computation, and avoid concurrent
-access to a builder. Transfers copy data. Execution waits for results.
+access to a builder. Transfers copy data. Execution waits for results
+unless you use `Executable.run_donating_async`.
 Compilation, transfers and execution release the OCaml runtime lock.
-An active transfer or execution holds a native reference
-to each borrowed buffer until it finishes. For independent release across
-domains, give each domain its own handle using `Buffer.retain`.
+An active transfer or blocking execution holds a native reference to each
+borrowed buffer until it finishes. For an asynchronous call, PJRT keeps
+the device allocation alive after submission. You can immediately release
+any remaining input owners. For independent release across domains, give
+each domain its own handle using `Buffer.retain`.
 
 Shapes store immutable dimensions. The `_iarray` operations can borrow
 stack-allocated axes, operands and output roots. For example,
