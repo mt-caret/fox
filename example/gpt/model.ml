@@ -10,10 +10,10 @@ let dropout = 0.1
 
 module Block = struct
   type t =
-    { qkv : Value.t
-    ; project : Value.t
-    ; expand : Value.t
-    ; contract : Value.t
+    { qkv : Value.t [@shape [ 384; 1152 ]]
+    ; project : Value.t [@shape [ 384; 384 ]]
+    ; expand : Value.t [@shape [ 384; 1536 ]]
+    ; contract : Value.t [@shape [ 1536; 384 ]]
     }
   [@@deriving fox]
 
@@ -32,9 +32,14 @@ module Block = struct
     }
   ;;
 
-  let forward { qkv; project; expand; contract } x =
+  let%fox forward
+    ~(precision : (Matmul_precision.t[@static]))
+    ({ qkv; project; expand; contract } : t)
+    (x : (Value.t[@shape [ batch; 64; 384 ]]))
+    : (Value.t[@shape [ batch; 64; 384 ]])
+    =
     let batch = (Value.dims x).:(0) in
-    let qkv = Fox_nn.layer_norm x |> Fox_nn.linear ~weight:qkv in
+    let qkv = Fox_nn.layer_norm x |> Fox_nn.linear ~precision ~weight:qkv in
     let split i =
       Value.slice qkv ~dim:2 ~start:(i * width) ~stop:((i + 1) * width)
       |> Value.reshape ~dims:[: batch; context; heads; depth :]
@@ -42,6 +47,7 @@ module Block = struct
     in
     let attended =
       Fox_nn.scaled_dot_product_attention
+        ~precision
         ~causal:true
         ~query:(split 0)
         ~key:(split 1)
@@ -49,13 +55,13 @@ module Block = struct
         ()
       |> Value.permute ~axes:[: 0; 2; 1; 3 :]
       |> Value.reshape ~dims:[: batch; context; width :]
-      |> Fox_nn.linear ~weight:project
+      |> Fox_nn.linear ~precision ~weight:project
     in
     let x = Value.add x attended in
     Fox_nn.layer_norm x
-    |> Fox_nn.linear ~weight:expand
+    |> Fox_nn.linear ~precision ~weight:expand
     |> Fox_nn.gelu
-    |> Fox_nn.linear ~weight:contract
+    |> Fox_nn.linear ~precision ~weight:contract
     |> Value.add x
   ;;
 end
@@ -97,7 +103,13 @@ let create ~vocabulary ~seed =
   }
 ;;
 
-let forward ?mask { tokens; positions; blocks } ids =
+let%fox forward
+  ~(precision : (Matmul_precision.t[@static]))
+  ?(mask : (Value.t[@shape [ batch; 64; 384 ]]) option)
+  ({ tokens; positions; blocks } : t)
+  (ids : (Value.t[@shape [ batch; 64 ]]))
+  : (Value.t[@shape [ batch; 64; vocabulary ]])
+  =
   let words = Fox_nn.embedding ~weight:tokens ids in
   let h = Value.add words (Value.broadcast positions ~dims:(Value.dims words)) in
   let h =
@@ -105,6 +117,9 @@ let forward ?mask { tokens; positions; blocks } ids =
     | None -> h
     | Some mask -> Fox_random.dropout ~rate:dropout ~mask h
   in
-  let h = Iarray.fold blocks ~init:h ~f:(fun h b -> Block.forward b h) in
-  Value.matmul (Fox_nn.layer_norm h) (Value.transpose tokens)
+  let block = Block.forward ~precision [@fox] in
+  let h = Iarray.fold blocks ~init:h ~f:(fun h b -> block b h) in
+  Fox_nn.linear ~precision ~weight:(Value.transpose tokens) (Fox_nn.layer_norm h)
 ;;
+
+let forward ?(precision = `Default) = forward ~precision [@fox]

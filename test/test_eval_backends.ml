@@ -533,18 +533,18 @@ let%expect_test "expr_generator" =
     ( v_2 )
     --------------------------------
     arg[5,1]: float ->
-    v_0[5]: float = reshape arg dims=[5];
-    v_1[1,1]: float = slice arg dim=-2 start=4 stop=5;
-    v_2[]: int64 = argmax v_0 dim=0 keep_dims=false;
-    v_3[1,1]: float = slice v_1 dim=-2 start=0 stop=1;
+    v_0[1,5]: float = permute arg axes=[1, 0];
+    v_1[1,5]: float = sub v_0 v_0;
+    v_2[1,4]: float = scatter_add_along_axis v_1 dim=-1 indices=((dims(1 5))(type_ Int64)) size=4;
+    v_3[1,5]: float = slice v_1 dim=-2 start=0 stop=1;
     ( v_3 )
     --------------------------------
     arg[2,3,1]: float ->
     v_0[2,4,3,1]: float = gather arg dim=0 indices=((dims(2 4))(type_ Int64));
-    v_1[1,1,1,1]: float = min v_0 dims=all keep_dims=true;
-    v_2[1,1,1,1]: bool = gt v_1 v_1;
-    v_3[1,1,1]: int64 = argmax v_1 dim=-1 keep_dims=false;
-    v_4[2,4,1,1]: float = slice v_0 dim=-2 start=2 stop=3;
+    v_1[]: float = sum arg dims=all keep_dims=false;
+    v_2[2,3,4,1]: float = permute v_0 axes=[0, 2, 1, 3];
+    v_3[2,3,4,1]: bool = cast v_2 Bool;
+    v_4[2,4,3,1]: int64 = argsort v_0 dim=-1 descending=true;
     ( v_4 )
     --------------------------------
     |}]
