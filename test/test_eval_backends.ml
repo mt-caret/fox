@@ -517,18 +517,18 @@ let%expect_test "expr_generator" =
     ( v_2 )
     --------------------------------
     arg[5,1]: float ->
-    v_0[5]: float = reshape arg dims=[5];
-    v_1[1,1]: float = slice arg dim=-2 start=4 stop=5;
-    v_2[5]: int64 = argsort v_0 dim=0 descending=false;
-    v_3[1]: float = slice v_0 dim=-1 start=3 stop=4;
+    v_0[5,1]: int64 = argsort arg dim=-1 descending=false;
+    v_1[5,1]: int64 = maximum v_0 v_0;
+    v_2[1]: int64 = argmax v_1 dim=-2 keep_dims=false;
+    v_3[5,1]: float = erf arg;
     ( v_3 )
     --------------------------------
-    arg[2,3,1]: float ->
-    v_0[2,4,3,1]: float = gather arg dim=0 indices=((dims(2 4))(type_ Int64));
-    v_1[1,1,1,1]: float = min v_0 dims=all keep_dims=true;
-    v_2[1,1,1,1]: bool = gt v_1 v_1;
-    v_3[1,1,1]: int64 = argmax v_1 dim=-1 keep_dims=false;
-    v_4[2,4,1,1]: float = slice v_0 dim=-2 start=2 stop=3;
+    arg[6,1]: float ->
+    v_0[1,1]: float = slice arg dim=-2 start=4 stop=5;
+    v_1[1,1]: float = log v_0;
+    v_2[1,2,4]: float = gather v_1 dim=1 indices=((dims(2 4))(type_ Int64));
+    v_3[]: float = max arg dims=all keep_dims=false;
+    v_4[2,2]: float = broadcast v_3 dims=[2, 2];
     ( v_4 )
     --------------------------------
     |}]
