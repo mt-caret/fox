@@ -840,16 +840,19 @@ int Execute(void* executable, const ox_argument* arguments, int count, void** ou
     auto* e = static_cast<Executable*>(executable);
     if (count != e->shape.parameters_size()) return Invalid("Incorrect number of executable arguments");
     std::vector<std::vector<xla::PjRtBuffer*>> inputs(1);
+    inputs.front().reserve(count);
     std::vector<Buffer> borrowed;
     borrowed.reserve(count);
     xla::ExecuteOptions options;
     options.strict_shape_checking = true;
+    options.non_donatable_input_indices.reserve(count);
+    auto* device = e->value->addressable_devices().front();
     for (int i = 0; i < count; ++i) {
       TRY(buffer, Borrow(arguments[i].buffer));
       if (buffer->client != e->client) return Invalid("Buffer belongs to a different client");
       if (!xla::ShapeUtil::Compatible(buffer->value->on_device_shape(), e->shape.parameters(i)))
         return Invalid("Argument element type or dimensions do not match the computation");
-      if (buffer->value->device() != e->value->addressable_devices()[0])
+      if (buffer->value->device() != device)
         return Invalid("Buffer is on a different device from the executable");
       inputs[0].push_back(buffer->value.get());
       borrowed.push_back(std::move(buffer));
@@ -866,12 +869,17 @@ int Execute(void* executable, const ox_argument* arguments, int count, void** ou
       if (arguments[p].donate && borrowed[p]->references.load() == 1)
         options.non_donatable_input_indices.erase(p);
     }
-    TRY(results, e->value->Execute(inputs, options));
-    if (results.size() != 1 || results[0].size() != static_cast<size_t>(OutputCount(e)))
+    // Execute supplies one completion event per device. Await the whole dispatch
+    // once, including its error status, before publishing any of the results.
+    std::optional<std::vector<xla::Future<>>> completed(std::in_place);
+    TRY(results, e->value->Execute(inputs, options, completed));
+    if (results.size() != 1 || !completed || completed->size() != 1 ||
+        results[0].size() != static_cast<size_t>(OutputCount(e)))
       return absl::InternalError("Unexpected number of execution results");
+    CHECK_STATUS(completed->front().Await());
     std::vector<std::unique_ptr<BufferSlot>> owned;
+    owned.reserve(results[0].size());
     for (auto& result : results[0]) {
-      CHECK_STATUS(result->GetReadyFuture().Await());
       owned.push_back(std::make_unique<BufferSlot>(
           Buffer(new Storage(e->client, std::move(result)))));
     }
