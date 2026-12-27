@@ -160,6 +160,7 @@ let jit_uncurried
   ?retrace
   ?pack_scalars
   ?check_indices
+  ?dispatch
   ?result
   ?donate
   ?transfers
@@ -173,6 +174,7 @@ let jit_uncurried
     ?retrace
     ?pack_scalars
     ?check_indices
+    ?dispatch
     ?result
     ?donate
     ?transfers
@@ -188,6 +190,7 @@ let jit
   ?retrace
   ?pack_scalars
   ?check_indices
+  ?dispatch
   ?result
   ?donate
   ?transfers
@@ -200,6 +203,7 @@ let jit
        ?retrace
        ?pack_scalars
        ?check_indices
+       ?dispatch
        ?result
        ?donate
        ?transfers

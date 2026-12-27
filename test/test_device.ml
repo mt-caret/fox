@@ -860,3 +860,110 @@ let%expect_test "vocabulary-sized top-k uses one stable sort and preserves tied 
       (Tensor.Typed.get values i)
       (Float32.of_int ((1000 * row) + 999)))
 ;;
+
+let%expect_test "async results compose as device inputs across immediate donation" =
+  let%fox increment (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    Value.add x (Value.of_float 1.)
+  in
+  let transfers = Transfers.create () in
+  let put = Fox_jit.device_put ~transfers in
+  let step = Fox.jit ~dispatch:`Async ~transfers ~donate:List.return increment in
+  let input = put (Value.of_float 0.) in
+  let pending = step input in
+  require_does_raise (fun () -> Fox_jit.block_until_ready input);
+  [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
+  let retained = put pending in
+  let result = step pending in
+  require_does_raise (fun () -> Value.to_float_exn pending);
+  [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
+  Fox_jit.block_until_ready result;
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {| (downloads 0) |}];
+  print_s [%message (retained : Value.t)];
+  [%expect {| (retained (Tensor 1 Float)) |}];
+  Fox_jit.release retained;
+  let host = Fox.jit_uncurried ~dispatch:`Async ~result:`Host increment result in
+  print_s [%message (host : Value.t)];
+  [%expect {| (host (Tensor 3 Float)) |}];
+  assert (not (Fox_jit.is_device host));
+  Fox_jit.release result
+;;
+
+let%expect_test "async sliced host indices survive immediate release of a prior result" =
+  let transfers = Transfers.create () in
+  let%fox lookup (ids : (Value.t[@shape [ 3 ]])) : (Value.t[@shape [ 2 ]]) =
+    let indices = Value.slice ids ~dim:0 ~start:1 ~stop:3 in
+    Value.gather (vector [ 2.; 4. ]) ~dim:0 ~indices
+  in
+  let run = Fox.jit ~dispatch:`Async ~transfers lookup in
+  let first = run (Value.indices [: 0; 0; 0 :]) in
+  Fox_jit.release first;
+  let second = run (Value.indices [: 0; 1; 0 :]) in
+  Fox_jit.block_until_ready second;
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  show second;
+  [%expect {|
+    (downloads 0)
+    (4 2)
+    |}];
+  Fox_jit.release second
+;;
+
+let%expect_test "async allocation errors surface at the first wait and dependent read" =
+  (* Broadcasting one Float to 2^59 bytes exceeds the CPU address space. PJRT reports the
+     allocation failure through the completion event. *)
+  let size = 1 lsl 56 in
+  let huge = Fox.Spec.tensor [ Fox.Dim.const size ] in
+  let%fox expand (x : (Value.t[@shape []])) : (Value.t[@fox.spec huge]) =
+    Value.broadcast x ~dims:[: size :]
+  in
+  let%fox head (x : (Value.t[@fox.spec huge])) : (Value.t[@shape []]) =
+    Value.sum (Value.slice x ~dim:0 ~start:0 ~stop:4)
+  in
+  let submit = Fox.jit ~dispatch:`Async expand in
+  let next = Fox.jit ~dispatch:`Async head in
+  (* Depending on when the dependent call was queued, PJRT can wrap the same allocation
+     failure in either RESOURCE_EXHAUSTED or INTERNAL. *)
+  let sanitize = function
+    | Sexp.List [ Atom message ] ->
+      let message =
+        String.substr_replace_all
+          message
+          ~pattern:"INTERNAL: Error dispatching computation: "
+          ~with_:"RESOURCE_EXHAUSTED: "
+      in
+      Sexp.List [ Atom message ]
+    | other -> other
+  in
+  let with_result value ~f =
+    Exn.protect ~finally:(fun () -> Fox_jit.release value) ~f:(fun () -> f value)
+  in
+  with_result
+    (submit (Value.of_float 1.))
+    ~f:(fun pending ->
+      with_result (next pending) ~f:(fun result ->
+        require_does_raise ~sanitize (fun () -> Fox_jit.block_until_ready pending);
+        [%expect
+          {| ("Openxla.Error(\"RESOURCE_EXHAUSTED: Out of memory allocating 576460752303423488 bytes.\")") |}];
+        require_does_raise ~sanitize (fun () -> Value.to_float_exn result);
+        [%expect
+          {| ("Openxla.Error(\"RESOURCE_EXHAUSTED: Out of memory allocating 576460752303423488 bytes.\")") |}]))
+;;
+
+let%expect_test "async submission never defers a device bounds error past the call" =
+  let transfers = Transfers.create () in
+  let indices = Fox_jit.device_put (Value.indices [: 0; 1 :]) in
+  let run =
+    Staged.unstage
+      (Fox_jit.jit'
+         ~transfers
+         ~dispatch:`Async
+         ~f:(fun x -> Value.gather x ~dim:0 ~indices:(Value.neg indices))
+         ())
+  in
+  require_does_raise (fun () -> run (vector [ 1.; 2. ]));
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {| (downloads 1) |}];
+  Fox_jit.release indices
+;;

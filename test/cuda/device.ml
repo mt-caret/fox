@@ -96,7 +96,7 @@ let invalid_indices client =
   print_s [%message "Invalid CUDA index after donation" (before : int) (after : int)]
 ;;
 
-let donation client =
+let donation ~dispatch client =
   let transfers = Transfers.create () in
   let dims = [: 256; 256 :] in
   let put x =
@@ -110,6 +110,7 @@ let donation client =
     Staged.unstage
       (Fox_jit.jit'
          ~client
+         ~dispatch
          ~result:`Device
          ~transfers
          ~donate:List.return
@@ -117,13 +118,17 @@ let donation client =
          ())
   in
   let weights = ref (step (put 17.)) in
+  Fox_jit.block_until_ready !weights;
   let baseline = Openxla.Client.bytes_in_use client in
   (* Keep the old OCaml values reachable so finalizers cannot hide leaked buffers. *)
   let history =
-    List.init 127 ~f:(fun _ ->
+    List.init 127 ~f:(fun i ->
       let previous = !weights in
       weights := step previous;
-      [%test_eq: int64 option] (Openxla.Client.bytes_in_use client) baseline;
+      if Poly.equal dispatch `Blocking || i % 8 = 7 || i = 126
+      then (
+        Fox_jit.block_until_ready !weights;
+        [%test_eq: int64 option] (Openxla.Client.bytes_in_use client) baseline);
       previous)
   in
   [%test_eq: int] (Transfers.uploads transfers) 2;
@@ -182,7 +187,8 @@ let train_embeddings client =
 
 let run client =
   train_embeddings client;
-  donation client;
+  donation ~dispatch:`Blocking client;
+  donation ~dispatch:`Async client;
   invalid_indices client;
   let before = bytes client in
   default_results client ~before;

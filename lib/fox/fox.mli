@@ -119,13 +119,23 @@ val remat
     stay on the device unless [~result:`Host] is requested. [donate] receives the packed
     input and consumes the selected device values, including aliases. With
     [~check_indices:false], invalid indices clamp to the nearest endpoint without raising.
-    This skips the device bounds check and its scalar download. *)
+    This skips the device bounds check and its scalar download.
+
+    Blocking dispatch lets Fox collect unreachable buffers and retry an execution once if
+    it runs out of memory, provided the caller did not donate any inputs. This is the
+    default.
+
+    [~dispatch:`Async] can return device values before execution finishes. Pass them
+    directly into later calls. Reading the results or calling [Fox_jit.block_until_ready]
+    waits and reports deferred errors without retrying. Donation invalidates the inputs at
+    submission. Host results and device bounds checks still wait before returning. *)
 val jit
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?retrace:bool
   -> ?pack_scalars:bool
   -> ?check_indices:bool
+  -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)
   -> ?transfers:Fox_jit.Transfers.t
@@ -140,6 +150,7 @@ val jit_uncurried
   -> ?retrace:bool
   -> ?pack_scalars:bool
   -> ?check_indices:bool
+  -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)
   -> ?transfers:Fox_jit.Transfers.t
@@ -175,7 +186,8 @@ val grad
 (** Compile a data-dependent branch. Each branch receives the same arguments, with labels
     and currying preserved. The scalar Bool predicate is a runtime input. Both contracts
     are checked when tracing. Only the selected branch executes and contributes index
-    checks. Pass [~check_indices:false] to clamp invalid indices without raising. *)
+    checks. Pass [~check_indices:false] to clamp invalid indices without raising. [cond]
+    always waits for the selected branch to finish before returning. *)
 val cond
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
@@ -194,7 +206,8 @@ val cond
     level. For a hand-written step, the input spec must encode the carry first and the
     input slice second. The step's carry contract checks [init] at trace time. Index
     checks cover every executed iteration unless [~check_indices:false] is supplied.
-    Invalid indices still clamp. *)
+    Invalid indices still clamp. [scan] always waits for the loop to finish before
+    returning. *)
 val scan
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool

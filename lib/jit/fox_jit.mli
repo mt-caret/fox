@@ -1,5 +1,5 @@
-(** Blocking OpenXLA execution on a shared CPU client by default. Use a compiled function,
-    its device values and transfer counters from one domain at a time. *)
+(** OpenXLA execution on a shared CPU client by default. Use a compiled function, its
+    device values and transfer counters from one domain at a time. *)
 
 open! Core
 open! Ox_kernel
@@ -39,8 +39,8 @@ val device_put : ?client:Openxla.Client.t -> ?transfers:Transfers.t -> Value.t -
 (** Tests storage location, including released or donated device values. *)
 val is_device : Value.t -> bool
 
-(** Wait for an upload to finish without downloading the data. Host tensors are already
-    ready. A released or donated device value raises [Invalid_argument]. *)
+(** Wait for an upload or execution to finish without downloading the data. Host tensors
+    are already ready. A released or donated device value raises [Invalid_argument]. *)
 val block_until_ready : Value.t -> unit
 
 (** Release a device owner immediately. Repeated calls and host values are harmless.
@@ -78,6 +78,15 @@ val release : Value.t -> unit
     ordinary host tensors. Printing, reading tensor data and ordinary eager operations
     copy device data to the host on demand.
 
+    The default [~dispatch:`Blocking] lets Fox collect unreachable buffers and retry a
+    failed allocation once. Fox cannot retry execution after consuming donated inputs.
+    [~dispatch:`Async] submits eligible device executions without waiting. Compilation,
+    host results and runtime index validation remain synchronous. Pending results can be
+    passed into another computation or released immediately. Use [block_until_ready] or a
+    host read to observe any deferred execution error. Keep the number of outstanding
+    steps bounded. Upload profiling waits on fresh input copies even with async dispatch.
+    A deferred allocation failure is reported at the wait without retrying execution.
+
     [donate input] selects device leaves from the input by identity. Once execution starts
     all references to each selected value become invalid, even if execution or a
     device-side bounds check fails. Reuse of the underlying storage is optional. *)
@@ -89,6 +98,7 @@ val jit
   -> ?retrace:bool
   -> ?pack_scalars:bool
   -> ?check_indices:bool
+  -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)
   -> ?transfers:Transfers.t
@@ -102,6 +112,7 @@ val jit'
   -> ?print_hlo:bool
   -> ?retrace:bool
   -> ?check_indices:bool
+  -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
   -> ?donate:(Value.t -> Value.t list)
   -> ?transfers:Transfers.t
@@ -124,7 +135,8 @@ val donation_aliases : 'a Expr.t -> Openxla.Computation.alias list
     the device. The predicate is a scalar Bool. Branches must return the same tree of
     shapes and types. Only the selected branch contributes index checks, including checks
     on captured indices. [~check_indices:false] skips validation and keeps index clamping.
-    As with [jit], call the staged function outside a trace. *)
+    As with [jit], call the staged function outside a trace. The call always waits for the
+    selected branch to finish. *)
 val cond
   :  (module Treeable.S with type t = 'a)
   -> (module Treeable.S with type t = 'b)
@@ -143,7 +155,8 @@ val cond
     carry tree, shapes and types must be invariant. Returns the final [~carry] and stacked
     [~outputs]. The body is traced even for an empty leading axis. By default, a single
     scalar reports index errors from all executed iterations. Pass [~check_indices:false]
-    to skip this check and keep index clamping. This is a standalone compiled loop. *)
+    to skip this check and keep index clamping. This standalone call always waits for the
+    loop to finish. *)
 val scan
   :  (module Treeable.S with type t = 'a)
   -> ?client:Openxla.Client.t

@@ -307,7 +307,7 @@ let results client ~transfers ~result ~shapes ~checked (buffers @ unique) =
   loop 0 [] buffers
 ;;
 
-let compile ?client ~out_shapes ~checked ~donors computation =
+let compile ?client ?(dispatch = `Blocking) ~out_shapes ~checked ~donors computation =
   let client = client_or_default client in
   let executable = Openxla.Executable.compile client computation in
   let shapes = Iarray.of_list out_shapes in
@@ -323,12 +323,16 @@ let compile ?client ~out_shapes ~checked ~donors computation =
     in
     (* A failed execution may already have consumed its donors. With explicit donation
        only preparation can be safely retried. *)
+    let run (args @ unique) : Openxla.Buffer.t list @ unique =
+      match dispatch, result with
+      | `Async, `Device when not checked ->
+        Openxla.Executable.run_donating_async executable args
+      | _ -> Openxla.Executable.run_donating executable args
+    in
     let buffers =
       match donors with
-      | [] ->
-        retry_allocation (fun () ->
-          Openxla.Executable.run_donating executable (prepare ()))
-      | _ -> Openxla.Executable.run_donating executable (retry_allocation prepare)
+      | [] -> retry_allocation (fun () -> run (prepare ()))
+      | _ -> run (retry_allocation prepare)
     in
     results client ~transfers ~result ~shapes ~checked buffers
 ;;
