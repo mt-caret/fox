@@ -65,6 +65,10 @@ output at build time and pass `Donate` at execution time. The
 [donation example](docs/building.md#buffer-donation) shows how to keep
 other inputs available.
 
+`Executable.run_donating_async` returns pending buffers that can feed the
+next call directly. Use `Buffer.await_ready` or copy a result to the host
+to wait for completion and check for execution errors.
+
 For matrix products, ``Op.matmul ~precision:`Highest x w`` requests XLA's
 highest operand precision. The default lets the backend choose and may
 use TF32 for float32 inputs on NVIDIA GPUs. The same option applies to

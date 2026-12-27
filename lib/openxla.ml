@@ -725,16 +725,19 @@ module Executable = struct
       | Donate b -> Raw.buffer_release b)
   ;;
 
-  let run_donating executable (arguments @ local unique) : Buffer.t list @ unique =
+  let submit ~asynchronous executable (arguments @ local unique) : Buffer.t list @ unique =
     (* Validation can raise before the adapter retires the donor slots. The private
        release is idempotent and never touches a borrowed slot. *)
     let outputs =
       Stdlib.Fun.protect
         ~finally:(fun () -> release_donors arguments [@nontail])
-        (fun () -> Raw.execute executable [::] arguments [@nontail])
+        (fun () -> Raw.execute ~asynchronous executable [::] arguments [@nontail])
     in
     owned_results outputs
   ;;
+
+  let run_donating = submit ~asynchronous:false
+  let run_donating_async = submit ~asynchronous:true
 
   let run_in (scope @ local) executable (arguments @ local) =
     let outputs = run_iarray executable arguments in

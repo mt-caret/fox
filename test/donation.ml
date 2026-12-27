@@ -125,6 +125,43 @@ let scoped client e =
     check x ~donor:None 2. [@nontail])
 ;;
 
+let asynchronous client =
+  let e = negate client 4 in
+  let submit (argument @ local unique) : Buffer.t @ unique =
+    match Executable.run_donating_async e [ argument ] with
+    | [ output ] -> output
+    | _ -> failwith "Expected one output"
+  in
+  (* Drop the input owner immediately, then donate each pending result to the next
+     dispatch. The only explicit wait is on a retained final handle. *)
+  let input = upload client in
+  let first =
+    let x = borrow_ input in
+    submit (Borrow x) [@nontail]
+  in
+  Buffer.release input;
+  let rec chain n (b @ unique) : Buffer.t @ unique =
+    if n = 0 then b else chain (n - 1) (submit (Donate b))
+  in
+  let last = chain 65 first in
+  let retained = Buffer.retain (borrow_ last) in
+  Buffer.release last;
+  Buffer.with_release retained (fun b ->
+    Buffer.await_ready b;
+    Buffer.await_ready b;
+    check b ~donor:(Some 0) 2. [@nontail]);
+  (* Copies and ordinary blocking calls also synchronize without an explicit wait. *)
+  let y = submit (Donate (upload client)) in
+  let z = submit (Donate (Buffer.retain (borrow_ y))) in
+  Buffer.with_release z (fun b -> check b ~donor:None 2. [@nontail]);
+  one (Executable.run_donating e [ Donate y ]) ~donor:(Some 0) 2.;
+  Buffer.with_release (upload client) (fun b ->
+    reject (fun () ->
+      Executable.run_donating_async e [ Donate (Buffer.retain b); Borrow b ] [@nontail]);
+    assert (Buffer.reference_count b = 1));
+  Buffer.release (submit (Donate (upload client)))
+;;
+
 let memory client =
   let n = 4 * 1024 * 1024 in
   let e = negate client n in
@@ -154,6 +191,7 @@ let memory client =
 let run client =
   validation client;
   tuple client;
+  asynchronous client;
   let e = negate client 4 in
   scoped client e;
   Buffer.with_release (upload client) (fun x ->

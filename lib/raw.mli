@@ -81,4 +81,10 @@ val conditional
 
 val hlo_text : computation -> string
 val compile : client -> computation -> executable
-val execute : executable -> buffer iarray @ local -> argument list @ local -> buffer array
+
+val execute
+  :  ?asynchronous:bool
+  -> executable
+  -> buffer iarray @ local
+  -> argument list @ local
+  -> buffer array

@@ -655,11 +655,12 @@ let compile client computation =
      : executable value)]
 ;;
 
-let execute_slots executable (arguments @ local) (mixed @ local) =
+let execute_slots executable (arguments @ local) (mixed @ local) asynchronous =
   [%c.alloc
     ({|
     CAMLlocal2(result, item);
     void *e = get_handle(%{executable:executable value}, OX_EXECUTABLE);
+    int async = Bool_val(%{asynchronous:bool value});
     int inputs, outputs;
     check(api->executable_counts(e, &inputs, &outputs));
     read_arguments(%{arguments:buffer iarray local_value},
@@ -681,7 +682,7 @@ let execute_slots executable (arguments @ local) (mixed @ local) =
     for (int i = 0; i < outputs; ++i) owners[i] = Handle(Field(result, i));
     char error[4096];
     caml_enter_blocking_section();
-    int status = api->execute(e, args, inputs, out);
+    int status = api->execute(e, args, inputs, async, out);
     save_error(status, error, sizeof(error));
     for (int i = 0; i < outputs; ++i) owners[i]->pointer = out[i];
     free(args);
@@ -694,8 +695,8 @@ let execute_slots executable (arguments @ local) (mixed @ local) =
      : buffer_slot array value)]
 ;;
 
-let execute executable (arguments @ local) (mixed @ local) =
-  let slots = execute_slots executable arguments mixed in
+let execute ?(asynchronous = false) executable (arguments @ local) (mixed @ local) =
+  let slots = execute_slots executable arguments mixed asynchronous in
   (* PJRT may decline donation. Only a consumed input transfers its accounting block.
      [run_donating] and [run_map] release the input slots after this call. *)
   let donors = Array.create_local ~len:(List.length mixed) Null in
