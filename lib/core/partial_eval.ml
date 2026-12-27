@@ -12,6 +12,64 @@ module Partial_value = struct
   ;;
 end
 
+(* During a checkpoint, remember how to recompute each known result. The table is indexed
+   by ID so it never keeps the forward activations alive. Only recipes that become
+   operands of the linear computation survive the checkpoint. *)
+module Checkpoint = struct
+  type t =
+    { id : Id.t
+    ; recipes : Value.t Int.Table.t
+    }
+
+  module Recipe = struct
+    type t =
+      { block : Id.t
+      ; op : Value.t Op.t
+      }
+
+    let type_id : t Type_equal.Id.t =
+      Type_equal.Id.create ~name:"Rematerialize" sexp_of_opaque
+    ;;
+  end
+
+  let create () = { id = Id.create (); recipes = Int.Table.create () }
+  let key (Value.T { id; value = _; type_id = _; shape = _ }) = (id :> int)
+  let residual t value = Hashtbl.find t.recipes (key value) |> Option.value ~default:value
+
+  let record t op result =
+    let value = { Recipe.block = t.id; op = Op.map op ~f:(residual t) } in
+    let recipe =
+      Value.create ~type_id:Recipe.type_id ~value ~shape:(Value.shape result)
+    in
+    Hashtbl.set t.recipes ~key:(key result) ~data:recipe
+  ;;
+
+  (* Each pullback invocation gets a fresh cache. Drop the previous block on the first
+     access to another so a chain of checkpoints needs one block at a time. *)
+  let materializer () =
+    let current = ref None in
+    let cache = Int.Table.create () in
+    let rec materialize value =
+      match Value.coerce value ~type_id:Recipe.type_id with
+      | None -> value
+      | Some { block; op } ->
+        (match !current with
+         | Some id when Id.equal id block -> ()
+         | None | Some _ ->
+           Hashtbl.clear cache;
+           current := Some block);
+        let key = key value in
+        (match Hashtbl.find cache key with
+         | Some result -> result
+         | None ->
+           let result = Op.eval (module Value) (Op.map op ~f:materialize) in
+           Hashtbl.set cache ~key ~data:result;
+           result)
+    in
+    materialize
+  ;;
+end
+
 (* The partial-evaluation tracer. [Known] inputs are evaluated through; an op with any
    [Unknown] operand is recorded as an equation and produces a fresh [Unknown]. *)
 module Tracer = struct
@@ -19,13 +77,31 @@ module Tracer = struct
     { mutable equations : Value.t Expr.Eq.t list
     ; mutable name_counter : int
     ; type_id : Partial_value.t Type_equal.Id.t
+    ; checkpoint : Checkpoint.t option ref
+    ; mutable blocks : int Expr.Var.Map.t
     }
 
   let create () =
     { equations = []
     ; name_counter = 0
     ; type_id = Type_equal.Id.create ~name:"Partial_value" [%sexp_of: Partial_value.t]
+    ; checkpoint = ref None
+    ; blocks = Expr.Var.Map.empty
     }
+  ;;
+
+  (* Scope this setting to the innermost partial evaluator. The user function remains
+     under all surrounding effect handlers, including JVP and staging. *)
+  type _ Effect.t += Current : t Effect.t
+
+  let remat ~f x =
+    match Effect.perform Current with
+    | exception Effect.Unhandled Current -> f x
+    | t ->
+      (match !(t.checkpoint) with
+       | Some _ -> f x
+       | None ->
+         Ref.set_temporarily t.checkpoint (Some (Checkpoint.create ())) ~f:(fun () -> f x))
   ;;
 
   let fresh_var t ~shape =
@@ -45,9 +121,15 @@ module Tracer = struct
     |> Option.value ~default:(Partial_value.Known value)
   ;;
 
-  let value_to_atom = function
+  let value_to_atom t = function
     | Partial_value.Unknown var -> Expr.Atom.Var var
-    | Known value -> Value value
+    | Known value ->
+      let residual =
+        match !(t.checkpoint) with
+        | None -> value
+        | Some checkpoint -> Checkpoint.residual checkpoint value
+      in
+      Value residual
   ;;
 
   let known_operands op =
@@ -59,24 +141,39 @@ module Tracer = struct
   ;;
 
   let custom t rule value =
-    match lift t value with
-    | Unknown _ -> None
-    | Known x ->
+    (* A checkpoint must see the primal operations to record their replay recipes.
+       Forwarding directly to the outer JVP would retain its result instead. *)
+    match !(t.checkpoint), lift t value with
+    | Some _, _ | None, Unknown _ -> None
+    | None, Known x ->
       (* The enclosing JVP needs its own dual number without our [Known] wrapper. *)
       Option.map (Fox_effect.Private.forward_jvp rule x) ~f:(fun y ->
         to_value t (Known y))
   ;;
 
   let handle (t : t) ~f =
+    let effc : type a. a Effect.t -> ((a, _) Effect.Deep.continuation -> _) option
+      = function
+      | Current -> Some (fun k -> Effect.Deep.continue k t)
+      | _ -> None
+    in
+    let f () = Effect.Deep.try_with f () { effc } in
     Fox_effect.Private.handle_jvp ~f ~custom:(custom t) ~handle:(fun op ->
       let op = Op.map op ~f:(lift t) in
       let result : Partial_value.t =
         match known_operands op with
-        | Some known -> Known (Op.eval (module Value) known)
+        | Some known ->
+          let result = Op.eval (module Value) known in
+          Option.iter !(t.checkpoint) ~f:(fun checkpoint ->
+            Checkpoint.record checkpoint known result);
+          Known result
         | None ->
           let shape = Op.map op ~f:Partial_value.shape |> Op.infer_shape_exn in
           let binder = fresh_var t ~shape in
-          t.equations <- { var = binder; op = Op.map op ~f:value_to_atom } :: t.equations;
+          Option.iter !(t.checkpoint) ~f:(fun { id; recipes = _ } ->
+            t.blocks <- Map.set t.blocks ~key:binder ~data:(id :> int));
+          t.equations
+          <- { var = binder; op = Op.map op ~f:(value_to_atom t) } :: t.equations;
           Unknown binder
       in
       to_value t result)
@@ -85,10 +182,21 @@ module Tracer = struct
   let equations t = List.rev t.equations
 end
 
+let remat = Tracer.remat
+let materializer = Checkpoint.materializer
+
+module Linearization = struct
+  type t =
+    { primal_outputs : Value.t list
+    ; expr : Value.t Expr.t
+    ; blocks : int Expr.Var.Map.t
+    }
+end
+
 let partially_apply_expr_flat
   (inputs : Partial_value.t list)
   ~(f : Value.t list -> Value.t list * Value.t list * Value_tree.Def.t)
-  : Value.t list * Value.t Expr.t
+  : Linearization.t
   =
   let partial = Tracer.create () in
   let known_outputs, traced_outputs, out_tree_def =
@@ -111,8 +219,8 @@ let partially_apply_expr_flat
       | Known value -> Value value
       | Unknown var -> Var var)
   in
-  ( known_outputs
-  , match
+  let expr =
+    match
       Expr.create
         ~parameters:
           (List.filter_map inputs ~f:(function
@@ -126,5 +234,7 @@ let partially_apply_expr_flat
     | exception exn ->
       raise_s
         [%message "Failed to create expr" (exn : exn) (inputs : Partial_value.t list)]
-    | expr -> expr )
+    | expr -> expr
+  in
+  { primal_outputs = known_outputs; expr; blocks = partial.blocks }
 ;;

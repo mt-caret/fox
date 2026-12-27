@@ -3,6 +3,16 @@ open! Core
 (** Runs [f], evaluating each tensor op eagerly on the [Tensor] backend. *)
 val eval : f:(unit -> 'a) -> 'a
 
+(** [remat ~f x] runs [f x]. During [linearize] and reverse-mode differentiation,
+    intermediate results inside [f] are recomputed from their inputs when needed by the
+    linear map or pullback. Input tensors and closed-over values should stay unchanged.
+
+    Only the innermost reverse pass drops these intermediate results. To save memory when
+    differentiating a gradient, checkpoint the gradient function as well.
+
+    Nested checkpoints share their outer block. *)
+val remat : f:('a -> 'b) -> 'a -> 'b
+
 (** Forward-mode AD evaluates [f] at [primals] and its directional derivative along
     [tangents], returning both the primal and tangent outputs. Differentiated inputs and
     outputs must be floats. A function can close over boolean and integer tensors. *)
