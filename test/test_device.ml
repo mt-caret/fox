@@ -487,3 +487,93 @@ let%expect_test "a broadcast literal divisor retains division rounding" =
   print_s [%message (y : Tensor.t) (bits : Int64.Hex.t)];
   [%expect {| ((y (1 2)) (bits 0x3ff0000000000000)) |}]
 ;;
+
+let%expect_test "a large embedded capture and a small parameter override the size \
+                 heuristic"
+  =
+  let weights = Tensor.Typed.create Float ~dims:[: 256 :] 2. in
+  let bias = Tensor.Typed.create Float ~dims:[::] 3. in
+  let weights_value = Value.of_typed_tensor weights in
+  let%fox f ~(bias : (Value.t[@static] [@fox.parameter])) (x : (Value.t[@shape [ n ]]))
+    : (Value.t[@shape []])
+    =
+    let weights : (Value.t[@shape [ n ]] [@fox.embed]) = weights_value in
+    Value.add (Value.sum (Value.mul weights x)) bias
+  in
+  let f = f ~bias:(Value.of_typed_tensor bias) in
+  let transfers = Transfers.create () in
+  let run = Fox.jit ~transfers ~result:`Host f in
+  let x = Tensor.Typed.create Float ~dims:[: 256 :] 1. |> Value.of_typed_tensor in
+  let device = Fox_jit.device_put x in
+  let show () = print_s [%sexp (run device : Value.t)] in
+  show ();
+  [%expect {| (Tensor 515 Float) |}];
+  Tensor.Typed.fill weights 4.;
+  Tensor.Typed.fill bias 9.;
+  show ();
+  [%expect {| (Tensor 515 Float) |}];
+  print_s [%message (Transfers.uploads transfers : int)];
+  print_s [%message (Transfers.uploaded_elements transfers : int)];
+  [%expect
+    {|
+    ("Transfers.uploads transfers" 1)
+    ("Transfers.uploaded_elements transfers" 1)
+    |}];
+  Fox_jit.release device;
+  let eager = eval ~f:(fun () -> (f [@fox]) x) in
+  print_s [%message (eager : Value.t)];
+  [%expect {| (eager (Tensor 1033 Float)) |}]
+;;
+
+let%expect_test "embed rejects dynamic values, retracing and device captures" =
+  let x = Value.of_float 2. in
+  let%fox f (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let y : (Value.t[@fox.embed]) = Value.neg x in
+    y
+  in
+  require_does_raise (fun () -> Fox.jit f x);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox: capture annotations require a concrete captured tensor")
+    |}];
+  let%fox add ~(bias : (Value.t[@static] [@fox.embed])) (x : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+    =
+    Value.add x bias
+  in
+  require_does_raise (fun () -> Fox.jit ~retrace:true (add ~bias:x) x);
+  [%expect {| (Invalid_argument "Fox: cannot embed a capture with retrace") |}];
+  let transfers = Transfers.create () in
+  let bias = Fox_jit.device_put ~transfers x in
+  require_does_raise (fun () -> Fox.jit (add ~bias) x);
+  [%expect {| (Invalid_argument "Fox: cannot embed a device capture") |}];
+  print_s [%message (Transfers.downloads transfers : int)];
+  Fox_jit.release bias;
+  [%expect {| ("Transfers.downloads transfers" 0) |}]
+;;
+
+let%expect_test "capture policies apply to aliases only within a trace" =
+  let bias = Value.of_float 2. in
+  let%fox f (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let a : (Value.t[@fox.embed]) = bias in
+    let b : (Value.t[@fox.parameter]) = bias in
+    Value.add (Value.add a b) x
+  in
+  require_does_raise (fun () -> Fox.jit f bias);
+  [%expect {| (Invalid_argument "Fox: conflicting policies for the same capture") |}];
+  let%fox g (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let a : (Value.t[@fox.parameter]) = bias in
+    Value.add (Value.add a bias) x
+  in
+  let transfers = Transfers.create () in
+  let run = Fox.jit ~transfers ~result:`Host g in
+  let device = Fox_jit.device_put bias in
+  print_s [%sexp (run device : Value.t)];
+  print_s [%message (Transfers.uploads transfers : int)];
+  Fox_jit.release device;
+  [%expect {|
+    (Tensor 6 Float)
+    ("Transfers.uploads transfers" 1)
+    |}]
+;;

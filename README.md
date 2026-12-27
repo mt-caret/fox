@@ -68,6 +68,41 @@ Pass changing weights, learning rates and random keys as inputs.
 If your function needs to read a reference on every call, use
 `~retrace:true`. Fox can still reuse compiled code for equivalent traces.
 
+### Choosing how a JIT capture is stored (experimental)
+
+Inside `let%fox`, put a capture policy on a local tensor binding or a
+named static parameter. For example, this score function embeds its weight
+vector in the compiled program and passes the bias as an XLA parameter,
+regardless of their sizes.
+
+```ocaml
+open! Core
+open! Fox_core
+
+let score ~weights =
+  let%fox score
+    ~(bias : (Value.t[@static] [@fox.parameter]))
+    (x : (Value.t[@shape [ n ]]))
+    : (Value.t[@shape []])
+    =
+    let w : (Value.t[@shape [ n ]] [@fox.embed]) = weights in
+    Value.add (Value.sum (Value.mul x w)) bias
+  in
+  score
+;;
+```
+
+Call `Fox.jit (score ~weights ~bias)` with just the input vector. Both
+captures are fixed for that trace. To change a weight or bias on each
+call, declare it as a dynamic argument instead. Eager execution ignores
+the storage policy.
+
+Fox shares captures by identity. Conflicting policies on aliases raise
+when tracing, as do annotations on dynamic or computed values. Embedding
+a device value would require a download, and retracing could change a
+literal behind a cached executable. Fox rejects `[@fox.embed]` in both
+cases. Unannotated captures keep the size heuristic.
+
 ## Examples
 
 After [building](#building), train a small model from scratch. The first run
