@@ -151,6 +151,8 @@ jobs:
           # Disk cleanup can remove libffi even if conf-libffi is cached.
           sudo apt-get update
           sudo apt-get install -y libffi-dev
+          # Prefer opam's verified archives when upstream downloads fail checksums.
+          opam option --global 'archive-mirrors=["https://opam.ocaml.org/cache"]'
           opam install . --deps-only --locked
 
       - name: Run an independent consumer against installed libraries
