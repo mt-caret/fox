@@ -39,18 +39,16 @@ let weight =
   Fox_random.xavier_normal ~type_:Float32 ~fan_in:128 ~fan_out:10 init_key
 ;;
 
-let mask ~step =
-  Fox_random.fold_in training_key step
-  |> Fox_random.dropout_mask ~rate ~dims:[: 32; 128 :]
-;;
+let dropout_key ~step = Fox_random.fold_in training_key step |> Fox_random.device_key
 
 let%fox objective
   ~(x : (Value.t[@shape [ batch; inputs ]]))
-  ~(mask : (Value.t[@shape [ batch; inputs ]]))
+  ~(key : (Value.t[@shape []]))
   ~(labels : (Value.t[@shape [ batch ]]))
   (weight : (Value.t[@shape [ inputs; classes ]]))
   : (Value.t[@shape []])
   =
+  let mask = (Fox_random.dropout_mask_from_key ~rate ~dims:(Value.dims x) [@fox]) key in
   (Fox_random.dropout ~rate [@fox]) ~mask x
   |> (Fox_nn.linear ~precision:`Highest () [@fox]) ~weight
   |> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets:labels
@@ -58,9 +56,14 @@ let%fox objective
 ```
 
 This takes float32 features of shape `[32; 128]` and Int64 labels of shape
-`[32]`. Create the mask on the host and pass it as a JIT input each step.
-Sampling inside a cached trace would reuse one mask. Skip dropout at
-inference time.
+`[32]`. Pass `~key:(dropout_key ~step)` each step. The compiled function
+generates the mask from this scalar Int64 input. Reusing a key repeats
+the mask. For multiple dropout sites inside a compiled function, use
+`let ~left, ~right = (Fox_random.split_device_key [@fox]) key in` and
+pass a different subkey to each site.
+
+To sample on the host, call `Fox_random.dropout_mask` outside the JIT and
+pass the mask in as an input. Skip dropout at inference time.
 
 `Fox_nn.linear` treats every leading axis as part of the row count. For
 example, it reshapes a `[8; 64; 384]` input into `[512; 384]`, multiplies it

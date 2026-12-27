@@ -420,6 +420,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
         | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), _)
         | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
         | Argsort _
+        | Random_bits _
         | Cast _
         | Argmax _
         | Take_along_axis _

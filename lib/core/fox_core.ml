@@ -14,6 +14,11 @@ module Value = Value
 module Value_tree = Value_tree
 include Handler
 
+(* Shared with the separately linked JIT and Torch backends. *)
+module Private = struct
+  module Splitmix64 = Splitmix64
+end
+
 (* Internals exposed only for the test suite. *)
 module For_testing = struct
   module Partial_value = Partial_eval.Partial_value

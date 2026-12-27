@@ -1,4 +1,5 @@
 open! Core
+open! Ox_kernel
 open! Fox_core
 module Rng = Splittable_random
 
@@ -17,6 +18,20 @@ let fold_in t n =
   let rng = Rng.copy t in
   Rng.perturb rng n;
   Rng.split rng
+;;
+
+let device_key t =
+  Rng.int64_u (Rng.copy t) ~lo:I64.min_value ~hi:I64.max_value |> Value.of_i64
+;;
+
+let%fox split_device_key (key : (Value.t[@shape []]))
+  : left:(Value.t[@shape []]) * right:(Value.t[@shape []])
+  =
+  let keys = Value.random_bits ~dims:[: 2 :] key in
+  let scalar i =
+    Value.slice keys ~dim:0 ~start:i ~stop:(i + 1) |> Value.reshape ~dims:[::]
+  in
+  ~left:(scalar 0), ~right:(scalar 1)
 ;;
 
 let normal ?type_ ?(mean = 0.) ?(std = 1.) ~dims t =
@@ -50,6 +65,23 @@ let dropout_mask ~rate ~dims t =
     flat.{i} <- (if Float.(Rng.unit_float rng < rate) then '\000' else '\001')
   done;
   Tensor.Private.of_char_bigarray mask |> Value.of_typed_tensor
+;;
+
+let mask_spec dims = Fox.Spec.tensor (Iarray.to_list dims |> List.map ~f:Fox.Dim.const)
+
+let%fox dropout_mask_from_key
+  ~(rate : (float[@static]))
+  ~(dims : (int iarray[@static]))
+  (key : (Value.t[@shape []]))
+  : (Value.t[@fox.spec mask_spec dims])
+  =
+  check_rate rate;
+  let bits = Value.random_bits ~dims key in
+  (* Signed Int64 words are uniform on [-2^63, 2^63). Keep words at or above
+     the cutoff, including the minimum word when [rate = 0]. *)
+  let cutoff = I64.of_f64 (F64.unbox ((rate -. 0.5) *. 0x1p64)) in
+  let cutoff = Value.broadcast (Value.of_i64 cutoff) ~dims in
+  Value.eq bits (Value.maximum bits cutoff)
 ;;
 
 let%fox dropout

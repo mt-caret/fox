@@ -36,6 +36,10 @@ type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
   | Cast of 'value * Type.Packed.t
+  | Random_bits of
+      { key : 'value
+      ; dims : int iarray
+      }
   | Argsort of
       { value : 'value
       ; dim : int
@@ -123,6 +127,7 @@ let map t ~f =
   match t with
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
+  | Random_bits { key; dims } -> Random_bits { key = f key; dims }
   | Argsort { value; dim; descending } -> Argsort { value = f value; dim; descending }
   | Cast (a, type_) -> Cast (f a, type_)
   | Argmax { value; dim; keep_dims } -> Argmax { value = f value; dim; keep_dims }
@@ -150,6 +155,7 @@ let map t ~f =
 
 let to_list = function
   | Argsort { value = a; dim = _; descending = _ }
+  | Random_bits { key = a; dims = _ }
   | Cast (a, _)
   | Argmax { value = a; dim = _; keep_dims = _ }
   | Unary (_, a) -> [ a ]
@@ -201,6 +207,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Lt -> M.lt
     in
     f a b
+  | Random_bits { key; dims } -> M.random_bits ~dims key
   | Argsort { value; dim; descending } -> M.argsort value ~dim ~descending
   | Cast (value, T type_) -> M.cast value type_
   | Argmax { value; dim; keep_dims } -> M.argmax value ~dim ~keep_dims
@@ -227,6 +234,7 @@ let to_string t ~f =
     Iarray.to_list values |> List.map ~f:Int.to_string |> String.concat ~sep:", "
   in
   match t with
+  | Random_bits { key; dims } -> [%string "random_bits %{f key} dims=[%{ints dims}]"]
   | Argsort { value; dim; descending } ->
     [%string "argsort %{f value} dim=%{dim#Int} descending=%{descending#Bool}"]
   | Cast (value, type_) ->
@@ -308,6 +316,7 @@ let index_bound t ~dims =
     Some (indices, shape.:(dim))
   | Scatter_add_along_axis { value = _; dim = _; indices; size }
   | Scatter_add { value = _; dim = _; indices; size } -> Some (indices, size)
+  | Random_bits _
   | Argsort _
   | Cast _
   | Argmax _
@@ -394,6 +403,13 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     | other -> require_float other
   in
   match t with
+  | Random_bits { key; dims } ->
+    (match key.type_, key.dims with
+     | T Int64, [::] ->
+       if Iarray.exists dims ~f:(fun d -> d < 0)
+       then Or_error.error_string "random_bits: expected nonnegative dimensions"
+       else Ok { Shape.dims; type_ = T Int64 }
+     | _ -> Or_error.error_string "random_bits: expected a scalar Int64 key")
   | Argsort { value = { dims; type_ }; dim; descending = _ } ->
     let%bind.Or_error () = require_numeric type_ in
     let%map.Or_error (_ : int) = normalize_dim dims dim in
@@ -707,6 +723,7 @@ module Make_operators (M : sig
   let gt a b = eval (Binary (Gt, a, b))
   let lt a b = eval (Binary (Lt, a, b))
   let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
+  let random_bits ~dims key = eval (Random_bits { key; dims })
 
   let matmul ?(precision = `Default) ?out_type lhs rhs =
     eval (Matmul { lhs; rhs; precision; out_type })

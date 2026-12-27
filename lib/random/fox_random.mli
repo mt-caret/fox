@@ -1,6 +1,10 @@
-(** Reproducible host-side sampling. Keys behave as immutable values. Reusing a key
-    repeats the sample. Generate fresh inputs outside a jitted function and pass them in
-    so the trace cache does not freeze a sampled value. *)
+(** Reproducible sampling. Keys behave as immutable values. Reusing a key repeats the
+    sample. Pass a fresh scalar [device_key] to the JIT each step to generate a new
+    dropout mask on the device.
+
+    [normal], [xavier_normal] and [dropout_mask] sample on the host. Calling them inside
+    [jit] samples once per trace, so cache hits repeat the sample. For fresh host samples,
+    generate them outside [jit] and pass them as arguments. *)
 
 open! Core
 open! Fox_core
@@ -17,6 +21,16 @@ val split : t -> left:t * right:t
     [split t]. Split first to give different consumers their own keys. *)
 val fold_in : t -> int -> t
 
+(** Derive a scalar Int64 tensor from a host key without advancing it. *)
+val device_key : t -> Value.t
+
+(** Split a scalar Int64 key inside the computation. The first two words of the parent's
+    SplitMix64 stream become scalar Int64 keys for two independent draws. Split again for
+    additional draws. *)
+val%fox split_device_key
+  :  (Value.t[@shape []])
+  -> left:(Value.t[@shape []]) * right:(Value.t[@shape []])
+
 (** Independent Gaussian entries. Defaults to a standard normal in float64. *)
 val normal
   :  ?type_:Type.Precision.t
@@ -32,6 +46,15 @@ val xavier_normal : ?type_:Type.Precision.t -> fan_in:int -> fan_out:int -> t ->
 (** A boolean tensor with [true] denoting a kept activation. [rate] is the probability of
     dropping an activation and must satisfy [0 <= rate < 1]. *)
 val dropout_mask : rate:float -> dims:int iarray -> t -> Value.t
+
+(** Generate a mask in the compiled computation from a scalar Int64 key. [true] keeps an
+    activation. Eager, JIT and Torch use the same SplitMix64 stream, distinct from the
+    host sampler [dropout_mask]. *)
+val%fox dropout_mask_from_key
+  :  rate:(float[@static])
+  -> dims:(int iarray[@static])
+  -> (Value.t[@shape []])
+  -> (Value.t[@fox.spec mask_spec dims])
 
 (** Inverted dropout for training. Pass the same [rate] as for [dropout_mask]. Accepts a
     boolean mask of the same shape, including a runtime input to a JIT. Skip the function

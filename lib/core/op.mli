@@ -35,6 +35,10 @@ type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
   | Cast of 'value * Type.Packed.t
+  | Random_bits of
+      { key : 'value
+      ; dims : int iarray
+      }
   | Argsort of
       { value : 'value
       ; dim : int
