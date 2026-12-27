@@ -15,7 +15,7 @@
   fox_nn
   fox_optim
   fox_random
-  ox.kernel
+  ox
   unboxed.float32)
  (preprocess
   (pps ppx_jane ppx_fox)))

@@ -258,17 +258,17 @@ module Typed = struct
     ;;
   end
 
-  module F32 = Unboxed [@kind float32]
-  module F64 = Unboxed [@kind float64]
-  module I64 = Unboxed [@kind bits64]]
+  module F32_tensor = Unboxed [@kind float32]
+  module F64_tensor = Unboxed [@kind float64]
+  module I64_tensor = Unboxed [@kind bits64]]
 
-  let to_int64_flat = I64.S.flat
+  let to_int64_flat = I64_tensor.S.flat
 
   let get (type a) (T { dims = _; bigarray = _; mapping; flat } as t : a t) index : a =
     match mapping with
-    | Float -> F64.get t index |> Ox_kernel.F64.box
-    | Float32 -> F32.get t index |> Ox_kernel.F32.box
-    | Int64 -> I64.get t index |> Ox_kernel.I64.box
+    | Float -> F64_tensor.get t index |> F64.box
+    | Float32 -> F32_tensor.get t index |> F32.box
+    | Int64 -> I64_tensor.get t index |> I64.box
     | Bfloat16 -> Bfloat16.of_bits_exn flat.{offset t index}
     | Bool -> char_to_bool flat.{offset t index}
   ;;
@@ -285,18 +285,18 @@ module Typed = struct
     (value : a)
     =
     match mapping with
-    | Float -> F64.set t index (Ox_kernel.F64.unbox value)
-    | Float32 -> F32.set t index (Ox_kernel.F32.unbox value)
-    | Int64 -> I64.set t index (Ox_kernel.I64.unbox value)
+    | Float -> F64_tensor.set t index (F64.unbox value)
+    | Float32 -> F32_tensor.set t index (F32.unbox value)
+    | Int64 -> I64_tensor.set t index (I64.unbox value)
     | Bfloat16 -> flat.{offset t index} <- Bfloat16.to_bits value
     | Bool -> flat.{offset t index} <- char_of_bool value
   ;;
 
   let init (type a) (type_ : a Type.t) ~dims ~(f : int iarray -> a) : a t =
     match type_ with
-    | Float -> F64.init ~dims ~f:(fun index -> Ox_kernel.F64.unbox (f index))
-    | Float32 -> F32.init ~dims ~f:(fun index -> Ox_kernel.F32.unbox (f index))
-    | Int64 -> I64.init ~dims ~f:(fun index -> Ox_kernel.I64.unbox (f index))
+    | Float -> F64_tensor.init ~dims ~f:(fun index -> F64.unbox (f index))
+    | Float32 -> F32_tensor.init ~dims ~f:(fun index -> F32.unbox (f index))
+    | Int64 -> I64_tensor.init ~dims ~f:(fun index -> I64.unbox (f index))
     | Bfloat16 ->
       let t = create_uninitialized Bfloat16 (Iarray.to_array dims) in
       let (T { dims = _; bigarray = _; mapping = Bfloat16; flat }) = t in
@@ -446,7 +446,7 @@ module Typed = struct
 
   let zeros ~dims = create Float ~dims 0.
   let ones ~dims = create Float ~dims 1.
-  let arange n = F64.init_flat ~dims:[: n :] ~f:Ox_kernel.F64.of_int
+  let arange n = F64_tensor.init_flat ~dims:[: n :] ~f:F64.of_int
 
   let%expect_test "arange" =
     arange 12 |> [%sexp_of: float t] |> print_s;
@@ -621,6 +621,11 @@ module Typed = struct
     sum_single_axis t ~axis:1 ~keep_dim:true |> [%sexp_of: float t] |> print_s;
     [%expect {| ((3) (7)) |}]
   ;;
+
+  (* Export the short names after using the scalar modules opened above. *)
+  module F32 = F32_tensor
+  module F64 = F64_tensor
+  module I64 = I64_tensor
 end
 
 type t = T : 'a Typed.t -> t

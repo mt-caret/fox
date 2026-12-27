@@ -43,6 +43,12 @@
 ## Style and checks
 
 Use the existing Jane Street conventions, including `open! Core` or `open! Base`,
-`ppx_jane` and OCamlformat. Run `dune build @default @install @runtest @fmt`.
+`ppx_jane` and OCamlformat. In implementations and interfaces that use Ox,
+put `open! Ox` alongside the other top-level opens. Use the names it brings
+into scope, such as `I64.of_int` and `F32.box`. Use `open! Ox_kernel` in
+installable libraries that support bytecode toplevels. Loading `Ox` there
+fails its native runtime check, even when a library only uses scalar types.
+
+Run `dune build @default @install @runtest @fmt`.
 For changes to device execution, run `dune build @runtest-gpu --force` when a
 CUDA runtime is available.

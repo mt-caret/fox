@@ -1,5 +1,5 @@
 open! Core
-open! Ox_kernel
+open! Ox
 open! Fox_core
 open! Expect_test_helpers_core
 module T = Tensor.Typed

@@ -1,5 +1,17 @@
 (data_only_dirs installed)
 
+; Exercise the local install layout in the same bytecode toplevel as the installed package.
+
+(rule
+ (alias runtest)
+ (deps
+  (package fox)
+  installed/load.mlt)
+ (action
+  (progn
+   (run %{bin:ocaml-expect} -diff-cmd - installed/load.mlt)
+   (diff? installed/load.mlt installed/load.mlt.corrected))))
+
 (library
  (name fox_test)
  (modules
@@ -18,7 +30,7 @@
   fox_core
   fox_jit
   openxla
-  ox.kernel
+  ox
   unboxed.float32)
  (preprocess
   (pps ppx_jane ppx_fox)))
@@ -41,7 +53,7 @@
   fox_jit
   fox_torch
   openxla
-  ox.kernel
+  ox
   torch
   unboxed.float32)
  (preprocess

@@ -169,6 +169,11 @@ jobs:
           OPAMJOBS: 2
         run: opam install . --deps-only --with-test --locked
 
+      - name: Load installed Fox libraries in the bytecode toplevel
+        run: |
+          opam exec -- env OCAMLPATH="$RUNNER_TEMP/fox/lib" \
+            ocaml-expect -diff-cmd 'diff -u' test/installed/load.mlt
+
       - name: Build
         run: opam exec -- dune build @default
 
