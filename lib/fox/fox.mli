@@ -106,11 +106,14 @@ end
     The trace retains captured constants across calls with compatible inputs. Pass
     [~retrace:true] to read changing captures on every call. As in [Fox_jit.jit], results
     stay on the device unless [~result:`Host] is requested. [donate] receives the packed
-    input and consumes the selected device values, including aliases. *)
+    input and consumes the selected device values, including aliases. With
+    [~check_indices:false], invalid indices clamp to the nearest endpoint without raising.
+    This skips the device bounds check and its scalar download. *)
 val jit
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?retrace:bool
+  -> ?check_indices:bool
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)
   -> ?transfers:Fox_jit.Transfers.t
@@ -123,6 +126,7 @@ val jit_uncurried
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?retrace:bool
+  -> ?check_indices:bool
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)
   -> ?transfers:Fox_jit.Transfers.t

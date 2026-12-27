@@ -300,6 +300,65 @@ let%expect_test "device indices stay on device, invalid outputs are discarded" =
   List.iter [ ids; bad; table; out ] ~f:Fox_jit.release
 ;;
 
+let%expect_test "unchecked along-axis indices clamp within the same row" =
+  let%fox lookup
+    ~(indices : (Value.t[@shape [ rows; n ]]))
+    (x : (Value.t[@shape [ rows; width ]]))
+    : taken:(Value.t[@shape [ rows; n ]]) * added:(Value.t[@shape [ rows; width ]])
+    =
+    let taken = Value.take_along_axis x ~dim:1 ~indices in
+    let added =
+      Value.scatter_add_along_axis taken ~dim:1 ~indices ~size:(Value.dims x).:(1)
+    in
+    ~taken, ~added
+  in
+  let x =
+    Value.of_tensor (Tensor.of_list2_exn Float [ [ 1.; 2.; 3. ]; [ 10.; 20.; 30. ] ])
+  in
+  let indices = Value.of_tensor (Tensor.of_list2_exn Int64 [ [ 0L; 4L ]; [ -1L; 2L ] ]) in
+  let ~taken, ~added = Fox.jit ~check_indices:false ~result:`Host lookup ~indices x in
+  List.iter [ taken; added ] ~f:(fun value ->
+    print_s [%sexp (Value.to_tensor_exn value : Tensor.t)]);
+  [%expect {|
+    ((1  3)
+     (10 30))
+    ((1  0 3)
+     (10 0 30))
+    |}]
+;;
+
+let%expect_test "unchecked indexing clamps host, device, captured and computed indices" =
+  let transfers = Transfers.create () in
+  let ids = Value.indices [: -1; 3 :] in
+  let x = vector [ 2.; 4.; 8. ] in
+  let%fox lookup
+    (table : (Value.t[@shape [ rows ]]))
+    (indices : (Value.t[@shape [ count ]]))
+    : (Value.t[@shape [ count ]])
+    =
+    Value.gather table ~dim:0 ~indices
+  in
+  let run = Fox.jit ~transfers ~check_indices:false lookup in
+  let device = Fox_jit.device_put ids in
+  let outputs = [ run x ids; run x device ] in
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  [%expect {| (downloads 0) |}];
+  List.iter outputs ~f:(fun output ->
+    check output [ 2.; 8. ];
+    Fox_jit.release output);
+  let%fox combined (x : (Value.t[@shape [ rows ]])) : (Value.t[@shape [ 2 ]]) =
+    let gather indices = Value.gather x ~dim:0 ~indices in
+    Value.add (gather ids) (gather (Value.reshape device ~dims:[: 2 :]))
+  in
+  let combined = Fox.jit_uncurried ~transfers ~check_indices:false combined in
+  let n = Transfers.downloads transfers in
+  let output = combined x in
+  [%test_eq: int] (Transfers.downloads transfers) n;
+  show output;
+  [%expect {| (4 16) |}];
+  List.iter [ output; device ] ~f:Fox_jit.release
+;;
+
 let%expect_test "donation decisions change aliases for multi-use inputs" =
   let transfers = Transfers.create () in
   let donate = ref false in

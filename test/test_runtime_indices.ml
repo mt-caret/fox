@@ -229,8 +229,10 @@ let check_clamping ~kind ~x ~indices ~updates =
       |> List.map ~f:Value.to_tensor_exn
     in
     let consts = Map.data expr.consts |> List.map ~f:Value.to_tensor_exn in
-    let outputs = Fox_jit.For_testing.compile_unchecked expr args consts in
-    outputs.:(0), outputs.:(1)
+    let run = Staged.unstage (Fox_jit.xla_callable ~check_indices:false expr) in
+    match Nonempty_list.to_list (run args consts) with
+    | [ gathered; scattered ] -> gathered, scattered
+    | _ -> assert false
   in
   let dot a b = Tensor.mul a b |> Tensor.sum |> Tensor.item_exn Float in
   List.iter [ eager; torch; jit ] ~f:(fun (gathered, scattered) ->

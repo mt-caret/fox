@@ -44,6 +44,11 @@ val release : Value.t -> unit
     [f] as pure and pass changing values as inputs. With [~retrace:true], Fox runs [f] on
     each call and reuses compiled code for equivalent expressions.
 
+    Index bounds are checked by default. [~check_indices:false] skips validation of host,
+    device and computed indices, including the blocking scalar read. Gather, scatter-add,
+    [take_along_axis] and [scatter_add_along_axis] still clamp to the nearest endpoint of
+    the indexed axis. Shape and type checks always run.
+
     Donation choices and device index checks can select a different executable for the
     same trace. Both host and device inputs are accepted. Device inputs and captured
     values must belong to the same client as the program.
@@ -62,6 +67,7 @@ val jit
   -> ?client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?retrace:bool
+  -> ?check_indices:bool
   -> ?result:[ `Host | `Device ]
   -> ?donate:('a -> Value.t list)
   -> ?transfers:Transfers.t
@@ -74,6 +80,7 @@ val jit'
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?retrace:bool
+  -> ?check_indices:bool
   -> ?result:[ `Host | `Device ]
   -> ?donate:(Value.t -> Value.t list)
   -> ?transfers:Transfers.t
@@ -86,16 +93,8 @@ val jit'
 val xla_callable
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
+  -> ?check_indices:bool
   -> Value.t Expr.t
   -> (Tensor.t list -> Tensor.t list -> Tensor.t Nonempty_list.t) Staged.t
 
 val donation_aliases : 'a Expr.t -> Openxla.Computation.alias list
-
-module For_testing : sig
-  val compile_unchecked
-    :  ?client:Openxla.Client.t
-    -> Value.t Expr.t
-    -> Tensor.t list
-    -> Tensor.t list
-    -> Tensor.t iarray
-end

@@ -154,6 +154,7 @@ let jit_uncurried
   ?client
   ?print_hlo
   ?retrace
+  ?check_indices
   ?result
   ?donate
   ?transfers
@@ -165,6 +166,7 @@ let jit_uncurried
     ?client
     ?print_hlo
     ?retrace
+    ?check_indices
     ?result
     ?donate
     ?transfers
@@ -178,12 +180,22 @@ let jit
   ?client
   ?print_hlo
   ?retrace
+  ?check_indices
   ?result
   ?donate
   ?transfers
   (Fn.Fn fn as t : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
   =
-  fn.calls.curry (jit_uncurried ?client ?print_hlo ?retrace ?result ?donate ?transfers t)
+  fn.calls.curry
+    (jit_uncurried
+       ?client
+       ?print_hlo
+       ?retrace
+       ?check_indices
+       ?result
+       ?donate
+       ?transfers
+       t)
 ;;
 
 let jvp (type a b) (Fn.Fn fn as t : (a -> b, _, _, _) Fn.descriptor) =

@@ -96,7 +96,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
 
 (* The same IDs may occur in a gather and its transpose. Check them once against the
    smallest axis size, including on cache hits. *)
-let index_bounds (expr : Value.t Expr.t) =
+let gather_index_bounds (expr : Value.t Expr.t) =
   (* Argsort and argmax produce indices into their input axis. Even a one-element slice
      can contain any index from that original range. *)
   let limits = Hashtbl.create (module Expr.Var) in
@@ -127,6 +127,12 @@ let index_bounds (expr : Value.t Expr.t) =
     match Op.index_bound op ~dims:Expr.Atom.dims with
     | Some (indices, size) -> add bounds indices size
     | None -> bounds)
+;;
+
+let index_bounds ~check_indices expr =
+  match check_indices with
+  | true -> gather_index_bounds expr
+  | false -> Expr.Var.Map.empty
 ;;
 
 let index_vector (indices, shape) =
@@ -615,17 +621,11 @@ let compile_for_host ?client ?print_hlo ~bounds expr =
     |> List.map ~f:Value.to_tensor_exn
 ;;
 
-let xla_callable ?client ?print_hlo expr =
-  let run = compile_for_host ?client ?print_hlo ~bounds:(index_bounds expr) expr in
+let xla_callable ?client ?print_hlo ?(check_indices = true) expr =
+  let bounds = index_bounds ~check_indices expr in
+  let run = compile_for_host ?client ?print_hlo ~bounds expr in
   Staged.stage (fun args consts -> run args consts |> Nonempty_list.of_list_exn)
 ;;
-
-module For_testing = struct
-  let compile_unchecked ?client expr =
-    let run = compile_for_host ?client ~bounds:Expr.Var.Map.empty expr in
-    fun args consts -> run args consts |> Iarray.of_list
-  ;;
-end
 
 module Cache_key = struct
   type t =
@@ -651,12 +651,15 @@ let specialize
   ~transfers
   ~result
   ~retrace
+  ~check_indices
   cache
   (expr : Value.t Expr.t)
   =
   let bounds =
-    Map.fold expr.consts ~init:(index_bounds expr) ~f:(fun ~key ~data bounds ->
-      check_host_indices bounds key data)
+    Map.fold
+      expr.consts
+      ~init:(index_bounds ~check_indices expr)
+      ~f:(fun ~key ~data bounds -> check_host_indices bounds key data)
   in
   let expr =
     if retrace then expr else embed_small_captures expr |> snapshot ?client ~transfers
@@ -689,6 +692,7 @@ let jit
   ?client
   ?print_hlo
   ?(retrace = false)
+  ?(check_indices = true)
   ?(result = `Device)
   ?(donate = fun _ -> [])
   ?(transfers = Transfers.create ())
@@ -697,7 +701,9 @@ let jit
   : (in_ -> out) Staged.t
   =
   let trace in_tree_def = build_expr (module In) (module Out) ~f ~in_tree_def in
-  let specialize = specialize ?client ?print_hlo ~transfers ~result ~retrace in
+  let specialize =
+    specialize ?client ?print_hlo ~transfers ~result ~retrace ~check_indices
+  in
   let executables () = Hashtbl.create (module Cache_key) in
   let lookup =
     if retrace
@@ -728,13 +734,14 @@ let jit
       raise exn)
 ;;
 
-let jit' ?client ?print_hlo ?retrace ?result ?donate ?transfers ~f () =
+let jit' ?client ?print_hlo ?retrace ?check_indices ?result ?donate ?transfers ~f () =
   jit
     (module Value)
     (module Value)
     ?client
     ?print_hlo
     ?retrace
+    ?check_indices
     ?result
     ?donate
     ?transfers

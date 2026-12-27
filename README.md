@@ -45,6 +45,8 @@ embedding table with `[batch; time]` token IDs produces `[batch; time; width]`.
 Changing only the IDs reuses the compiled program. Invalid indices raise
 by default. The underlying gather and scatter-add both clamp to the
 nearest endpoint, so the operations remain transposes.
+For trusted inputs, `~check_indices:false` skips validation. Invalid indices
+still clamp and shape checks still run.
 
 Fox supports `Float` (float64), `Float32`, `Bool` and `Int64`. Only floating-point
 values have tangents. Typed `Float32` tensors use OxCaml's native `float32` scalars.
