@@ -5,7 +5,8 @@
 through libtorch. Its purpose is differential testing against the eager `Tensor` backend
 (see `test/test_eval_backends.ml`, "eval expr vs torch").
 
-Fox `Float`, `Float32` and `Int64` map to Torch `Double`, `Float` and `Int64`.
+Fox `Float`, `Float32`, `Bfloat16` and `Int64` map to Torch `Double`, `Float`,
+`BFloat16` and `Int64`.
 Fox `Bool` tensors (stored as 0/1 bytes) map to Torch `Uint8`, and comparison
 results (`Bool` kind) are normalised back to Fox `Bool`.
 Conversion goes through bigarrays (`Tensor.Private` ⟷ `Torch.Tensor`).

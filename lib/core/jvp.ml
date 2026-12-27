@@ -20,7 +20,7 @@ let zero_tangent shape = Tensor.zeros_of_shape shape |> Value.of_tensor
 let dual_number t ~primal ~tangent : Dual_number.t =
   Option.iter tangent ~f:(fun tangent ->
     match Value.type_ primal with
-    | T Float | T Float32 ->
+    | T Float | T Float32 | T Bfloat16 ->
       [%test_eq: Shape.t] (Value.shape primal) (Value.shape tangent)
     | T Bool | T Int64 -> invalid_arg "Fox.jvp: only float inputs have tangents");
   { primal; tangent; id = t.id }
@@ -44,7 +44,8 @@ let lift_value t ~operand value : Dual_number.t =
   | Some x when Id.equal t.id x.id -> x
   | Some _ | None ->
     (match Value.type_ value with
-     | T Float | T Float32 -> dual_number t ~primal:value ~tangent:(Some (zeros ()))
+     | T Float | T Float32 | T Bfloat16 ->
+       dual_number t ~primal:value ~tangent:(Some (zeros ()))
      | T Bool | T Int64 -> dual_number t ~primal:value ~tangent:None)
 ;;
 
@@ -143,7 +144,7 @@ let handle t ~f =
       | Cast (value, T type_) ->
         (match type_ with
          | Int64 | Bool -> None
-         | Float | Float32 ->
+         | Float | Float32 | Bfloat16 ->
            Some
              (match value.tangent with
               | Some tangent -> Value.cast tangent type_
@@ -177,10 +178,19 @@ let handle t ~f =
       | Select { mask; on_true; on_false } ->
         masked_tangent on_true.tangent on_false.tangent ~f:(fun on_true on_false ->
           Value.select ~mask:mask.primal ~on_true ~on_false)
-      | Matmul { lhs; rhs; precision } ->
+      | Matmul { lhs; rhs; precision; out_type } ->
+        (* For wide results, use Float32 products in the linearization. Transposition then
+           keeps upstream cotangents in Float32 through the dot and rounds each input
+           gradient back to its operand type. *)
+        let operand x =
+          match out_type, Value.type_ lhs.primal with
+          | Some (T Float32), T Bfloat16 -> Value.cast x Float32
+          | _ -> x
+        in
         Option.map2 lhs.tangent rhs.tangent ~f:(fun da db ->
-          Value.O.(
-            Value.matmul ~precision da rhs.primal + Value.matmul ~precision lhs.primal db))
+          Value.add
+            (Value.matmul ~precision (operand da) (operand rhs.primal))
+            (Value.matmul ~precision (operand lhs.primal) (operand db)))
       | Transpose a -> Option.map a.tangent ~f:Value.transpose
       | Permute { value; axes } -> Option.map value.tangent ~f:(Value.permute ~axes)
       | Sum { value; dims; keep_dims } ->

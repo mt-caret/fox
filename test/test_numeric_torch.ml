@@ -697,3 +697,133 @@ let%expect_test "stable top-k orders NaNs and signed zeros along a non-last axis
         (descending true))))
     |}]
 ;;
+
+let%expect_test "Float32 gradients passing through an explicit Bfloat16 cast round once" =
+  let input = Tensor.of_list Float32 [ 1.00390625s; 1.01171875s ] in
+  let rhs = Value.of_tensor (Tensor.cast input Bfloat16) in
+  let dot x = Value.matmul ~out_type:(T Float32) (Value.cast x Bfloat16) rhs in
+  show input ~f:dot;
+  [%expect {| (Tensor 2.03149414 Float32) |}];
+  (* The upstream factor is exactly representable in Float32 but not Bfloat16. *)
+  show input ~f:(fun x -> grad' ~x ~f:(fun x -> Value.scale (dot x) 1.00390625));
+  [%expect {| (Tensor (1 1.0234375) (dims (2)) (type_ Float32)) |}]
+;;
+
+let bfloat16_vector xs = Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float)
+
+let%expect_test "Bfloat16 argsort keeps the order of signed zeros and distinct NaNs" =
+  let input =
+    Tensor.of_list
+      Bfloat16
+      (List.map [ 0x7fc1; 0; 0x8000; 0xff80; 0x7f80; 0xffc2 ] ~f:Bfloat16.of_bits_exn)
+  in
+  show input ~f:(Value.argsort ~dim:0);
+  [%expect {| (Tensor (3 1 2 4 0 5) (dims (6)) (type_ Int64)) |}];
+  show input ~f:(Value.argsort ~dim:0 ~descending:true);
+  [%expect {| (Tensor (0 5 4 1 2 3) (dims (6)) (type_ Int64)) |}]
+;;
+
+let%expect_test "bfloat16 casts, matmul and reverse mode keep stored precision" =
+  let stored = bfloat16_vector [ 1.; 1.015625 ] in
+  show
+    (Tensor.of_list Float32 [ 1.00390625s; 1.01171875s ])
+    ~f:(fun x -> Value.cast x Bfloat16);
+  [%expect {| (Tensor (1 1.015625) (dims (2)) (type_ Bfloat16)) |}];
+  show stored ~f:(fun x -> Value.cast x Float32);
+  [%expect {| (Tensor (1 1.015625) (dims (2)) (type_ Float32)) |}];
+  let dot x = Value.matmul x x in
+  show stored ~f:dot;
+  [%expect {| (Tensor 2.03125 Bfloat16) |}];
+  show stored ~f:(fun x -> grad' ~x ~f:dot);
+  [%expect {| (Tensor (2 2.03125) (dims (2)) (type_ Bfloat16)) |}];
+  (* The low bits would disappear if accumulation or output rounded to Bfloat16. *)
+  let wide_dot x = Value.matmul ~out_type:(T Float32) x x in
+  show stored ~f:wide_dot;
+  [%expect {| (Tensor 2.03149414 Float32) |}];
+  show stored ~f:(fun x -> grad' ~x ~f:wide_dot);
+  [%expect {| (Tensor (2 2.03125) (dims (2)) (type_ Bfloat16)) |}];
+  show
+    (Tensor.of_list Float32 [ 1.00390625s; 1.01171875s ])
+    ~f:(fun x -> grad' ~x ~f:(fun x -> wide_dot (Value.cast x Bfloat16)));
+  [%expect {| (Tensor (2 2.03125) (dims (2)) (type_ Float32)) |}];
+  require_does_raise (fun () ->
+    Tensor.matmul ~out_type:(T Float32) stored (Tensor.cast stored Float32));
+  [%expect
+    {|
+      ("infer_shape: Matmul: type mismatch" (
+        op (
+          Matmul
+          (lhs ((dims (2)) (type_ Bfloat16)))
+          (rhs ((dims (2)) (type_ Float32)))
+          (precision Default)
+          (out_type  Float32))))
+      |}];
+  require_does_raise (fun () -> Tensor.matmul ~out_type:(T Float) stored stored);
+  [%expect
+    {|
+    ("infer_shape: Matmul: unsupported output type"
+     (op (
+       Matmul
+       (lhs ((dims (2)) (type_ Bfloat16)))
+       (rhs ((dims (2)) (type_ Bfloat16)))
+       (precision Default)
+       (out_type  Float))))
+    |}]
+;;
+
+let%expect_test "Bfloat16 reductions accumulate in Float32 before rounding" =
+  let n = 1000 in
+  let ones =
+    Tensor.Typed.create Bfloat16 ~dims:[: n :] (Bfloat16.of_float 1.) |> Tensor.of_typed
+  in
+  let indices = Value.indices (Iarray.init n ~f:(fun _ -> 0)) in
+  (* (1 + 2^-6)^2 - (1 + 2^-5) is zero if the first product rounds prematurely. *)
+  show
+    (bfloat16_vector [ 1.015625; -1. ])
+    ~f:(fun x -> Value.matmul x (Value.of_tensor (bfloat16_vector [ 1.015625; 1.03125 ])));
+  [%expect {| (Tensor 0.000244140625 Bfloat16) |}];
+  show
+    (bfloat16_vector [ 1.; 2. ])
+    ~f:(fun x -> grad' ~x ~f:(fun x -> Value.gather x ~dim:0 ~indices |> Value.sum));
+  [%expect {| (Tensor (1000 0) (dims (2)) (type_ Bfloat16)) |}];
+  show ones ~f:(fun x -> Value.sum x);
+  [%expect {| (Tensor 1000 Bfloat16) |}];
+  show ones ~f:(fun x -> Value.mean x);
+  [%expect {| (Tensor 1 Bfloat16) |}];
+  (* Rounding the sum before dividing by seven would round the mean up. *)
+  show
+    (bfloat16_vector [ 1.; 1.; 1.; 1.; 1.0078125; 1.0078125; 1.0078125 ])
+    ~f:(fun x -> Value.mean x);
+  [%expect {| (Tensor 1 Bfloat16) |}];
+  (* Rounding the midpoint to 1 would double the variance. *)
+  show (bfloat16_vector [ 1.; 1.0078125 ]) ~f:(fun x -> Value.var x ~correction:false);
+  [%expect {| (Tensor 1.52587891E-05 Bfloat16) |}];
+  show ones ~f:(fun x -> Value.scatter_add x ~dim:0 ~indices ~size:2);
+  [%expect {| (Tensor (1000 0) (dims (2)) (type_ Bfloat16)) |}];
+  show ones ~f:(fun x -> Value.scatter_add_along_axis x ~dim:0 ~indices ~size:2);
+  [%expect {| (Tensor (1000 0) (dims (2)) (type_ Bfloat16)) |}];
+  show (bfloat16_vector [ 1.; 0x1p-8; 0x1p-8 ]) ~f:(fun x -> Value.sum x);
+  [%expect {| (Tensor 1.0078125 Bfloat16) |}];
+  show (Tensor.of_lit Float32 1.s) ~f:(fun x ->
+    grad' ~x ~f:(fun x ->
+      Value.cast x Bfloat16 |> Value.broadcast ~dims:[: n :] |> Value.sum));
+  [%expect {| (Tensor 1000 Float32) |}]
+;;
+
+let%expect_test "Bfloat16 sigmoid rounds once" =
+  show (bfloat16_vector [ -0.25; 0.25 ]) ~f:Value.sigmoid;
+  [%expect {| (Tensor (0.4375 0.5625) (dims (2)) (type_ Bfloat16)) |}]
+;;
+
+let%expect_test "Bfloat16 comparisons order negative values and NaN as floats" =
+  let x = bfloat16_vector [ -2.; -1.; 1.; Float.nan ] in
+  let against compare x =
+    compare x (Value.broadcast (Value.scalar_like x (-1.5)) ~dims:(Value.dims x))
+  in
+  show x ~f:(against Value.lt);
+  [%expect {| (Tensor (true false false false) (dims (4)) (type_ Bool)) |}];
+  show x ~f:(against Value.gt);
+  [%expect {| (Tensor (false true true false) (dims (4)) (type_ Bool)) |}];
+  show x ~f:(fun x -> Value.eq x x);
+  [%expect {| (Tensor (true true true false) (dims (4)) (type_ Bool)) |}]
+;;

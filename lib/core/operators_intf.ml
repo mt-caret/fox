@@ -66,10 +66,15 @@ module type S = sig
       vector on the left acts as a row, and one on the right as a column. The temporary
       axes are removed from the result, so two vectors give a scalar.
 
+      [out_type] defaults to the input type. Bfloat16 operands may also request
+      [~out_type:(T Float32)] to keep the Float32 accumulation result. In this case
+      differentiation performs the tangent products in Float32, and a reverse-mode
+      gradient for a Bfloat16 operand rounds to Bfloat16.
+
       [precision] defaults to [`Default]. It controls the XLA dot in both the forward and
-      differentiated computations. Input and output types are unchanged. Eager and Torch
-      execution use their usual arithmetic for all settings. *)
-  val matmul : ?precision:Matmul_precision.t -> t -> t -> t
+      differentiated computations. Eager and Torch execution use their usual arithmetic
+      for all settings. *)
+  val matmul : ?precision:Matmul_precision.t -> ?out_type:Type.Packed.t -> t -> t -> t
 
   (** Swaps the final two axes, preserving any leading batch axes. Requires rank >= 2. *)
   val transpose : t -> t
@@ -161,6 +166,8 @@ module type S = sig
       left-to-right scan. *)
   val cumsum : t -> dim:int -> t
 
+  (** Bfloat16 [sum], [mean], [var] and both scatter-add operations accumulate in Float32,
+      rounding the result to Bfloat16. *)
   val sum : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
 
   (** Reduce numeric tensors over the specified dimensions (all by default). Ties split

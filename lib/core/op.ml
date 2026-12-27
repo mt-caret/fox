@@ -66,6 +66,7 @@ type 'value t =
       { lhs : 'value
       ; rhs : 'value
       ; precision : Matmul_precision.t
+      ; out_type : Type.Packed.t option [@sexp.option]
       }
   | Transpose of 'value
   | Permute of
@@ -131,7 +132,8 @@ let map t ~f =
     Scatter_add_along_axis { value = f value; dim; indices = f indices; size }
   | Select { mask; on_true; on_false } ->
     Select { mask = f mask; on_true = f on_true; on_false = f on_false }
-  | Matmul { lhs; rhs; precision } -> Matmul { lhs = f lhs; rhs = f rhs; precision }
+  | Matmul { lhs; rhs; precision; out_type } ->
+    Matmul { lhs = f lhs; rhs = f rhs; precision; out_type }
   | Transpose a -> Transpose (f a)
   | Permute { value; axes } -> Permute { value = f value; axes }
   | Sum { value; dims; keep_dims } -> Sum { value = f value; dims; keep_dims }
@@ -155,7 +157,7 @@ let to_list = function
   | Scatter_add_along_axis { value; dim = _; indices; size = _ } -> [ value; indices ]
   | Binary (_, a, b) -> [ a; b ]
   | Select { mask; on_true; on_false } -> [ mask; on_true; on_false ]
-  | Matmul { lhs; rhs; precision = _ } -> [ lhs; rhs ]
+  | Matmul { lhs; rhs; precision = _; out_type = _ } -> [ lhs; rhs ]
   | Transpose a -> [ a ]
   | Permute { value; axes = _ } -> [ value ]
   | Sum { value; dims = _; keep_dims = _ }
@@ -206,7 +208,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
   | Scatter_add_along_axis { value; dim; indices; size } ->
     M.scatter_add_along_axis value ~dim ~indices ~size
   | Select { mask; on_true; on_false } -> M.select ~mask ~on_true ~on_false
-  | Matmul { lhs; rhs; precision } -> M.matmul ~precision lhs rhs
+  | Matmul { lhs; rhs; precision; out_type } -> M.matmul ~precision ?out_type lhs rhs
   | Transpose a -> M.transpose a
   | Permute { value; axes } -> M.permute value ~axes
   | Sum { value; dims; keep_dims } -> M.sum value ~dims ~keep_dims
@@ -242,14 +244,19 @@ let to_string t ~f =
   | Binary (kind, a, b) -> [%string "%{kind#Binary} %{f a} %{f b}"]
   | Select { mask; on_true; on_false } ->
     [%string "select %{f mask} %{f on_true} %{f on_false}"]
-  | Matmul { lhs; rhs; precision } ->
+  | Matmul { lhs; rhs; precision; out_type } ->
+    let output =
+      match out_type with
+      | None -> ""
+      | Some t -> " out_type=" ^ Sexp.to_string ([%sexp_of: Type.Packed.t] t)
+    in
     let suffix =
       match precision with
       | `Default -> ""
       | `High -> " precision=high"
       | `Highest -> " precision=highest"
     in
-    [%string "matmul %{f lhs} %{f rhs}%{suffix}"]
+    [%string "matmul %{f lhs} %{f rhs}%{suffix}%{output}"]
   | Transpose a -> [%string "transpose %{f a}"]
   | Permute { value; axes } -> [%string "permute %{f value} axes=[%{ints axes}]"]
   | Sum { value; dims; keep_dims }
@@ -349,7 +356,7 @@ let replace_dims dims ~dim ~length ~with_ =
 
 let check_indices ~indices ~size =
   match Shape.type_ indices with
-  | T Float | T Float32 | T Bool ->
+  | T Float | T Float32 | T Bfloat16 | T Bool ->
     Or_error.error_s [%message "expected Int64 indices" (indices : Shape.t)]
   | T Int64 ->
     if size = 0 && not (Iarray.mem (Shape.dims indices) 0 ~equal:Int.equal)
@@ -374,7 +381,7 @@ let inverse_permutation_exn axes =
 
 let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   let require_float = function
-    | Type.Packed.T Type.Float | T Float32 -> Ok ()
+    | Type.Packed.T Type.Float | T Float32 | T Bfloat16 -> Ok ()
     | (T Bool | T Int64) as type_ ->
       let name = Variants.to_name t in
       let dtype = [%sexp_of: Type.Packed.t] type_ |> Sexp.to_string in
@@ -434,7 +441,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
       else Or_error.error_s [%message "infer_dims: dims mismatch" ~op:(t : Shape.t t)]
     and () =
       match binary_op, type1, type2 with
-      | _, T Float, T Float | _, T Float32, T Float32 -> Ok ()
+      | _, T Float, T Float | _, T Float32, T Float32 | _, T Bfloat16, T Bfloat16 -> Ok ()
       | (Add | Sub | Mul | Maximum | Minimum | Eq | Gt | Lt), T Int64, T Int64
       | Eq, T Bool, T Bool -> Ok ()
       | _, _, _ ->
@@ -451,7 +458,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     let%bind.Or_error () =
       match Shape.type_ mask with
       | T Bool -> Ok ()
-      | T Float | T Float32 | T Int64 ->
+      | T Float | T Float32 | T Bfloat16 | T Int64 ->
         Or_error.error_s
           [%message "infer_shape: Select: expected a boolean mask" ~op:(t : Shape.t t)]
     in
@@ -467,11 +474,19 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
       { lhs = { dims = dims1; type_ = type1 }
       ; rhs = { dims = dims2; type_ = type2 }
       ; precision = _
+      ; out_type
       } ->
-    let%bind.Or_error () =
+    let%bind.Or_error type_ =
       match type1, type2 with
-      | T Float, T Float | T Float32, T Float32 -> Ok ()
-      | _, _ ->
+      | T Float, T Float | T Float32, T Float32 | T Bfloat16, T Bfloat16 ->
+        let type_ = Option.value out_type ~default:type1 in
+        (match type1, type_ with
+         | T Bfloat16, T Float32 -> Ok type_
+         | _ when Type.Packed.equal type1 type_ -> Ok type_
+         | _ ->
+           Or_error.error_s
+             [%message "infer_shape: Matmul: unsupported output type" ~op:(t : Shape.t t)])
+      | _ ->
         Or_error.error_s
           [%message "infer_shape: Matmul: type mismatch" ~op:(t : Shape.t t)]
     in
@@ -480,7 +495,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
       |> Result.map_error ~f:(fun message ->
         Error.create_s [%message message ~op:(t : Shape.t t)])
     in
-    { Shape.dims = shape.output; type_ = type1 }
+    { Shape.dims = shape.output; type_ }
   | Transpose { dims; type_ } ->
     let rank = Iarray.length dims in
     if rank < 2
@@ -664,13 +679,22 @@ module Make_operators (M : sig
   ;;
 
   let cast value type_ = eval (Cast (value, T type_))
+
+  (* Adding ones in Bfloat16 stops at 256. Widen before computing intermediate values and
+     round only the result, consistently across backends and AD. *)
+  let with_float32_intermediates value ~f =
+    match (M.shape value).type_ with
+    | T Bfloat16 -> cast (f (cast value Float32)) Bfloat16
+    | T Float | T Float32 | T Int64 | T Bool -> f value
+  ;;
+
   let neg a = eval (Unary (Neg, a))
   let sin a = eval (Unary (Sin, a))
   let cos a = eval (Unary (Cos, a))
   let sqrt a = eval (Unary (Sqrt, a))
   let exp a = eval (Unary (Exp, a))
   let log a = eval (Unary (Log, a))
-  let sigmoid a = eval (Unary (Sigmoid, a))
+  let sigmoid a = with_float32_intermediates a ~f:(fun x -> eval (Unary (Sigmoid, x)))
   let tanh a = eval (Unary (Tanh, a))
   let erf a = eval (Unary (Erf, a))
   let add a b = eval (Binary (Add, a, b))
@@ -683,12 +707,17 @@ module Make_operators (M : sig
   let gt a b = eval (Binary (Gt, a, b))
   let lt a b = eval (Binary (Lt, a, b))
   let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
-  let matmul ?(precision = `Default) lhs rhs = eval (Matmul { lhs; rhs; precision })
+
+  let matmul ?(precision = `Default) ?out_type lhs rhs =
+    eval (Matmul { lhs; rhs; precision; out_type })
+  ;;
+
   let transpose a = eval (Transpose a)
   let permute value ~axes = eval (Permute { value; axes })
 
   let sum ?(dims = `All) ?(keep_dims = false) value =
-    eval (Sum { value; dims; keep_dims })
+    with_float32_intermediates value ~f:(fun value ->
+      eval (Sum { value; dims; keep_dims }))
   ;;
 
   let max ?(dims = `All) ?(keep_dims = false) value =
@@ -715,7 +744,9 @@ module Make_operators (M : sig
   ;;
 
   let scatter_add_along_axis value ~dim ~indices ~size =
-    eval (Scatter_add_along_axis { value; dim = axis value dim; indices; size })
+    let dim = axis value dim in
+    with_float32_intermediates value ~f:(fun value ->
+      eval (Scatter_add_along_axis { value; dim; indices; size }))
   ;;
 
   let slice value ~dim ~start ~stop =
@@ -732,7 +763,8 @@ module Make_operators (M : sig
     let dim =
       normalize_scatter_dim ~updates:(dims value) ~indices:(dims indices) dim |> ok_exn
     in
-    eval (Scatter_add { value; dim; indices; size })
+    with_float32_intermediates value ~f:(fun value ->
+      eval (Scatter_add { value; dim; indices; size }))
   ;;
 
   module O = struct
@@ -776,15 +808,17 @@ module Make_operators (M : sig
 
   let mean ?dims:(axes = `All) ?keep_dims value =
     let (_ : Type.Precision.t) = Type.Packed.float_exn (M.shape value).type_ in
-    sum ~dims:axes ?keep_dims value
-    |> divide_by_count ~input:value ~axes ~correction:false
+    with_float32_intermediates value ~f:(fun value ->
+      sum ~dims:axes ?keep_dims value
+      |> divide_by_count ~input:value ~axes ~correction:false)
   ;;
 
   let var ?dims:(axes = `All) ?keep_dims ?(correction = true) value =
-    let mean = mean ~dims:axes ~keep_dims:true value |> broadcast ~dims:(dims value) in
-    let diff = O.(value - mean) in
-    sum ~dims:axes ?keep_dims O.(diff * diff)
-    |> divide_by_count ~input:value ~axes ~correction
+    with_float32_intermediates value ~f:(fun value ->
+      let mean = mean ~dims:axes ~keep_dims:true value |> broadcast ~dims:(dims value) in
+      let diff = O.(value - mean) in
+      sum ~dims:axes ?keep_dims O.(diff * diff)
+      |> divide_by_count ~input:value ~axes ~correction)
   ;;
 
   let std ?dims ?keep_dims ?correction value =
@@ -904,7 +938,7 @@ module Make_operators (M : sig
     let zero =
       lazy
         (match shape.type_ with
-         | T (Float | Float32) -> scalar_like x 0.
+         | T (Float | Float32 | Bfloat16) -> scalar_like x 0.
          | T type_ -> cast (M.of_float ~type_:Float 0.) type_)
     in
     Iarray.foldi padding ~init:x ~f:(fun dim x (~before, ~after) ->

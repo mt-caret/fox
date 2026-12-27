@@ -65,6 +65,7 @@ type 'value t =
       { lhs : 'value
       ; rhs : 'value
       ; precision : Matmul_precision.t
+      ; out_type : Type.Packed.t option [@sexp.option]
       }
   | Transpose of 'value
   | Permute of

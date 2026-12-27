@@ -332,12 +332,12 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents =
                ~ct_env
                var
                (Value.select ~mask ~on_true:zero ~on_false:cotangent))
-        | Matmul { lhs = Var var; rhs = Value v; precision } ->
+        | Matmul { lhs = Var var; rhs = Value v; precision; out_type = _ } ->
           accum_gradient
             ~ct_env
             var
             (transpose_matmul ~precision ~side:`Left var v cotangent)
-        | Matmul { lhs = Value v; rhs = Var var; precision } ->
+        | Matmul { lhs = Value v; rhs = Var var; precision; out_type = _ } ->
           accum_gradient
             ~ct_env
             var

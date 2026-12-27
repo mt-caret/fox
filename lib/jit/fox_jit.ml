@@ -11,6 +11,8 @@ let release = Runtime.release
 let constant builder (Tensor.T tensor) =
   match Tensor.Typed.type_ tensor with
   | Float -> Openxla.Op.constant builder (Tensor.Private.to_bigarray tensor)
+  | Bfloat16 ->
+    Openxla.Op.constant_bf16_bits builder (Tensor.Private.to_bfloat16_bigarray tensor)
   | Float32 -> Openxla.Op.constant builder (Tensor.Private.to_float32_bigarray tensor)
   | Bool -> Openxla.Op.constant builder (Tensor.Private.to_char_bigarray tensor)
   | Int64 -> Openxla.Op.constant builder (Tensor.Private.to_int64_bigarray tensor)
@@ -20,6 +22,7 @@ let element_type type_ : Openxla.Element_type.t =
   match (type_ : Type.Packed.t) with
   | T Float -> F64
   | T Float32 -> F32
+  | T Bfloat16 -> BF16
   | T Bool -> Pred
   | T Int64 -> S64
 ;;
@@ -281,6 +284,7 @@ let xla_subcomp
     match Type.Packed.float_exn (Expr.Var.shape var).type_ with
     | Float -> Openxla.Op.scalar_f64 builder x
     | Float32 -> Openxla.Op.scalar_f32 builder (F32.of_f64 x)
+    | Bfloat16 -> Openxla.Op.convert (Openxla.Op.scalar_f32 builder (F32.of_f64 x)) BF16
   in
   let propagate_nan var ~valid result =
     let nan =
@@ -402,7 +406,14 @@ let xla_subcomp
            | Lt -> Openxla.Op.lt a b)
         | Select { mask = mask, _; on_true = on_true, _; on_false = on_false, _ } ->
           Openxla.Op.select ~mask ~on_true ~on_false
-        | Matmul { lhs = a, _; rhs = b, _; precision } -> Openxla.Op.matmul ~precision a b
+        | Matmul { lhs = a, shape; rhs = b, _; precision; out_type } ->
+          (match Shape.type_ shape with
+           | T Bfloat16 ->
+             let product = Openxla.Op.matmul_f32 ~precision a b in
+             (match out_type with
+              | Some (T Float32) -> product
+              | _ -> Openxla.Op.convert product BF16)
+           | _ -> Openxla.Op.matmul ~precision a b)
         | Transpose (a, shape) ->
           let rank = Iarray.length (Shape.dims shape) in
           Openxla.Op.transpose_iarray a (Op.transpose_axes ~rank)

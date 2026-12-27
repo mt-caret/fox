@@ -48,11 +48,28 @@ nearest endpoint, so the operations remain transposes.
 For trusted inputs, `~check_indices:false` skips validation. Invalid indices
 still clamp and shape checks still run.
 
-Fox supports `Float` (float64), `Float32`, `Bool` and `Int64`. Only floating-point
+Fox supports `Float` (float64), `Float32`, `Bfloat16`, `Bool` and `Int64`. Only floating-point
 values have tangents. Typed `Float32` tensors use OxCaml's native `float32` scalars.
 For example, `Tensor.of_list Float32 [ 1.0s; 2.0s ]` builds a vector and
 `Value.of_float32 1.0s` builds a scalar. Use `Value.scalar_like x 1.` to match
 the precision of `x`. Mixing precisions raises an error.
+
+Use `Value.cast x Bfloat16` to store weights in two bytes per element on the
+host and device. With two Bfloat16 inputs, `Value.matmul` accumulates in
+Float32 and returns Bfloat16 by default. Request a Float32 result explicitly
+to keep the extra precision.
+
+```ocaml
+Value.matmul ~out_type:(T Float32) (Value.cast x Bfloat16) (Value.cast w Bfloat16)
+```
+
+Keep master weights and optimizer state in Float32. For this mixed product,
+XLA receives a Bfloat16 dot with a Float32 result. The derivative uses Float32
+products to retain the precision of the incoming cotangent. Gradients round
+to Bfloat16 at the operands, then widen back to Float32 through the explicit
+casts. On CUDA, XLA can remove this round trip through Bfloat16 and skip
+the rounding. Use Float32 inputs throughout to avoid Bfloat16 rounding
+on every backend.
 
 `Tensor.Typed.F32`, `F64` and `I64` operate on the same tensors with unboxed
 scalars. For example, `Tensor.Typed.F32.of_iarray [: #1.0s; #2.0s :]` builds

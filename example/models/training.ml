@@ -66,6 +66,11 @@ let accuracy logits ~targets =
   in
   match Type.Packed.float_exn (Value.type_ logits) with
   | Float -> accuracy Float ~greater:Float.( > ) ~is_one:Float.(( = ) 1.)
+  | Bfloat16 ->
+    accuracy
+      Bfloat16
+      ~greater:(fun a b -> Float32.(Bfloat16.to_float32 a > Bfloat16.to_float32 b))
+      ~is_one:(Bfloat16.equal (Bfloat16.of_float 1.))
   | Float32 -> accuracy Float32 ~greater:Float32.( > ) ~is_one:Float32.(( = ) 1.0s)
 ;;
 

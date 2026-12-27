@@ -50,17 +50,32 @@ let%expect_test "retracing distinguishes operand precision and preserves it in b
     |}]
 ;;
 
-let%expect_test "Float32 matmul preserves precision in the product and both JVP terms" =
-  let%fox product (x : (Value.t[@shape [ m; k ]])) (w : (Value.t[@shape [ k; n ]]))
-    : (Value.t[@shape [ m; n ]])
-    =
-    Value.matmul ~precision:`Highest x w
+let%expect_test "Float32 and Bfloat16 products preserve precision in both JVP terms" =
+  let check_jvp ~matmul =
+    let%fox product (x : (Value.t[@shape [ m; k ]])) (w : (Value.t[@shape [ k; n ]]))
+      : (Value.t[@shape [ m; n ]])
+      =
+      matmul x w
+    in
+    let run = Fox.jit ~result:`Host ~print_hlo:true (Fox.jvp product) in
+    let ~value:y, ~tangent:dy = run lhs rhs ~tangents:(lhs, rhs) in
+    check y [ [ 11.s ] ];
+    check dy [ [ 22.s ] ];
+    dot_precisions [%expect.output]
   in
-  let run = Fox.jit ~result:`Host ~print_hlo:true (Fox.jvp product) in
-  let ~value:y, ~tangent:dy = run lhs rhs ~tangents:(lhs, rhs) in
-  check y [ [ 11.s ] ];
-  check dy [ [ 22.s ] ];
-  let dots = dot_precisions [%expect.output] in
-  print_s [%sexp (dots : string list)];
-  [%expect {| ({highest,highest} {highest,highest} {highest,highest}) |}]
+  let f32 = check_jvp ~matmul:(fun x w -> Value.matmul ~precision:`Highest x w) in
+  let bf16 =
+    check_jvp ~matmul:(fun x w ->
+      Value.matmul
+        ~out_type:(T Float32)
+        ~precision:`Highest
+        (Value.cast x Bfloat16)
+        (Value.cast w Bfloat16))
+  in
+  print_s [%message (f32 : string list) (bf16 : string list)];
+  [%expect
+    {|
+    ((f32 ({highest,highest} {highest,highest} {highest,highest}))
+     (bf16 ({highest,highest} {highest,highest} {highest,highest})))
+    |}]
 ;;

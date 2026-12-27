@@ -80,12 +80,24 @@ let check_highest client =
     ~expected:(diagonal 1.00048828125s)
 ;;
 
-let check_numeric client =
+let check_bfloat16 client =
+  let vector xs = Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float) in
+  let x = Value.of_tensor (vector [ 1.; 1.015625 ]) in
+  let run f = Staged.unstage (Fox_jit.jit' ~client ~result:`Host ~f ()) x in
+  let dot x = Value.matmul x x in
+  check (run dot) ~expected:(Tensor.of_lit Bfloat16 (Bfloat16.of_float 2.03125));
+  check (run (fun x -> grad' ~x ~f:dot)) ~expected:(vector [ 2.; 2.03125 ]);
+  let wide_dot x = Value.matmul ~out_type:(T Float32) x x in
+  check (run wide_dot) ~expected:(Tensor.of_lit Float32 2.031494140625s);
+  check (run (fun x -> grad' ~x ~f:wide_dot)) ~expected:(vector [ 2.; 2.03125 ])
+;;
+
+let check_numeric client ~matmul ~expected =
   let f x =
     grad_and_value' ~x ~f:(fun x ->
       let ~values:selected, ~indices:_ = Value.top_k x ~k:2 in
       let weights = Value.of_tensor (Tensor.of_list Float32 [ 2.s; 1.s ]) in
-      Value.sum (Value.matmul ~precision:`Highest selected weights))
+      Value.sum (matmul selected weights))
   in
   let run =
     Staged.unstage
@@ -105,7 +117,7 @@ let check_numeric client =
       ]
   in
   let ~value:total, ~gradient = run (Value.of_tensor input) in
-  check total ~expected:(Tensor.of_lit Float32 8.03515625s);
+  check total ~expected:(Tensor.of_lit Float32 expected);
   check
     gradient
     ~expected:
@@ -119,7 +131,16 @@ let () =
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
   Device.run client;
   check_highest client;
-  check_numeric client;
+  check_bfloat16 client;
+  check_numeric
+    client
+    ~matmul:(fun x w -> Value.matmul ~precision:`Highest x w)
+    ~expected:8.03515625s;
+  check_numeric
+    client
+    ~matmul:(fun x w ->
+      Value.matmul ~out_type:(T Float32) (Value.cast x Bfloat16) (Value.cast w Bfloat16))
+    ~expected:8.046875s;
   let module Pair = Treeable.Tuple2 (Value) (Value) in
   let predict =
     Staged.unstage

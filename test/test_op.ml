@@ -319,7 +319,7 @@ let%test_unit "integer operations still reject masks, mixed types and floating-p
     [ Op.Unary (Exp, value)
     ; Binary (Div, value, value)
     ; Binary (Add, value, f [: 2; 2 :])
-    ; Matmul { lhs = value; rhs = value; precision = `Default }
+    ; Matmul { lhs = value; rhs = value; precision = `Default; out_type = None }
     ; Select { mask = value; on_true = value; on_false = value }
     ; Argmax { value = ids [: 2; 0 :]; dim = 1; keep_dims = false }
     ; Take_along_axis { value; dim = 1; indices = ids [: 1; 2 :] }
@@ -330,7 +330,9 @@ let%test_unit "integer operations still reject masks, mixed types and floating-p
 ;;
 
 let%expect_test "matmul: rank and contraction-dim checks" =
-  let check lhs rhs = infer (Matmul { lhs; rhs; precision = `Default }) in
+  let check lhs rhs =
+    infer (Matmul { lhs; rhs; precision = `Default; out_type = None })
+  in
   check (f [: 2; 3 :]) (f [: 3; 4 :]);
   [%expect {| (Ok ((dims (2 4)) (type_ Float))) |}];
   check (f [: 2; 3 :]) (f [: 3 :]);

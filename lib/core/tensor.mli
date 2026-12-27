@@ -103,7 +103,8 @@ val zeros : dims:int iarray -> t
 val zeros_of_shape : Shape.t -> t
 
 (** Compare tensors of the same shape and element type. Float32 comparisons have absolute
-    tolerance [1e-6] and relative tolerance [1e-5]. *)
+    tolerance [1e-6] and relative tolerance [1e-5]. Bfloat16 values must compare exactly,
+    with matching NaNs accepted only if [equal_nan] is true. *)
 val allclose : ?equal_nan:bool -> t -> t -> bool
 
 (** A rank-one int64 tensor for indexing. *)
@@ -148,6 +149,15 @@ module Private : sig
   val to_float32_bigarray
     :  float32 Typed.t
     -> (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
+  (** Raw bfloat16 bits. No conversion or allocation of a Float32 tensor. *)
+  val to_bfloat16_bigarray
+    :  Bfloat16.t Typed.t
+    -> (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
+  val of_bfloat16_bigarray
+    :  (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
+    -> Bfloat16.t Typed.t
 
   val to_char_bigarray
     :  bool Typed.t
