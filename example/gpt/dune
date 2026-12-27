@@ -1,0 +1,30 @@
+(library
+ (name gpt)
+ (modules model corpus gpt_inputs test_gpt)
+ (libraries core fox fox_core fox_jit fox_nn fox_random fox_datasets ox)
+ (inline_tests)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(executable
+ (name train)
+ (modules train)
+ (libraries
+  gpt
+  core
+  core_unix.command_unix
+  core_unix
+  fox
+  fox_core
+  fox_jit
+  fox_optim
+  fox_loss
+  fox_random
+  fox_checkpoint
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(cram
+ (deps train.exe))

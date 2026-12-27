@@ -59,6 +59,10 @@ module Typed : sig
     val fill : t -> elt -> unit [@@zero_alloc]
     val of_lit : elt -> t
     val create : dims:int iarray -> elt -> t
+
+    (** Fill by linear offset in row-major order without allocating an index per entry. *)
+    val init_flat : dims:int iarray -> f:(int -> elt) -> t
+
     val init : dims:int iarray -> f:(int iarray -> elt) -> t
     val of_iarray : elt iarray -> t
 
