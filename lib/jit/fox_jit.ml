@@ -328,6 +328,42 @@ let lower (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
       let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
       propagate_nan var ~valid result
   in
+  (* One barrier per block delays both recomputation and transposed operations until all
+     their external inputs are available. Operators inside the block can still fuse. *)
+  let read_operand =
+    match Map.is_empty expr.replay_blocks with
+    | true -> fun ~env _ -> read_atom ~env
+    | false ->
+      let inputs = Expr.replay_inputs expr in
+      let barriers = Int.Table.create () in
+      let protect ~env block =
+        match Map.find inputs block with
+        | None -> Expr.Var.Map.empty
+        | Some inputs ->
+          let vars = Set.to_list inputs in
+          let operands =
+            Iarray.of_list_map vars ~f:(fun var -> fst (Map.find_exn env var))
+          in
+          let values = Openxla.Op.optimization_barrier_many operands in
+          List.foldi vars ~init:Expr.Var.Map.empty ~f:(fun i acc var ->
+            Map.add_exn acc ~key:var ~data:values.:(i))
+      in
+      fun ~env var ->
+        (match Map.find expr.replay_blocks var with
+         | None -> read_atom ~env
+         | Some block ->
+           let protected =
+             Hashtbl.find_or_add barriers block ~default:(fun () -> protect ~env block)
+           in
+           fun atom ->
+             let value, shape = read_atom ~env atom in
+             (match atom with
+              (* Embedded literals need no replay dependency. Keep them available for
+                 folding and handle constant divisors separately below. *)
+              | Value _ -> value, shape
+              | Var input -> Option.value (Map.find protected input) ~default:value, shape))
+  in
+  (* Constant folding also sees through broadcasts and other operations on literals. *)
   let constants = Hash_set.create (module Expr.Var) in
   let divisors = Hash_set.create (module Expr.Var) in
   List.iter equations ~f:(fun { op; _ } ->
@@ -355,7 +391,7 @@ let lower (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
         | Binary (Div, _, divisor) -> is_constant divisor
         | _ -> false
       in
-      let op = Op.map op ~f:(read_atom ~env) in
+      let op = Op.map op ~f:(read_operand ~env var) in
       let xla_op =
         match op with
         | Cast ((value, shape), T Int64) ->

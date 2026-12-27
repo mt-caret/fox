@@ -398,7 +398,13 @@ a gradient, checkpoint the gradient function as well to save memory.
 Fox records tensor operations within the block. Each pullback recomputes
 the intermediate values it needs from the block inputs and captures.
 Keep those values unchanged until the pullback finishes. Nested checkpoints
-share the outer block.
+share the outer block. During reverse mode, the JIT passes the block's
+external tensor inputs through one barrier. Both recomputation and the
+gradient operations then wait for the incoming gradients. XLA can still
+schedule work early when the gradients are constant or hidden by another
+differentiation pass. When blocks share a weight matrix, XLA can also
+combine several matrix products into one large temporary. Measure peak
+memory on the target device.
 
 ### Shape contracts
 

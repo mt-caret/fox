@@ -10,7 +10,11 @@ val eval : f:(unit -> 'a) -> 'a
     Only the innermost reverse pass drops these intermediate results. To save memory when
     differentiating a gradient, checkpoint the gradient function as well.
 
-    Nested checkpoints share their outer block. *)
+    Nested checkpoints share their outer block. JIT compilation passes all inputs of a
+    replayed block through one optimization barrier. This keeps the forward and replay
+    computations distinct and makes the replay wait for the incoming cotangents. If every
+    cotangent is constant or wrapped by another AD pass, the compiler can schedule replay
+    earlier. *)
 val remat : f:('a -> 'b) -> 'a -> 'b
 
 (** Forward-mode AD evaluates [f] at [primals] and its directional derivative along
