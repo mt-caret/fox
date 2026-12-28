@@ -371,6 +371,23 @@ module Op = struct
     axis
   ;;
 
+  let iota builder ~axis shape =
+    let axis = normalize_axis shape axis in
+    let dtype = Shape.element_type shape in
+    if Element_type.equal dtype Pred
+    then invalid_arg "Openxla.Op.iota: expected a numeric type";
+    Raw.iota builder (Element_type.to_int dtype) (Shape.dims_iarray shape) axis
+  ;;
+
+  let argsort operand ~axis ~descending =
+    let input = shape operand in
+    let axis = normalize_axis input axis in
+    if Element_type.equal (Shape.element_type input) Pred
+    then invalid_arg "Openxla.Op.argsort: expected a numeric input";
+    ignore (check_dims S64 (Shape.dims_iarray input) : int);
+    Raw.argsort operand axis descending
+  ;;
+
   let dynamic_update_slice operand ~update ~(starts @ local) =
     Raw.dynamic_update_slice operand update starts
   ;;

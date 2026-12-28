@@ -154,3 +154,65 @@ let dynamic_update client =
   check 1L 1;
   check 12L 1
 ;;
+
+let sorting client =
+  let builder = Builder.create "stable_permutations" in
+  let input = Op.parameter builder ~index:0 (Shape.create_iarray F32 [: 8 :]) in
+  let integers = Op.parameter builder ~index:1 (Shape.create_iarray S64 [: 4 :]) in
+  let rows = Op.iota builder ~axis:(-2) (Shape.create_iarray S32 [: 3; 2 :]) in
+  let empty = Op.iota builder ~axis:0 (Shape.create_iarray F64 [: 0; 3 :]) in
+  let asc op = Op.argsort op ~axis:(-1) ~descending:false in
+  let desc op = Op.argsort op ~axis:0 ~descending:true in
+  reject (fun () -> Op.iota builder ~axis:0 (Shape.create_iarray Pred [: 1 :]));
+  reject (fun () -> Op.iota builder ~axis:0 (Shape.create_iarray S64 [::]));
+  reject (fun () -> Op.argsort input ~axis:1 ~descending:false);
+  reject (fun () -> asc (Op.eq input input));
+  let program =
+    Computation.tuple_iarray
+      [: asc input
+       ; desc input
+       ; asc (Op.convert input BF16)
+       ; desc (Op.convert input F64)
+       ; desc integers
+       ; rows
+       ; desc rows
+       ; desc empty
+      :]
+  in
+  let hlo = Computation.to_hlo_text program in
+  List.iter [ " sort("; "is_stable=true"; " iota(" ] ~f:(fun substring ->
+    if not (String.is_substring hlo ~substring) then failwith hlo);
+  let executable = Executable.compile client program in
+  Buffer.with_scope (fun scope ->
+    let data =
+      vector
+        float32
+        [| Float.nan; 3.; -0.; 0.; Float.neg_infinity; Float.infinity; -.Float.nan; 3. |]
+    in
+    let integers =
+      vector int64 [| Int64.min_value; Int64.max_value; 0L; Int64.max_value |]
+    in
+    let x = Buffer.of_bigarray_in scope client data in
+    let y = Buffer.of_bigarray_in scope client integers in
+    let results = Executable.run_in scope executable (stack_ [: x; y :]) in
+    let check (buffer @ local) expected =
+      let data = Buffer.to_bigarray buffer ~kind:int64 in
+      let flat = reshape_1 data (Array.length expected) in
+      [%test_eq: int64 array] (Array.init (Array1.dim flat) ~f:(Array1.get flat)) expected
+    in
+    let ascending = [| 4L; 2L; 3L; 1L; 7L; 5L; 0L; 6L |] in
+    let descending = [| 0L; 6L; 5L; 1L; 7L; 2L; 3L; 4L |] in
+    check results.:(0) ascending;
+    check results.:(1) descending;
+    check results.:(2) ascending;
+    check results.:(3) descending;
+    check results.:(4) [| 1L; 3L; 2L; 0L |];
+    let rows = Buffer.to_bigarray results.:(5) ~kind:int32 |> array2_of_genarray in
+    for i = 0 to 2 do
+      for j = 0 to 1 do
+        [%test_eq: int32] rows.{i, j} (Int32.of_int_exn i)
+      done
+    done;
+    check results.:(6) [| 2L; 2L; 1L; 1L; 0L; 0L |];
+    [%test_eq: int iarray] (Shape.dims_iarray (Buffer.shape results.:(7))) [: 0; 3 :])
+;;

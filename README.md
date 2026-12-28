@@ -5,7 +5,8 @@ for a CPU or an NVIDIA GPU, and run them on Bigarray data. Dune builds XLA
 from the source pinned in [vendor/openxla](vendor/openxla).
 
 The [API](lib/openxla.mli) covers arithmetic, comparisons, masking, batched
-matrix products, slicing, dynamic updates, index selection, reshaping, broadcasting,
+matrix products, slicing, dynamic updates, index selection,
+[stable argsort and iota](test/indexing.ml), reshaping, broadcasting,
 transposition, reductions, softmax, conversions, optimization barriers,
 and [loops and conditionals](test/control_flow.ml). `Op.matmul_f32` accepts
 bfloat16 matrices or vectors and keeps the result in float32.

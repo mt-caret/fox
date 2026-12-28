@@ -525,6 +525,7 @@ let () =
     oxcaml_scalars client;
     Metadata.run client;
     Indexing.run client;
+    Indexing.sorting client;
     Donation.run client;
     Stdlib.print_endline "Bytecode bindings: passed"
   | mode ->
@@ -551,6 +552,7 @@ let () =
       ; ("structured control flow", fun () -> Control_flow.run client)
       ; ( "slicing, concatenation, index selection and addition"
         , fun () -> Indexing.run client )
+      ; ("stable sorting and iota", fun () -> Indexing.sorting client)
       ; ("dynamic slice updates", fun () -> Indexing.dynamic_update client)
       ; ("reductions and stable softmax", fun () -> Reductions.run client)
       ; ("immutable metadata and borrowed arguments", fun () -> Metadata.run client)

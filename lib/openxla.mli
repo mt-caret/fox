@@ -291,6 +291,16 @@ module Op : sig
       same signed integer type. XLA clamps each start so the entire update fits. *)
   val dynamic_update_slice : t -> update:t -> starts:t iarray @ local -> t
 
+  (** Fill a numeric array with the zero-based coordinate along [axis], converted to the
+      element type of the shape. Negative axes count from the end. *)
+  val iota : Builder.t -> axis:int -> Shape.t -> t
+
+  (** Stable sorting permutation of a numeric array along [axis]. Returns [S64] indices
+      with the same dimensions as the operand. Negative axes count from the end. NaNs come
+      last in ascending order and first in descending order. Signed zeros compare equal,
+      as do all NaNs. *)
+  val argsort : t -> axis:int -> descending:bool -> t
+
   (** Gather slices in the order given by an [S32] or [S64] vector. Its length replaces
       the selected dimension. Negative axes count from the end. XLA clamps out-of-range
       indices to the nearest valid index. Selecting from an empty axis requires an empty
