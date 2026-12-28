@@ -23,6 +23,31 @@ let check32 buffer expected =
   Array.iteri expected ~f:(fun i value -> close actual.{i} value)
 ;;
 
+let tuple_barrier client =
+  let builder = Builder.create "tuple_barrier" in
+  let x = Op.parameter builder ~index:0 (Shape.create_iarray F32 [: 2 :]) in
+  let y = Op.scalar_s32 builder #7l in
+  let foreign = Op.scalar_s32 (Builder.create "other") #1l in
+  assert (Iarray.is_empty (Op.optimization_barrier_many [::]));
+  expect_error (fun () ->
+    ignore (Op.optimization_barrier_many (stack_ [: x; y; foreign :])));
+  let outputs = Op.optimization_barrier_many (stack_ [: x; y; Op.neg x :]) in
+  let program = Computation.tuple_iarray outputs in
+  let hlo = Computation.to_hlo_text program in
+  let count substring =
+    List.count (String.split_lines hlo) ~f:(String.is_substring ~substring)
+  in
+  [%test_eq: int] (count " opt-barrier(") 1;
+  [%test_eq: int] (count " get-tuple-element(") 3;
+  expect_error (fun () -> ignore (Op.optimization_barrier_many [: x; y :]));
+  let executable = Executable.compile client program in
+  let input = Buffer.of_bigarray client (f32 [| 1.; -2. |]) in
+  let result = Executable.run executable [| input |] in
+  check32 result.(0) [| 1.; -2. |];
+  [%test_eq: int32] (Genarray.get (Buffer.to_bigarray result.(1) ~kind:int32) [||]) 7l;
+  check32 result.(2) [| -1.; 2. |]
+;;
+
 let add_program client =
   let builder = Builder.create "add" in
   let shape = Shape.create Element_type.F32 [| 3 |] in
@@ -522,6 +547,7 @@ let () =
   | "--bytecode-smoke" ->
     let client = Client.cpu () in
     vector_add client;
+    tuple_barrier client;
     oxcaml_scalars client;
     Metadata.run client;
     Indexing.run client;
@@ -550,6 +576,7 @@ let () =
       ; ("dot and matmul precision", fun () -> Batched.precision client)
       ; ("BF16 matrix products with F32 results", fun () -> Batched.bf16 client)
       ; ("structured control flow", fun () -> Control_flow.run client)
+      ; ("tuple optimization barrier", fun () -> tuple_barrier client)
       ; ( "slicing, concatenation, index selection and addition"
         , fun () -> Indexing.run client )
       ; ("stable sorting and iota", fun () -> Indexing.sorting client)

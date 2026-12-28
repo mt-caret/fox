@@ -322,6 +322,7 @@ module Op = struct
   let zeros_like = Raw.unary 13
   let ones_like = Raw.unary 14
   let optimization_barrier = Raw.unary 15
+  let optimization_barrier_many = Raw.optimization_barrier_many
 
   let sigmoid x =
     (match Shape.element_type (shape x) with
