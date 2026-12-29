@@ -95,6 +95,19 @@ can draw different dropout masks, so use these runs to measure speed.
 
 ## Read the results
 
+Pass a Fox log, a reference output directory or both to the summary script.
+For example, compare a 124M GPT-2 run with the reference above.
+
+```sh
+python benchmarks/nanogpt/summarize.py "$work/fox-gpt2.log" "$work/gpt2"
+```
+
+Runs must use the same preset and number of tokens per update. Throughput
+counts training tokens per second from the first evaluation after step zero
+to the last, excluding evaluation time. Pass repeated runs of one
+implementation for its median throughput. Only the full Shakespeare run
+reports time to 1.4697.
+
 - `curve.csv` records unrounded losses. At each evaluation, `wall_seconds`
   includes data preparation, setup, compilation, training, evaluation and
   all earlier checkpoint writes. The runner starts timing before data
