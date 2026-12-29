@@ -137,6 +137,20 @@ let%fox scaled_dot_product_attention
     value
 ;;
 
+let%fox fused_causal_attention
+  ~(dropout : (float[@static]))
+  ?(key : (Value.t[@shape []]) option)
+  (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
+  : (Value.t[@shape [ batch; time; heads; depth ]])
+  =
+  let ~seed, ~rate =
+    match key with
+    | None -> ~seed:(Value.of_i64 #0L), ~rate:0.
+    | Some seed -> ~seed, ~rate:dropout
+  in
+  Value.For_backend.fused_attention ~seed ~rate ~pass:`Forward qkv
+;;
+
 let%fox relu (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =
   let fill scalar = Value.broadcast (Value.scalar_like x scalar) ~dims:(Value.dims x) in
   let zero = fill 0. in

@@ -19,7 +19,8 @@ module Make (_ : sig
       -> Value.t list
 
     val lower
-      :  Openxla.Builder.t
+      :  ?client:Openxla.Client.t
+      -> Openxla.Builder.t
       -> Value.t Expr.t
       -> bounds:int Expr.Var.Map.t
       -> arguments:Openxla.Op.t list

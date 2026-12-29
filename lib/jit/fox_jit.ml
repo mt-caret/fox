@@ -74,6 +74,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
         | _ -> None)
       |> Option.iter ~f:(offer var)
     | Argsort _
+    | Fused_attention _
     | Random_bits _
     | Cast _
     | Argmax _
@@ -306,14 +307,27 @@ let xla_argmax builder (value, shape) ~dim ~keep_dims =
   |> X.reduce_min_iarray ~axes ~keep_dims
 ;;
 
-let lower
-  ~native_nan_reductions
-  (expr : Value.t Expr.t)
-  arguments
-  ~const_ops
-  ~builder
-  ~bounds
-  =
+let is_cuda = function
+  | Some client -> String.Caseless.equal (Openxla.Client.platform_name client) "cuda"
+  | None -> false
+;;
+
+let fused_attention qkv ~seed ~rate ~pass =
+  let module A = Openxla.Op.Cudnn_attention in
+  let dropout = Option.some_if Float.(rate > 0.) (~rate, ~seed) in
+  let call = A.forward ?dropout qkv in
+  match pass with
+  | `Forward -> A.output call
+  | `Tangent _ ->
+    invalid_arg
+      "Fox.fused_attention: use unfused attention for forward-mode differentiation"
+  | `Backward (cotangent, _) ->
+    (* XLA shares the forward call and its statistics with the primal unless a checkpoint
+       explicitly requests a new evaluation. *)
+    A.backward call ~cotangent
+;;
+
+let lower ~cuda (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -364,7 +378,8 @@ let lower
     in
     match Shape.type_ shape with
     | T Int64 -> result
-    | _ when native_nan_reductions -> result
+    (* CUDA extrema propagate NaNs without an extra validity reduction. *)
+    | _ when cuda -> result
     | _ ->
       let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
       propagate_nan var ~valid result
@@ -439,6 +454,9 @@ let lower
           (match Shape.type_ shape with
            | T Bool | T Int64 -> Openxla.Op.convert value S64
            | _ -> saturated_int64 builder value shape)
+        | Fused_attention { qkv = qkv, _; seed = seed, _; rate; pass } ->
+          if not cuda then invalid_arg "Fox.fused_attention: requires a CUDA jit";
+          fused_attention qkv ~seed ~rate ~pass
         | Random_bits { key = key, _; dims } -> random_bits builder ~key ~dims
         | Argsort { value = value, _; dim; descending } ->
           Openxla.Op.argsort value ~axis:dim ~descending
@@ -577,11 +595,8 @@ let lower
   ops, shapes, indices_valid ~builder ~env bounds
 ;;
 
-let xla_subcomp ~native_nan_reductions ~aliases expr arguments ~const_ops ~builder ~bounds
-  =
-  let ops, shapes, valid =
-    lower ~native_nan_reductions expr arguments ~const_ops ~builder ~bounds
-  in
+let xla_subcomp ~cuda ~aliases expr arguments ~const_ops ~builder ~bounds =
+  let ops, shapes, valid = lower ~cuda expr arguments ~const_ops ~builder ~bounds in
   let ops, shapes =
     match valid with
     | None -> ops, shapes
@@ -764,14 +779,7 @@ let compile
     |> List.map ~f:(fun alias -> { alias with parameter = physical alias.parameter })
   in
   let computation, out_shapes =
-    (* XLA's CUDA reductions propagate NaNs by default. The CPU fast min/max setting can
-       drop them, so retain the explicit guard there. *)
-    let native_nan_reductions =
-      match client with
-      | Some client -> String.Caseless.equal (Openxla.Client.platform_name client) "cuda"
-      | None -> false
-    in
-    xla_subcomp ~native_nan_reductions ~aliases expr arguments ~const_ops ~builder ~bounds
+    xla_subcomp ~cuda:(is_cuda client) ~aliases expr arguments ~const_ops ~builder ~bounds
   in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
@@ -1091,7 +1099,7 @@ include Control.Make (struct
       with_snapshot ?client ~transfers (fun f -> List.map captures ~f)
     ;;
 
-    let lower builder (expr : Value.t Expr.t) ~bounds ~arguments ~captures =
+    let lower ?client builder (expr : Value.t Expr.t) ~bounds ~arguments ~captures =
       let pair var op = op, Expr.Var.shape var in
       let arguments = List.map2_exn expr.parameters arguments ~f:pair in
       let const_ops =
@@ -1099,7 +1107,7 @@ include Control.Make (struct
         |> Expr.Var.Map.of_alist_exn
       in
       let ops, _, valid =
-        lower ~native_nan_reductions:false expr arguments ~const_ops ~builder ~bounds
+        lower ~cuda:(is_cuda client) expr arguments ~const_ops ~builder ~bounds
       in
       ops, valid
     ;;

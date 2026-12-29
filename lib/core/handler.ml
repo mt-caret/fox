@@ -368,6 +368,14 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
                  ~ct_env
                  var
                  (Value.select ~mask ~on_true:zero ~on_false:cotangent))
+          | Fused_attention
+              { qkv = Value qkv; seed = Value seed; rate; pass = `Tangent (Var var) } ->
+            Value.For_backend.fused_attention
+              (materialize qkv)
+              ~seed:(materialize seed)
+              ~rate
+              ~pass:(`Backward cotangent)
+            |> accum_gradient ~ct_env var
           | Matmul { lhs = Var var; rhs = Value v; precision; out_type = _ } ->
             accum_gradient
               ~ct_env
@@ -463,6 +471,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
           | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), _)
           | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
           | Argsort _
+          | Fused_attention _
           | Random_bits _
           | Cast _
           | Argmax _

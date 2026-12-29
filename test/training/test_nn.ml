@@ -349,3 +349,16 @@ let%expect_test "attention rounds Bfloat16 probabilities after the softmax" =
      (jit (Tensor ((0.5625 0.4375)) (dims (1 2)) (type_ Bfloat16))))
     |}]
 ;;
+
+let%expect_test "fused attention requires explicit CUDA compilation" =
+  let qkv =
+    Tensor.Typed.create Bfloat16 ~dims:[: 1; 64; 3; 1; 64 :] (Bfloat16.of_float 0.)
+    |> Value.of_typed_tensor
+  in
+  let attention = Fox_nn.fused_causal_attention ~dropout:0. in
+  require_does_raise (fun () -> eval ~f:(fun () -> (attention [@fox]) qkv));
+  [%expect {| (Invalid_argument "Fox.fused_attention: requires a CUDA jit") |}];
+  let run = Fox.jit attention in
+  require_does_raise (fun () -> run qkv);
+  [%expect {| (Invalid_argument "Fox.fused_attention: requires a CUDA jit") |}]
+;;

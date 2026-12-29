@@ -636,7 +636,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/1133497eb96fe425b4302f99a08e87744414339d)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/78d507fb1769895540209b009d74992511871290)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
 the pin, reinstall the locked bindings, rebuild the runtime and check that
@@ -711,7 +711,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/1133497eb96fe425b4302f99a08e87744414339d/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/78d507fb1769895540209b009d74992511871290/docs/building.md#cuda)
 at the pinned revision. With the toolkit on the runtime search paths,
 set `OPENXLA_GPU_PLUGIN` to the resulting `pjrt_c_api_gpu_plugin.so` and run
 `opam exec -- dune build @runtest-gpu --force`.

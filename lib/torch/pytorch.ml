@@ -122,6 +122,7 @@ module Eval = struct
       Tt.broadcast_to scalar ~size:(Iarray.to_list out.dims)
     in
     match op with
+    | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
     | Random_bits { key; dims } ->
       let constant x = of_tensor (Tensor.of_lit Int64 x) in
       let shift_right_logical x n =

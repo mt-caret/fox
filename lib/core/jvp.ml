@@ -150,6 +150,17 @@ let handle t ~f =
               | Some tangent -> Value.cast tangent type_
               | None ->
                 Value.broadcast (Value.scalar_like primal 0.) ~dims:(Value.dims primal)))
+      | Fused_attention { qkv; seed; rate; pass = `Forward } ->
+        (* The CUDA primitive only supplies a pullback. Preserve the linear map as an
+           equation and let reverse mode transpose it before lowering. *)
+        Option.map qkv.tangent ~f:(fun dx ->
+          Value.For_backend.fused_attention
+            qkv.primal
+            ~seed:seed.primal
+            ~rate
+            ~pass:(`Tangent dx))
+      | Fused_attention _ ->
+        invalid_arg "Fox.fused_attention: higher derivatives require unfused attention"
       | Random_bits _ | Argsort _ | Argmax _ -> None
       | Take_along_axis { value; dim; indices } ->
         Option.map value.tangent ~f:(Value.take_along_axis ~dim ~indices:indices.primal)

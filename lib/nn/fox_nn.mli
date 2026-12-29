@@ -60,6 +60,22 @@ val%fox scaled_dot_product_attention
   -> value:(Value.t[@shape batch @ [ keys; width ]])
   -> (Value.t[@shape batch @ [ queries; width ]])
 
+(** CUDA-only fused causal self-attention on packed BF16 queries, keys and values. The
+    third axis selects Q, K and V in that order. Without a scalar Int64 [key] the
+    operation evaluates without dropout. Supply a fresh key per layer and step during
+    training. The cuDNN kernel determines the random stream, rounding and precision of the
+    dropout rate. At a requested rate of [0.2], cuDNN 9.29 dropped about [51. /. 256.] of
+    visible entries on a B300. Some kernels share mask decisions across query rows, as
+    observed on Ada.
+
+    Supports first-order reverse mode. Use ordinary attention for forward-mode
+    differentiation, higher derivatives or other backends. *)
+val%fox fused_causal_attention
+  :  dropout:(float[@static])
+  -> ?key:(Value.t[@shape []])
+  -> (Value.t[@shape [ batch; time; 3; heads; depth ]])
+  -> (Value.t[@shape [ batch; time; heads; depth ]])
+
 (** Preserve NaNs and use a zero derivative at both zero and NaN. *)
 val%fox relu : (Value.t[@shape dims]) -> (Value.t[@shape dims])
 

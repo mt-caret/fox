@@ -36,6 +36,12 @@ type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
   | Cast of 'value * Type.Packed.t
+  | Fused_attention of
+      { qkv : 'value
+      ; seed : 'value
+      ; rate : float
+      ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
+      }
   | Random_bits of
       { key : 'value
       ; dims : int iarray
@@ -127,6 +133,14 @@ let map t ~f =
   match t with
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
+  | Fused_attention { qkv; seed; rate; pass } ->
+    let pass =
+      match pass with
+      | `Forward -> `Forward
+      | `Tangent x -> `Tangent (f x)
+      | `Backward x -> `Backward (f x)
+    in
+    Fused_attention { qkv = f qkv; seed = f seed; rate; pass }
   | Random_bits { key; dims } -> Random_bits { key = f key; dims }
   | Argsort { value; dim; descending } -> Argsort { value = f value; dim; descending }
   | Cast (a, type_) -> Cast (f a, type_)
@@ -154,6 +168,10 @@ let map t ~f =
 ;;
 
 let to_list = function
+  | Fused_attention { qkv; seed; rate = _; pass } ->
+    (match pass with
+     | `Forward -> [ qkv; seed ]
+     | `Tangent x | `Backward x -> [ qkv; seed; x ])
   | Argsort { value = a; dim = _; descending = _ }
   | Random_bits { key = a; dims = _ }
   | Cast (a, _)
@@ -207,6 +225,8 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Lt -> M.lt
     in
     f a b
+  | Fused_attention { qkv; seed; rate; pass } ->
+    M.For_backend.fused_attention qkv ~seed ~rate ~pass
   | Random_bits { key; dims } -> M.random_bits ~dims key
   | Argsort { value; dim; descending } -> M.argsort value ~dim ~descending
   | Cast (value, T type_) -> M.cast value type_
@@ -234,6 +254,14 @@ let to_string t ~f =
     Iarray.to_list values |> List.map ~f:Int.to_string |> String.concat ~sep:", "
   in
   match t with
+  | Fused_attention { qkv; seed; rate; pass } ->
+    let pass =
+      match pass with
+      | `Forward -> ""
+      | `Tangent x -> [%string " tangent=%{f x}"]
+      | `Backward x -> [%string " cotangent=%{f x}"]
+    in
+    [%string "fused_attention %{f qkv} seed=%{f seed} rate=%{rate#Float}%{pass}"]
   | Random_bits { key; dims } -> [%string "random_bits %{f key} dims=[%{ints dims}]"]
   | Argsort { value; dim; descending } ->
     [%string "argsort %{f value} dim=%{dim#Int} descending=%{descending#Bool}"]
@@ -316,6 +344,7 @@ let index_bound t ~dims =
     Some (indices, shape.:(dim))
   | Scatter_add_along_axis { value = _; dim = _; indices; size }
   | Scatter_add { value = _; dim = _; indices; size } -> Some (indices, size)
+  | Fused_attention _
   | Random_bits _
   | Argsort _
   | Cast _
@@ -403,6 +432,29 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     | other -> require_float other
   in
   match t with
+  | Fused_attention { qkv; seed; rate; pass } ->
+    let invalid message =
+      Or_error.error_s
+        [%message [%string "fused_attention: %{message}"] ~op:(t : Shape.t t)]
+    in
+    (match qkv.type_, qkv.dims, seed.type_, seed.dims with
+     | T Bfloat16, [: batch; time; 3; heads; depth :], T Int64, [::]
+       when batch > 0 && time > 0 && heads > 0 && depth > 0 && depth % 8 = 0 ->
+       let output =
+         { Shape.dims = [: batch; time; heads; depth :]; type_ = T Bfloat16 }
+       in
+       if not Float.(rate >= 0. && rate < 1.)
+       then invalid "expected a dropout rate in [0, 1)"
+       else (
+         match pass with
+         | `Forward -> Ok output
+         | `Tangent dx when Shape.equal dx qkv -> Ok output
+         | `Backward dy when Shape.equal dy output -> Ok qkv
+         | `Tangent _ | `Backward _ -> invalid "direction shape or type mismatch")
+     | _ ->
+       invalid
+         "expected nonempty BF16 [batch, time, 3, heads, depth] with depth a multiple of \
+          8 and a scalar Int64 key")
   | Random_bits { key; dims } ->
     (match key.type_, key.dims with
      | T Int64, [::] ->
@@ -723,6 +775,13 @@ module Make_operators (M : sig
   let gt a b = eval (Binary (Gt, a, b))
   let lt a b = eval (Binary (Lt, a, b))
   let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
+
+  module For_backend = struct
+    let fused_attention qkv ~seed ~rate ~pass =
+      eval (Fused_attention { qkv; seed; rate; pass })
+    ;;
+  end
+
   let random_bits ~dims key = eval (Random_bits { key; dims })
 
   let matmul ?(precision = `Default) ?out_type lhs rhs =
