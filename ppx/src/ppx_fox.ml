@@ -8,6 +8,38 @@ let static =
   Attribute.declare "fox.static" Attribute.Context.core_type Ast_pattern.__ Fun.id
 ;;
 
+let embed = Attribute.declare_flag "@fox.embed" Attribute.Context.core_type
+let parameter = Attribute.declare_flag "@fox.parameter" Attribute.Context.core_type
+
+let consume_capture ty =
+  let loc = ty.ptyp_loc in
+  let capture ty policy =
+    (match (parse ty).desc with
+     | Tensor _ -> ()
+     | _ -> error ~loc "a capture policy requires Value.t");
+    Some (ty, fun x -> [%expr Fox_jit.Private.capture ~policy:[%e policy] [%e x]])
+  in
+  match Attribute.consume embed ty, Attribute.consume parameter ty with
+  | None, None -> None
+  | Some _, Some _ -> error ~loc "choose only one of [@fox.embed] and [@fox.parameter]"
+  | Some (ty, ()), None -> capture ty [%expr `Embed]
+  | None, Some (ty, ()) -> capture ty [%expr `Parameter]
+;;
+
+let reject_capture =
+  object
+    inherit Ast_traverse.iter as super
+
+    method! core_type ty =
+      if Attribute.has_flag embed ty || Attribute.has_flag parameter ty
+      then
+        error
+          ~loc:ty.ptyp_loc
+          "put a capture policy on a local binding or static parameter in let%%fox";
+      super#core_type ty
+  end
+;;
+
 let val_requires = expression_attribute "fox.requires" Attribute.Context.value_description
 let requires = expression_attribute "fox.requires" Attribute.Context.value_binding
 let function_requires = expression_attribute "fox.requires" Attribute.Context.expression
@@ -96,6 +128,23 @@ let tuple_label = function
   | Nolabel -> None
 ;;
 
+(* Rebind static captures when the checked body runs, before dynamic patterns can shadow
+   them. Constructing the descriptor must not register a capture. *)
+let capture_static arg (args, body) =
+  match consume_capture arg.ty with
+  | None -> arg :: args, body
+  | Some (ty, capture) ->
+    let loc = arg.ty.ptyp_loc in
+    (match arg.pat.ppat_desc with
+     | Ppat_constraint (({ ppat_desc = Ppat_var id; _ } as inner), _, modes) ->
+       let pat = { arg.pat with ppat_desc = Ppat_constraint (inner, Some ty, modes) } in
+       ( { arg with pat; ty } :: args
+       , [%expr
+           let [%p pvar ~loc id.txt] = [%e capture (evar ~loc id.txt)] in
+           [%e body]] )
+     | _ -> error ~loc "a static capture requires a named parameter")
+;;
+
 (* In an implementation [?x] binds an option, while an interface [?x:t] names its payload.
    Keep the original pattern for unpacking the checked argument. *)
 let optional_payload ty =
@@ -115,7 +164,9 @@ let argument param =
       (label, default, ({ ppat_desc = Ppat_constraint (inner, Some ty, []); _ } as pat))
     ->
     let ty =
-      match Attribute.get static ty, label, default with
+      let static = Attribute.get static ty in
+      if Option.is_none static then reject_capture#core_type ty;
+      match static, label, default with
       | Some (PStr []), _, _ -> ty
       | Some _, _, _ ->
         error ~loc:ty.ptyp_loc "name static arguments in the parameter pattern"
@@ -204,6 +255,7 @@ let anonymous_name ~loc =
 let contract ~loc ~name ~requires args result =
   let fixed, dynamic = split_static args in
   if dynamic = [] then error ~loc "expected at least one dynamic argument";
+  reject_capture#core_type result;
   let statics =
     List.mapi (fun i arg -> static_bindings ("S" ^ string_of_int i) arg.pat) fixed
     |> List.rev
@@ -261,14 +313,11 @@ let rec expand_function ~loc ~name ~requires expr =
   let pat = tuple_pat ~loc labels (List.map (fun arg -> arg.pat) dynamic) in
   let check = gen_symbol ~prefix:"_fox_check" () in
   let body, specs = expand_body ~statics ~check body in
-  let fn =
-    pexp_fun
-      ~loc
-      (Labelled "check_shape")
-      None
-      (pvar ~loc check)
-      (pexp_fun ~loc Nolabel None pat (pexp_constraint ~loc body result))
+  let fixed, body =
+    let body = pexp_fun ~loc Nolabel None pat (pexp_constraint ~loc body result) in
+    List.fold_right capture_static fixed ([], body)
   in
+  let fn = pexp_fun ~loc (Labelled "check_shape") None (pvar ~loc check) body in
   let adapter = gen_symbol ~prefix:"curry" () in
   let calls = gen_symbol ~prefix:"calls" () in
   let create =
@@ -340,14 +389,32 @@ and expand_body ~statics ~check body =
 
       method! value_binding binding =
         let binding = super#value_binding binding in
-        let pat, ty =
+        let annotated pat ty ~replace =
+          let binding =
+            match Option.bind ty consume_capture with
+            | None -> binding
+            | Some (ty, capture) ->
+              let binding = replace ty in
+              { binding with pvb_expr = capture binding.pvb_expr }
+          in
+          pat, ty, binding
+        in
+        let pat, ty, binding =
           match
             binding.pvb_constraint, binding.pvb_pat.ppat_desc, binding.pvb_expr.pexp_desc
           with
-          | Some (Pvc_constraint { typ; _ }), _, _ -> binding.pvb_pat, Some typ
-          | _, Ppat_constraint (pat, ty, _), _ -> pat, ty
-          | _, _, Pexp_constraint (_, ty, _) -> binding.pvb_pat, ty
-          | _ -> binding.pvb_pat, None
+          | Some (Pvc_constraint c), _, _ ->
+            annotated binding.pvb_pat (Some c.typ) ~replace:(fun typ ->
+              { binding with pvb_constraint = Some (Pvc_constraint { c with typ }) })
+          | _, Ppat_constraint (pat, ty, modes), _ ->
+            annotated pat ty ~replace:(fun ty ->
+              let ppat_desc = Ppat_constraint (pat, Some ty, modes) in
+              { binding with pvb_pat = { binding.pvb_pat with ppat_desc } })
+          | _, _, Pexp_constraint (expr, ty, modes) ->
+            annotated binding.pvb_pat ty ~replace:(fun ty ->
+              let pexp_desc = Pexp_constraint (expr, Some ty, modes) in
+              { binding with pvb_expr = { binding.pvb_expr with pexp_desc } })
+          | _ -> binding.pvb_pat, None, binding
         in
         match ty with
         | Some ty when Option.is_some (Attribute.get shape ty) ->
@@ -489,6 +556,7 @@ let derive_sig ~loc ~path:_ decl =
 (* Construct the signature using only types. In particular, a value of an abstract type
    need not expose its dictionary to clients of the function. *)
 let signature_arg label ty =
+  reject_capture#core_type ty;
   let loc = ty.ptyp_loc in
   let name = tuple_label label in
   let pat =
@@ -623,7 +691,14 @@ let () =
   in
   Driver.register_transformation
     "ppx_fox"
-    ~impl:calls#structure
+    (* Supported sites consume the policy on the exact type they rewrote. Never discard an
+       annotation left elsewhere in a pattern or expression. *)
+    ~impl:(fun items ->
+      reject_capture#structure items;
+      calls#structure items)
+    ~intf:(fun items ->
+      reject_capture#signature items;
+      items)
     ~rules:Context_free.Rule.[ extension top_level; extension signature; extension local ];
   Deriving.add
     "fox"

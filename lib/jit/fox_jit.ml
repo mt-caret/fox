@@ -434,15 +434,73 @@ let check_host_indices bounds var value =
   | None | Some _ -> bounds
 ;;
 
-(* Replace small host captures with literal atoms before selecting executable variants.
+module Private = struct
+  type policy =
+    [ `Embed
+    | `Parameter
+    ]
+  [@@deriving equal]
+
+  type _ Effect.t += Capture : policy * Value.t -> unit Effect.t
+
+  let capture ~policy value =
+    (match Effect.perform (Capture (policy, value)) with
+     | () | (exception Effect.Unhandled (Capture _)) -> ());
+    value
+  ;;
+
+  (* Staging interns constants by identity. An annotation on one alias therefore sets the
+     policy for every occurrence of that value in this trace. *)
+  let trace ~retrace f =
+    let policies = ref Value.On_id.Map.empty in
+    let record policy value =
+      let (T ty) = Value.type_ value in
+      let type_id = Type.type_equal_id ty |> Tensor.Typed.type_equal_id in
+      if not
+           (Value.Private.is_device value || Option.is_some (Value.coerce value ~type_id))
+      then invalid_arg "Fox: capture annotations require a concrete captured tensor";
+      (match policy with
+       | `Embed when retrace -> invalid_arg "Fox: cannot embed a capture with retrace"
+       | `Embed when Value.Private.is_device value ->
+         invalid_arg "Fox: cannot embed a device capture"
+       | `Embed | `Parameter -> ());
+      policies
+      := Map.update !policies value ~f:(function
+           | Some previous when not ([%equal: policy] previous policy) ->
+             invalid_arg "Fox: conflicting policies for the same capture"
+           | None | Some _ -> policy)
+    in
+    let open Effect.Deep in
+    let effc : type a. a Effect.t -> ((a, _) continuation -> _) option = function
+      | Capture (policy, value) ->
+        Some
+          (fun k ->
+            match record policy value with
+            | () -> continue k ()
+            | exception exn ->
+              discontinue_with_backtrace k exn (Backtrace.Exn.most_recent ()))
+      | _ -> None
+    in
+    let expr = try_with f () { effc } in
+    expr, !policies
+  ;;
+end
+
+(* Replace selected host captures with literal atoms before selecting executable variants.
    Each variant must see the same bits, even if the original host data later changes.
    Removing their variables also keeps donation aliases aligned with XLA parameters. *)
-let embed_small_captures expr =
+let embed_captures expr policies =
   Expr.inline_consts expr ~f:(fun value ->
-    if is_device value
-    then None
-    else
-      Tensor.Private.copy_if_small (Value.to_tensor_exn value) ~max_bytes:1024
+    match Map.find policies value with
+    | Some `Parameter -> None
+    | None when is_device value -> None
+    | policy ->
+      let max_bytes =
+        match policy with
+        | Some `Embed -> Int.max_value
+        | _ -> 1024
+      in
+      Tensor.Private.copy_if_small (Value.to_tensor_exn value) ~max_bytes
       |> Option.map ~f:Value.of_tensor)
 ;;
 
@@ -513,14 +571,14 @@ let specialize
   ~result
   ~retrace
   cache
-  (expr : Value.t Expr.t)
+  ((expr : Value.t Expr.t), policies)
   =
   let bounds =
     Map.fold expr.consts ~init:(index_bounds expr) ~f:(fun ~key ~data bounds ->
       check_host_indices bounds key data)
   in
   let expr =
-    if retrace then expr else embed_small_captures expr |> snapshot ?client ~transfers
+    if retrace then expr else embed_captures expr policies |> snapshot ?client ~transfers
   in
   let consts = Map.data expr.consts in
   fun ~donors inputs ->
@@ -557,7 +615,9 @@ let jit
   ()
   : (in_ -> out) Staged.t
   =
-  let trace in_tree_def = build_expr (module In) (module Out) ~f ~in_tree_def in
+  let trace in_tree_def =
+    Private.trace ~retrace (fun () -> build_expr (module In) (module Out) ~f ~in_tree_def)
+  in
   let specialize = specialize ?client ?print_hlo ~transfers ~result ~retrace in
   let executables () = Hashtbl.create (module Cache_key) in
   let lookup =
@@ -566,10 +626,10 @@ let jit
       (* Read changing captures on each call, sharing only the compiled code. *)
       let programs = Hashtbl.create (module Program) in
       fun in_tree_def ->
-        let expr = trace in_tree_def in
+        let ((expr, _) as trace) = trace in_tree_def in
         let program = Expr.map expr ~f:(fun _ -> ()) in
         let cache = Hashtbl.find_or_add programs program ~default:executables in
-        specialize cache expr)
+        specialize cache trace)
     else (
       let traces = Hashtbl.create (module Value_tree.Def) in
       fun in_tree_def ->

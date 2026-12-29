@@ -91,6 +91,11 @@ val xla_callable
 
 val donation_aliases : 'a Expr.t -> Openxla.Computation.alias list
 
+module Private : sig
+  (** Called by [let%fox] during tracing. The annotation is an identity outside JIT. *)
+  val capture : policy:[ `Embed | `Parameter ] -> Value.t -> Value.t
+end
+
 module For_testing : sig
   val compile_unchecked
     :  ?client:Openxla.Client.t

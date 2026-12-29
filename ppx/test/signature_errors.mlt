@@ -504,3 +504,73 @@ let%fox tensor_default ?(x : Value.t = Value.of_float 0.) (y : Value.t) : Value.
 Line _, characters _-_:
 Error: ppx_fox: only [@static] arguments can have default values
 |}]
+
+let%fox bad_capture ~(bias : (Value.t [@static] [@fox.embed] [@shape [ n ]])) (x : Value.t)
+  : Value.t = Value.add bias x
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: static arguments cannot have tensor specs
+|}]
+
+let%fox ascription (x : Value.t) : Value.t =
+  Value.mul x (x : (Value.t[@fox.embed]))
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: put a capture policy on a local binding or static parameter in let%fox
+|}]
+
+let helper (x : Value.t) =
+  let bias : (Value.t[@fox.parameter]) = x in
+  bias
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: put a capture policy on a local binding or static parameter in let%fox
+|}]
+
+let%fox destructure (x : Value.t) : Value.t =
+  let (y : (Value.t[@fox.embed])), _ = x, x in
+  y
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: put a capture policy on a local binding or static parameter in let%fox
+|}]
+
+let%fox conflicting (x : Value.t) : Value.t =
+  let bias : (Value.t[@fox.embed] [@fox.parameter]) = x in
+  bias
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: choose only one of [@fox.embed] and [@fox.parameter]
+|}]
+
+let%fox dynamic (x : (Value.t[@fox.parameter])) : Value.t = x
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: put a capture policy on a local binding or static parameter in let%fox
+|}]
+
+let%fox unnamed (_ : (Value.t[@static] [@fox.embed])) (x : Value.t) : Value.t = x
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: a static capture requires a named parameter
+|}]
+
+let%fox wrong_type (x : (String.t[@static] [@fox.parameter])) (y : Value.t) : Value.t = y
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: a capture policy requires Value.t
+|}]
+
+let%fox bad_flag (x : (Value.t[@static x] [@fox.embed])) (y : Value.t) : Value.t = y
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: name static arguments in the parameter pattern
+|}]
+
+module type Misplaced = sig
+  val weights : (Value.t[@fox.parameter])
+end
+[%%expect {|
+Line _, characters _-_:
+Error: ppx_fox: put a capture policy on a local binding or static parameter in let%fox
+|}]
