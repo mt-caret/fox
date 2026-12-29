@@ -97,7 +97,10 @@ let%fox objective
   =
   let ~ids, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
   let logits = (Network.forward ~config ~bf16 [@fox]) ?key weights ids in
-  (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits
+  match config.online_loss with
+  | false -> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits
+  | true ->
+    (Fox_loss.Sparse.online_cross_entropy () [@fox]) ~targets (Value.cast logits Bfloat16)
 ;;
 
 module Accumulator = struct
@@ -311,6 +314,7 @@ let%expect_test "one compiled AdamW update on a fixed window" =
     ; vocabulary = 3
     ; fused_attention = false
     ; fused_layer_norm = false
+    ; online_loss = false
     ; dropout = 0.
     }
   in
@@ -347,6 +351,7 @@ let%expect_test "accumulated updates agree with full batches including both Adam
     ; dropout = 0.
     ; fused_attention = false
     ; fused_layer_norm = false
+    ; online_loss = false
     }
   in
   let client = Openxla.Client.cpu () in

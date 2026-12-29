@@ -26,6 +26,7 @@ let train
   ~openwebtext
   ~fused_attention
   ~fused_layer_norm
+  ~online_loss
   ~steps
   ~log_interval
   ~batch_size
@@ -66,6 +67,8 @@ let train
   then invalid_arg "-fused-attention requires -cuda and Bfloat16 products";
   if fused_layer_norm && not (cuda && bf16)
   then invalid_arg "-fused-layer-norm requires -cuda and Bfloat16 products";
+  if online_loss && not (cuda && bf16)
+  then invalid_arg "-online-loss requires -cuda and Bfloat16 products";
   let started = now () in
   let client =
     match cuda with
@@ -88,6 +91,7 @@ let train
       ; dropout = 0.
       ; fused_attention
       ; fused_layer_norm
+      ; online_loss
       ; vocabulary
       }
     | Shakespeare ->
@@ -98,6 +102,7 @@ let train
       ; dropout = 0.2
       ; fused_attention
       ; fused_layer_norm
+      ; online_loss
       ; vocabulary
       }
   in
@@ -234,6 +239,8 @@ let command =
        flag "-fused-attention" no_arg ~doc:" Use fused causal attention on CUDA"
      and fused_layer_norm =
        flag "-fused-layer-norm" no_arg ~doc:" Use fused layer normalization on CUDA"
+     and online_loss =
+       flag "-online-loss" no_arg ~doc:" Normalize large vocabularies online on CUDA"
      and float32 = flag "-float32" no_arg ~doc:" Use Float32 products"
      and openwebtext =
        flag
@@ -278,6 +285,7 @@ let command =
          ~log_interval
          ~fused_attention
          ~fused_layer_norm
+         ~online_loss
          ~steps
          ~batch_size
          ~microbatches

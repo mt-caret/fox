@@ -9,6 +9,7 @@ let config : Network.Config.t =
   ; vocabulary = 3
   ; fused_attention = false
   ; fused_layer_norm = false
+  ; online_loss = false
   ; dropout = 0.2
   }
 ;;

@@ -11,6 +11,7 @@ module Config = struct
     ; dropout : float
     ; fused_attention : bool
     ; fused_layer_norm : bool
+    ; online_loss : bool
     }
   [@@deriving sexp_of]
 
@@ -23,6 +24,7 @@ module Config = struct
      ; dropout
      ; fused_attention = _
      ; fused_layer_norm = _
+     ; online_loss = _
      } as config)
     =
     if context <= 0
