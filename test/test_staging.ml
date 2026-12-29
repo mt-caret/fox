@@ -1,4 +1,5 @@
 open! Core
+open! Expect_test_helpers_core
 open! Fox_core
 
 let foo x = Value.O.(x * (x + Value.of_float 3.))
@@ -57,7 +58,12 @@ let%expect_test "[Expr.map ~f:(fun _ -> ())] is a value-free structural key" =
   let equal = [%compare.equal: unit Expr.t] in
   let same_hash x y = [%hash: unit Expr.t] x = [%hash: unit Expr.t] y in
   print_s [%message (equal a b : bool) (same_hash a b : bool) (equal a c : bool)];
-  [%expect {| (("equal a b" true) ("same_hash a b" true) ("equal a c" false)) |}]
+  [%expect
+    {|
+    (("equal a b"     true)
+     ("same_hash a b" true)
+     ("equal a c"     false))
+    |}]
 ;;
 
 let%expect_test "a constant returned directly is hoisted into consts" =
@@ -189,8 +195,10 @@ let%expect_test "tree definitions retain element types across staging and evalua
   print_s [%sexp (Value_tree.Def.flatten expr.out_tree_def : Shape.t list)];
   [%expect
     {|
-    (((dims (2)) (type_ Bool)) ((dims (2)) (type_ Int64)))
-    (((dims (2)) (type_ Int64)) ((dims (2)) (type_ Bool)))
+    (((dims (2)) (type_ Bool))
+     ((dims (2)) (type_ Int64)))
+    (((dims (2)) (type_ Int64))
+     ((dims (2)) (type_ Bool)))
     |}];
   let selected, mask =
     eval ~f:(fun () -> eval_expr (module Value.Tuple2) (module Value.Tuple2) expr inputs)
@@ -198,7 +206,10 @@ let%expect_test "tree definitions retain element types across staging and evalua
   print_s
     [%sexp
       ((Value.to_tensor_exn selected, Value.to_tensor_exn mask) : Tensor.t * Tensor.t)];
-  [%expect {| ((3 0) (true false)) |}]
+  [%expect {|
+    ((3    0)
+     (true false))
+    |}]
 ;;
 
 let%test_unit "cache keys track captured index shapes across value changes" =
@@ -292,22 +303,22 @@ let%test_unit "a trace does not keep a released device capture usable" =
   | _ -> failwith "Read a released capture"
 ;;
 
-let expect_trace_error f =
-  match f () with
-  | exception Invalid_argument message ->
-    assert (String.is_substring message ~substring:"outside its trace")
-  | _ -> failwith "Expected a trace error"
-;;
-
-let%test_unit "nested jit cannot capture an outer parameter with the same name and shape" =
+let%expect_test "nested jit cannot capture an outer parameter with the same name and \
+                 shape"
+  =
   let%fox outer (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
     let%fox inner (y : (Value.t[@shape []])) : (Value.t[@shape []]) = Value.add x y in
     Fox.jit ~result:`Host inner (Value.of_float 1.)
   in
-  expect_trace_error (fun () -> Fox.jit ~result:`Host outer (Value.of_float 10.))
+  require_does_raise (fun () -> Fox.jit ~result:`Host outer (Value.of_float 10.));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox: expected a concrete tensor. A traced value cannot be used outside its trace. Call compiled functions outside other transformations, as in jit (grad f).")
+    |}]
 ;;
 
-let%test_unit "nested jit' cannot return an outer intermediate as its own" =
+let%expect_test "nested jit' cannot return an outer intermediate as its own" =
   let jit f = Staged.unstage (Fox_jit.jit' ~result:`Host ~f ()) in
   let outer x =
     let squared = Value.mul x x in
@@ -317,10 +328,15 @@ let%test_unit "nested jit' cannot return an outer intermediate as its own" =
         squared)
       (Value.of_float 1.)
   in
-  expect_trace_error (fun () -> jit outer (Value.of_float 10.))
+  require_does_raise (fun () -> jit outer (Value.of_float 10.));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox: expected a concrete tensor. A traced value cannot be used outside its trace. Call compiled functions outside other transformations, as in jit (grad f).")
+    |}]
 ;;
 
-let%test_unit "a value that escaped a completed trace cannot be captured or read" =
+let%expect_test "a value that escaped a completed trace cannot be captured or read" =
   let saved = Set_once.create () in
   let f x =
     Set_once.set_exn saved ~here:[%here] x;
@@ -329,24 +345,46 @@ let%test_unit "a value that escaped a completed trace cannot be captured or read
   ignore (build_expr' ~f ~in_dims:[::] : Value.t Expr.t);
   let x = Set_once.get_exn saved in
   let run = Staged.unstage (Fox_jit.jit' ~result:`Host ~f:(fun y -> Value.add x y) ()) in
-  expect_trace_error (fun () -> run (Value.of_float 1.));
-  expect_trace_error (fun () -> Value.to_tensor_exn x);
+  require_does_raise (fun () -> run (Value.of_float 1.));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox: expected a concrete tensor. A traced value cannot be used outside its trace. Call compiled functions outside other transformations, as in jit (grad f).")
+    |}];
+  require_does_raise (fun () -> Value.to_tensor_exn x);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox: expected a concrete tensor. A traced value cannot be used outside its trace. Call compiled functions outside other transformations, as in jit (grad f).")
+    |}];
   let identity = Staged.unstage (Fox_jit.jit' ~result:`Host ~f:Fn.id ()) in
   ignore (identity (Value.of_float 2.) : Value.t);
-  expect_trace_error (fun () -> identity x)
+  require_does_raise (fun () -> identity x);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox: expected a concrete tensor. A traced value cannot be used outside its trace. Call compiled functions outside other transformations, as in jit (grad f).")
+    |}]
 ;;
 
-let%test_unit "interpreting a trace can use values from the surrounding transformation" =
+let%expect_test "interpreting a trace can use values from the surrounding transformation" =
   let f x =
     let expr = build_expr' ~f:(fun y -> Value.mul x y) ~in_dims:[::] in
     eval_expr' expr (Value.of_float 5.)
   in
   let x = Value.of_float 2. in
-  let check value expected = [%test_eq: float] (Value.to_float_exn value) expected in
   eval ~f:(fun () ->
     let value, tangent = jvp' ~f ~primal:x ~tangent:(Value.of_float 1.) in
-    check value 10.;
-    check tangent 5.;
-    check (grad' ~f ~x) 5.;
-    check (eval_expr' (build_expr' ~f ~in_dims:[::]) x) 10.)
+    let gradient = grad' ~f ~x in
+    let interpreted = eval_expr' (build_expr' ~f ~in_dims:[::]) x in
+    print_s
+      [%message
+        (value : Value.t) (tangent : Value.t) (gradient : Value.t) (interpreted : Value.t)]);
+  [%expect
+    {|
+    ((value       (Tensor 10 Float))
+     (tangent     (Tensor 5  Float))
+     (gradient    (Tensor 5  Float))
+     (interpreted (Tensor 10 Float)))
+    |}]
 ;;
