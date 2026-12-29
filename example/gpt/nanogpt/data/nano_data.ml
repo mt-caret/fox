@@ -27,6 +27,21 @@ let of_text text =
 
 let load_shakespeare () = Fox_datasets.Datasets.shakespeare () |> of_text
 
+let load_tokens ~directory =
+  let map file =
+    Core_unix.with_file (Filename.concat directory file) ~mode:[ O_RDONLY ] ~f:(fun fd ->
+      let bytes = (Core_unix.fstat fd).st_size |> Int64.to_int_exn in
+      if bytes = 0 || bytes % 2 <> 0
+      then
+        raise_s
+          [%message "Expected a nonempty uint16 token file" (file : string) (bytes : int)];
+      Bigstring_unix.map_file ~shared:false fd bytes)
+  in
+  let train = map "train.bin" in
+  let validation = map "val.bin" in
+  { train; validation; vocabulary = 50_304 }
+;;
+
 let tokens t = function
   | `Train -> t.train
   | `Validation -> t.validation
@@ -60,7 +75,13 @@ let batch t ~split ~batch_size ~context ~seed ~step =
   let width = context + 1 in
   Tensor.Typed.I64.init_flat ~dims:[: batch_size; width :] ~f:(fun i ->
     let pos = starts.:(i / width) + (i % width) in
-    I64.of_int (Bigstring.get_uint16_le data ~pos:(2 * pos)))
+    let id = Bigstring.get_uint16_le data ~pos:(2 * pos) in
+    if id > 50_256
+    then
+      raise_s
+        [%message
+          "Invalid GPT-2 token" (split : [ `Train | `Validation ]) (pos : int) (id : int)];
+    I64.of_int id)
   |> Value.of_typed_tensor
 ;;
 
@@ -73,36 +94,39 @@ module%test _ = struct
     let validation =
       batch t ~split:`Validation ~batch_size:1 ~context:1 ~seed:7 ~step:0
     in
-    print_s
-      [%message
-        (vocabulary t : int)
-          (sample ~step:0 : Value.t)
-          (sample ~step:1 : Value.t)
-          (sample ~step:0 : Value.t)
-          (validation : Value.t)];
+    print_s [%message (vocabulary t : int) (validation : Value.t)];
+    [%expect
+      {| (("vocabulary t" 4) (validation (Tensor ((0 3)) (dims (1 2)) (type_ Int64)))) |}];
+    print_s [%message (sample ~step:0 : Value.t)];
     [%expect
       {|
-        (("vocabulary t" 4)
-         ("sample ~step:0" (
-           Tensor
-           ((0 2 1 0)
-            (2 1 0 2))
-           (dims (2 4))
-           (type_ Int64)))
-         ("sample ~step:1" (
-           Tensor
-           ((2 1 0 2)
-            (2 1 0 2))
-           (dims (2 4))
-           (type_ Int64)))
-         ("sample ~step:0" (
-           Tensor
-           ((0 2 1 0)
-            (2 1 0 2))
-           (dims (2 4))
-           (type_ Int64)))
-         (validation (Tensor ((0 3)) (dims (1 2)) (type_ Int64))))
-        |}]
+      ("sample ~step:0" (
+        Tensor
+        ((0 2 1 0)
+         (2 1 0 2))
+        (dims (2 4))
+        (type_ Int64)))
+      |}];
+    print_s [%message (sample ~step:1 : Value.t)];
+    [%expect
+      {|
+      ("sample ~step:1" (
+        Tensor
+        ((2 1 0 2)
+         (2 1 0 2))
+        (dims (2 4))
+        (type_ Int64)))
+      |}];
+    print_s [%message (sample ~step:0 : Value.t)];
+    [%expect
+      {|
+      ("sample ~step:0" (
+        Tensor
+        ((0 2 1 0)
+         (2 1 0 2))
+        (dims (2 4))
+        (type_ Int64)))
+      |}]
   ;;
 
   let%expect_test "every window needs one extra token for the final label" =
@@ -117,5 +141,60 @@ module%test _ = struct
           (split            Validation)
           (available_tokens 1))
         |}]
+  ;;
+
+  let with_tokens ~train ~validation ~f =
+    let directory = Filename_unix.temp_dir "nano_gpt" ".tokens" in
+    Exn.protect
+      ~finally:(fun () ->
+        List.iter (Sys_unix.ls_dir directory) ~f:(fun file ->
+          Core_unix.unlink (Filename.concat directory file));
+        Core_unix.rmdir directory)
+      ~f:(fun () ->
+        Out_channel.write_all (Filename.concat directory "train.bin") ~data:train;
+        Out_channel.write_all (Filename.concat directory "val.bin") ~data:validation;
+        f ~directory)
+  ;;
+
+  let%expect_test "uint16 windows include the final token and GPT-2's end-of-text ID" =
+    let t =
+      with_tokens
+        ~train:"\x00\x01\xff\x7f\x50\xc4"
+        ~validation:"\x01\x00\x00\x01"
+        ~f:load_tokens
+    in
+    let window split =
+      let context = length t ~split - 1 in
+      batch t ~split ~batch_size:1 ~context ~seed:1 ~step:0
+    in
+    print_s [%message (vocabulary t : int) (window `Train : Value.t)];
+    [%expect
+      {|
+      (("vocabulary t" 50304)
+       ("window `Train" (Tensor ((256 32767 50256)) (dims (1 3)) (type_ Int64))))
+      |}];
+    print_s [%message (window `Validation : Value.t)];
+    [%expect {| ("window `Validation" (Tensor ((1 256)) (dims (1 2)) (type_ Int64))) |}]
+  ;;
+
+  let%expect_test "reject incomplete tokens at load and padding IDs when sampled" =
+    let train = "\x00\x00\x51\xc4" in
+    require_does_raise (fun () -> with_tokens ~train ~validation:"a" ~f:load_tokens);
+    [%expect
+      {|
+      ("Expected a nonempty uint16 token file"
+        (file  val.bin)
+        (bytes 1))
+      |}];
+    let t = with_tokens ~train ~validation:"\x00\x00" ~f:load_tokens in
+    require_does_raise (fun () ->
+      batch t ~split:`Train ~batch_size:1 ~context:1 ~seed:0 ~step:0);
+    [%expect
+      {|
+      ("Invalid GPT-2 token"
+        (split Train)
+        (pos   1)
+        (id    50257))
+      |}]
   ;;
 end

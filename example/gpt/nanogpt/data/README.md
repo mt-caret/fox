@@ -1,0 +1,69 @@
+# nanoGPT input data
+
+`Nano_data.load_shakespeare ()` uses the same pinned Tiny Shakespeare
+download as the [small GPT example](../../README.md). Like
+[nanoGPT](https://github.com/karpathy/nanoGPT/blob/3adf61e154c3fe3fca428ad6bc3818b27a3b8291/data/shakespeare_char/prepare.py),
+it sorts the 65 characters in the complete text, then splits after
+1,003,854 tokens. The last 111,540 tokens supply validation windows.
+
+`Nano_data.batch` samples start positions uniformly with replacement
+within a split. Each window has one extra token for the final label.
+Use a distinct step per microbatch, including during gradient accumulation.
+Sampling is reproducible in Fox. PyTorch draws different windows.
+
+## OpenWebText
+
+`Nano_data.load_tokens ~directory` memory-maps `train.bin` and `val.bin`
+as little-endian uint16 arrays. Keep them unchanged during use. Each
+sampled ID must fit the GPT-2 vocabulary (0 through 50,256). The model
+pads the projection to 50,304 columns.
+
+For the full training run, reuse the files from
+[nanoGPT's OpenWebText preparation](https://github.com/karpathy/nanoGPT/blob/3adf61e154c3fe3fca428ad6bc3818b27a3b8291/data/openwebtext/prepare.py).
+That recipe holds out 0.05% of documents with seed 2357, tokenizes with
+GPT-2 BPE and appends end-of-text to each document. The resulting files
+take about 18 GB, in addition to the dataset cache. Share the exact files
+between Fox and PyTorch when comparing validation losses.
+
+## Smaller throughput trial
+
+This optional recipe uses one of the 80 shards of
+[OpenWebText](https://huggingface.co/datasets/Skylion007/openwebtext/tree/79d93d786212f7344586290adb811d4ae6a1762c/plain_text).
+It reserves 1,024 documents for validation and preserves document order
+within each split. Its loss is **not comparable** to the full OpenWebText
+result. Review the [dataset card and terms](https://huggingface.co/datasets/Skylion007/openwebtext/blob/79d93d786212f7344586290adb811d4ae6a1762c/README.md)
+before use.
+
+Run in an empty directory with `uv`, `curl` and `sha256sum`.
+
+```sh
+set -eu
+base=https://huggingface.co/datasets/Skylion007/openwebtext/resolve
+revision=79d93d786212f7344586290adb811d4ae6a1762c
+curl -fsSL "$base/$revision/plain_text/train-00000-of-00080.parquet" -o first.parquet
+echo 'caed9f4b7053d7cd4d1a13ce9ec9224d84a3bba1f11579193562a7e31ebe656e  first.parquet' | sha256sum -c -
+uv run --python 3.12 --with numpy==2.6.0 --with pyarrow==27.0.0 --with tiktoken==0.14.0 python - <<'PY'
+from pathlib import Path
+
+import numpy as np
+import pyarrow.parquet as pq
+import tiktoken
+
+out = Path("corpus")
+out.mkdir()
+source = pq.ParquetFile("first.parquet")
+order = np.random.default_rng(2357).permutation(source.metadata.num_rows)
+holdout = set(order[:1024])
+enc = tiktoken.get_encoding("gpt2")
+row = 0
+with (out / "train.bin").open("wb") as train, (out / "val.bin").open("wb") as val:
+    for block in source.iter_batches(batch_size=1024, columns=["text"]):
+        for doc in enc.encode_ordinary_batch(block.column(0).to_pylist()):
+            doc.append(enc.eot_token)
+            np.asarray(doc, dtype="<u2").tofile(val if row in holdout else train)
+            row += 1
+PY
+```
+
+The resulting `corpus/` directory holds 111,993,191 training tokens
+and 1,164,533 validation tokens.

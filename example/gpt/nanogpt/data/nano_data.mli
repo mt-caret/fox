@@ -9,6 +9,12 @@ type t
     final 10% for validation. Uses the shared [fox_datasets] cache. *)
 val load_shakespeare : unit -> t
 
+(** Map nanoGPT's [train.bin] and [val.bin] as little-endian unsigned 16-bit GPT-2 tokens.
+    Keep the files unchanged while the dataset is in use. Token IDs are checked when
+    sampled, so startup does not scan the corpus. [vocabulary] returns 50,304, including
+    nanoGPT's padding for the output projection. *)
+val load_tokens : directory:string -> t
+
 val vocabulary : t -> int
 val length : t -> split:[ `Train | `Validation ] -> int
 
