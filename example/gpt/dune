@@ -1,7 +1,16 @@
 (library
  (name gpt)
- (modules model corpus gpt_inputs test_gpt)
- (libraries core fox fox_core fox_jit fox_nn fox_random fox_datasets ox)
+ (modules model corpus device_state gpt_inputs test_gpt)
+ (libraries
+  core
+  fox
+  fox_core
+  fox_jit
+  fox_nn
+  fox_random
+  fox_datasets
+  openxla
+  ox)
  (inline_tests)
  (preprocess
   (pps ppx_jane ppx_fox)))

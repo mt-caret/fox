@@ -75,25 +75,6 @@ let%fox predict
 
 let leaves state = Value_tree.flatten (State.tree_of_t state)
 
-let upload_state ~client state =
-  let tree = State.tree_of_t state in
-  let uploaded = ref [] in
-  match
-    Value_tree.flatten tree
-    |> List.map ~f:(fun x ->
-      let v = Fox_jit.device_put ~client x in
-      uploaded := v :: !uploaded;
-      v)
-    |> fun values ->
-    List.iter values ~f:Fox_jit.block_until_ready;
-    Value_tree.unflatten values ~def:(Value_tree.to_def tree) |> State.t_of_tree
-  with
-  | state -> state
-  | exception exn ->
-    List.iter !uploaded ~f:Fox_jit.release;
-    raise exn
-;;
-
 let generate ~client ~precision ~bf16 ~length ~seed ~prompt (corpus : Corpus.t) weights =
   let predict = Fox.jit ~client ~result:`Host (predict ~precision ~bf16) in
   let rng = Splittable_random.of_int seed in
@@ -270,7 +251,7 @@ let train
         (check_indices : bool)
         (steps : int)
         (start : int)];
-  let state = ref (upload_state ~client state) in
+  let state = ref (Device_state.upload (module State) ~client state) in
   let transfers =
     Fox_jit.Transfers.create ~measure_uploads:(benchmark && not pipeline) ()
   in
@@ -309,8 +290,8 @@ let train
         then Fox_jit.block_until_ready loss)
   in
   (* All outputs of one OpenXLA dispatch share a completion event. Waiting on the loss
-     also waits for the optimizer. [upload_state] already waited for the initial state,
-     including when there are no warmup steps. *)
+     also waits for the optimizer. [Device_state.upload] already waited for the initial
+     state, including when there are no warmup steps. *)
   let drain () =
     while not (Queue.is_empty pending) do
       finish ()

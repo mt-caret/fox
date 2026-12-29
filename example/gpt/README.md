@@ -69,3 +69,6 @@ Floating-point GPU results can differ across executions.
 
 See [the benchmark](../../benchmarks/gpt/README.md) to compare blocking
 and pipelined training against JAX and PyTorch.
+
+For the 64 × 256 character-level training recipe and validation target, see
+[the nanoGPT reproduction](nanogpt/README.md).

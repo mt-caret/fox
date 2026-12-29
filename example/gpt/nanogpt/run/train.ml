@@ -1,0 +1,180 @@
+open! Core
+open! Ox
+open! Fox_core
+open! Nano_model
+open! Nano_step
+
+let leaves state = Value_tree.flatten (State.tree_of_t state)
+
+let now () =
+  let time = Or_error.ok_exn Core_unix.Clock.gettime in
+  Int63.to_float (time Monotonic) /. 1e9
+;;
+
+let read_loss loss =
+  Exn.protect
+    ~finally:(fun () -> Fox_jit.release loss)
+    ~f:(fun () ->
+      let value = Value.to_float_exn loss in
+      if not (Float.is_finite value) then failwith "Non-finite cross entropy";
+      value)
+;;
+
+let train ~cuda ~bf16 ~steps ~batch_size ~eval_iters ~eval_interval ~seed ~checkpoint =
+  if List.exists [ steps; batch_size; eval_iters; eval_interval ] ~f:(fun x -> x <= 0)
+  then invalid_arg "Step, batch and evaluation counts must be positive";
+  let started = now () in
+  let client =
+    match cuda with
+    | true -> Openxla.Client.gpu ()
+    | false -> Openxla.Client.cpu ()
+  in
+  let data = Nano_data.load_shakespeare () in
+  let config : Network.Config.t =
+    { context = 256
+    ; width = 384
+    ; heads = 6
+    ; layers = 6
+    ; dropout = 0.2
+    ; vocabulary = Nano_data.vocabulary data
+    }
+  in
+  let params = Network.create ~config ~seed in
+  let parameters =
+    Network.tree_of_t params
+    |> Value_tree.flatten
+    |> List.sum (module Int) ~f:(fun x -> Tensor.length (Value.to_tensor_exn x))
+  in
+  print_s
+    [%message
+      "nanoGPT"
+        (config : Network.Config.t)
+        (parameters : int)
+        (seed : int)
+        ~device:(Openxla.Client.device_kind client : string)
+        (bf16 : bool)
+        (batch_size : int)
+        (steps : int)
+        (eval_interval : int)
+        (eval_iters : int)];
+  let state = ref (init params |> Gpt.Device_state.upload (module State) ~client) in
+  let update =
+    Fox.jit
+      ~client
+      ~dispatch:`Async
+      ~pack_scalars:true
+      ~donate:(fun (state, _) -> leaves state)
+      (update ~config ~bf16)
+  in
+  let evaluate = Fox.jit ~client ~dispatch:`Async (objective ~config ~bf16) in
+  let batch = Nano_data.batch data ~context:config.context ~batch_size in
+  let pending = Queue.create () in
+  let submit loss ~f =
+    Queue.enqueue pending loss;
+    if Queue.length pending >= 2 then f (read_loss (Queue.dequeue_exn pending))
+  in
+  let drain ~f =
+    while not (Queue.is_empty pending) do
+      f (read_loss (Queue.dequeue_exn pending))
+    done
+  in
+  let estimate split ~round =
+    let total = ref 0. in
+    let add loss = total := !total +. loss in
+    for i = 0 to eval_iters - 1 do
+      let windows = batch ~seed:(seed + 2) ~split ~step:((round * eval_iters) + i) in
+      submit (evaluate ?key:None (State.params !state) windows) ~f:add
+    done;
+    drain ~f:add;
+    !total /. Float.of_int eval_iters
+  in
+  let training_s = ref 0. in
+  let best = ref Float.infinity in
+  let validate ~step ~round =
+    let train = estimate `Train ~round in
+    let validation = estimate `Validation ~round in
+    let elapsed = now () -. started in
+    printf
+      "validation step=%d train=%.8f val=%.8f elapsed_s=%.6f training_s=%.6f\n%!"
+      step
+      train
+      validation
+      elapsed
+      !training_s;
+    if Float.(validation < !best)
+    then (
+      best := validation;
+      if step > 0
+      then
+        Option.iter checkpoint ~f:(fun path ->
+          Fox_checkpoint.save (module State) ~path ~step ~seed !state))
+  in
+  Exn.protect
+    ~finally:(fun () ->
+      Queue.iter pending ~f:Fox_jit.release;
+      List.iter (leaves !state) ~f:Fox_jit.release)
+    ~f:(fun () ->
+      validate ~step:0 ~round:0;
+      let last = ref 0. in
+      let record loss = last := loss in
+      let origin = ref (now ()) in
+      for step = 1 to steps do
+        let windows = batch ~seed ~step ~split:`Train in
+        let inputs = Batch.create ~seed ~step ~windows in
+        let ~state:next, ~loss = update !state inputs in
+        state := next;
+        submit loss ~f:record;
+        let report = step % eval_interval = 0 || step = steps in
+        if step = 1 || step % 50 = 0 || report
+        then (
+          drain ~f:record;
+          training_s := !training_s +. now () -. !origin;
+          printf "update step=%d loss=%.6f training_s=%.6f\n%!" step !last !training_s;
+          if report
+          then
+            validate
+              ~step
+              ~round:(Int.round_up step ~to_multiple_of:eval_interval / eval_interval);
+          origin := now ())
+      done;
+      printf "best_validation=%.8f elapsed_s=%.6f\n%!" !best (now () -. started))
+;;
+
+let command =
+  Command.basic
+    ~summary:"Train nanoGPT on Tiny Shakespeare"
+    (let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Use GPU 0"
+     and float32 = flag "-float32" no_arg ~doc:" Use Float32 products"
+     and steps =
+       flag
+         "-steps"
+         (optional_with_default 5000 int)
+         ~doc:"N Stop after N updates of the 5000-step schedule"
+     and batch_size =
+       flag "-batch-size" (optional_with_default 64 int) ~doc:"N Windows per batch"
+     and eval_interval =
+       flag
+         "-eval-interval"
+         (optional_with_default 250 int)
+         ~doc:"N Steps between evaluations"
+     and eval_iters =
+       flag "-eval-iters" (optional_with_default 200 int) ~doc:"N Batches per split"
+     and seed =
+       flag
+         "-seed"
+         (optional_with_default 1337 int)
+         ~doc:"N Initialization and sampling seed"
+     and checkpoint = flag "-checkpoint" (optional string) ~doc:"PATH Save best state" in
+     fun () ->
+       train
+         ~cuda
+         ~bf16:(not float32)
+         ~steps
+         ~batch_size
+         ~eval_iters
+         ~eval_interval
+         ~seed
+         ~checkpoint)
+;;
+
+let () = Command_unix.run command
