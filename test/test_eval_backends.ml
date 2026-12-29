@@ -162,6 +162,12 @@ module Op = struct
     | Unary of Unary.t * 'value
     | Binary of Binary.t * 'value * 'value
     | Cast of 'value * Dtype.t
+    | Fused_attention of
+        { qkv : 'value
+        ; seed : 'value
+        ; rate : float
+        ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
+        } [@quickcheck.do_not_generate]
     | Random_bits of
         { key : 'value
         ; dims : int iarray
@@ -394,7 +400,7 @@ let op_generator ~values_by_shape =
         Some (Op.Concat { values = [ value; other ]; dim }))
     (* These programs take a floating-point input. Exercise random_bits with dynamic Int64
        keys separately in test_numeric_torch. *)
-    | Random_bits _ -> return None
+    | Fused_attention _ | Random_bits _ -> return None
     | Argsort { value = (); dim = _; descending } ->
       with_axis (fun ~shape ~value ~dim ~size:_ ->
         match shape.type_ with

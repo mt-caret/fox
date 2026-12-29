@@ -12,6 +12,16 @@ module type S = sig
       convert to true. Only casts between floats propagate derivatives. *)
   val cast : t -> 'a Type.t -> t
 
+  (** Backend-specific primitives used by higher-level layers and transformations. *)
+  module For_backend : sig
+    val fused_attention
+      :  t
+      -> seed:t
+      -> rate:float
+      -> pass:[ `Forward | `Tangent of t | `Backward of t ]
+      -> t
+  end
+
   (** [random_bits ~dims key] draws an Int64 tensor from SplitMix64, starting at the
       scalar Int64 seed [key]. The stream fills the tensor in row-major order. Reusing the
       same key reproduces the same bits. *)

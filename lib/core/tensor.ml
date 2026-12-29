@@ -963,6 +963,7 @@ let eval_unchecked (op : t Op.t) =
          | `Min -> F.infinity, F.min)
   in
   match op with
+  | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
   | Random_bits { key; dims } ->
     let key = Typed.I64.item (to_typed_exn Int64 key) in
     T

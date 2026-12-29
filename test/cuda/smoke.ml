@@ -211,6 +211,7 @@ let () =
   let client = Openxla.Client.gpu ~memory_fraction:0.1 () in
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
   Device.run client;
+  Attention.run client;
   check_highest client;
   check_bfloat16 client;
   check_numeric

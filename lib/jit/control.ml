@@ -41,7 +41,8 @@ module Make (Lower : sig
       -> Value.t list
 
     val lower
-      :  Builder.t
+      :  ?client:Openxla.Client.t
+      -> Builder.t
       -> Value.t Expr.t
       -> bounds:int Expr.Var.Map.t
       -> arguments:X.t list
@@ -117,7 +118,7 @@ struct
         let shapes = List.map constants ~f:Value.shape in
         let operands = args @ List.map constants ~f:(Map.find_exn parameters) in
         let captures = params builder shapes ~start:(List.length args) in
-        let ops, valid = Lower.lower builder expr ~bounds ~arguments ~captures in
+        let ops, valid = Lower.lower ?client builder expr ~bounds ~arguments ~captures in
         let finish ~checked =
           let ops =
             match checked with
@@ -268,7 +269,7 @@ struct
             X.index_select sequence ~axis:0 ~indices |> fun v -> X.reshape_iarray v x.dims
           in
           let results, check =
-            Lower.lower body expr ~bounds ~arguments:(state @ [ item ]) ~captures
+            Lower.lower ?client body expr ~bounds ~arguments:(state @ [ item ]) ~captures
           in
           let #(next, output) = List.split_n results count in
           let output = List.hd_exn output in

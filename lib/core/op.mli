@@ -35,6 +35,12 @@ type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
   | Cast of 'value * Type.Packed.t
+  | Fused_attention of
+      { qkv : 'value
+      ; seed : 'value
+      ; rate : float
+      ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
+      }
   | Random_bits of
       { key : 'value
       ; dims : int iarray
