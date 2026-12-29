@@ -87,3 +87,19 @@ Skip the first update when measuring steady throughput because it includes
 compilation. Evaluation and checkpoint writes are excluded. A few updates
 on a shard check throughput and numerical stability. Reproducing the
 reference validation loss requires the full dataset and training run.
+
+## Fused attention
+
+Add `-fused-attention` to use cuDNN causal attention with CUDA and
+Bfloat16 products. This requires the matching OpenXLA CUDA plugin with
+cuDNN 9.29 or a later 9.x release. The default implementation uses ordinary
+Fox operations and also runs on the CPU.
+
+The fused kernel uses Float32 softmax and regenerates the same dropout
+mask during the backward pass from a fresh per-layer, per-step key.
+Rounding and random samples depend on the kernel. At the Shakespeare
+dropout rate of 0.2, cuDNN 9.29 dropped about 51/256 of visible entries on
+a B300. On an RTX 4090 the rate was closer to 0.2, but the kernel shared
+some mask decisions across query rows. Use the default attention path for
+independent dropout decisions per entry. Evaluation disables attention
+dropout in both paths.

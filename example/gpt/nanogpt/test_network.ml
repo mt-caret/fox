@@ -2,7 +2,14 @@ open! Core
 open! Fox_core
 
 let config : Network.Config.t =
-  { context = 4; width = 8; heads = 2; layers = 2; vocabulary = 3; dropout = 0.2 }
+  { context = 4
+  ; width = 8
+  ; heads = 2
+  ; layers = 2
+  ; vocabulary = 3
+  ; fused_attention = false
+  ; dropout = 0.2
+  }
 ;;
 
 let weights = Network.create ~config ~seed:1337

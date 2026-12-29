@@ -24,6 +24,7 @@ let train
   ~cuda
   ~bf16
   ~openwebtext
+  ~fused_attention
   ~steps
   ~log_interval
   ~batch_size
@@ -60,6 +61,8 @@ let train
   if eval_only && Option.is_none resume then invalid_arg "-eval-only requires -resume";
   if eval_only && Option.is_some checkpoint
   then invalid_arg "-eval-only cannot save a checkpoint";
+  if fused_attention && not (cuda && bf16)
+  then invalid_arg "-fused-attention requires -cuda and Bfloat16 products";
   let started = now () in
   let client =
     match cuda with
@@ -75,9 +78,23 @@ let train
   let config : Network.Config.t =
     match preset with
     | Gpt2 ->
-      { context = 1024; width = 768; heads = 12; layers = 12; dropout = 0.; vocabulary }
+      { context = 1024
+      ; width = 768
+      ; heads = 12
+      ; layers = 12
+      ; dropout = 0.
+      ; fused_attention
+      ; vocabulary
+      }
     | Shakespeare ->
-      { context = 256; width = 384; heads = 6; layers = 6; dropout = 0.2; vocabulary }
+      { context = 256
+      ; width = 384
+      ; heads = 6
+      ; layers = 6
+      ; dropout = 0.2
+      ; fused_attention
+      ; vocabulary
+      }
   in
   let tokens_per_update = batch_size * microbatches * config.context in
   let params = Network.create ~config ~seed in
@@ -208,6 +225,8 @@ let command =
   Command.basic
     ~summary:"Train nanoGPT on Tiny Shakespeare or GPT-2 on OpenWebText"
     (let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Use GPU 0"
+     and fused_attention =
+       flag "-fused-attention" no_arg ~doc:" Use fused causal attention on CUDA"
      and float32 = flag "-float32" no_arg ~doc:" Use Float32 products"
      and openwebtext =
        flag
@@ -250,6 +269,7 @@ let command =
          ~bf16:(not float32)
          ~openwebtext
          ~log_interval
+         ~fused_attention
          ~steps
          ~batch_size
          ~microbatches
