@@ -33,3 +33,13 @@ Sampling from a finished checkpoint validates once and generates one byte.
   $ grep -c Validation sample
   1
   $ tail -n 1 sample | grep -Eq '^ab[abc]$'
+
+Mixed precision changes the updates and keeps checkpoints readable in Float32.
+
+  $ train -bf16 -checkpoint mixed.bin > mixed
+  $ grep -c Training mixed
+  2
+  $ cmp -s continuous.bin mixed.bin
+  [1]
+  $ train -resume mixed.bin -generate 1 -prompt ab > sample
+  $ tail -n 1 sample | grep -Eq '^ab[abc]$'

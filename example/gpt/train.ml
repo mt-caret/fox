@@ -20,6 +20,7 @@ end
 
 let%fox update
   ~(precision : (Matmul_precision.t[@static]))
+  ~(bf16 : (bool[@static]))
   ((~params:weights, ..) as state : (State.t[@fox.spec state_spec]))
   ({ windows; dropout_key; learning_rate; first_moment; second_moment } : Batch.t)
   : state:(State.t[@fox.spec state_spec]) * loss:(Value.t[@shape []])
@@ -34,7 +35,7 @@ let%fox update
   let%fox loss (weights : Model.t) : (Value.t[@shape []]) =
     (Fox_loss.Sparse.cross_entropy () [@fox])
       ~targets
-      ((Model.forward ~precision () [@fox]) ~mask weights ids)
+      ((Model.forward ~precision ~bf16 () [@fox]) ~mask weights ids)
   in
   let ~value:loss, ~gradient:gradients = (Fox.grad_and_value loss [@fox]) weights in
   let gradients = (Opt.clip_by_global_norm ~max_norm:1. [@fox]) gradients in
@@ -47,12 +48,13 @@ let%fox update
 
 let%fox evaluate
   ~(precision : (Matmul_precision.t[@static]))
+  ~(bf16 : (bool[@static]))
   (weights : Model.t)
   (windows : (Value.t[@shape [ batch; 65 ]]))
   : loss:(Value.t[@shape []]) * accuracy:(Value.t[@shape []])
   =
   let ~ids, ~targets = (Gpt_inputs.tokens [@fox]) windows in
-  let logits = (Model.forward ~precision () [@fox]) weights ids in
+  let logits = (Model.forward ~precision ~bf16 () [@fox]) weights ids in
   let loss = (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits in
   let accuracy = (Fox_loss.Sparse.accuracy () [@fox]) ~targets logits in
   ~loss, ~accuracy
@@ -60,12 +62,13 @@ let%fox evaluate
 
 let%fox predict
   ~(precision : (Matmul_precision.t[@static]))
+  ~(bf16 : (bool[@static]))
   (weights : Model.t)
   ~(ids : (Value.t[@shape [ 1; 64 ]]))
   ~(position : (Value.t[@shape []]))
   : (Value.t[@shape [ vocabulary ]])
   =
-  let scores = (Model.forward ~precision () [@fox]) weights ids in
+  let scores = (Model.forward ~precision ~bf16 () [@fox]) weights ids in
   Value.reshape scores ~dims:[: Model.context; -1 :]
   |> Value.gather ~dim:0 ~indices:position
 ;;
@@ -91,8 +94,8 @@ let upload_state ~client state =
     raise exn
 ;;
 
-let generate ~client ~precision ~length ~seed ~prompt (corpus : Corpus.t) weights =
-  let predict = Fox.jit ~client ~result:`Host (predict ~precision) in
+let generate ~client ~precision ~bf16 ~length ~seed ~prompt (corpus : Corpus.t) weights =
+  let predict = Fox.jit ~client ~result:`Host (predict ~precision ~bf16) in
   let rng = Splittable_random.of_int seed in
   let text = Buffer.create (String.length prompt + length) in
   Buffer.add_string text prompt;
@@ -222,6 +225,7 @@ let train
   ~client
   ~data
   ~precision
+  ~bf16
   ~steps
   ~stop_after
   ~checkpoint
@@ -261,6 +265,7 @@ let train
         (parameters : int)
         (vocabulary : int)
         (precision : Matmul_precision.t)
+        (bf16 : bool)
         (pipeline : bool)
         (check_indices : bool)
         (steps : int)
@@ -277,9 +282,9 @@ let train
       ~pack_scalars:true
       ~check_indices
       ~donate:(fun (state, _) -> leaves state)
-      (update ~precision)
+      (update ~precision ~bf16)
   in
-  let evaluate = Fox.jit ~client ~result:`Host (evaluate ~precision) in
+  let evaluate = Fox.jit ~client ~result:`Host (evaluate ~precision ~bf16) in
   let timed = ref [] in
   let wall_start = ref Int63.zero in
   let pending = Queue.create () in
@@ -370,7 +375,16 @@ let train
       if (not benchmark) && stop > start
       then report evaluate ~corpus (State.params !state) ~step:stop;
       if length > 0
-      then generate ~client ~precision ~length ~seed ~prompt corpus (State.params !state))
+      then
+        generate
+          ~client
+          ~precision
+          ~bf16
+          ~length
+          ~seed
+          ~prompt
+          corpus
+          (State.params !state))
 ;;
 
 let command =
@@ -401,6 +415,8 @@ let command =
       ~doc:" Skip index bounds checks in the training update"
   and warmup =
     flag "-warmup" (optional_with_default 20 int) ~doc:"N Untimed benchmark steps"
+  and bf16 =
+    flag "-bf16" no_arg ~doc:" Use Bfloat16 for the four linear projections in each block"
   and precision =
     flag
       "-precision"
@@ -425,6 +441,7 @@ let command =
       ~client
       ~data
       ~precision
+      ~bf16
       ~steps
       ~stop_after
       ~checkpoint

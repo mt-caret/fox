@@ -89,7 +89,9 @@ def clip_by_global_norm(xp, gradients):
     return tuple(xp.where(within_limit, g, n * limit) for n, g in zip(normalized, gradients))
 
 
-def training_step(xp, value_and_grad, permute, gelu, softmax, loss_fn, causal, make_mask):
+def training_step(
+    xp, value_and_grad, permute, gelu, softmax, loss_fn, causal, make_mask, linear
+):
     """Share the model and AdamW equations while using each backend's AD and kernels."""
     depth = WIDTH // HEADS
 
@@ -105,13 +107,13 @@ def training_step(xp, value_and_grad, permute, gelu, softmax, loss_fn, causal, m
         x = (embeddings[tokens] + positions) * mask / (1 - DROPOUT)
         for i in range(2, len(params), 4):
             qkv, out, up, down = params[i : i + 4]
-            h = normalize(x) @ qkv
+            h = linear(normalize(x), qkv)
             q, k, v = (project(h[..., j * WIDTH : (j + 1) * WIDTH]) for j in range(3))
             scores = (q @ k.swapaxes(-2, -1)) / math.sqrt(depth)
             weights = softmax(xp.where(causal, scores, -math.inf), -1)
             context = permute(weights @ v, (0, 2, 1, 3)).reshape(BATCH, TIME, WIDTH)
-            x = x + context @ out
-            x = x + gelu(normalize(x) @ up) @ down
+            x = x + linear(context, out)
+            x = x + linear(gelu(linear(normalize(x), up)), down)
         logits = normalize(x) @ embeddings.T
         return loss_fn(logits, labels)
 
@@ -230,6 +232,7 @@ def benchmark(args, version, device, step, upload, synchronize, peak_bytes, stag
                 version=version,
                 device=device,
                 precision=args.precision,
+                bf16=args.bf16,
                 parameters=parameters,
                 device_inputs=args.device_inputs,
                 steps=args.steps,
@@ -255,6 +258,12 @@ def run_jax(args):
     device = jax.devices("gpu")[0]
     causal = jnp.tri(TIME, dtype=bool)
 
+    def linear(x, weight):
+        if args.bf16:
+            projection = x.astype(jnp.bfloat16) @ weight.astype(jnp.bfloat16)
+            return projection.astype(jnp.float32)
+        return x @ weight
+
     def loss(logits, labels):
         logp = jax.nn.log_softmax(logits, axis=-1)
         return -jnp.take_along_axis(logp, labels[..., None], axis=-1).mean()
@@ -272,6 +281,7 @@ def run_jax(args):
         loss,
         causal,
         lambda key: device_mask(key, jnp.arange(BATCH * TIME * WIDTH, dtype=jnp.int64)),
+        linear,
     )
     benchmark(
         args,
@@ -300,6 +310,14 @@ def run_torch(args):
     def make_mask(key):
         index = torch.arange(BATCH * TIME * WIDTH, dtype=torch.int64, device="cuda")
         return device_mask(key, index, gamma)
+
+    if args.bf16:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+
+    def linear(x, weight):
+        if args.bf16:
+            return (x.bfloat16() @ weight.bfloat16()).float()
+        return x @ weight
 
     def loss(logits, labels):
         return F.cross_entropy(logits.reshape(-1, VOCAB), labels.reshape(-1))
@@ -348,6 +366,7 @@ def run_torch(args):
         loss,
         causal,
         make_mask,
+        linear,
     )
     if args.backend == "torch":
         step = torch.compile(step, fullgraph=True)
@@ -381,6 +400,11 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--precision", choices=("default", "high", "highest"), default="highest"
+    )
+    parser.add_argument(
+        "--bf16",
+        action="store_true",
+        help="Use Bfloat16 for the four linear projections in each block",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--data", type=Path, default=cache / "fox" / "tinyshakespeare.txt")
