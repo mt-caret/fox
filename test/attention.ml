@@ -77,7 +77,7 @@ let check client type_ =
   then failwith "A repeated attention key changed the dropout mask";
   (* Check the nanoGPT rate across many keys. Masked entries above the diagonal have zero
      weight unconditionally, so count only the causal triangle. *)
-  let samples = 32 in
+  let samples = 128 in
   let kept =
     List.init samples ~f:(fun i -> execute (Int64.of_int i))
     |> List.sum (module Int) ~f:(fun mask ->

@@ -231,9 +231,9 @@ module Op : sig
     (** A dropout rate strictly between zero and one masks attention probabilities before
         multiplication by the values. A scalar S64 [seed] supplies a new cuDNN random
         stream. Reusing the seed reproduces the mask within the same executable. Dropout
-        requires the matching CUDA plugin. Probability resolution depends on the cuDNN
-        engine. A rate of [0.2] can give an effective rate near [51. /. 256.] on
-        Blackwell. *)
+        requires the matching CUDA plugin. The cuDNN engine controls the probability
+        resolution and can share mask decisions across query rows. For example, a rate of
+        [0.2] gave about [51. /. 256.] on a B300 with cuDNN 9.29. *)
     val forward : ?dropout:dropout -> op -> t
 
     val output : t -> op

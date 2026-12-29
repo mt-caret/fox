@@ -72,7 +72,9 @@ def manifest(cuda):
     result = {"pins": pins, "flags": flags,
               "dependencies_sha256": dependency_digest(),
               "target": CUDA_TARGET if cuda else TARGET}
-    if not cuda:
+    if cuda:
+        result["cudnn_redist_sha256"] = digest(NATIVE / "cudnn-redist.patch")
+    else:
         result["build_file_sha256"] = digest(NATIVE / "BUILD.bazel")
     return result
 
@@ -94,6 +96,21 @@ def copy_source(source):
     # and Dune's read-only inputs untouched.
     shutil.copytree(OPENXLA, source, dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns(".git", "bazel-*", "MODULE.bazel.lock"))
+
+
+def overlay_cuda(source):
+    # The pinned rules_ml_toolchain predates cuDNN 9.29. Teach Bazel about
+    # the same NVIDIA redistribution in the vendor and offline builds.
+    module = source / "MODULE.bazel"
+    text = module.read_text()
+    anchor = '    module_name = "rules_ml_toolchain",'
+    if text.count(anchor) != 1:
+        raise SystemExit("Expected one rules_ml_toolchain archive override")
+    shutil.copy2(NATIVE / "cudnn-redist.patch", source)
+    override = anchor + '\n    patches = ["//:cudnn-redist.patch"],\n    patch_strip = 1,'
+    # Dune stages read-only inputs. Replace the module in this private copy.
+    module.unlink()
+    module.write_text(text.replace(anchor, override))
 
 
 def overlay_adapter(source):

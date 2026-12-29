@@ -70,9 +70,11 @@ The default build includes a CPU client and a loader for CUDA PJRT plugins.
 For the optional source-built NVIDIA plugin, prepare the CPU dependencies
 above, then use a separate CUDA workspace. The plugin is built from the
 same OpenXLA revision. It needs GNU patch and about 25 GB for its bundle.
-The offline CUDA build applies [one patch](../native/packed-attention.patch)
-to its temporary XLA source tree. This adds packed attention with an optional
-device seed and offset for dropout. The CPU build and the Git submodule
+Bazel uses a [cuDNN redistribution patch](../native/cudnn-redist.patch)
+during preparation and compilation. The offline CUDA build also applies the
+[packed attention patch](../native/packed-attention.patch) to its private
+XLA copy. This adds packed attention with an optional device seed and offset
+for dropout. The CPU build and the Git submodule
 use unmodified XLA sources.
 
 ```sh
@@ -84,7 +86,7 @@ tools/with-cuda "$cuda_work" dune build --profile cuda @runtest-gpu --force
 
 The CUDA profile installs the plugin next to `libopenxla.so`. To build just
 the plugin, use `dune build --profile cuda @cuda`. The
-[CUDA flags](../native/cuda-flags.json) select Clang, CUDA 12.9.1, cuDNN 9.22,
+[CUDA flags](../native/cuda-flags.json) select Clang, CUDA 12.9.1, cuDNN 9.29,
 and targets `sm_80,compute_89`. Execution uses one GPU without NCCL collectives.
 
 Use `tools/with-cuda "$cuda_work" COMMAND [ARGS...]` to run with the NVIDIA
@@ -112,8 +114,14 @@ is needed. Set the plugin path before the first GPU client is created.
 a single projection in `[batch, time, 3, heads, depth]` order. Its pullback
 writes the gradient directly into the same layout. Compile with the matching
 CUDA plugin and a supported cuDNN attention engine. The plugin requires cuDNN
-9.22 or later in the 9.x series. When updating from the old 9.8 pin,
-rerun both preparation commands and rebuild both native targets.
+9.29 or later in the 9.x series. Rerun CUDA preparation and rebuild the
+plugin after changing the pin. When upgrading from the CPU adapter that
+predates packed attention, also prepare and rebuild that adapter.
+
+The pinned Bazel toolchain lists cuDNN versions through 9.22. The
+redistribution patch adds the digest of [NVIDIA’s 9.29 redistribution manifest](https://developer.download.nvidia.com/compute/cudnn/redist/redistrib_9.29.0.json).
+Bazel verifies the archive against the manifest during preparation. The
+Dune build consumes the prepared files offline.
 
 If compilation reports an unregistered `__cudnn$fmhaPackedSoftmax` call,
 point `OPENXLA_GPU_PLUGIN` at the plugin built from this revision.
@@ -121,8 +129,11 @@ point `OPENXLA_GPU_PLUGIN` at the plugin built from this revision.
 For dropout, pass a scalar S64 seed per layer and training step. This lets
 the pullback and checkpoint replay recover the original mask. A different
 device or cuDNN kernel can change the samples and probability resolution.
-For example, on a B300 we observed about 51/256 dropped entries at a
-requested rate of 0.2. On an RTX 4090 we observed about 0.2.
+At a requested rate of 0.2 on a B300, cuDNN 9.22 dropped about 3/16
+of the visible entries, while 9.29 dropped about 51/256. Both scaled
+surviving weights by 1/0.8. On an RTX 4090 the observed rate was near
+0.2, but the kernel shared mask decisions across groups of query rows.
+Use explicit attention when independent per-entry samples are required.
 
 ## Installation
 
