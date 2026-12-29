@@ -1,5 +1,7 @@
 # Time to validation loss on Tiny Shakespeare
 
+These measurements predate the fused CUDA kernels. See the [follow-up on one B300](throughput.md) for current numbers.
+
 The target is [nanoGPT’s reported 1.4697](https://github.com/karpathy/nanoGPT/tree/3adf61e154c3fe3fca428ad6bc3818b27a3b8291#quick-start)
 nats per character. We count the first measured validation at or below the
 threshold, with no interpolation. The [full curves](shakespeare.csv) include

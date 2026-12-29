@@ -14,6 +14,11 @@ The shorter run keeps the learning-rate schedule intact. The example defaults
 to Bfloat16 products with Float32 master parameters, residuals and optimizer
 state. Pass `-float32` for Float32 products.
 
+For the [B300 runs](../../../benchmarks/nanogpt/throughput.md), add
+`-fused-attention -fused-layer-norm` for either preset and `-online-loss`
+for GPT-2. Use the same flags for evaluation and resume. These are opt-in
+CUDA kernels. The ordinary layers still work on CPU.
+
 With CUDA and the default precision, `-fused-layer-norm` combines Float32
 normalization with the cast into each Bfloat16 projection. XLA compiles the
 Triton kernels directly from [source](../../../lib/jit/kernels). The formulas
@@ -65,12 +70,14 @@ the original schedule. The saved seed takes precedence over `-seed`, and
 Prepare the [uint16 token files](data/README.md#openwebtext) or use the
 [one-shard pilot](data/README.md#smaller-throughput-trial). Pass their
 directory to select the [124M training preset](https://github.com/karpathy/nanoGPT/blob/3adf61e154c3fe3fca428ad6bc3818b27a3b8291/config/train_gpt2.py).
-A short run on a single GPU uses the reference batch size and learning-rate
-schedule.
+For a short comparison, pass the same absolute path to the `corpus`
+directory to both implementations.
 
 ```sh
 opam exec -- _build/default/example/gpt/nanogpt/run/train.exe \
-  -cuda -openwebtext corpus -steps 10 -log-interval 1 -eval-iters 2
+  -cuda -openwebtext /absolute/path/to/corpus -steps 60 \
+  -eval-interval 20 -eval-iters 3 -log-interval 2 \
+  -fused-attention -fused-layer-norm -online-loss
 ```
 
 Each update accumulates 40 microbatches of 12 windows of 1,024 tokens
@@ -90,6 +97,12 @@ embeddings, a padded vocabulary of 50,304, no biases and no dropout.
 AdamW uses betas 0.9 and 0.95. The learning rate warms up to 0.0006 over
 2,000 updates and decays to 0.00006 over the rest of the 600,000-update
 schedule. Evaluation defaults to 200 batches per split every 1,000 updates.
+
+The checkpoint contains the step, seed, parameters and optimizer state.
+To reevaluate a saved GPT-2 checkpoint, repeat the data path, model flags,
+batch size and evaluation settings. Replace `-checkpoint FILE` with
+`-resume FILE -eval-only`. Keep the accumulation count when resuming
+training so the batch size and sampling sequence stay consistent.
 
 Each `update` line reports the mean loss over that update's microbatches.
 `tokens_per_s` counts all training tokens since the previous line and

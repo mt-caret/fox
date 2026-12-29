@@ -160,6 +160,11 @@ losses, random keys and checkpoints. The [six-layer GPT](example/gpt/README.md)
 trains 10.7 million parameters and can resume training or generate text from
 a saved checkpoint.
 
+The [nanoGPT trainer](example/gpt/nanogpt/README.md) follows the original
+Shakespeare and 124M GPT-2 recipes. See the [B300 comparison](benchmarks/nanogpt/throughput.md)
+for training throughput, validation curves and commands to run both Fox
+and the compiled PyTorch reference.
+
 After [building](#building), train a small model from scratch. The first run
 downloads and verifies the selected dataset. Append `-cuda` to run on the GPU.
 
@@ -712,9 +717,21 @@ Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
 Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/15029d277f9d8c2d57370c1702b8f9fb4ab1577b/docs/building.md#cuda)
-at the pinned revision. With the toolkit on the runtime search paths,
-set `OPENXLA_GPU_PLUGIN` to the resulting `pjrt_c_api_gpu_plugin.so` and run
-`opam exec -- dune build @runtest-gpu --force`.
+at the pinned revision. The CPU helper above builds only the adapter. To use
+the adapter and plugin from a CUDA Dune build, set both paths from the Fox
+root. Here `ox` points to the separate ocaml-openxla checkout and `cuda_work`
+is the directory retained by its CUDA preparation step.
+
+```bash
+ox=/absolute/path/to/ocaml-openxla
+cuda_work="$HOME/.cache/ocaml-openxla/cuda-work"
+export OPENXLA_LIBRARY="$ox/_build/default/native/libopenxla.so"
+export OPENXLA_GPU_PLUGIN="$ox/_build/default/native/pjrt_c_api_gpu_plugin.so"
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- dune build @runtest-gpu --force
+```
+
+Use the same `tools/with-cuda` prefix to run an example if the toolkit and
+cuDNN are outside the runtime search paths.
 
 ### Regenerating the lockfile
 
