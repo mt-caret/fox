@@ -139,6 +139,48 @@ let check_numeric client ~matmul ~expected =
          [ [ 0.s; 2.s; 0.s; 1.s; 0.s ]; [ 2.s; 1.s; 0.s; 0.s; 0.s ] ])
 ;;
 
+let check_extrema client =
+  let%fox extrema (x : (Value.t[@shape [ rows; columns ]]))
+    : low:(Value.t[@shape [ rows ]]) * high:(Value.t[@shape [ rows ]])
+    =
+    ~low:(Value.min x ~dims:(`Just [ 1 ])), ~high:(Value.max x ~dims:(`Just [ 1 ]))
+  in
+  let run = Fox.jit ~client ~result:`Host extrema in
+  List.iter [ 3; 384; 16385 ] ~f:(fun width ->
+    let data =
+      List.init 4 ~f:(fun row ->
+        List.init width ~f:(fun i ->
+          if (row = 0 && i = 0) || (row = 1 && i = width - 1) || (row = 2 && i = width / 2)
+          then Float.nan
+          else if i = 0
+          then -1.
+          else 1.))
+    in
+    List.iter
+      Type.Precision.[ Float; Float32; Bfloat16 ]
+      ~f:(fun type_ ->
+        let x = Tensor.of_list2_exn Float data |> Value.of_tensor in
+        let x =
+          eval ~f:(fun () ->
+            match type_ with
+            | Float -> x
+            | Float32 -> Value.cast x Float32
+            | Bfloat16 -> Value.cast x Bfloat16)
+        in
+        let ~low, ~high = run x in
+        let check v ~expected =
+          let actual = eval ~f:(fun () -> Value.cast v Float) |> Value.to_tensor_exn in
+          let matches i =
+            let x = Tensor.get_exn Float actual [: i :] in
+            if i = 3 then Float.equal x expected else Float.is_nan x
+          in
+          if not (List.for_all [ 0; 1; 2; 3 ] ~f:matches)
+          then raise_s [%message "CUDA extremum lost NaN" (actual : Tensor.t)]
+        in
+        check low ~expected:(-1.);
+        check high ~expected:1.))
+;;
+
 let () =
   let client = Openxla.Client.gpu ~memory_fraction:0.1 () in
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
@@ -178,6 +220,7 @@ let () =
     Tensor.of_list2_exn Float [ [ 1.; -1. ]; [ 0.; 2. ]; [ -1.; 1. ] ] |> Value.of_tensor
   in
   let y, positive = predict (x, w) in
+  check_extrema client;
   check_indices client;
   check_dropout client;
   check y ~expected:(Tensor.of_list2_exn Float [ [ -2.; 6. ]; [ 3.; -3. ] ]);
