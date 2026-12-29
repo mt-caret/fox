@@ -310,6 +310,7 @@ let%expect_test "one compiled AdamW update on a fixed window" =
     ; layers = 1
     ; vocabulary = 3
     ; fused_attention = false
+    ; fused_layer_norm = false
     ; dropout = 0.
     }
   in
@@ -345,6 +346,7 @@ let%expect_test "accumulated updates agree with full batches including both Adam
     ; vocabulary = 3
     ; dropout = 0.
     ; fused_attention = false
+    ; fused_layer_norm = false
     }
   in
   let client = Openxla.Client.cpu () in

@@ -376,6 +376,37 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
               ~rate
               ~pass:(`Backward cotangent)
             |> accum_gradient ~ct_env var
+          | Fused_layer_norm
+              { input = Value input
+              ; weight = Value weight
+              ; eps
+              ; pass = Tangent { input = dx; weight = dw }
+              } ->
+            (* A residual path may have already contributed to dx. Pass that term into the
+               kernel to avoid another full activation read and write. Both results must
+               describe the same call so XLA can share them. *)
+            let skip =
+              match dx with
+              | Var var -> Map.find ct_env var
+              | Value _ -> None
+            in
+            let input = materialize input in
+            let weight = materialize weight in
+            let gradient wrt =
+              Value.For_backend.fused_layer_norm
+                input
+                ~weight
+                ~eps
+                ~pass:(Backward { cotangent; skip; wrt })
+            in
+            let ct_env =
+              match dx with
+              | Value _ -> ct_env
+              | Var var -> Map.set ct_env ~key:var ~data:(gradient `Input)
+            in
+            (match dw with
+             | Value _ -> ct_env
+             | Var var -> accum_gradient ~ct_env var (gradient `Weight))
           | Matmul { lhs = Var var; rhs = Value v; precision; out_type = _ } ->
             accum_gradient
               ~ct_env
@@ -472,6 +503,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
           | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
           | Argsort _
           | Fused_attention _
+          | Fused_layer_norm _
           | Random_bits _
           | Cast _
           | Argmax _

@@ -25,6 +25,7 @@ let train
   ~bf16
   ~openwebtext
   ~fused_attention
+  ~fused_layer_norm
   ~steps
   ~log_interval
   ~batch_size
@@ -63,6 +64,8 @@ let train
   then invalid_arg "-eval-only cannot save a checkpoint";
   if fused_attention && not (cuda && bf16)
   then invalid_arg "-fused-attention requires -cuda and Bfloat16 products";
+  if fused_layer_norm && not (cuda && bf16)
+  then invalid_arg "-fused-layer-norm requires -cuda and Bfloat16 products";
   let started = now () in
   let client =
     match cuda with
@@ -84,6 +87,7 @@ let train
       ; layers = 12
       ; dropout = 0.
       ; fused_attention
+      ; fused_layer_norm
       ; vocabulary
       }
     | Shakespeare ->
@@ -93,6 +97,7 @@ let train
       ; layers = 6
       ; dropout = 0.2
       ; fused_attention
+      ; fused_layer_norm
       ; vocabulary
       }
   in
@@ -227,6 +232,8 @@ let command =
     (let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Use GPU 0"
      and fused_attention =
        flag "-fused-attention" no_arg ~doc:" Use fused causal attention on CUDA"
+     and fused_layer_norm =
+       flag "-fused-layer-norm" no_arg ~doc:" Use fused layer normalization on CUDA"
      and float32 = flag "-float32" no_arg ~doc:" Use Float32 products"
      and openwebtext =
        flag
@@ -270,6 +277,7 @@ let command =
          ~openwebtext
          ~log_interval
          ~fused_attention
+         ~fused_layer_norm
          ~steps
          ~batch_size
          ~microbatches

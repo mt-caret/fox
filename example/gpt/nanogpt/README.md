@@ -14,6 +14,12 @@ The shorter run keeps the learning-rate schedule intact. The example defaults
 to Bfloat16 products with Float32 master parameters, residuals and optimizer
 state. Pass `-float32` for Float32 products.
 
+With CUDA and the default precision, `-fused-layer-norm` combines Float32
+normalization with the cast into each Bfloat16 projection. XLA compiles the
+Triton kernels directly from [source](../../../lib/jit/kernels). The formulas
+are the same, but parallel sums can round differently. Reuse the flag when
+evaluating a saved model.
+
 ## Tiny Shakespeare
 
 The reference reports a best validation cross entropy of 1.4697 nats per

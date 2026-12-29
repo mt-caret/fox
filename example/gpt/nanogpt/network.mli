@@ -12,6 +12,7 @@ module Config : sig
     ; vocabulary : int
     ; dropout : float
     ; fused_attention : bool
+    ; fused_layer_norm : bool
     }
   [@@deriving sexp_of]
 end

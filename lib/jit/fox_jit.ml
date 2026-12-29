@@ -75,6 +75,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
       |> Option.iter ~f:(offer var)
     | Argsort _
     | Fused_attention _
+    | Fused_layer_norm _
     | Random_bits _
     | Cast _
     | Argmax _
@@ -457,6 +458,14 @@ let lower ~cuda (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
         | Fused_attention { qkv = qkv, _; seed = seed, _; rate; pass } ->
           if not cuda then invalid_arg "Fox.fused_attention: requires a CUDA jit";
           fused_attention qkv ~seed ~rate ~pass
+        | Fused_layer_norm { input = input, _; weight = weight, _; eps; pass } ->
+          if not cuda then invalid_arg "Fox.fused_layer_norm: requires a CUDA jit";
+          Layer_norm_kernel.lower
+            builder
+            input
+            ~weight
+            ~eps
+            ~pass:(Operators_intf.Layer_norm.map pass ~f:fst)
         | Random_bits { key = key, _; dims } -> random_bits builder ~key ~dims
         | Argsort { value = value, _; dim; descending } ->
           Openxla.Op.argsort value ~axis:dim ~descending

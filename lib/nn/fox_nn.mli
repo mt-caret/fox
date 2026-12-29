@@ -1,6 +1,7 @@
-(** Neural network layers with explicit parameter tensors. All functions support eager
-    execution, automatic differentiation and JIT tracing. Apply static options and [()]
-    before passing a layer to a transformation, as in [Fox.jit (Fox_nn.linear ())]. *)
+(** Neural network layers with explicit parameter tensors. Unless otherwise noted,
+    functions support eager execution, automatic differentiation and JIT tracing. Apply
+    static options and [()] before passing a layer to a transformation, as in
+    [Fox.jit (Fox_nn.linear ())]. *)
 
 open! Core
 open! Fox_core
@@ -34,6 +35,18 @@ val%fox layer_norm
   -> (unit[@static])
   -> ?weight:(Value.t[@shape [ width ]])
   -> ?bias:(Value.t[@shape [ width ]])
+  -> (Value.t[@shape prefix @ [ width ]])
+  -> (Value.t[@shape prefix @ [ width ]])
+
+(** CUDA JIT only. Normalize Float32 rows with a Float32 gain, then round the result to
+    Bfloat16. This fuses [layer_norm () ~weight] and [Value.cast ... Bfloat16] and uses
+    the same centered variance. Parallel reductions may round differently. Supports first
+    derivatives, including gradients of the gain. The input must be nonempty, with 32-bit
+    element offsets and a width divisible by eight in [8, 1024]. *)
+val%fox fused_layer_norm
+  :  ?eps:(float[@static])
+  -> (unit[@static])
+  -> weight:(Value.t[@shape [ width ]])
   -> (Value.t[@shape prefix @ [ width ]])
   -> (Value.t[@shape prefix @ [ width ]])
 
