@@ -4,9 +4,14 @@ The [nanoGPT Shakespeare example](https://github.com/karpathy/nanoGPT/tree/3adf6
 reports a best validation loss of 1.4697 in about three minutes on one A100.
 Use the same GPU for both runs to compare Fox with the upstream implementation.
 
+See [the B300 and RTX 4090 runs](results.md) for every validation curve,
+including runs that missed the target. Run the [Fox trainer](../../example/gpt/nanogpt/README.md)
+on the same GPU before or after the reference.
+
 ## Run the reference
 
-Use CPython 3.12 or newer with a CUDA build of PyTorch, NumPy and requests.
+Use CPython 3.12 or newer with its development headers, a CUDA build of
+PyTorch, NumPy and requests.
 The runner checks the upstream source files and the Tiny Shakespeare checksum,
 then runs the original preparation script and training loop in a temporary
 directory. It reads the cached Fox corpus or accepts `--data PATH`.
