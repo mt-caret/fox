@@ -25,6 +25,7 @@ let train
   ~bf16
   ~steps
   ~batch_size
+  ~microbatches
   ~eval_iters
   ~eval_interval
   ~seed
@@ -32,7 +33,9 @@ let train
   ~resume
   ~eval_only
   =
-  if List.exists [ steps; batch_size; eval_iters; eval_interval ] ~f:(fun x -> x <= 0)
+  if List.exists
+       [ steps; batch_size; microbatches; eval_iters; eval_interval ]
+       ~f:(fun x -> x <= 0)
   then invalid_arg "Step, batch and evaluation counts must be positive";
   if eval_only && Option.is_none resume then invalid_arg "-eval-only requires -resume";
   if eval_only && Option.is_some checkpoint
@@ -76,19 +79,12 @@ let train
         ~device:(Openxla.Client.device_kind client : string)
         (bf16 : bool)
         (batch_size : int)
+        (microbatches : int)
         (start : int)
         (steps : int)
         (eval_interval : int)
         (eval_iters : int)];
   let state = ref (state |> Gpt.Device_state.upload (module State) ~client) in
-  let update =
-    Fox.jit
-      ~client
-      ~dispatch:`Async
-      ~pack_scalars:true
-      ~donate:(fun (state, _) -> leaves state)
-      (update ~config ~bf16)
-  in
   let evaluate = Fox.jit ~client ~dispatch:`Async (objective ~config ~bf16) in
   let batch = Nano_data.batch data ~context:config.context ~batch_size in
   let pending = Queue.create () in
@@ -139,24 +135,38 @@ let train
       List.iter (leaves !state) ~f:Fox_jit.release)
     ~f:(fun () ->
       validate ~step:start;
-      let last = ref 0. in
-      let record loss = last := loss in
       let origin = ref (now ()) in
-      for step = start + 1 to steps do
-        let windows = batch ~seed ~step ~split:`Train in
-        let inputs = Batch.create ~seed ~step ~windows in
-        let ~state:next, ~loss = update !state inputs in
-        state := next;
-        submit loss ~f:record;
-        let report = step % eval_interval = 0 || step = steps in
-        if step = start + 1 || step % 50 = 0 || report
-        then (
-          drain ~f:record;
-          training_s := !training_s +. now () -. !origin;
-          printf "update step=%d loss=%.6f training_s=%.6f\n%!" step !last !training_s;
-          if report then validate ~step;
-          origin := now ())
-      done;
+      if start < steps
+      then
+        with_update
+          ~client
+          ~config
+          ~bf16
+          ~microbatches
+          ~seed
+          ~batch:(batch ~seed ~split:`Train)
+          ~initial:!state
+          ~f:(fun ~update ->
+            let last = ref 0. in
+            let record loss = last := loss in
+            for step = start + 1 to steps do
+              let ~state:next, ~loss = update !state ~step in
+              state := next;
+              submit loss ~f:record;
+              let report = step % eval_interval = 0 || step = steps in
+              if step = start + 1 || step % 50 = 0 || report
+              then (
+                drain ~f:record;
+                training_s := !training_s +. now () -. !origin;
+                printf
+                  "update step=%d loss=%.6f training_s=%.6f\n%!"
+                  step
+                  !last
+                  !training_s;
+                if report then validate ~step;
+                origin := now ())
+            done)
+          ();
       printf "best_validation=%.8f elapsed_s=%.6f\n%!" !best (now () -. started))
 ;;
 
@@ -172,6 +182,11 @@ let command =
          ~doc:"N Stop after N updates of the 5000-step schedule"
      and batch_size =
        flag "-batch-size" (optional_with_default 64 int) ~doc:"N Windows per batch"
+     and microbatches =
+       flag
+         "-gradient-accumulation-steps"
+         (optional_with_default 1 int)
+         ~doc:"N Microbatches per optimizer update"
      and eval_interval =
        flag
          "-eval-interval"
@@ -198,6 +213,7 @@ let command =
          ~bf16:(not float32)
          ~steps
          ~batch_size
+         ~microbatches
          ~eval_iters
          ~eval_interval
          ~seed
