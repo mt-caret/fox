@@ -302,7 +302,14 @@ let%expect_test "Shakespeare warmup, peak and final scheduled rate" =
 
 let%expect_test "one compiled AdamW update on a fixed window" =
   let config : Network.Config.t =
-    { context = 4; width = 8; heads = 2; layers = 1; vocabulary = 3; dropout = 0. }
+    { context = 4
+    ; width = 8
+    ; heads = 2
+    ; layers = 1
+    ; vocabulary = 3
+    ; fused_attention = false
+    ; dropout = 0.
+    }
   in
   let seed = 1337 in
   let state = Network.create ~config ~seed |> init in
@@ -329,7 +336,14 @@ let%expect_test "one compiled AdamW update on a fixed window" =
 
 let%expect_test "accumulated updates agree with full batches including both Adam moments" =
   let config : Network.Config.t =
-    { context = 4; width = 8; heads = 2; layers = 1; vocabulary = 3; dropout = 0. }
+    { context = 4
+    ; width = 8
+    ; heads = 2
+    ; layers = 1
+    ; vocabulary = 3
+    ; dropout = 0.
+    ; fused_attention = false
+    }
   in
   let client = Openxla.Client.cpu () in
   let seed = 1337 in

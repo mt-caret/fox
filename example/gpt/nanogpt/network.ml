@@ -9,10 +9,13 @@ module Config = struct
     ; layers : int
     ; vocabulary : int
     ; dropout : float
+    ; fused_attention : bool
     }
   [@@deriving sexp_of]
 
-  let validate ({ context; width; heads; layers; vocabulary; dropout } as config) =
+  let validate
+    ({ context; width; heads; layers; vocabulary; dropout; fused_attention = _ } as config)
+    =
     if context <= 0
        || width <= 0
        || heads <= 0
@@ -97,28 +100,34 @@ module Block = struct
     let depth = width / heads in
     let norm = Fox_nn.layer_norm () [@fox] in
     let linear = linear ~bf16 [@fox] in
-    let drop i =
-      let key =
-        Option.map keys ~f:(fun keys ->
-          Value.slice keys ~dim:0 ~start:i ~stop:(i + 1) |> Value.reshape ~dims:[::])
-      in
-      (dropout ~rate:config.dropout [@fox]) ?key
+    let key i =
+      Option.map keys ~f:(fun keys ->
+        Value.slice keys ~dim:0 ~start:i ~stop:(i + 1) |> Value.reshape ~dims:[::])
     in
+    let drop i = (dropout ~rate:config.dropout [@fox]) ?key:(key i) in
     let qkv = norm ~weight:attention_gain x |> linear ~weight:qkv in
-    let split i =
-      Value.slice qkv ~dim:2 ~start:(i * width) ~stop:((i + 1) * width)
-      |> Value.reshape ~dims:[: batch; time; heads; depth :]
-      |> Value.permute ~axes:[: 0; 2; 1; 3 :]
-    in
     let attention =
-      (Fox_nn.attention_weights ~precision:`Highest ~causal:true () [@fox])
-        ~query:(split 0)
-        ~key:(split 1)
-      |> drop 0
+      match config.fused_attention with
+      | true ->
+        Value.reshape qkv ~dims:[: batch; time; 3; heads; depth :]
+        |> (Fox_nn.fused_causal_attention ~dropout:config.dropout [@fox]) ?key:(key 0)
+      | false ->
+        let split i =
+          Value.slice qkv ~dim:2 ~start:(i * width) ~stop:((i + 1) * width)
+          |> Value.reshape ~dims:[: batch; time; heads; depth :]
+          |> Value.permute ~axes:[: 0; 2; 1; 3 :]
+        in
+        let weights =
+          (Fox_nn.attention_weights ~precision:`Highest ~causal:true () [@fox])
+            ~query:(split 0)
+            ~key:(split 1)
+          |> drop 0
+        in
+        Value.matmul ~precision:`Highest weights (split 2)
+        |> Value.permute ~axes:[: 0; 2; 1; 3 :]
     in
     let attended =
-      Value.matmul ~precision:`Highest attention (split 2)
-      |> Value.permute ~axes:[: 0; 2; 1; 3 :]
+      attention
       |> Value.reshape ~dims:[: batch; time; width :]
       |> linear ~weight:project
       |> drop 1
