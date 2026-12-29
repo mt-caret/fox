@@ -80,6 +80,11 @@ implementation, match both values and reuse the same files. A smaller
 product changes the effective batch and the number of tokens seen during
 warmup.
 
+On CUDA, add `-online-loss` to compute the softmax normalizer in one pass
+over each row of Bfloat16 logits. The kernel accumulates in Float32. It can
+change the last bits of the loss because it sums the classes in a different
+order. Keep the default for a small vocabulary such as Tiny Shakespeare.
+
 The model uses 12 layers, 12 heads, width 768, tied input and output
 embeddings, a padded vocabulary of 50,304, no biases and no dropout.
 AdamW uses betas 0.9 and 0.95. The learning rate warms up to 0.0006 over

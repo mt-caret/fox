@@ -13,6 +13,7 @@ module Config : sig
     ; dropout : float
     ; fused_attention : bool
     ; fused_layer_norm : bool
+    ; online_loss : bool
     }
   [@@deriving sexp_of]
 end
