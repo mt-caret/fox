@@ -1,10 +1,13 @@
-# Time to the nanoGPT validation loss
+# Benchmark nanoGPT
+
+The [B300 comparison](throughput.md) covers both training presets,
+the individual optimizations and the original compiled PyTorch model.
 
 The [nanoGPT Shakespeare example](https://github.com/karpathy/nanoGPT/tree/3adf61e154c3fe3fca428ad6bc3818b27a3b8291#quick-start)
 reports a best validation loss of 1.4697 in about three minutes on one A100.
 Use the same GPU for both runs to compare Fox with the upstream implementation.
 
-See [the B300 and RTX 4090 runs](results.md) for every validation curve,
+See [the earlier B300 and RTX 4090 runs](results.md) for every validation curve,
 including runs that missed the target. Run the [Fox trainer](../../example/gpt/nanogpt/README.md)
 on the same GPU before or after the reference.
 
@@ -14,7 +17,9 @@ Use CPython 3.12 or newer with its development headers, a CUDA build of
 PyTorch, NumPy and requests.
 The runner checks the upstream source files and the Tiny Shakespeare checksum,
 then runs the original preparation script and training loop in a temporary
-directory. It reads the cached Fox corpus or accepts `--data PATH`.
+directory. The command below reads the Tiny Shakespeare file cached by Fox.
+If you run nanoGPT first, use `--data /path/to/input.txt` with the
+[pinned corpus](throughput.md#reproduce).
 
 ```sh
 work=$(mktemp -d)
@@ -48,7 +53,7 @@ from the command above. This short run uses the full effective batch.
 ```sh
 python -u benchmarks/nanogpt/reference.py "$work/nanoGPT" \
   --openwebtext /path/to/corpus --output "$work/gpt2" \
-  --steps 20 --eval-interval 10 --eval-iters 5
+  --steps 60 --eval-interval 20 --eval-iters 3 --log-interval 2
 ```
 
 The [upstream GPT-2 recipe](https://github.com/karpathy/nanoGPT/blob/3adf61e154c3fe3fca428ad6bc3818b27a3b8291/config/train_gpt2.py)
@@ -81,7 +86,7 @@ for operation in stock sdpa fused-adamw; do
   set --
   if [ "$operation" != stock ]; then set -- --ablate "$operation"; fi
   python -u benchmarks/nanogpt/reference.py "$work/nanoGPT" \
-    --output "$work/$operation" --steps 400 --eval-interval 200 --eval-iters 2 "$@"
+    --output "$work/$operation" --steps 1250 --eval-interval 250 --eval-iters 3 "$@"
 done
 ```
 
@@ -96,17 +101,22 @@ can draw different dropout masks, so use these runs to measure speed.
 ## Read the results
 
 Pass a Fox log, a reference output directory or both to the summary script.
-For example, compare a 124M GPT-2 run with the reference above.
+For example, redirect the Fox GPT-2 trainer’s output to `"$work/fox-gpt2.log"`
+and compare it with the reference above.
 
 ```sh
 python benchmarks/nanogpt/summarize.py "$work/fox-gpt2.log" "$work/gpt2"
 ```
 
-Runs must use the same preset and number of tokens per update. Throughput
-counts training tokens per second from the first evaluation after step zero
-to the last, excluding evaluation time. Pass repeated runs of one
-implementation for its median throughput. Only the full Shakespeare run
-reports time to 1.4697.
+Match the preset, precision, tokens per update and evaluation schedule.
+Use the same input files in both trainers. For a median, group repeated
+runs with the same batch size, implementation, logging interval and compiler
+flags. Logging can force a device wait. The script cannot detect changes to
+the compiler environment, such as `XLA_FLAGS`.
+
+Throughput counts training tokens per second from the first evaluation
+after step zero to the last, excluding evaluation time. Only the full
+Shakespeare run reports time to 1.4697.
 
 - `curve.csv` records unrounded losses. At each evaluation, `wall_seconds`
   includes data preparation, setup, compilation, training, evaluation and
