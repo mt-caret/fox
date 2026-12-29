@@ -77,6 +77,32 @@ let check_indices client =
   List.iter [ loss; gradient ] ~f:Fox_jit.release
 ;;
 
+let check_single_scatter client =
+  let%fox reciprocals
+    ~(indices : (Value.t[@shape [ rows; 1 ]]))
+    (updates : (Value.t[@shape [ rows; 1 ]]))
+    : (Value.t[@shape [ rows; 2 ]])
+    =
+    let scattered = Value.scatter_add_along_axis updates ~dim:(-1) ~indices ~size:2 in
+    (* Reciprocals distinguish a negative zero update from the result of adding it to the
+       initial positive zero. *)
+    let one =
+      Value.broadcast (Value.scalar_like scattered 1.) ~dims:(Value.dims scattered)
+    in
+    Value.div one scattered
+  in
+  let run = Fox.jit ~client ~result:`Host ~check_indices:false reciprocals in
+  let indices = Value.of_tensor (Tensor.of_list2_exn Int64 [ [ -1L ]; [ 9L ]; [ 1L ] ]) in
+  let updates =
+    Value.of_tensor (Tensor.of_list2_exn Float32 [ [ 2.s ]; [ 4.s ]; [ -0.s ] ])
+  in
+  let inf = Float32.infinity in
+  check
+    (run ~indices updates)
+    ~expected:
+      (Tensor.of_list2_exn Float32 [ [ 0.5s; inf ]; [ inf; 0.25s ]; [ inf; inf ] ])
+;;
+
 let check_highest client =
   (* TF32 rounds 1 + 2^-12 to one. A diagonal product isolates that difference from any
      rounding due to the order of accumulation. *)
@@ -222,6 +248,7 @@ let () =
   let y, positive = predict (x, w) in
   check_extrema client;
   check_indices client;
+  check_single_scatter client;
   check_dropout client;
   check y ~expected:(Tensor.of_list2_exn Float [ [ -2.; 6. ]; [ 3.; -3. ] ]);
   check positive ~expected:(Tensor.of_list2_exn Bool [ [ false; true ]; [ true; false ] ]);

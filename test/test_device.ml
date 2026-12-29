@@ -327,6 +327,34 @@ let%expect_test "unchecked along-axis indices clamp within the same row" =
     |}]
 ;;
 
+let%expect_test "one update per slice clamps indices and preserves nonfinite updates" =
+  let%fox scatter
+    ~(indices : (Value.t[@shape [ 1; n ]]))
+    (updates : (Value.t[@shape [ 1; n ]]))
+    : (Value.t[@shape [ 3; n ]])
+    =
+    Value.scatter_add_along_axis updates ~dim:0 ~indices ~size:3
+  in
+  let row type_ xs = Value.of_tensor (Tensor.of_list2_exn type_ [ xs ]) in
+  let indices = row Int64 [ Int64.min_value; 1L; Int64.max_value ] in
+  let updates = row Float [ Float.neg_infinity; Float.nan; 3. ] in
+  require_does_raise (fun () -> Fox.jit scatter ~indices updates);
+  [%expect {| (Invalid_argument "index -9223372036854775808 out of bounds for size 3") |}];
+  show (Fox.jit ~check_indices:false ~result:`Host scatter ~indices updates);
+  [%expect {|
+    ((-INF 0   0)
+     (0    NAN 0)
+     (0    0   3))
+    |}];
+  let indices = row Int64 [ 2L; 0L; 1L ] in
+  show (Fox.jit ~result:`Host scatter ~indices updates);
+  [%expect {|
+    ((0    NAN 0)
+     (0    0   3)
+     (-INF 0   0))
+    |}]
+;;
+
 let%expect_test "retained uploads preserve the original indices and their bounds" =
   let transfers = Transfers.create () in
   let ids = Tensor.Typed.of_list Int64 [ 0L; 1L ] in
