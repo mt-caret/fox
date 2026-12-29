@@ -114,7 +114,12 @@ let%fox attention_weights
       in
       Value.select ~mask ~on_true:scores ~on_false
   in
-  Value.softmax scores ~dim:(-1)
+  match Value.type_ scores with
+  | T Bfloat16 ->
+    (* Keep softmax and its derivative in Float32. The value product still sees Bfloat16
+       weights and can use the same matrix precision as the query product. *)
+    Value.cast (Value.softmax (Value.cast scores Float32) ~dim:(-1)) Bfloat16
+  | T Float | T Float32 | T Bool | T Int64 -> Value.softmax scores ~dim:(-1)
 ;;
 
 let%fox scaled_dot_product_attention

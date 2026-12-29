@@ -97,7 +97,7 @@ let%expect_test "mixed products differentiate through a variable number of block
           (rounded value : Tensor.t)]
   in
   run 1;
-  [%expect {| ((layers 1) (parameters 848) (types (Float32)) ("rounded value" 0.219)) |}];
+  [%expect {| ((layers 1) (parameters 848) (types (Float32)) ("rounded value" 0.2189)) |}];
   run 2;
   [%expect
     {| ((layers 2) (parameters 1632) (types (Float32)) ("rounded value" 0.1985)) |}]
