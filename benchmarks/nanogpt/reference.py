@@ -1,4 +1,4 @@
-"""Measure the pinned nanoGPT Shakespeare run on one CUDA device."""
+"""Measure the pinned nanoGPT Shakespeare or OpenWebText run on one CUDA device."""
 
 import argparse
 import csv
@@ -14,23 +14,43 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 REVISION = "3adf61e154c3fe3fca428ad6bc3818b27a3b8291"
-CONFIG = "config/train_shakespeare_char.py"
+SHAKESPEARE = "config/train_shakespeare_char.py"
+GPT2 = "config/train_gpt2.py"
 PREPARE = "data/shakespeare_char/prepare.py"
-SOURCES = ["train.py", "model.py", "configurator.py", CONFIG, PREPARE]
-SOURCE_HASH = "0278db841b23bcd0459f7f38a8f731daedab159de407b4067bbc991bb5f2c16b"
+SOURCE_HASH = {
+    SHAKESPEARE: "0278db841b23bcd0459f7f38a8f731daedab159de407b4067bbc991bb5f2c16b",
+    GPT2: "b0819a289aaec77cb8068cab35b45f40d91a605f3a37d5746551f87f4c2fc77f",
+}
 DATA_HASH = "86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed"
 TARGET = 1.4697
 
 
 def prepare(args):
     digest = hashlib.sha256()
-    for name in SOURCES:
+    sources = ["train.py", "model.py", "configurator.py", args.config]
+    if args.config == SHAKESPEARE:
+        sources.append(PREPARE)
+    for name in sources:
         content = (args.checkout / name).read_bytes()
         digest.update(hashlib.sha256(content).digest())
         Path(name).parent.mkdir(parents=True, exist_ok=True)
         Path(name).write_bytes(content)
-    if digest.hexdigest() != SOURCE_HASH:
+    if digest.hexdigest() != SOURCE_HASH[args.config]:
         raise ValueError(f"Expected unmodified nanoGPT sources at {REVISION}")
+    if args.config == GPT2:
+        # Share the exact token streams with Fox. Only expose these two files
+        # to the loader. A meta.pkl would override nanoGPT's padded vocabulary.
+        if sys.byteorder != "little":
+            raise RuntimeError("nanoGPT expects native uint16 token files")
+        directory = Path("data/openwebtext")
+        directory.mkdir(parents=True)
+        for name in ("train.bin", "val.bin"):
+            path = args.openwebtext / name
+            size = path.stat().st_size
+            if size % 2 or size <= 2 * 1024:
+                raise ValueError(f"Expected more than 1024 uint16 tokens in {path}")
+            (directory / name).symlink_to(path)
+        return
     data = args.data.read_bytes()
     if hashlib.sha256(data).hexdigest() != DATA_HASH:
         raise ValueError("Expected the Fox Tiny Shakespeare corpus")
@@ -46,11 +66,14 @@ def train(args, start):
     sys.path.insert(0, os.getcwd())
     sys.argv = [
         "train.py",
-        CONFIG,
+        args.config,
         f"--out_dir={str(args.output)!r}",
+        "--wandb_log=False",
         "--compile=True",
         "--dtype=bfloat16",
         f"--batch_size={args.batch_size}",
+        f"--gradient_accumulation_steps={args.gradient_accumulation_steps}",
+        f"--log_interval={args.log_interval}",
         f"--max_iters={args.steps}",
         f"--eval_interval={args.eval_interval}",
         f"--eval_iters={args.eval_iters}",
@@ -129,11 +152,22 @@ def train(args, start):
         numpy=env["np"].__version__,
         gpu=torch.cuda.get_device_name(),
         config=env["config"],
-        target=TARGET,
+        tokens_per_update=env["tokens_per_iter"],
         best=min(rows, key=lambda row: row["val_loss"]),
-        first_at_target=next((row for row in rows if row["val_loss"] <= TARGET), None),
         last=rows[-1],
     )
+    if args.config == SHAKESPEARE:
+        summary.update(
+            target=TARGET,
+            first_at_target=next(
+                (row for row in rows if row["val_loss"] <= TARGET), None
+            ),
+        )
+    else:
+        summary["corpus_tokens"] = {
+            split: (args.openwebtext / f"{split}.bin").stat().st_size // 2
+            for split in ("train", "val")
+        }
     # Both training and evaluation have compiled by the second evaluation.
     if len(rows) > 2:
         summary["steady_train_tokens_per_second"] = (
@@ -144,6 +178,13 @@ def train(args, start):
     print(report)
 
 
+def positive_count(value):
+    count = int(value)
+    if count < 1:
+        raise argparse.ArgumentTypeError("Expected a positive count")
+    return count
+
+
 def main():
     start = perf_counter()
     if sys.version_info < (3, 12):
@@ -151,24 +192,37 @@ def main():
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
-    parser.add_argument(
-        "--data", type=Path, default=cache / "fox" / "tinyshakespeare.txt"
+    corpus = parser.add_mutually_exclusive_group()
+    corpus.add_argument("--data", type=Path, help="Tiny Shakespeare text file")
+    corpus.add_argument(
+        "--openwebtext", type=Path, help="GPT-2 train.bin and val.bin directory"
     )
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--steps", type=int, default=5000)
-    parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--eval-interval", type=int, default=250)
-    parser.add_argument("--eval-iters", type=int, default=200)
+    parser.add_argument("--steps", type=positive_count)
+    parser.add_argument("--batch-size", type=positive_count)
+    parser.add_argument("--gradient-accumulation-steps", type=positive_count)
+    parser.add_argument("--eval-interval", type=positive_count)
+    parser.add_argument("--eval-iters", type=positive_count, default=200)
+    parser.add_argument("--log-interval", type=positive_count, default=10)
     args = parser.parse_args()
-    if min(args.steps, args.batch_size, args.eval_interval, args.eval_iters) < 1:
-        parser.error("All counts must be positive")
+    gpt2 = args.openwebtext is not None
+    args.config = GPT2 if gpt2 else SHAKESPEARE
+    args.steps = args.steps or (600_000 if gpt2 else 5_000)
+    args.batch_size = args.batch_size or (12 if gpt2 else 64)
+    args.gradient_accumulation_steps = args.gradient_accumulation_steps or (
+        40 if gpt2 else 1
+    )
+    args.eval_interval = args.eval_interval or (1_000 if gpt2 else 250)
     if args.steps % args.eval_interval:
         parser.error("--steps must be a multiple of --eval-interval")
     if int(os.environ.get("RANK", "-1")) != -1:
         parser.error("Run on a single CUDA device")
     args.output = args.output.resolve()
     args.checkout = args.checkout.resolve()
-    args.data = args.data.resolve()
+    if gpt2:
+        args.openwebtext = args.openwebtext.resolve()
+    else:
+        args.data = (args.data or cache / "fox" / "tinyshakespeare.txt").resolve()
     args.output.mkdir(parents=True)
     with TemporaryDirectory() as working, chdir(working):
         prepare(args)
