@@ -14,8 +14,15 @@ opam exec -- dune exec --profile release example/gpt/train.exe -- \
   -cuda -steps 1020 -benchmark -precision highest
 python benchmarks/gpt/reference.py jax --precision highest --device-inputs
 python benchmarks/gpt/reference.py torch --precision highest --device-inputs
-python benchmarks/gpt/reference.py torch-eager --precision highest --device-inputs
 ```
+
+To compare mixed precision, append `-bf16` to the Fox command and
+`--bf16` to the Python commands. PyTorch's `torch` backend compiles
+the entire update with `torch.compile(fullgraph=True)`. All three
+implementations round both operands and the output of the four linear
+projections in each block to Bfloat16. The attention products, tied
+classifier, master weights and optimizer state stay in Float32.
+PyTorch disables reduced-precision reduction for Bfloat16 products.
 
 For pipelined throughput append `-pipeline` to the Fox command and
 `--pipeline` to each Python command. Each loop submits the next step
@@ -31,7 +38,7 @@ workload Fox can now prove that every ID in both slices is valid from
 the maximum of the uploaded token window. Checked runs therefore need
 only the loss download, even with the default checks enabled.
 
-All four implementations request `highest` float32 matrix product precision by
+The three commands request `highest` float32 matrix product precision by
 default. The explicit request matters because XLA can generate TF32 kernels
 even when TF32 is disabled in NVIDIA libraries. The other settings, `default`
 and `high`, can select different algorithms across backends. In particular,

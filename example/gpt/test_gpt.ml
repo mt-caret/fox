@@ -61,3 +61,56 @@ let%expect_test "the final input token cannot affect earlier logits" =
   print_s [%message (changed : int list)];
   [%expect {| (changed (63)) |}]
 ;;
+
+let%expect_test "mixed projection products and parameter gradients" =
+  let ids = Value.indices (Iarray.init Model.context ~f:(fun _ -> 0)) in
+  let ids = eval ~f:(fun () -> Value.reshape ids ~dims:[: 1; Model.context :]) in
+  let in_tree_def =
+    Model.create ~vocabulary:2 ~seed:42 |> Model.tree_of_t |> Value_tree.to_def
+  in
+  let products ~bf16 =
+    let%fox f (weights : Model.t) : (Value.t[@shape []]) =
+      (Model.forward ~bf16 () [@fox]) weights ids |> Value.sum
+    in
+    let expr =
+      build_expr (module Model) (module Model) ~in_tree_def ~f:(fun weights ->
+        (Fox.grad f [@fox]) weights)
+    in
+    let counts values =
+      List.sort_and_group values ~compare:Sexp.compare
+      |> List.map ~f:(fun group ->
+        [%sexp (List.hd_exn group : Sexp.t), (List.length group : int)])
+    in
+    let dtype x = (Expr.Atom.shape x).type_ in
+    let gradients =
+      List.map (Nonempty_list.to_list expr.return_vals) ~f:(fun x ->
+        [%sexp (dtype x : Type.Packed.t)])
+      |> counts
+    in
+    let products =
+      List.filter_map expr.equations ~f:(fun eq ->
+        match eq.op with
+        | Matmul { lhs; rhs; precision = _; out_type = _ } ->
+          Some
+            [%sexp
+              ((dtype lhs, dtype rhs, eq.var.shape.type_)
+               : Type.Packed.t * Type.Packed.t * Type.Packed.t)]
+        | _ -> None)
+      |> counts
+    in
+    print_s [%message (bf16 : bool) (products : Sexp.t list) (gradients : Sexp.t list)]
+  in
+  (* Count products by (left input, right input, result). Each of six blocks has four
+     projections, each with two adjoints. *)
+  products ~bf16:false;
+  products ~bf16:true;
+  [%expect
+    {|
+    ((bf16 false) (products (((Float32 Float32 Float32) 111)))
+     (gradients ((Float32 26))))
+    ((bf16 true)
+     (products
+      (((Bfloat16 Bfloat16 Bfloat16) 72) ((Float32 Float32 Float32) 39)))
+     (gradients ((Float32 26))))
+    |}]
+;;

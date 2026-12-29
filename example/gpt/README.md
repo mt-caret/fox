@@ -27,10 +27,16 @@ takes a scalar dropout key and donates the old weights and both optimizer moment
 
 The update expands that Int64 key into a mask on the device.
 
-Use `-precision highest` to request full float32 matrix products throughout
+Use `-precision highest` to request full precision for Float32 products in
 training, evaluation and generation. Ordinary runs use XLA's default choice.
 Benchmark runs use `highest` unless overridden. Both accept `default`, `high`
-and `highest`. Use the same setting when resuming a run.
+and `highest`.
+
+Add `-bf16` for mixed precision. Each block rounds the inputs, weights
+and outputs of its four linear projections to Bfloat16. The attention
+products, residual stream, tied output projection and optimizer state
+stay in Float32. Use the same `-precision` and `-bf16` settings for a
+resumed run. The checkpoint stores Float32 weights in either mode.
 
 Use `-pipeline` to submit the next update before waiting for the previous
 loss. The loop keeps at most two updates in flight, drains them before

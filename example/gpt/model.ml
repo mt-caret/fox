@@ -32,7 +32,25 @@ module Block = struct
     }
   ;;
 
+  let%fox projection
+    ~(precision : (Matmul_precision.t[@static]))
+    ~(bf16 : (bool[@static]))
+    ~(weight : (Value.t[@shape [ inputs; outputs ]]))
+    (x : (Value.t[@shape [ batch; time; inputs ]]))
+    : (Value.t[@shape [ batch; time; outputs ]])
+    =
+    let linear = Fox_nn.linear ~precision () [@fox] in
+    match bf16 with
+    | false -> linear ~weight x
+    | true ->
+      (* Keep the product in Bfloat16 so its transpose also takes Bfloat16 operands.
+         Convert back before adding the residual or computing attention and GELU. *)
+      linear ~weight:(Value.cast weight Bfloat16) (Value.cast x Bfloat16)
+      |> fun y -> Value.cast y Float32
+  ;;
+
   let%fox forward
+    ~(bf16 : (bool[@static]))
     ~(precision : (Matmul_precision.t[@static]))
     ({ qkv; project; expand; contract } : t)
     (x : (Value.t[@shape [ batch; 64; 384 ]]))
@@ -40,7 +58,7 @@ module Block = struct
     =
     let batch = (Value.dims x).:(0) in
     let norm = Fox_nn.layer_norm () [@fox] in
-    let linear = Fox_nn.linear ~precision () [@fox] in
+    let linear = projection ~precision ~bf16 [@fox] in
     let qkv = norm x |> linear ~weight:qkv in
     let split i =
       Value.slice qkv ~dim:2 ~start:(i * width) ~stop:((i + 1) * width)
@@ -103,6 +121,7 @@ let create ~vocabulary ~seed =
 ;;
 
 let%fox forward
+  ?(bf16 : (bool[@static]) = false)
   ?(precision : (Matmul_precision.t[@static]) = `Default)
   (() : (unit[@static]))
   ?(mask : (Value.t[@shape [ batch; 64; 384 ]]) option)
@@ -117,7 +136,7 @@ let%fox forward
     | None -> h
     | Some mask -> (Fox_random.dropout ~rate:dropout [@fox]) ~mask h
   in
-  let block = Block.forward ~precision [@fox] in
+  let block = Block.forward ~precision ~bf16 [@fox] in
   let h = Iarray.fold blocks ~init:h ~f:(fun h b -> block b h) in
   (Fox_nn.layer_norm () [@fox]) h
   |> (Fox_nn.linear ~precision () [@fox]) ~weight:(Value.transpose tokens)
