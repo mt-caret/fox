@@ -209,3 +209,24 @@ let%expect_test "an AdamW update below bfloat16 resolution survives in the maste
      (rounded 1))
     |}]
 ;;
+
+let%expect_test "AdamW can decay matrices while leaving normalization gains alone" =
+  let gain = Tensor.of_list Float [ 2.; 3. ] |> Value.of_tensor in
+  let matrix = Value.of_tensor (Tensor.of_list2_exn Float [ [ 4.; 6. ] ]) in
+  let ~first_moment:gradients, .. = Optim.init (gain, matrix) in
+  let decay_if (shape : Shape.t) = Iarray.length shape.dims >= 2 in
+  let update = Fox.jit ~result:`Host (Optim.adamw ~decay_if ~weight_decay:0.5 ()) in
+  let ~params:(gain, matrix), .. =
+    update
+      ~learning_rate:(Value.of_float 0.25)
+      ~corrections:(Optim.corrections ~step:1 ())
+      ~gradients
+      (Optim.init (gain, matrix))
+  in
+  print_s [%message (gain : Value.t) (matrix : Value.t)];
+  [%expect
+    {|
+    ((gain (Tensor (2 3) (dims (2)) (type_ Float)))
+     (matrix (Tensor ((3.5 5.25)) (dims (1 2)) (type_ Float))))
+    |}]
+;;

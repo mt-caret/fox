@@ -235,6 +235,7 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
   ;;
 
   let%fox adamw
+    ?(decay_if : (Shape.t -> bool[@static]) = fun _ -> true)
     ?(eps : (float[@static]) = 1e-8)
     ~(weight_decay : (float[@static]))
     (() : (unit[@static]))
@@ -265,12 +266,11 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     in
     let m = moment m B.beta1 ~square:false in
     let v = moment v B.beta2 ~square:true in
-    let update =
-      (adamw_leaf [@fox]) ~learning_rate ~correct_m ~correct_v ~epsilon ?decay
-    in
+    let update = (adamw_leaf [@fox]) ~learning_rate ~correct_m ~correct_v ~epsilon in
     let weights =
       List.map3_exn weights m v ~f:(fun w first_moment second_moment ->
-        update ~first_moment ~second_moment w)
+        let decay = if decay_if (Value.shape w) then decay else None in
+        update ?decay ~first_moment ~second_moment w)
     in
     ( ~params:(unflatten def weights)
     , ~first_moment:(unflatten def m)
