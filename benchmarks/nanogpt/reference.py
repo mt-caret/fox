@@ -23,6 +23,16 @@ SOURCE_HASH = {
 }
 DATA_HASH = "86c4e6aa9db7c042ec79f339dcb96d42b0075e16b8fc2e86bf0ca57e2dc565ed"
 TARGET = 1.4697
+FALLBACKS = {
+    "sdpa": (
+        "self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')",
+        "self.flash = False",
+    ),
+    "fused-adamw": (
+        "use_fused = fused_available and device_type == 'cuda'",
+        "use_fused = False",
+    ),
+}
 
 
 def prepare(args):
@@ -58,9 +68,21 @@ def prepare(args):
     subprocess.run([sys.executable, PREPARE], check=True)
 
 
+def ablate(operations):
+    # Force nanoGPT's own fallback paths in the temporary, hash-checked
+    # copy. This leaves train.py, including all timing points, untouched.
+    path = Path("model.py")
+    model = path.read_text()
+    for operation in operations:
+        before, after = FALLBACKS[operation]
+        if model.count(before) != 1:
+            raise ValueError(f"Expected exactly one {operation} switch")
+        model = model.replace(before, after)
+    path.write_text(model)
+
+
 def train(args, start):
-    # Monitor only the module body. The model, loader, optimizer, and compiled
-    # graphs run unchanged. The source digest above pins these line numbers.
+    # Monitor only the module body. The source digest pins these line numbers.
     script = compile(Path("train.py").read_bytes(), "train.py", "exec")
     env = {"__name__": "__main__", "__file__": "train.py"}
     sys.path.insert(0, os.getcwd())
@@ -156,6 +178,8 @@ def train(args, start):
         best=min(rows, key=lambda row: row["val_loss"]),
         last=rows[-1],
     )
+    if args.ablate:
+        summary["ablations"] = args.ablate
     if args.config == SHAKESPEARE:
         summary.update(
             target=TARGET,
@@ -198,6 +222,12 @@ def main():
         "--openwebtext", type=Path, help="GPT-2 train.bin and val.bin directory"
     )
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--ablate",
+        choices=FALLBACKS,
+        action="append",
+        help="Force a nanoGPT fallback path in the temporary model copy",
+    )
     parser.add_argument("--steps", type=positive_count)
     parser.add_argument("--batch-size", type=positive_count)
     parser.add_argument("--gradient-accumulation-steps", type=positive_count)
@@ -213,6 +243,8 @@ def main():
         40 if gpt2 else 1
     )
     args.eval_interval = args.eval_interval or (1_000 if gpt2 else 250)
+    if args.ablate:
+        args.ablate = sorted(set(args.ablate))
     if args.steps % args.eval_interval:
         parser.error("--steps must be a multiple of --eval-interval")
     if int(os.environ.get("RANK", "-1")) != -1:
@@ -226,6 +258,8 @@ def main():
     args.output.mkdir(parents=True)
     with TemporaryDirectory() as working, chdir(working):
         prepare(args)
+        if args.ablate:
+            ablate(args.ablate)
         train(args, start)
 
 

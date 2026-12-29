@@ -42,7 +42,8 @@ def read_reference(directory):
     meta = json.loads((directory / "summary.json").read_text())
     config = meta["config"]
     if (
-        config["batch_size"] != 64
+        meta.get("ablations")
+        or config["batch_size"] != 64
         or config["block_size"] != 256
         or config["gradient_accumulation_steps"] != 1
         or config["eval_iters"] != 200
