@@ -31,6 +31,11 @@ type t = Value0.t General.t [@@deriving sexp_of]
 let node = General.node
 let pair = General.pair
 
+let num_children_exn : t -> int = function
+  | Node children -> Map.length children
+  | Leaf _ -> invalid_arg "Value_tree.num_children_exn: expected a node"
+;;
+
 (* The extra node distinguishes [Some None] from [None] without adding a tensor. *)
 let of_option = function
   | None -> node String.Map.empty
