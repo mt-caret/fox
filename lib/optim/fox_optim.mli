@@ -68,9 +68,12 @@ module Make_with_betas (Params : Treeable.S) (_ : Betas) : sig
     -> (State.t[@fox.spec state_spec])
     -> (State.t[@fox.spec state_spec])
 
-  (** Adam with decoupled weight decay applied to every parameter. *)
+  (** Adam with decoupled weight decay. By default every leaf decays. Supply [decay_if] to
+      select parameters by shape, for instance to exclude normalization gains and biases.
+      The predicate runs during tracing and has no effect on the moments. *)
   val%fox adamw
-    :  ?eps:(float[@static])
+    :  ?decay_if:((Shape.t -> bool)[@static])
+    -> ?eps:(float[@static])
     -> weight_decay:(float[@static])
     -> (unit[@static])
     -> learning_rate:(Value.t[@shape []])
