@@ -296,3 +296,36 @@ let%expect_test "linear keeps Float32 products and bias for Bfloat16 matrices an
   show [: 1; 1; 2 :];
   [%expect {| (Tensor (((2.53149414))) (dims (1 1 1)) (type_ Float32)) |}]
 ;;
+
+let%expect_test "layer norm and its gradient at a non-power-of-two width" =
+  let input = matrix [ [ 1.; 2.; 4. ]; [ -5.; 0.; 5. ] ] in
+  let norm = Fox_nn.layer_norm () in
+  let%fox loss (x : (Value.t[@shape [ rows; columns ]])) : (Value.t[@shape []]) =
+    Value.sum (Value.mul x ((norm [@fox]) x))
+  in
+  let%fox both (x : (Value.t[@shape [ rows; columns ]]))
+    : y:(Value.t[@shape [ rows; columns ]]) * dx:(Value.t[@shape [ rows; columns ]])
+    =
+    ~y:((norm [@fox]) x), ~dx:((Fox.grad loss [@fox]) x)
+  in
+  let run = Fox.jit ~result:`Host both in
+  let ~y, ~dx = run input in
+  let ~y:expected_y, ~dx:expected_dx = eval ~f:(fun () -> (both [@fox]) input) in
+  check y expected_y;
+  check dx expected_dx;
+  let rounded v =
+    Value.to_typed_tensor_exn Float v
+    |> Tensor.Typed.map Float ~f:(Float.round_decimal ~decimal_digits:5)
+    |> Tensor.of_typed
+  in
+  print_s [%message (rounded y : Tensor.t) (rounded dx : Tensor.t)];
+  [%expect
+    {|
+    (("rounded y" (
+       (-1.06904 -0.26726 1.3363)
+       (-1.22474 0        1.22474)))
+     ("rounded dx" (
+       (-1.06905 -0.26726 1.33631)
+       (-1.22475 0        1.22475))))
+    |}]
+;;
