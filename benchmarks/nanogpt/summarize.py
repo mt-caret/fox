@@ -1,29 +1,44 @@
-"""Compare a complete Fox training log with the upstream runner's CSV file."""
+"""Compare Fox training logs and upstream nanoGPT runs for the same workload."""
 
 import argparse
 import csv
 import itertools
 import json
 import math
+import re
 import statistics
+import sys
 from pathlib import Path
 
 TARGET = 1.4697
-TOKENS = 64 * 256
 
 
 def read_fox(log):
     first_update = None
     rows = []
     text = log.read_text(errors="replace")
-    for key, value in (("batch_size", 64), ("context", 256), ("eval_iters", 200)):
-        if f"({key} {value})" not in text:
-            raise ValueError(f"Expected {key}={value} in {log}")
+    config = {k: int(v) for k, v in re.findall(r"\((\w+)\s+(-?\d+)\)", text)}
+    # The original Shakespeare trainer did not print a preset or split lengths.
+    preset = re.search(r"\(preset\s+(\w+)\)", text)
+    if preset and preset[1] not in ("Shakespeare", "Gpt2"):
+        raise ValueError(f"Unknown preset {preset[1]}")
+    config["gpt2"] = bool(preset and preset[1] == "Gpt2")
+    flags = dict(re.findall(r"\((\w+)\s+(true|false)\)", text))
+    config["dtype"] = "bfloat16" if flags.pop("bf16") == "true" else "float32"
+    # Log calls drain pending losses, so their positions affect throughput.
+    config["settings"] = (
+        frozenset(k for k, v in flags.items() if v == "true"),
+        tuple(re.findall(r"^update step=(\d+) ", text, re.M)),
+    )
+    device = re.search(r'\(device\s+("[^"]+"|[^()\s]+)\)', text)
+    config["device"] = device[1].strip('"') if device else None
     for line in text.splitlines():
+        if not line.startswith(("update step=1 ", "validation ")):
+            continue
+        fields = dict(item.split("=") for item in line.split()[1:])
         if line.startswith("update step=1 "):
-            first_update = float(line.split("training_s=")[1])
-        if line.startswith("validation "):
-            fields = dict(item.split("=") for item in line.split()[1:])
+            first_update = float(fields["training_s"])
+        else:
             rows.append(
                 {
                     "step": int(fields["step"]),
@@ -35,24 +50,23 @@ def read_fox(log):
             )
     if first_update is None:
         raise ValueError(f"Missing first update in {log}")
-    return first_update, rows
+    return first_update, rows, config
 
 
 def read_reference(directory):
     meta = json.loads((directory / "summary.json").read_text())
+    if meta.get("ablations"):
+        raise ValueError("Expected a reference run without ablations")
     config = meta["config"]
-    if (
-        meta.get("ablations")
-        or config["batch_size"] != 64
-        or config["block_size"] != 256
-        or config["gradient_accumulation_steps"] != 1
-        or config["eval_iters"] != 200
-    ):
-        raise ValueError("Expected the standard Shakespeare configuration")
+    if config["compile"] is not True:
+        raise ValueError("Expected a torch.compile reference run")
+    if config["dataset"] not in ("shakespeare_char", "openwebtext"):
+        raise ValueError(f"Unknown dataset {config['dataset']}")
     with (directory / "curve.csv").open() as file:
         rows = [
             {
                 "step": int(row["step"]),
+                "tokens": int(row["tokens"]),
                 "train_loss": float(row["train_loss"]),
                 "val_loss": float(row["val_loss"]),
                 "wall_seconds": float(row["wall_seconds"]),
@@ -60,31 +74,80 @@ def read_reference(directory):
             }
             for row in csv.DictReader(file)
         ]
-    return meta["first_update_seconds"], rows
-
-
-def summarize(rows):
-    if [row["step"] for row in rows] != list(range(0, 5001, 250)):
-        raise ValueError("Expected 21 evaluations from step 0 through step 5000")
-    for row in rows:
-        if not all(math.isfinite(x) for x in row.values()):
-            raise ValueError(f"Non-finite measurement at step {row['step']}")
-    for prev, row in itertools.pairwise(rows):
-        if not (
-            prev["wall_seconds"] < row["wall_seconds"]
-            and prev["train_seconds"] < row["train_seconds"]
-        ):
-            raise ValueError("Expected strictly increasing timings")
-    first = next((r for r in rows if r["val_loss"] <= TARGET), None)
-    steady = rows[-1]["train_seconds"] - rows[1]["train_seconds"]
-    return {
-        "best_loss": min(row["val_loss"] for row in rows),
-        "first_step": first["step"] if first else None,
-        "first_seconds": first["wall_seconds"] if first else None,
-        "seconds_at_1750": rows[7]["wall_seconds"],
-        "total_seconds": rows[-1]["wall_seconds"],
-        "tokens_per_second": (5000 - 250) * TOKENS / steady,
+    return meta["first_update_seconds"], rows, {
+        "gpt2": config["dataset"] == "openwebtext",
+        "dtype": config["dtype"],
+        "device": meta.get("gpu"),
+        "settings": (meta.get("revision"), meta.get("torch"), config["log_interval"]),
+        "width": config["n_embd"],
+        "heads": config["n_head"],
+        "layers": config["n_layer"],
+        "train_tokens": meta.get("corpus_tokens", {}).get("train"),
+        "validation_tokens": meta.get("corpus_tokens", {}).get("val"),
+        "batch_size": config["batch_size"],
+        "context": config["block_size"],
+        "microbatches": config["gradient_accumulation_steps"],
+        "tokens_per_update": meta.get("tokens_per_update"),
+        "eval_iters": config["eval_iters"],
+        "steps": config["max_iters"],
+        "eval_interval": config["eval_interval"],
     }
+
+
+def summarize(rows, config):
+    # Early Shakespeare logs predate accumulation and the explicit token count.
+    batch = config["batch_size"]
+    context = config["context"]
+    microbatches = config.get("microbatches", 1)
+    tokens = batch * context * microbatches
+    reported = config.get("tokens_per_update")
+    if min(batch, context, microbatches) <= 0:
+        raise ValueError("Expected positive batch size, context and microbatches")
+    if reported is not None and reported != tokens:
+        raise ValueError(f"Expected {tokens} tokens per update, found {reported}")
+    gpt2 = config["gpt2"]
+    shape = context, config["width"], config["heads"], config["layers"]
+    if shape != ((1024, 768, 12, 12) if gpt2 else (256, 384, 6, 6)):
+        raise ValueError("Model dimensions do not match the preset")
+    steps, interval = config["steps"], config["eval_interval"]
+    batches = config["eval_iters"]
+    if min(steps, interval, batches) <= 0:
+        raise ValueError("Expected positive step and evaluation counts")
+    schedule = batch, microbatches, steps, interval, batches
+    if not gpt2 and schedule != (64, 1, 5000, 250, 200):
+        raise ValueError("Expected the standard Shakespeare configuration")
+    expected = [*range(0, steps, interval), steps]
+    if len(rows) < 3 or [row["step"] for row in rows] != expected:
+        raise ValueError("Expected a full run with at least two evaluation intervals")
+    if rows[0]["train_seconds"] != 0:
+        raise ValueError("Expected zero training time at step zero")
+    for row in rows:
+        if not all(math.isfinite(x) and x >= 0 for x in row.values()):
+            raise ValueError(f"Invalid measurement at step {row['step']}")
+        if "tokens" in row and row["tokens"] != tokens * row["step"]:
+            raise ValueError(f"Inconsistent token count at step {row['step']}")
+    for prev, row in itertools.pairwise(rows):
+        elapsed = row["wall_seconds"] - prev["wall_seconds"]
+        active = row["train_seconds"] - prev["train_seconds"]
+        # Fox prints the four timestamps to six decimal places.
+        if elapsed <= 0 or active <= 0 or active > elapsed + 2e-6:
+            raise ValueError(f"Inconsistent timings at step {row['step']}")
+    result = {"best_loss": min(row["val_loss"] for row in rows)}
+    if gpt2:
+        result.update(
+            tokens_per_update=tokens, steady_from_step=rows[1]["step"], last_step=steps
+        )
+    else:
+        first = next((r for r in rows if r["val_loss"] <= TARGET), None)
+        result.update(
+            first_step=first["step"] if first else None,
+            first_seconds=first["wall_seconds"] if first else None,
+            seconds_at_1750=rows[7]["wall_seconds"],
+        )
+    steady = rows[-1]["train_seconds"] - rows[1]["train_seconds"]
+    result["total_seconds"] = rows[-1]["wall_seconds"]
+    result["tokens_per_second"] = (steps - rows[1]["step"]) * tokens / steady
+    return (gpt2, tokens, config["dtype"], steps, interval, batches), result
 
 
 def main():
@@ -93,27 +156,60 @@ def main():
         "runs", nargs="+", type=Path, help="Fox log or reference directory"
     )
     args = parser.parse_args()
+    if len({p.resolve() for p in args.runs}) != len(args.runs):
+        parser.error("Each run must be supplied only once")
     results = []
+    workload = None
+    corpus = None
+    variants = set()
     for path in args.runs:
-        first, rows = read_reference(path) if path.is_dir() else read_fox(path)
-        result = summarize(rows)
-        print(json.dumps(dict(run=str(path), first_update_seconds=first, **result)))
-        results.append(result)
-    if len(results) > 1:
-        print(
-            json.dumps(
-                {
-                    "runs": len(results),
-                    "hits": sum(r["first_step"] is not None for r in results),
-                    "median_seconds_at_1750": statistics.median(
-                        r["seconds_at_1750"] for r in results
-                    ),
-                    "median_tokens_per_second": statistics.median(
-                        r["tokens_per_second"] for r in results
-                    ),
-                }
+        try:
+            reference = path.is_dir()
+            read = read_reference if reference else read_fox
+            first, rows, config = read(path)
+            current, result = summarize(rows, config)
+            if not 0 < first <= rows[1]["train_seconds"]:
+                raise ValueError("Invalid first update time")
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            parser.error(f"{path}: {exc}")
+        if workload is not None and current != workload:
+            parser.error(
+                "Match the preset, precision, tokens per update and evaluation schedule"
             )
+        workload = current
+        lengths = config.get("train_tokens"), config.get("validation_tokens")
+        if None not in lengths:
+            if corpus is not None and corpus != lengths:
+                parser.error("Runs have different train or validation split lengths")
+            corpus = lengths
+        engine = "nanoGPT" if reference else "Fox"
+        variants.add(
+            (engine, config["device"], config["batch_size"], config["settings"])
         )
+        results.append(
+            dict(run=str(path), engine=engine, first_update_seconds=first, **result)
+        )
+    for result in results:
+        print(json.dumps(result))
+    if len(variants) > 1:
+        print(
+            "Showing individual runs because implementations, devices or settings differ.",
+            file=sys.stderr,
+        )
+    elif len(results) > 1:
+        gpt2 = workload[0]
+        summary = {"runs": len(results)}
+        if not gpt2:
+            summary.update(
+                hits=sum(r["first_step"] is not None for r in results),
+                median_seconds_at_1750=statistics.median(
+                    r["seconds_at_1750"] for r in results
+                ),
+            )
+        summary["median_tokens_per_second"] = statistics.median(
+            r["tokens_per_second"] for r in results
+        )
+        print(json.dumps(summary))
 
 
 if __name__ == "__main__":
