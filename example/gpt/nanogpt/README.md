@@ -39,3 +39,17 @@ read every loss and wait for completion at the end of each interval.
 - Set `-seed` to change initialization, sampled windows and dropout. Fox and
   PyTorch use different random streams and floating-point kernels. Their
   curves will differ even with the same seed.
+
+## Check the saved model
+
+```sh
+opam exec -- _build/default/example/gpt/nanogpt/run/train.exe \
+  -cuda -resume best.fox -eval-only
+```
+
+The checkpoint contains weights, AdamW moments, the completed update number
+and the seed. Reuse the original batch size, evaluation interval, number of
+evaluation batches and precision to draw the same windows and compare losses.
+Different GPU kernels may round differently. Omit `-eval-only` to continue
+the original schedule. The saved seed takes precedence over `-seed`, and
+`-steps` is the total number of updates including those already completed.

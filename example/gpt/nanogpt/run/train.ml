@@ -20,9 +20,23 @@ let read_loss loss =
       value)
 ;;
 
-let train ~cuda ~bf16 ~steps ~batch_size ~eval_iters ~eval_interval ~seed ~checkpoint =
+let train
+  ~cuda
+  ~bf16
+  ~steps
+  ~batch_size
+  ~eval_iters
+  ~eval_interval
+  ~seed
+  ~checkpoint
+  ~resume
+  ~eval_only
+  =
   if List.exists [ steps; batch_size; eval_iters; eval_interval ] ~f:(fun x -> x <= 0)
   then invalid_arg "Step, batch and evaluation counts must be positive";
+  if eval_only && Option.is_none resume then invalid_arg "-eval-only requires -resume";
+  if eval_only && Option.is_some checkpoint
+  then invalid_arg "-eval-only cannot save a checkpoint";
   let started = now () in
   let client =
     match cuda with
@@ -45,6 +59,14 @@ let train ~cuda ~bf16 ~steps ~batch_size ~eval_iters ~eval_interval ~seed ~check
     |> Value_tree.flatten
     |> List.sum (module Int) ~f:(fun x -> Tensor.length (Value.to_tensor_exn x))
   in
+  let initial = init params in
+  let ~step:start, ~seed, ~state =
+    match resume with
+    | None -> ~step:0, ~seed, ~state:initial
+    | Some path -> Fox_checkpoint.load_exn (module State) ~path ~like:initial
+  in
+  let steps = if eval_only then start else steps in
+  if start > steps then invalid_arg "-steps is earlier than the saved update";
   print_s
     [%message
       "nanoGPT"
@@ -54,10 +76,11 @@ let train ~cuda ~bf16 ~steps ~batch_size ~eval_iters ~eval_interval ~seed ~check
         ~device:(Openxla.Client.device_kind client : string)
         (bf16 : bool)
         (batch_size : int)
+        (start : int)
         (steps : int)
         (eval_interval : int)
         (eval_iters : int)];
-  let state = ref (init params |> Gpt.Device_state.upload (module State) ~client) in
+  let state = ref (state |> Gpt.Device_state.upload (module State) ~client) in
   let update =
     Fox.jit
       ~client
@@ -90,7 +113,8 @@ let train ~cuda ~bf16 ~steps ~batch_size ~eval_iters ~eval_interval ~seed ~check
   in
   let training_s = ref 0. in
   let best = ref Float.infinity in
-  let validate ~step ~round =
+  let validate ~step =
+    let round = Int.round_up step ~to_multiple_of:eval_interval / eval_interval in
     let train = estimate `Train ~round in
     let validation = estimate `Validation ~round in
     let elapsed = now () -. started in
@@ -104,7 +128,7 @@ let train ~cuda ~bf16 ~steps ~batch_size ~eval_iters ~eval_interval ~seed ~check
     if Float.(validation < !best)
     then (
       best := validation;
-      if step > 0
+      if step > start
       then
         Option.iter checkpoint ~f:(fun path ->
           Fox_checkpoint.save (module State) ~path ~step ~seed !state))
@@ -114,27 +138,23 @@ let train ~cuda ~bf16 ~steps ~batch_size ~eval_iters ~eval_interval ~seed ~check
       Queue.iter pending ~f:Fox_jit.release;
       List.iter (leaves !state) ~f:Fox_jit.release)
     ~f:(fun () ->
-      validate ~step:0 ~round:0;
+      validate ~step:start;
       let last = ref 0. in
       let record loss = last := loss in
       let origin = ref (now ()) in
-      for step = 1 to steps do
+      for step = start + 1 to steps do
         let windows = batch ~seed ~step ~split:`Train in
         let inputs = Batch.create ~seed ~step ~windows in
         let ~state:next, ~loss = update !state inputs in
         state := next;
         submit loss ~f:record;
         let report = step % eval_interval = 0 || step = steps in
-        if step = 1 || step % 50 = 0 || report
+        if step = start + 1 || step % 50 = 0 || report
         then (
           drain ~f:record;
           training_s := !training_s +. now () -. !origin;
           printf "update step=%d loss=%.6f training_s=%.6f\n%!" step !last !training_s;
-          if report
-          then
-            validate
-              ~step
-              ~round:(Int.round_up step ~to_multiple_of:eval_interval / eval_interval);
+          if report then validate ~step;
           origin := now ())
       done;
       printf "best_validation=%.8f elapsed_s=%.6f\n%!" !best (now () -. started))
@@ -164,6 +184,13 @@ let command =
          "-seed"
          (optional_with_default 1337 int)
          ~doc:"N Initialization and sampling seed"
+     and resume =
+       flag
+         "-resume"
+         (optional string)
+         ~doc:"PATH Restore parameters, moments, step and seed"
+     and eval_only =
+       flag "-eval-only" no_arg ~doc:" Evaluate a restored checkpoint without training"
      and checkpoint = flag "-checkpoint" (optional string) ~doc:"PATH Save best state" in
      fun () ->
        train
@@ -174,7 +201,9 @@ let command =
          ~eval_iters
          ~eval_interval
          ~seed
-         ~checkpoint)
+         ~checkpoint
+         ~resume
+         ~eval_only)
 ;;
 
 let () = Command_unix.run command
