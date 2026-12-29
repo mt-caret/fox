@@ -41,10 +41,11 @@ def read_fox(log):
 def read_reference(directory):
     meta = json.loads((directory / "summary.json").read_text())
     config = meta["config"]
-    if (config["batch_size"], config["block_size"], config["eval_iters"]) != (
-        64,
-        256,
-        200,
+    if (
+        config["batch_size"] != 64
+        or config["block_size"] != 256
+        or config["gradient_accumulation_steps"] != 1
+        or config["eval_iters"] != 200
     ):
         raise ValueError("Expected the standard Shakespeare configuration")
     with (directory / "curve.csv").open() as file:

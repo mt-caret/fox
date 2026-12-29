@@ -38,6 +38,37 @@ of the training and validation splits, starting at step zero and continuing
 every 250 updates through step 5,000. nanoGPT takes one more optimizer step
 after its last evaluation. The curve ends when that evaluation finishes.
 
+## Run the 124M OpenWebText reference
+
+Pass the directory containing the same little-endian uint16 `train.bin`
+and `val.bin` files used by Fox. The runner links only these two files
+into a temporary checkout. Use the checkout, environment and fresh caches
+from the command above. This short run uses the full effective batch.
+
+```sh
+python -u benchmarks/nanogpt/reference.py "$work/nanoGPT" \
+  --openwebtext /path/to/corpus --output "$work/gpt2" \
+  --steps 20 --eval-interval 10 --eval-iters 5
+```
+
+The [upstream GPT-2 recipe](https://github.com/karpathy/nanoGPT/blob/3adf61e154c3fe3fca428ad6bc3818b27a3b8291/config/train_gpt2.py)
+uses a 1,024-token context, a padded 50,304-token vocabulary and zero dropout.
+On one GPU the runner accumulates 40 microbatches of 12 sequences before
+clipping gradients and applying AdamW. This gives the same 491,520 training
+tokens per update as eight GPUs doing five microbatches each. For less
+device memory, keep `--batch-size` times `--gradient-accumulation-steps` at
+480, for example `--batch-size 4 --gradient-accumulation-steps 120`.
+Changing the microbatch size also changes the number of tokens per
+evaluation batch.
+
+The defaults are 600,000 updates and 200 evaluation batches per split
+every 1,000 updates. Shortening the run leaves the 2,000-update warmup
+and 600,000-update schedule intact. Pick a multiple of the evaluation
+interval and include at least two intervals to measure steady throughput.
+Training uses `torch.compile` with Bfloat16 autocast and no W&B logging.
+OpenWebText checkpoints overwrite `ckpt.pt` after every evaluation
+except step zero. Allow about 1.5 GB for that file.
+
 ## Read the results
 
 - `curve.csv` records unrounded losses. At each evaluation, `wall_seconds`
@@ -46,11 +77,16 @@ after its last evaluation. The curve ends when that evaluation finishes.
   preparation using an already downloaded corpus. `train_seconds` counts
   only training intervals and includes first-update compilation.
 - `summary.json` records the best validation row, the first measured row at
-  or below 1.4697 (null for no hit), first evaluation and update times, GPU,
-  software versions and training config. `steady_train_tokens_per_second`
-  drops the first training interval. `peak_bytes` is the peak live tensor
-  memory PyTorch reports through each evaluation.
-- Upstream writes `ckpt.pt` when validation improves after step zero.
+  or below 1.4697 for Shakespeare (null for no hit), first evaluation and
+  update times, GPU, software versions and training config.
+  `steady_train_tokens_per_second` drops the first training interval.
+  `peak_bytes` is the peak live tensor memory PyTorch reports through each
+  evaluation.
+- For OpenWebText, `corpus_tokens` records both split lengths and the
+  runner omits the Shakespeare loss threshold. Keep the corpus revision
+  and split alongside each result, especially for a subset of OpenWebText.
+- For Shakespeare, upstream writes `ckpt.pt` when validation improves
+  after step zero.
 
 The timer uses CPython line events on the top-level training loop, with
 CUDA synchronization at evaluation boundaries and after the first update.
