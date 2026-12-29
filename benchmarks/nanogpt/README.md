@@ -69,6 +69,30 @@ Training uses `torch.compile` with Bfloat16 autocast and no W&B logging.
 OpenWebText checkpoints overwrite `ckpt.pt` after every evaluation
 except step zero. Allow about 1.5 GB for that file.
 
+## Isolate attention and optimizer costs
+
+Use the following short runs to compare steady training rates with
+`torch.compile` enabled throughout. Keep batch size, dropout, compilation
+mode and the measurement schedule the same. Compare multiple trials in
+alternating order.
+
+```sh
+for operation in stock sdpa fused-adamw; do
+  set --
+  if [ "$operation" != stock ]; then set -- --ablate "$operation"; fi
+  python -u benchmarks/nanogpt/reference.py "$work/nanoGPT" \
+    --output "$work/$operation" --steps 400 --eval-interval 200 --eval-iters 2 "$@"
+done
+```
+
+`--ablate sdpa` selects nanoGPT’s explicit masked attention branch.
+`--ablate fused-adamw` lets PyTorch choose its regular AdamW implementation.
+Pass both flags to select both fallbacks. The runner enables these branches
+only in a temporary copy after checking the pinned sources. It records the
+changes under `ablations` in `summary.json`. The standard Shakespeare
+summary rejects these diagnostic runs. Different attention implementations
+can draw different dropout masks, so use these runs to measure speed.
+
 ## Read the results
 
 - `curve.csv` records unrounded losses. At each evaluation, `wall_seconds`
