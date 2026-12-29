@@ -51,14 +51,24 @@ let%fox layer_norm
   (x : (Value.t[@shape prefix @ [ width ]]))
   : (Value.t[@shape prefix @ [ width ]])
   =
-  if Iarray.last_exn (Value.dims x) = 0
-  then invalid_arg "Fox_nn.layer_norm: expected a nonempty feature axis";
+  let width = Iarray.last_exn (Value.dims x) in
+  if width = 0 then invalid_arg "Fox_nn.layer_norm: expected a nonempty feature axis";
   let eps = Value.scalar_like x eps in
   let rounded = Value.to_float_exn eps in
   if not (Float.is_finite rounded && Float.(rounded > 0.))
   then invalid_arg "Fox_nn.layer_norm: eps must be finite and positive";
   let expand = Value.broadcast ~dims:(Value.dims x) in
-  let mean v = Value.mean v ~dims:(`Just [ -1 ]) ~keep_dims:true in
+  (* Keep the reciprocal visible to the compiler so it can fuse the row reductions. As in
+     Value.mean, accumulate Bfloat16 in Float32 and round only the mean. *)
+  let reciprocal = 1. /. Float.of_int width in
+  let mean v =
+    let reduce v =
+      Value.scale (Value.sum v ~dims:(`Just [ -1 ]) ~keep_dims:true) reciprocal
+    in
+    match (Value.shape v).type_ with
+    | T Bfloat16 -> Value.cast (reduce (Value.cast v Float32)) Bfloat16
+    | T Float32 | T Float | T Int64 | T Bool -> reduce v
+  in
   let centered = Value.sub x (expand (mean x)) in
   let variance = mean (Value.mul centered centered) in
   let eps = Value.broadcast eps ~dims:(Value.dims variance) in

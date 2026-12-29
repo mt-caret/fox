@@ -27,7 +27,8 @@ val%fox embedding
 
 (** Normalize each row over the last axis, using population variance and [eps] (default
     1e-5) inside the square root. Optional gain and bias are vectors matching the last
-    axis. *)
+    axis. Both means multiply the sum by a rounded reciprocal of the feature count. This
+    can differ from [Value.mean] by rounding, especially for nearly constant rows. *)
 val%fox layer_norm
   :  ?eps:(float[@static])
   -> (unit[@static])
