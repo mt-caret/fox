@@ -37,6 +37,8 @@ module type S = sig
 
   (** Backend-specific primitives used by higher-level layers and transformations. *)
   module For_backend : sig
+    val online_log_softmax : t -> t
+
     val fused_attention
       :  t
       -> seed:t

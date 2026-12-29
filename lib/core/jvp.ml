@@ -150,6 +150,15 @@ let handle t ~f =
               | Some tangent -> Value.cast tangent type_
               | None ->
                 Value.broadcast (Value.scalar_like primal 0.) ~dims:(Value.dims primal)))
+      | Online_log_softmax input ->
+        Option.map input.tangent ~f:(fun dx ->
+          let dx = Value.cast dx Float32 in
+          let mean =
+            Value.mul (Value.exp primal) dx
+            |> Value.sum ~dims:(`Just [ -1 ]) ~keep_dims:true
+            |> Value.broadcast ~dims:(Value.dims primal)
+          in
+          Value.sub dx mean)
       | Fused_attention { qkv; seed; rate; pass = `Forward } ->
         (* The CUDA primitive only supplies a pullback. Preserve the linear map as an
            equation and let reverse mode transpose it before lowering. *)

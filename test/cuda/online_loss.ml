@@ -1,0 +1,87 @@
+open! Core
+open! Fox_core
+module Sparse = Fox_loss.Sparse
+
+let compare_result name ~expected ~actual =
+  let as_f32 x =
+    eval ~f:(fun () -> Value.cast x Float32) |> Value.to_typed_tensor_exn Float32
+  in
+  let expected = as_f32 expected in
+  let actual = as_f32 actual in
+  let dims = Tensor.Typed.dims expected in
+  if not ([%equal: int iarray] dims (Tensor.Typed.dims actual))
+  then raise_s [%message "Unexpected loss shape" (name : string) (dims : int iarray)];
+  Tensor.Typed.iteri expected ~f:(fun index expected ->
+    let actual = Tensor.Typed.get actual index in
+    if not
+         Float32.(
+           equal actual expected
+           || (is_nan actual && is_nan expected)
+           || abs (actual - expected) <= 1e-5s + (1e-5s * abs expected))
+    then
+      raise_s
+        [%message
+          "Online cross entropy mismatch"
+            (name : string)
+            (dims : int iarray)
+            (index : int iarray)
+            (expected : Float32.t)
+            (actual : Float32.t)])
+;;
+
+let check client ~classes ~targets ~logit =
+  let values f =
+    Tensor.init
+      Bfloat16
+      ~dims:[: Iarray.length targets; classes :]
+      ~f:(fun index -> Bfloat16.of_float (f ~row:index.:(0) ~col:index.:(1)))
+    |> Value.of_tensor
+  in
+  let logits = values logit in
+  let tangents = values (fun ~row ~col -> Float.of_int (((row + col) % 7) - 3)) in
+  let targets = Value.indices targets in
+  let run ~online =
+    let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+      match online with
+      | true -> (Sparse.online_cross_entropy ~ignore_index:(-1) () [@fox]) ~targets x
+      | false ->
+        (Sparse.cross_entropy ~ignore_index:(-1) () [@fox])
+          ~targets
+          (Value.cast x Float32)
+    in
+    let push = Fox.jit ~client ~result:`Host (Fox.jvp (Fox.grad_and_value loss)) in
+    push logits ~tangents
+  in
+  let ~value:(~value, ~gradient), ~tangent:(~value:slope, ~gradient:hvp) =
+    run ~online:true
+  in
+  let ~value:(~value:y, ~gradient:g), ~tangent:(~value:dy, ~gradient:dg) =
+    run ~online:false
+  in
+  compare_result "loss" ~expected:y ~actual:value;
+  compare_result "gradient" ~expected:g ~actual:gradient;
+  compare_result "directional derivative" ~expected:dy ~actual:slope;
+  compare_result "Hessian-vector product" ~expected:dg ~actual:hvp
+;;
+
+let run client =
+  let tied ~row:_ ~col:_ = 1e30 in
+  check client ~classes:3 ~targets:[: 2; -1; 0 :] ~logit:tied;
+  check client ~classes:65 ~targets:[: -1; -1 :] ~logit:tied;
+  check client ~classes:7 ~targets:[: 1; 0; 2 :] ~logit:(fun ~row ~col ->
+    match row, col with
+    | 0, 0 -> Float.infinity
+    | 1, _ -> Float.neg_infinity
+    | 2, 3 -> Float.nan
+    | _ -> 0.);
+  (* The maximum first appears in the last partial tile. A tile of negative infinities
+     before it must not poison a row with a finite normalizer. *)
+  check client ~classes:8195 ~targets:[: 8194; 4097 :] ~logit:(fun ~row ~col ->
+    if row = 0 && col < 4096
+    then Float.neg_infinity
+    else if col >= 8192
+    then 9.
+    else Float.of_int (col % 5));
+  check client ~classes:50304 ~targets:[: 50256; 0 :] ~logit:(fun ~row ~col ->
+    Float.of_int ((row + col) % 11) -. 5.)
+;;
