@@ -131,6 +131,21 @@ let check_bfloat16 client =
   check (run (fun x -> grad' ~x ~f:wide_dot)) ~expected:(vector [ 2.; 2.03125 ])
 ;;
 
+let check_bfloat16_gemm client =
+  let%fox product (x : (Value.t[@shape [ m; k ]])) : (Value.t[@shape [ m; m ]]) =
+    Value.matmul x (Value.transpose x)
+  in
+  (* A running BF16 sum of ones stalls at 256. The output can round to BF16 only after the
+     full dot product has accumulated in Float32. *)
+  let fill ~columns x =
+    Tensor.Typed.create Bfloat16 ~dims:[: 64; columns :] (Bfloat16.of_float x)
+    |> Value.of_typed_tensor
+  in
+  let run = Fox.jit ~client ~result:`Host product in
+  let expected = fill ~columns:64 1024. |> Value.to_tensor_exn in
+  check (run (fill ~columns:1024 1.)) ~expected
+;;
+
 let check_numeric client ~matmul ~expected =
   let f x =
     grad_and_value' ~x ~f:(fun x ->
@@ -214,6 +229,7 @@ let () =
   Attention.run client;
   check_highest client;
   check_bfloat16 client;
+  check_bfloat16_gemm client;
   check_numeric
     client
     ~matmul:(fun x w -> Value.matmul ~precision:`Highest x w)

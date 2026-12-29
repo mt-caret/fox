@@ -516,13 +516,17 @@ let lower ~cuda (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
            | Lt -> Openxla.Op.lt a b)
         | Select { mask = mask, _; on_true = on_true, _; on_false = on_false, _ } ->
           Openxla.Op.select ~mask ~on_true ~on_false
-        | Matmul { lhs = a, shape; rhs = b, _; precision; out_type } ->
-          (match Shape.type_ shape with
-           | T Bfloat16 ->
-             let product = Openxla.Op.matmul_f32 ~precision a b in
-             (match out_type with
-              | Some (T Float32) -> product
-              | _ -> Openxla.Op.convert product BF16)
+        | Matmul { lhs = a, lhs; rhs = b, rhs; precision; out_type } ->
+          (match Shape.type_ lhs, out_type with
+           | T Bfloat16, Some (T Float32) -> Openxla.Op.matmul_f32 ~precision a b
+           | T Bfloat16, _ ->
+             (* CUDA matrix GEMMs accumulate in Float32 and can round directly into the
+                destination. A separate convert can materialize an entire Float32
+                activation. Keep the explicit accumulator for vectors, batches and CPU. *)
+             let matrix shape = Iarray.length (Shape.dims shape) = 2 in
+             if cuda && matrix lhs && matrix rhs
+             then Openxla.Op.matmul ~precision a b
+             else Openxla.Op.convert (Openxla.Op.matmul_f32 ~precision a b) BF16
            | _ -> Openxla.Op.matmul ~precision a b)
         | Transpose (a, shape) ->
           let rank = Iarray.length (Shape.dims shape) in
