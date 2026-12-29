@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 11
+#define OX_ABI_VERSION 12
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -106,6 +106,8 @@ typedef struct {
                      int count, void **outputs);
   int (*dynamic_update_slice)(void *operand, void *update, void *const *starts,
                               int count, void **out);
+  int (*cudnn_attention)(double rate, int backward, void *const *operands, int count,
+                         void **outputs);
 } ox_api;
 
 #ifdef __cplusplus

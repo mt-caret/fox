@@ -38,7 +38,10 @@ def main():
             raise SystemExit(f"Prepared configuration is stale. Run {prepare} again.")
         source = work / "xla"
         copy_source(source)
-        if not cuda:
+        if cuda:
+            run(["patch", "--batch", "--forward", "-p1", "--fuzz=0",
+                 "-i", str(NATIVE / "packed-attention.patch")], cwd=source)
+        else:
             overlay_adapter(source)
         command = [*bazel_command(prepared / "bazel", work, "build", config),
                    "--repository_disable_download", config["target"]]

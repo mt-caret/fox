@@ -324,6 +324,49 @@ module Op = struct
   let optimization_barrier = Raw.unary 15
   let optimization_barrier_many = Raw.optimization_barrier_many
 
+  module Cudnn_attention = struct
+    type op = t
+    type dropout = rate:float * seed:op
+
+    type t =
+      { qkv : op
+      ; dropout : dropout option
+      ; output : op
+      ; stats : op
+      }
+
+    let forward ?dropout qkv =
+      let results =
+        match dropout with
+        | None -> Raw.cudnn_attention ~backward:false ~rate:0. (stack_ [: qkv :])
+        | Some (~rate, ~seed) ->
+          if not Float.(rate > 0. && rate < 1.)
+          then invalid_arg "Openxla: dropout rate must be strictly between zero and one";
+          Raw.cudnn_attention ~backward:false ~rate (stack_ [: qkv; seed :])
+      in
+      { qkv; dropout; output = results.:(0); stats = results.:(1) }
+    ;;
+
+    let output t = t.output
+
+    let backward { qkv; dropout; output; stats } ~cotangent =
+      let results =
+        match dropout with
+        | None ->
+          Raw.cudnn_attention
+            ~backward:true
+            ~rate:0.
+            (stack_ [: qkv; stats; cotangent; output :])
+        | Some (~rate, ~seed) ->
+          Raw.cudnn_attention
+            ~backward:true
+            ~rate
+            (stack_ [: qkv; stats; cotangent; output; seed :])
+      in
+      results.:(0)
+    ;;
+  end
+
   let sigmoid x =
     (match Shape.element_type (shape x) with
      | F16 | BF16 | F32 | F64 -> ()

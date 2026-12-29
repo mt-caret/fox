@@ -35,6 +35,7 @@
   ../tools/common.py
   pins.json
   build-flags.json
+  packed-attention.patch
   cuda-flags.json
   (source_tree ../vendor/openxla)
   ../prepared/cuda/bundle.tar

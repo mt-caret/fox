@@ -462,6 +462,24 @@ let dot ~precision ~batched ~f32_output lhs rhs =
      : op value)]
 ;;
 
+let cudnn_attention ~backward ~rate (operands @ local) =
+  [%c.alloc
+    ({|
+    CAMLlocal1(outputs);
+    int backward = Bool_val(%{backward:bool value});
+    int count = backward ? 1 : 2;
+    mlsize_t n = Wosize_val(%{operands:op iarray local_value});
+    if (n > INT_MAX) caml_invalid_argument("Openxla: too many attention operands");
+    outputs = allocate_ops(count);
+    void **args = tuple_storage(%{operands}, Atom(0), count);
+    void **out = args + n;
+    int status = api->cudnn_attention(Double_val(%{rate:float value}), backward, args, n, out);
+    finish_tuple(status, args, out, outputs);
+    CAMLreturn(outputs);
+  |}
+     : op iarray value)]
+;;
+
 let unary operation operand =
   [%c.alloc
     ({|

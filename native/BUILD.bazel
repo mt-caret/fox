@@ -11,6 +11,7 @@ cc_binary(
         "//xla/hlo/ir:hlo",
         "//xla:literal",
         "//xla:shape_util",
+        "//xla/service/gpu:backend_configs_cc",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_api",
         "//xla/pjrt/c_api_client:pjrt_c_api_client",

@@ -50,6 +50,7 @@ val scalar_s64 : builder -> i64 -> op
 val scalar_pred : builder -> bool -> op
 val binary : int -> op -> op -> op
 val dot : precision:int -> batched:bool -> f32_output:bool -> op -> op -> op
+val cudnn_attention : backward:bool -> rate:float -> op iarray @ local -> op iarray
 val unary : int -> op -> op
 val optimization_barrier_many : op iarray @ local -> op iarray
 val select : op -> op -> op -> op

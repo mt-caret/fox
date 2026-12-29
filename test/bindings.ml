@@ -408,6 +408,31 @@ let fox_graph client =
   done
 ;;
 
+let invalid_attention () =
+  let module A = Op.Cudnn_attention in
+  let builder = Builder.create "invalid_attention" in
+  let parameter ~index type_ dims =
+    Op.parameter builder ~index (Shape.create_iarray type_ dims)
+  in
+  let dims = [: 1; 64; 3; 2; 64 :] in
+  let qkv = parameter ~index:0 BF16 dims in
+  let wrong_type = parameter ~index:1 F32 dims in
+  let wrong_count = parameter ~index:2 BF16 [: 1; 64; 2; 2; 64 :] in
+  let wrong_depth = parameter ~index:3 BF16 [: 1; 64; 3; 2; 7 :] in
+  List.iter [ wrong_type; wrong_count; wrong_depth ] ~f:(fun x ->
+    expect_error (fun () -> ignore (A.forward x)));
+  let seed = Op.scalar_s64 builder #1L in
+  (* These two rates fall in (0,1) but round to 0 or 1 at cuDNN precision. *)
+  List.iter
+    [ 1e-80; 1. -. 1e-12 ]
+    ~f:(fun rate ->
+      expect_error (fun () -> ignore (A.forward ~dropout:(~rate, ~seed) qkv)));
+  let seed = parameter ~index:4 S64 [: 1 :] in
+  expect_error (fun () -> ignore (A.forward ~dropout:(~rate:0.2, ~seed) qkv));
+  let call = A.forward qkv in
+  expect_error (fun () -> ignore (A.backward call ~cotangent:qkv))
+;;
+
 let invalid_graphs () =
   let dims = [| 2; 3 |] in
   let s = Shape.create Element_type.F32 dims in
@@ -596,6 +621,7 @@ let () =
       ; ("math functions", fun () -> math client)
       ; ("Fox-style graph and HLO", fun () -> fox_graph client)
       ; "invalid graphs", invalid_graphs
+      ; "invalid packed attention", invalid_attention
       ; "native lifetimes and concurrent execution", lifetimes_and_threads
       ]
     in
@@ -604,6 +630,7 @@ let () =
       | false -> tests
       | true ->
         ("device memory release", fun () -> Ownership.device_memory client)
+        :: ("cuDNN causal attention", fun () -> Attention.run client)
         :: ( "cross-backend compilation and GPU concurrency"
            , fun () -> cross_backend client )
         :: tests
