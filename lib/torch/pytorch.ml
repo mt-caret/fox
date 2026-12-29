@@ -31,6 +31,7 @@ let of_tensor (tensor : Tensor.t) : Torch.Tensor.t =
 ;;
 
 let to_tensor (t : Torch.Tensor.t) : Tensor.t =
+  let t = Torch.Tensor.to_device t ~device:Cpu in
   let of_uint8_tensor t =
     Torch.Tensor.to_bigarray t ~kind:Bigarray.char
     |> Tensor.Private.of_char_bigarray
@@ -113,14 +114,16 @@ module Eval = struct
     in
     (* Torch's amax and amin reject empty slices. Fill them with the same identities as
        the eager and OpenXLA reductions. *)
-    let empty_reduction identity integer_identity =
+    let empty_reduction ~like identity integer_identity =
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
       let scalar =
         match out.type_ with
         | T Int64 -> of_tensor (Tensor.of_lit Int64 integer_identity)
         | _ -> of_float ~type_:(Type.Packed.float_exn out.type_) identity
       in
-      Tt.broadcast_to scalar ~size:(Iarray.to_list out.dims)
+      Tt.broadcast_to
+        (Tt.to_device scalar ~device:(Tt.device like))
+        ~size:(Iarray.to_list out.dims)
     in
     match op with
     | Axis_index -> of_tensor (Tensor.of_lit Int64 0L)
@@ -132,7 +135,9 @@ module Eval = struct
     | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
     | Fused_layer_norm _ -> invalid_arg "Fox.fused_layer_norm: requires a CUDA jit"
     | Random_bits { key; dims } ->
-      let constant x = of_tensor (Tensor.of_lit Int64 x) in
+      let constant x =
+        of_tensor (Tensor.of_lit Int64 x) |> Tt.to_device ~device:(Tt.device key)
+      in
       let shift_right_logical x n =
         (* Torch sign-extends right shifts. Discard those high bits. *)
         Tt.bitwise_right_shift_tensor_scalar x (Torch.Scalar.int n)
@@ -170,7 +175,9 @@ module Eval = struct
          let high = Tt.ge_tensor value (Tt.of_double0 0x1p63) in
          let invalid = Tt.logical_or (Tt.isnan value) (Tt.logical_or low high) in
          let safe = Tt.where_self ~condition:invalid (Tt.zeros_like value) value in
-         let fill x = of_tensor (Tensor.of_lit Int64 x) in
+         let fill x =
+           of_tensor (Tensor.of_lit Int64 x) |> Tt.to_device ~device:(Tt.device value)
+         in
          Tt.where_self
            ~condition:high
            (fill Int64.max_value)
@@ -187,7 +194,7 @@ module Eval = struct
       let index = clamped_indices indices ~size |> Tt.reshape ~shape:(Tt.shape indices) in
       let out = Iarray.set (dims indices) dim size in
       Tt.scatter_add
-        (Tt.zeros ~kind:(Tt.kind value) (Iarray.to_list out))
+        (Tt.zeros ~kind:(Tt.kind value) ~device:(Tt.device value) (Iarray.to_list out))
         ~dim
         ~index
         ~src:value
@@ -231,11 +238,11 @@ module Eval = struct
       Tt.sum_dim_intlist value ~dim:(Some dim) ~keepdim:keep_dims ~dtype:(Tt.kind value)
     | Max { value; dims; keep_dims } ->
       if List.mem (Tt.shape value) 0 ~equal:Int.equal
-      then empty_reduction Float.neg_infinity Int64.min_value
+      then empty_reduction ~like:value Float.neg_infinity Int64.min_value
       else Tt.amax value ~dim:(reduction_axes value dims) ~keepdim:keep_dims
     | Min { value; dims; keep_dims } ->
       if List.mem (Tt.shape value) 0 ~equal:Int.equal
-      then empty_reduction Float.infinity Int64.max_value
+      then empty_reduction ~like:value Float.infinity Int64.max_value
       else Tt.amin value ~dim:(reduction_axes value dims) ~keepdim:keep_dims
     | Broadcast { value; dims } -> Tt.broadcast_to value ~size:(Iarray.to_list dims)
     | Reshape { value; dims } -> Tt.reshape value ~shape:(Iarray.to_list dims)
@@ -251,7 +258,10 @@ module Eval = struct
       let index = clamped_indices indices ~size in
       let update_dims = Iarray.set out.dims dim (List.hd_exn (Tt.shape index)) in
       Tt.index_add
-        (Tt.zeros ~kind:(Tt.kind value) (Iarray.to_list out.dims))
+        (Tt.zeros
+           ~kind:(Tt.kind value)
+           ~device:(Tt.device value)
+           (Iarray.to_list out.dims))
         ~dim
         ~index
         ~source:(Tt.reshape value ~shape:(Iarray.to_list update_dims))
@@ -280,4 +290,37 @@ let handle ~f =
     |> Op.eval (module Backend)
     |> to_tensor
     |> Value.of_tensor)
+;;
+
+module Storage = struct
+  type t = { tensor : Torch.Tensor.t @@ global }
+
+  let backend =
+    Value.Private.Backend.create
+      ~shape:(fun t -> Eval.shape t.tensor)
+      ~download:(fun t -> to_tensor t.tensor)
+  ;;
+
+  let wrap tensor = Value.Private.of_buffer backend { tensor }
+
+  let tensor ~device value =
+    match Value.Private.buffer backend value with
+    | None -> Value.to_tensor_exn value |> of_tensor |> Torch.Tensor.to_device ~device
+    | Some { tensor } ->
+      if not (Torch.Device.equal (Torch.Tensor.device tensor) device)
+      then invalid_arg "Fox Torch: tensor belongs to a different device";
+      tensor
+  ;;
+end
+
+let device_put ~device value = Storage.tensor ~device value |> Storage.wrap
+
+let device value =
+  Option.map (Value.Private.buffer Storage.backend value) ~f:(fun t ->
+    Torch.Tensor.device t.tensor)
+;;
+
+let handle_on_device ~device ~f =
+  Fox_effect.handle ~f ~handle:(fun op ->
+    Op.map op ~f:(Storage.tensor ~device) |> Eval.eval |> Storage.wrap)
 ;;

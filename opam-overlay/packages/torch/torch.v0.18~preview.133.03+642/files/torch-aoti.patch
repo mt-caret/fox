@@ -1,0 +1,241 @@
+--- a/src/bindings/torch_bindings.ml
++++ b/src/bindings/torch_bindings.ml
+@@ -343,6 +343,12 @@
+         (string @-> int @-> int @-> string @-> returning aoti_runner_cuda)
+     ;;
+
++    let run =
++      foreign
++        "aoti_runner_cuda_run"
++        (aoti_runner_cuda @-> ptr gc_tensor @-> int @-> returning ivalue)
++    ;;
++
+     let run_unit =
+       foreign
+         "aoti_runner_cuda_run_unit"
+--- a/src/torch/aoti_runner.ml
++++ b/src/torch/aoti_runner.ml
+@@ -9,4 +9,5 @@
+   | _ -> failwith "AOTI runner is not yet supported on CPU"
+ ;;
+
++let run = Aoti_runner_cuda.run
+ let run_unit = Aoti_runner_cuda.run_unit
+--- a/src/torch/aoti_runner.mli
++++ b/src/torch/aoti_runner.mli
+@@ -22,6 +22,11 @@
+   -> unit
+   -> t
+
++(** Run the model and return its tensors in output order. For both [run] and
++    [run_unit], inputs must have the exact order, shapes, strides, element types
++    and devices expected by the compiled model. The runner may omit these checks. *)
++val run : t -> Tensor.t list -> Tensor.t list
++
+ (** This runs the model and discards any returned tensors, regardless of how many there
+     are. *)
+ val run_unit : t -> Tensor.t list -> unit
+--- a/src/torch_refcounted/aoti_runner.ml
++++ b/src/torch_refcounted/aoti_runner.ml
+@@ -9,4 +9,5 @@
+   | _ -> failwith "AOTI runner is not yet supported on CPU"
+ ;;
+
++let run = Aoti_runner_cuda.run
+ let run_unit = Aoti_runner_cuda.run_unit
+--- a/src/torch_refcounted/aoti_runner.mli
++++ b/src/torch_refcounted/aoti_runner.mli
+@@ -22,6 +22,11 @@
+   -> unit
+   -> t
+
++(** Run the model and return its tensors in output order. For both [run] and
++    [run_unit], inputs must have the exact order, shapes, strides, element types
++    and devices expected by the compiled model. The runner may omit these checks. *)
++val run : t -> Tensor.t list @ local -> Tensor.t list @ local
++
+ (** This runs the model and discards any returned tensors, regardless of how many there
+     are. *)
+ val run_unit : t -> Tensor.t list @ local -> unit
+--- a/src/wrapper/torch_api.cpp
++++ b/src/wrapper/torch_api.cpp
+@@ -813,7 +813,7 @@
+
+     return new torch::inductor::AOTIModelContainerRunnerCuda(
+         filename, num_concurrent_executions, torch_device.str(), cubin_dir,
+-        true /* run_single_threaded */);
++        false /* run_single_threaded */);
+   })
+   return nullptr;
+ }
+@@ -833,6 +833,18 @@
+       return;)
+ }
+
++ivalue aoti_runner_cuda_run(aoti_runner_cuda r, gc_tensor *inputs_ptr, int ninputs) {
++  PROTECT({
++    std::vector<torch::Tensor> inputs;
++    inputs.reserve(ninputs);
++    for (int i = 0; i < ninputs; ++i)
++      inputs.push_back(tensor_from_ocaml(inputs_ptr[i]));
++    no_runtime_system nosys;
++    return new torch::jit::IValue(r->run(inputs));
++  })
++  return nullptr;
++}
++
+ void aoti_runner_cuda_free(aoti_runner_cuda r) { delete r; }
+ #else
+ aoti_runner_cuda aoti_runner_cuda_load(char *filename, int num_concurrent_executions,
+@@ -850,6 +862,11 @@
+   (void)inputs_ptr;
+   (void)ninputs;
+   caml_failwith("torch: AOTI CUDA runner unavailable in this CPU-only build");
++}
++
++ivalue aoti_runner_cuda_run(aoti_runner_cuda, gc_tensor *, int) {
++  caml_failwith("torch: AOTI CUDA runner unavailable in this CPU-only build");
++  return nullptr;
+ }
+
+ void aoti_runner_cuda_free(aoti_runner_cuda r) { (void)r; }
+--- a/src/wrapper/torch_api.h
++++ b/src/wrapper/torch_api.h
+@@ -134,6 +134,7 @@
+
+ aoti_runner_cuda aoti_runner_cuda_load(char *filename, int num_concurrent_executions,
+                                        int device, char *cubin_dir);
++ivalue aoti_runner_cuda_run(aoti_runner_cuda, gc_tensor *tensors, int ntensors);
+ void aoti_runner_cuda_run_unit(aoti_runner_cuda, gc_tensor *tensors, int ntensors);
+ void aoti_runner_cuda_free(aoti_runner_cuda);
+
+--- a/src/wrapper/wrapper.ml
++++ b/src/wrapper/wrapper.ml
+@@ -564,10 +564,20 @@
+     m
+   ;;
+
++  let run t tensors =
++    let array = CArray.of_list gc_tensor tensors in
++    let outputs = run t (CArray.start array) (CArray.length array) in
++    keep_values_alive tensors;
++    keep_values_alive [ t ];
++    Fun.protect ~finally:(fun () -> C.Ivalue.free outputs) (fun () ->
++      Ivalue.to_tensor_list outputs)
++  ;;
++
+   let run_unit t tensors =
+     let array = CArray.of_list gc_tensor tensors in
+     run_unit t (CArray.start array) (CArray.length array);
+-    keep_values_alive tensors
++    keep_values_alive tensors;
++    keep_values_alive [ t ]
+   ;;
+ end
+
+--- a/src/wrapper/wrapper.mli
++++ b/src/wrapper/wrapper.mli
+@@ -227,5 +227,8 @@
+     -> unit
+     -> t
+
++  (** Run the model and return its tensors in output order. *)
++  val run : t -> Tensor.t list -> Tensor.t list
++
+   val run_unit : t -> Tensor.t list -> unit
+ end
+--- a/src/wrapper_refcounted/torch_api.cpp
++++ b/src/wrapper_refcounted/torch_api.cpp
+@@ -1042,7 +1042,7 @@
+       at::Device torch_device = device_of_int(device);
+       runner = new torch::inductor::AOTIModelContainerRunnerCuda(
+           filename, num_concurrent_executions, torch_device.str(), cubin_dir,
+-          true /* run_single_threaded */);
++          false /* run_single_threaded */);
+     }
+     CAMLreturn(pointer_to_custom_val(runner));
+   })
+@@ -1052,14 +1052,28 @@
+   CAMLparam2(r, inputs_list);
+   PROTECT(
+       std::vector<torch::Tensor> inputs = of_ocaml_tensor_list(inputs_list);
+-      // release the runtime lock because running the aoti kernel could take several ms
++      auto *runner =
++          pointer_of_custom_val<torch::inductor::AOTIModelContainerRunnerCuda>(r);
+       {
+         no_runtime_system nosys;
+-        pointer_of_custom_val<torch::inductor::AOTIModelContainerRunnerCuda>(r)->run(
+-            inputs);
++        runner->run(inputs);
+       }
+-      //
+       CAMLreturn0;)
++}
++
++value aoti_runner_cuda_run(value r, value inputs_list) {
++  CAMLparam2(r, inputs_list);
++  PROTECT({
++    auto inputs = of_ocaml_tensor_list(inputs_list);
++    auto *runner =
++        pointer_of_custom_val<torch::inductor::AOTIModelContainerRunnerCuda>(r);
++    std::vector<torch::Tensor> outputs;
++    {
++      no_runtime_system nosys;
++      outputs = runner->run(inputs);
++    }
++    CAMLreturn(to_ocaml_tensor_list(outputs));
++  })
+ }
+
+ void aoti_runner_cuda_free(value r) {
+@@ -1083,6 +1097,10 @@
+   caml_failwith("torch: AOTI CUDA runner unavailable in this CPU-only build");
+ }
+
++value aoti_runner_cuda_run(value, value) {
++  caml_failwith("torch: AOTI CUDA runner unavailable in this CPU-only build");
++}
++
+ void aoti_runner_cuda_free(value r) { (void)r; }
+ #endif
+
+--- a/src/wrapper_refcounted/torch_api.h
++++ b/src/wrapper_refcounted/torch_api.h
+@@ -126,6 +126,7 @@
+
+ value aoti_runner_cuda_load(const char *filename, int num_concurrent_executions,
+                             int device, const char *cubin_dir);
++value aoti_runner_cuda_run(value runner, value tensors);
+ void aoti_runner_cuda_run_unit(value runner, value tensors);
+ void aoti_runner_cuda_free(value runner);
+
+--- a/src/wrapper_refcounted/wrapper.ml
++++ b/src/wrapper_refcounted/wrapper.ml
+@@ -652,6 +652,16 @@
+     m
+   ;;
+
++  let run t tensors =
++    let tensors =
++      Torch_local_iterators.List.map_local_input ~f:globalize_tensor tensors
++    in
++    [%c.alloc
++      ({| CAMLreturn(aoti_runner_cuda_run(%{t:t value}, %{tensors:Tensor.t list value})); |}
++       : raw_tensor list value)]
++    |> List.map ~f:wrap_managed_tensor
++  ;;
++
+   let run_unit t tensors =
+     let tensors =
+       Torch_local_iterators.List.map_local_input ~f:globalize_tensor tensors
+--- a/src/wrapper_refcounted/wrapper.mli
++++ b/src/wrapper_refcounted/wrapper.mli
+@@ -249,5 +249,8 @@
+     -> unit
+     -> t
+
++  (** Run the model and return its tensors in output order. *)
++  val run : t -> Tensor.t list @ local -> Tensor.t list @ local
++
+   val run_unit : t -> Tensor.t list @ local -> unit
+ end
