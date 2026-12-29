@@ -37,7 +37,8 @@ val%fox layer_norm
   -> (Value.t[@shape prefix @ [ width ]])
   -> (Value.t[@shape prefix @ [ width ]])
 
-(** Normalized attention weights before multiplying by the values. *)
+(** Normalized attention weights before multiplying by the values. For Bfloat16 scores,
+    compute the softmax in Float32 and round the probabilities back to Bfloat16. *)
 val%fox attention_weights
   :  ?precision:(Matmul_precision.t[@static])
   -> ?causal:(bool[@static])

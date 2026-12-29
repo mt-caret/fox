@@ -329,3 +329,23 @@ let%expect_test "layer norm and its gradient at a non-power-of-two width" =
        (-1.22475 0        1.22475))))
     |}]
 ;;
+
+let%expect_test "attention rounds Bfloat16 probabilities after the softmax" =
+  let column xs =
+    Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float)
+    |> Tensor.reshape ~dims:[: List.length xs; 1 :]
+    |> Value.of_tensor
+  in
+  let query = column [ 1. ] in
+  let key = column [ 0.; -0.25 ] in
+  let attention = Fox_nn.attention_weights () in
+  let eager = eval ~f:(fun () -> (attention [@fox]) ~query ~key) in
+  let run = Fox.jit ~result:`Host attention in
+  let jit = run ~query ~key in
+  print_s [%message (eager : Value.t) (jit : Value.t)];
+  [%expect
+    {|
+    ((eager (Tensor ((0.5625 0.4375)) (dims (1 2)) (type_ Bfloat16)))
+     (jit (Tensor ((0.5625 0.4375)) (dims (1 2)) (type_ Bfloat16))))
+    |}]
+;;
