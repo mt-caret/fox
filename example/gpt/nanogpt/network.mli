@@ -1,0 +1,32 @@
+(** Bias-free nanoGPT with trainable normalization gains and a tied language model head. *)
+
+open! Core
+open! Fox_core
+
+module Config : sig
+  type t =
+    { context : int
+    ; width : int
+    ; heads : int
+    ; layers : int
+    ; vocabulary : int
+    ; dropout : float
+    }
+  [@@deriving sexp_of]
+end
+
+type t [@@deriving fox]
+
+(** Initialize Float32 parameters with scaled residual projections. *)
+val create : config:Config.t -> seed:int -> t
+
+(** [key] is a scalar Int64 dropout key. Supply a fresh one at each training step. Omit it
+    for evaluation. [bf16] uses Bfloat16 matrix products while preserving Float32
+    residuals, normalization, logits and parameter gradients. *)
+val%fox forward
+  :  config:(Config.t[@static])
+  -> bf16:(bool[@static])
+  -> ?key:(Value.t[@shape []])
+  -> t
+  -> (Value.t[@shape [ batch; time ]])
+  -> (Value.t[@shape [ batch; time; vocabulary ]])
