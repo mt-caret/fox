@@ -23,7 +23,9 @@ let read_loss loss =
 let train
   ~cuda
   ~bf16
+  ~openwebtext
   ~steps
+  ~log_interval
   ~batch_size
   ~microbatches
   ~eval_iters
@@ -33,10 +35,28 @@ let train
   ~resume
   ~eval_only
   =
+  let preset =
+    match openwebtext with
+    | None -> Preset.Shakespeare
+    | Some _ -> Preset.Gpt2
+  in
+  let choose override ~shakespeare ~gpt2 =
+    let default =
+      match preset with
+      | Shakespeare -> shakespeare
+      | Gpt2 -> gpt2
+    in
+    Option.value override ~default
+  in
+  let steps = Option.value steps ~default:(Preset.steps preset) in
+  let batch_size = choose batch_size ~shakespeare:64 ~gpt2:12 in
+  let microbatches = choose microbatches ~shakespeare:1 ~gpt2:40 in
+  let eval_interval = choose eval_interval ~shakespeare:250 ~gpt2:1000 in
+  let log_interval = choose log_interval ~shakespeare:50 ~gpt2:10 in
   if List.exists
-       [ steps; batch_size; microbatches; eval_iters; eval_interval ]
+       [ steps; batch_size; microbatches; eval_iters; eval_interval; log_interval ]
        ~f:(fun x -> x <= 0)
-  then invalid_arg "Step, batch and evaluation counts must be positive";
+  then invalid_arg "Step, batch, logging and evaluation counts must be positive";
   if eval_only && Option.is_none resume then invalid_arg "-eval-only requires -resume";
   if eval_only && Option.is_some checkpoint
   then invalid_arg "-eval-only cannot save a checkpoint";
@@ -46,16 +66,20 @@ let train
     | true -> Openxla.Client.gpu ()
     | false -> Openxla.Client.cpu ()
   in
-  let data = Nano_data.load_shakespeare () in
-  let config : Network.Config.t =
-    { context = 256
-    ; width = 384
-    ; heads = 6
-    ; layers = 6
-    ; dropout = 0.2
-    ; vocabulary = Nano_data.vocabulary data
-    }
+  let data =
+    match openwebtext with
+    | None -> Nano_data.load_shakespeare ()
+    | Some directory -> Nano_data.load_tokens ~directory
   in
+  let vocabulary = Nano_data.vocabulary data in
+  let config : Network.Config.t =
+    match preset with
+    | Gpt2 ->
+      { context = 1024; width = 768; heads = 12; layers = 12; dropout = 0.; vocabulary }
+    | Shakespeare ->
+      { context = 256; width = 384; heads = 6; layers = 6; dropout = 0.2; vocabulary }
+  in
+  let tokens_per_update = batch_size * microbatches * config.context in
   let params = Network.create ~config ~seed in
   let parameters =
     Network.tree_of_t params
@@ -73,13 +97,17 @@ let train
   print_s
     [%message
       "nanoGPT"
+        (preset : Preset.t)
         (config : Network.Config.t)
+        ~train_tokens:(Nano_data.length data ~split:`Train : int)
+        ~validation_tokens:(Nano_data.length data ~split:`Validation : int)
         (parameters : int)
         (seed : int)
         ~device:(Openxla.Client.device_kind client : string)
         (bf16 : bool)
         (batch_size : int)
         (microbatches : int)
+        (tokens_per_update : int)
         (start : int)
         (steps : int)
         (eval_interval : int)
@@ -139,6 +167,7 @@ let train
       if start < steps
       then
         with_update
+          ~preset
           ~client
           ~config
           ~bf16
@@ -147,6 +176,7 @@ let train
           ~batch:(batch ~seed ~split:`Train)
           ~initial:!state
           ~f:(fun ~update ->
+            let previous = ref start in
             let last = ref 0. in
             let record loss = last := loss in
             for step = start + 1 to steps do
@@ -154,15 +184,19 @@ let train
               state := next;
               submit loss ~f:record;
               let report = step % eval_interval = 0 || step = steps in
-              if step = start + 1 || step % 50 = 0 || report
+              if step = start + 1 || step % log_interval = 0 || report
               then (
                 drain ~f:record;
-                training_s := !training_s +. now () -. !origin;
+                let seconds = now () -. !origin in
+                training_s := !training_s +. seconds;
+                let tokens = (step - !previous) * tokens_per_update in
                 printf
-                  "update step=%d loss=%.6f training_s=%.6f\n%!"
+                  "update step=%d loss=%.6f tokens_per_s=%.1f training_s=%.6f\n%!"
                   step
                   !last
+                  (Float.of_int tokens /. seconds)
                   !training_s;
+                previous := step;
                 if report then validate ~step;
                 origin := now ())
             done)
@@ -172,26 +206,29 @@ let train
 
 let command =
   Command.basic
-    ~summary:"Train nanoGPT on Tiny Shakespeare"
+    ~summary:"Train nanoGPT on Tiny Shakespeare or GPT-2 on OpenWebText"
     (let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Use GPU 0"
      and float32 = flag "-float32" no_arg ~doc:" Use Float32 products"
+     and openwebtext =
+       flag
+         "-openwebtext"
+         (optional string)
+         ~doc:"DIR Use GPT-2 (124M) with train.bin and val.bin"
+     and log_interval =
+       flag "-log-interval" (optional int) ~doc:"N Updates between training reports"
      and steps =
        flag
          "-steps"
-         (optional_with_default 5000 int)
-         ~doc:"N Stop after N updates of the 5000-step schedule"
-     and batch_size =
-       flag "-batch-size" (optional_with_default 64 int) ~doc:"N Windows per batch"
+         (optional int)
+         ~doc:"N Stop after N updates without changing the schedule"
+     and batch_size = flag "-batch-size" (optional int) ~doc:"N Windows per microbatch"
      and microbatches =
        flag
          "-gradient-accumulation-steps"
-         (optional_with_default 1 int)
+         (optional int)
          ~doc:"N Microbatches per optimizer update"
      and eval_interval =
-       flag
-         "-eval-interval"
-         (optional_with_default 250 int)
-         ~doc:"N Steps between evaluations"
+       flag "-eval-interval" (optional int) ~doc:"N Steps between evaluations"
      and eval_iters =
        flag "-eval-iters" (optional_with_default 200 int) ~doc:"N Batches per split"
      and seed =
@@ -211,6 +248,8 @@ let command =
        train
          ~cuda
          ~bf16:(not float32)
+         ~openwebtext
+         ~log_interval
          ~steps
          ~batch_size
          ~microbatches

@@ -11,18 +11,43 @@ module Opt =
       let beta2 = 0.99
     end)
 
+module Gpt2_opt =
+  Fox_optim.Make_with_betas
+    (Network)
+    (struct
+      let beta1 = 0.9
+      let beta2 = 0.95
+    end)
+
 module State = Opt.State
 
 let init = Opt.init
 let state_spec = Fox.Spec.tree (module State)
 
-let rate ~step =
-  (* nanoGPT indexes the cosine schedule from zero, Adam updates from one. *)
-  let step = step - 1 in
-  if step < 100
-  then 1e-3 *. Float.of_int (step + 1) /. 101.
-  else Fox_optim.cosine_decay ~warmup_steps:100 ~steps:5001 ~peak:1e-3 ~final:1e-4 ~step
-;;
+module Preset = struct
+  type t =
+    | Shakespeare
+    | Gpt2
+  [@@deriving sexp_of]
+
+  let steps = function
+    | Shakespeare -> 5000
+    | Gpt2 -> 600_000
+  ;;
+
+  let rate t ~step =
+    (* nanoGPT indexes the cosine schedule from zero, Adam updates from one. *)
+    let step = step - 1 in
+    let ~warmup_steps, ~peak, ~final =
+      match t with
+      | Shakespeare -> ~warmup_steps:100, ~peak:1e-3, ~final:1e-4
+      | Gpt2 -> ~warmup_steps:2000, ~peak:6e-4, ~final:6e-5
+    in
+    if step < warmup_steps
+    then peak *. Float.of_int (step + 1) /. Float.of_int (warmup_steps + 1)
+    else Fox_optim.cosine_decay ~warmup_steps ~steps:(steps t + 1) ~peak ~final ~step
+  ;;
+end
 
 module Batch = struct
   type t =
@@ -50,9 +75,14 @@ module Schedule = struct
     }
   [@@deriving fox]
 
-  let create ~step =
-    let learning_rate = Value.of_float ~type_:Float32 (rate ~step) in
-    let ~first_moment, ~second_moment = Opt.corrections ~type_:Float32 ~step () in
+  let create ~preset ~step =
+    let learning_rate = Value.of_float ~type_:Float32 (Preset.rate preset ~step) in
+    let corrections =
+      match preset with
+      | Shakespeare -> Opt.corrections
+      | Gpt2 -> Gpt2_opt.corrections
+    in
+    let ~first_moment, ~second_moment = corrections ~type_:Float32 ~step () in
     { learning_rate; first_moment; second_moment }
   ;;
 end
@@ -124,6 +154,7 @@ let%fox differentiate
 ;;
 
 let%fox apply
+  ~(preset : (Preset.t[@static]))
   (state : (State.t[@fox.spec state_spec]))
   (gradients : Network.t)
   ({ learning_rate; first_moment; second_moment } : Schedule.t)
@@ -132,7 +163,12 @@ let%fox apply
   let gradients = (Opt.clip_by_global_norm ~max_norm:1. [@fox]) gradients in
   let decay_if (shape : Shape.t) = Iarray.length shape.dims >= 2 in
   let corrections = ~first_moment, ~second_moment in
-  (Opt.adamw ~decay_if ~weight_decay:0.1 () [@fox])
+  let adamw =
+    match preset with
+    | Shakespeare -> Opt.adamw
+    | Gpt2 -> Gpt2_opt.adamw
+  in
+  (adamw ~decay_if ~weight_decay:0.1 () [@fox])
     ~learning_rate
     ~corrections
     ~gradients
@@ -140,6 +176,7 @@ let%fox apply
 ;;
 
 let%fox update
+  ~(preset : (Preset.t[@static]))
   ~(config : (Network.Config.t[@static]))
   ~(bf16 : (bool[@static]))
   ((~params:weights, ..) as state : (State.t[@fox.spec state_spec]))
@@ -150,7 +187,7 @@ let%fox update
   let { Accumulator.loss; gradients } =
     (differentiate ~config ~bf16 ~microbatches:1 [@fox]) weights batch
   in
-  ~state:((apply [@fox]) state gradients schedule), ~loss
+  ~state:((apply ~preset [@fox]) state gradients schedule), ~loss
 ;;
 
 let%fox accumulate
@@ -167,19 +204,31 @@ let%fox accumulate
 ;;
 
 let%fox finish
+  ~(preset : (Preset.t[@static]))
   (state : (State.t[@fox.spec state_spec]))
   ({ loss; gradients } : Accumulator.t)
   (schedule : Schedule.t)
   : state:(State.t[@fox.spec state_spec]) * next:Accumulator.t * loss:(Value.t[@shape []])
   =
-  let state = (apply [@fox]) state gradients schedule in
+  let state = (apply ~preset [@fox]) state gradients schedule in
   let next = (Accumulator.zeros [@fox]) gradients in
   ~state, ~next, ~loss
 ;;
 
 let leaves state = Value_tree.flatten (State.tree_of_t state)
 
-let with_update ?transfers ~client ~config ~bf16 ~microbatches ~seed ~batch ~initial ~f ()
+let with_update
+  ?transfers
+  ~preset
+  ~client
+  ~config
+  ~bf16
+  ~microbatches
+  ~seed
+  ~batch
+  ~initial
+  ~f
+  ()
   =
   if microbatches < 1 then invalid_arg "Expected a positive microbatch count";
   let inputs ~step =
@@ -193,9 +242,10 @@ let with_update ?transfers ~client ~config ~bf16 ~microbatches ~seed ~batch ~ini
         ~client
         ~dispatch:`Async
         ~donate:(fun (state, _, _) -> leaves state)
-        (update ~config ~bf16)
+        (update ~preset ~config ~bf16)
     in
-    f ~update:(fun state ~step -> run state (inputs ~step) (Schedule.create ~step))
+    f ~update:(fun state ~step ->
+      run state (inputs ~step) (Schedule.create ~preset ~step))
   | _ ->
     let add =
       Fox.jit
@@ -211,7 +261,7 @@ let with_update ?transfers ~client ~config ~bf16 ~microbatches ~seed ~batch ~ini
         ~client
         ~dispatch:`Async
         ~donate:(fun (state, sums, _) -> leaves state @ Accumulator.leaves sums)
-        finish
+        (finish ~preset)
     in
     let sums =
       ref (Fox.jit ?transfers ~client Accumulator.zeros (State.params initial))
@@ -222,7 +272,7 @@ let with_update ?transfers ~client ~config ~bf16 ~microbatches ~seed ~batch ~ini
         let inputs = inputs ~step:(((step - 1) * microbatches) + i) in
         sums := add weights !sums inputs
       done;
-      let ~state, ~next, ~loss = apply state !sums (Schedule.create ~step) in
+      let ~state, ~next, ~loss = apply state !sums (Schedule.create ~preset ~step) in
       sums := next;
       ~state, ~loss
     in
@@ -234,7 +284,7 @@ let with_update ?transfers ~client ~config ~bf16 ~microbatches ~seed ~batch ~ini
 let%expect_test "Shakespeare warmup, peak and final scheduled rate" =
   let show update =
     let learning_rate =
-      Float.round_significant ~significant_digits:9 (rate ~step:update)
+      Float.round_significant ~significant_digits:9 (Preset.rate Shakespeare ~step:update)
     in
     print_s [%message (update : int) (learning_rate : float)]
   in
@@ -261,12 +311,12 @@ let%expect_test "one compiled AdamW update on a fixed window" =
     |> Tensor.reshape ~dims:[: 1; 5 :]
     |> Value.of_tensor
   in
-  let run = Fox.jit ~result:`Host (update ~config ~bf16:false) in
+  let run = Fox.jit ~result:`Host (update ~preset:Shakespeare ~config ~bf16:false) in
   let ~state, ~loss:before =
     run
       state
       (Batch.create ~dropout:config.dropout ~seed ~step:1 ~windows)
-      (Schedule.create ~step:1)
+      (Schedule.create ~preset:Shakespeare ~step:1)
   in
   let evaluate = Fox.jit ~result:`Host (objective ~config ~bf16:false) in
   let after = evaluate ?key:None (State.params state) windows in
@@ -296,6 +346,7 @@ let%expect_test "accumulated updates agree with full batches including both Adam
     let transfers = Fox_jit.Transfers.create () in
     let final, losses =
       with_update
+        ~preset:Shakespeare
         ~transfers
         ~client
         ~config
@@ -329,4 +380,31 @@ let%expect_test "accumulated updates agree with full batches including both Adam
   List.iter2_exn full accumulated ~f:(fun expected actual ->
     if not (Tensor.allclose expected actual)
     then raise_s [%message (expected : Tensor.t) (actual : Tensor.t)])
+;;
+
+let%expect_test "GPT-2 warmup, peak, midpoint and final scheduled rate" =
+  let show update =
+    let { Schedule.learning_rate; first_moment; second_moment } =
+      Schedule.create ~preset:Gpt2 ~step:update
+    in
+    let rounded x =
+      Float.round_significant ~significant_digits:6 (Value.to_float_exn x)
+    in
+    print_s
+      [%message
+        (update : int)
+          ~rate:(rounded learning_rate : float)
+          ~correct_m:(rounded first_moment : float)
+          ~correct_v:(rounded second_moment : float)]
+  in
+  show 1;
+  [%expect {| ((update 1) (rate 2.9985E-07) (correct_m 10) (correct_v 20)) |}];
+  show 2000;
+  [%expect {| ((update 2000) (rate 0.0005997) (correct_m 1) (correct_v 1)) |}];
+  show 2001;
+  [%expect {| ((update 2001) (rate 0.0006) (correct_m 1) (correct_v 1)) |}];
+  show 301001;
+  [%expect {| ((update 301001) (rate 0.00033) (correct_m 1) (correct_v 1)) |}];
+  show 600001;
+  [%expect {| ((update 600001) (rate 6E-05) (correct_m 1) (correct_v 1)) |}]
 ;;
