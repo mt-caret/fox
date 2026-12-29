@@ -314,6 +314,26 @@ module Op : sig
       same builder. Empty input returns an empty array. *)
   val optimization_barrier_many : t iarray @ local -> t iarray
 
+  (** [unsafe_triton_call ~name ~ir ... operands] stages a pure CUDA kernel compiled by
+      XLA from Triton IR. No Python or Triton installation is needed at runtime. [ir] must
+      define the public [tt.func] named [name]. It receives one pointer per operand
+      followed by one per result in the given order. All tensors are dense and row-major.
+      At least one input and one output are required.
+
+      Use only trusted source. The caller must ensure that pointer types, dimensions and
+      grid agree, that every output is fully initialized, and that the kernel never writes
+      inputs or accesses memory outside these tensors. A mistake can corrupt device
+      memory. TTIR and this experimental custom call depend on the pinned XLA revision. *)
+  val unsafe_triton_call
+    :  name:string
+    -> ir:string
+    -> grid:(x:int * y:int * z:int)
+    -> num_warps:int
+    -> num_stages:int
+    -> results:Shape.t iarray
+    -> t iarray @ local
+    -> t iarray
+
   (** Select a static half-open interval on each axis, taking every [stride]th element
       starting at [start]. Each axis requires [0 <= start <= limit <= size] and a positive
       stride (default one). *)

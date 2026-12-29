@@ -48,6 +48,58 @@ let tuple_barrier client =
   check32 result.(2) [| -1.; 2. |]
 ;;
 
+(* Exercise escaping of quotes, backslashes and line breaks in XLA's config. *)
+let triton_ir =
+  {|
+module {
+  tt.func public @pair(%x: !tt.ptr<f32>, %sum: !tt.ptr<f32>, %square: !tt.ptr<f32>) {
+    // Each program writes "sum" and "square" at the same index. \
+    %i = tt.get_program_id x : i32
+    %p = tt.addptr %x, %i : !tt.ptr<f32>, i32
+    %q = tt.addptr %sum, %i : !tt.ptr<f32>, i32
+    %r = tt.addptr %square, %i : !tt.ptr<f32>, i32
+    %a = tt.load %p : !tt.ptr<f32>
+    %b = arith.addf %a, %a : f32
+    %c = arith.mulf %a, %a : f32
+    tt.store %q, %b : !tt.ptr<f32>
+    tt.store %r, %c : !tt.ptr<f32>
+    tt.return
+  }
+}
+|}
+;;
+
+let triton_program () =
+  let shape = Shape.create_iarray F32 [: 3 :] in
+  let x = Op.parameter (Builder.create "triton") ~index:0 shape in
+  let call ?(grid_x = 3) ?(num_warps = 1) ?(ir = triton_ir) (inputs @ local) =
+    Op.unsafe_triton_call
+      ~name:"pair"
+      ~ir
+      ~grid:(~x:grid_x, ~y:1, ~z:1)
+      ~num_warps
+      ~num_stages:1
+      ~results:[: shape; shape :]
+      inputs
+  in
+  expect_error (fun () -> ignore (call ~grid_x:0 [: x :]));
+  expect_error (fun () -> ignore (call ~num_warps:3 [: x :]));
+  expect_error (fun () -> ignore (call ~ir:"a\000b" [: x :]));
+  expect_error (fun () -> ignore (call [::]));
+  let other = Op.parameter (Builder.create "other") ~index:0 shape in
+  expect_error (fun () -> ignore (call [: x; other :]));
+  let results = call (stack_ [: x :]) in
+  Computation.tuple_iarray results
+;;
+
+let triton_run client =
+  let executable = Executable.compile client (triton_program ()) in
+  let input = Buffer.of_bigarray client (f32 [| -1.; 2.; 3. |]) in
+  let result = Executable.run executable [| input |] in
+  check32 result.(0) [| -2.; 4.; 6. |];
+  check32 result.(1) [| 1.; 4.; 9. |]
+;;
+
 let add_program client =
   let builder = Builder.create "add" in
   let shape = Shape.create Element_type.F32 [| 3 |] in
@@ -573,6 +625,7 @@ let () =
     let client = Client.cpu () in
     vector_add client;
     tuple_barrier client;
+    ignore (triton_program ());
     oxcaml_scalars client;
     Metadata.run client;
     Indexing.run client;
@@ -627,10 +680,12 @@ let () =
     in
     let tests =
       match gpu with
-      | false -> tests
+      | false ->
+        ("Triton graph validation", fun () -> ignore (triton_program ())) :: tests
       | true ->
         ("device memory release", fun () -> Ownership.device_memory client)
         :: ("cuDNN causal attention", fun () -> Attention.run client)
+        :: ("Triton kernel execution", fun () -> triton_run client)
         :: ( "cross-backend compilation and GPU concurrency"
            , fun () -> cross_backend client )
         :: tests

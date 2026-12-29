@@ -896,6 +896,38 @@ int CudnnAttention(double rate, int backward, void* const* operands, int count, 
   });
 }
 
+int TritonCall(const char* config, void* const* operands, int count,
+               const ox_shape* results, int result_count, void** out) {
+  return Guard([&]() -> absl::Status {
+    if (count < 1 || result_count < 1)
+      return Invalid("Triton kernels need inputs and outputs");
+    const auto& b = static_cast<Op*>(operands[0])->builder;
+    CHECK_STATUS(Active(b));
+    std::vector<xla::XlaOp> values;
+    std::vector<xla::Shape> in_shapes;
+    std::vector<xla::Shape> out_shapes;
+    values.reserve(count);
+    in_shapes.reserve(count);
+    out_shapes.reserve(result_count);
+    for (int i = 0; i < count; ++i) {
+      const auto& op = *static_cast<Op*>(operands[i]);
+      if (op.builder != b) return Invalid("Triton operands belong to different builders");
+      values.push_back(op.value);
+      TRY(shape, b->value.GetShape(op.value));
+      // The kernel sees dense, row-major inputs regardless of operand layout.
+      in_shapes.push_back(xla::ShapeUtil::MakeShape(shape.element_type(), shape.dimensions()));
+    }
+    for (int i = 0; i < result_count; ++i) {
+      TRY(shape, Shape(results[i]));
+      out_shapes.push_back(std::move(shape));
+    }
+    auto call = xla::CustomCallWithLayout(
+        &b->value, "__gpu$xla.gpu.triton", values,
+        xla::ShapeUtil::MakeTupleShape(out_shapes), in_shapes, config);
+    return Unpack(b, call, result_count, out);
+  });
+}
+
 int OptimizationBarrierMany(void* const* operands, int count, void** out) {
   return Guard([&]() -> absl::Status {
     if (count < 1) return Invalid("An optimization barrier needs at least one operand");
@@ -1087,7 +1119,7 @@ const ox_api api = {
     IndexAdd, Concatenate, Reshape, Transpose,
     Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
-    WhileLoop, TupleSize, Conditional, DynamicUpdateSlice, CudnnAttention};
+    WhileLoop, TupleSize, Conditional, DynamicUpdateSlice, CudnnAttention, TritonCall};
 }  // namespace
 
 extern "C" const ox_api* ocaml_openxla_get_api(int version) {
