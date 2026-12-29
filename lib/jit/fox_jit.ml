@@ -74,6 +74,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
         | _ -> None)
       |> Option.iter ~f:(offer var)
     | Argsort _
+    | Online_log_softmax _
     | Fused_attention _
     | Fused_layer_norm _
     | Random_bits _
@@ -455,6 +456,9 @@ let lower ~cuda (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
           (match Shape.type_ shape with
            | T Bool | T Int64 -> Openxla.Op.convert value S64
            | _ -> saturated_int64 builder value shape)
+        | Online_log_softmax (input, _) ->
+          if not cuda then invalid_arg "Fox.online_log_softmax: requires a CUDA jit";
+          Online_log_softmax.lower input
         | Fused_attention { qkv = qkv, _; seed = seed, _; rate; pass } ->
           if not cuda then invalid_arg "Fox.fused_attention: requires a CUDA jit";
           fused_attention qkv ~seed ~rate ~pass

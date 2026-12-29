@@ -14,6 +14,18 @@ val%fox cross_entropy
   -> (Value.t[@shape rows @ [ classes ]])
   -> (Value.t[@shape []])
 
+(** [online_cross_entropy] is equivalent to [cross_entropy] on logits widened from
+    Bfloat16 to Float32, up to reduction order. A CUDA jit reads each row once to compute
+    its maximum and scaled sum of exponentials. The loss is Float32 and gradients with
+    respect to the logits are Bfloat16. Label checks and [ignore_index] are the same as
+    for [cross_entropy]. The input must fit in 32-bit offsets. *)
+val%fox online_cross_entropy
+  :  ?ignore_index:(int[@static])
+  -> (unit[@static])
+  -> targets:(Value.t[@shape rows])
+  -> (Value.t[@shape rows @ [ classes ]])
+  -> (Value.t[@shape []])
+
 (** Fraction of unmasked labels matching the first maximal class. Returns a scalar of the
     logits' precision, or zero if there are no unmasked examples. Out-of-range labels
     count as incorrect unless ignored. *)

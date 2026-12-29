@@ -36,6 +36,7 @@ type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
   | Cast of 'value * Type.Packed.t
+  | Online_log_softmax of 'value
   | Fused_attention of
       { qkv : 'value
       ; seed : 'value
@@ -137,6 +138,7 @@ type 'value t =
 
 let map t ~f =
   match t with
+  | Online_log_softmax x -> Online_log_softmax (f x)
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
   | Fused_attention { qkv; seed; rate; pass } ->
@@ -195,6 +197,7 @@ let to_list = function
     input :: weight :: rest
   | Argsort { value = a; dim = _; descending = _ }
   | Random_bits { key = a; dims = _ }
+  | Online_log_softmax a
   | Cast (a, _)
   | Argmax { value = a; dim = _; keep_dims = _ }
   | Unary (_, a) -> [ a ]
@@ -250,6 +253,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     M.For_backend.fused_attention qkv ~seed ~rate ~pass
   | Fused_layer_norm { input; weight; eps; pass } ->
     M.For_backend.fused_layer_norm input ~weight ~eps ~pass
+  | Online_log_softmax x -> M.For_backend.online_log_softmax x
   | Random_bits { key; dims } -> M.random_bits ~dims key
   | Argsort { value; dim; descending } -> M.argsort value ~dim ~descending
   | Cast (value, T type_) -> M.cast value type_
@@ -302,6 +306,7 @@ let to_string t ~f =
         [%string " cotangent=%{f cotangent}%{skip} wrt=%{wrt}"]
     in
     [%string "fused_layer_norm %{f input} weight=%{f weight} eps=%{eps#Float}%{pass}"]
+  | Online_log_softmax x -> [%string "online_log_softmax %{f x}"]
   | Random_bits { key; dims } -> [%string "random_bits %{f key} dims=[%{ints dims}]"]
   | Argsort { value; dim; descending } ->
     [%string "argsort %{f value} dim=%{dim#Int} descending=%{descending#Bool}"]
@@ -384,6 +389,7 @@ let index_bound t ~dims =
     Some (indices, shape.:(dim))
   | Scatter_add_along_axis { value = _; dim = _; indices; size }
   | Scatter_add { value = _; dim = _; indices; size } -> Some (indices, size)
+  | Online_log_softmax _
   | Fused_attention _
   | Fused_layer_norm _
   | Random_bits _
@@ -473,6 +479,20 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     | other -> require_float other
   in
   match t with
+  | Online_log_softmax input ->
+    (* Include the masked lanes of the final tile in the 32-bit address bound. *)
+    let elements =
+      Iarray.fold input.dims ~init:1 ~f:(fun n dim ->
+        if dim <= 0 || n > (0x7fff_ffff - 4096) / dim then 0 else n * dim)
+    in
+    (match input.type_ with
+     | T Bfloat16 when (not (Iarray.is_empty input.dims)) && elements > 0 ->
+       Ok { input with type_ = T Float32 }
+     | _ ->
+       Or_error.error_s
+         [%message
+           "online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit offsets"
+             ~op:(t : Shape.t t)])
   | Fused_attention { qkv; seed; rate; pass } ->
     let invalid message =
       Or_error.error_s
@@ -857,6 +877,8 @@ module Make_operators (M : sig
   let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
 
   module For_backend = struct
+    let online_log_softmax x = eval (Online_log_softmax x)
+
     let fused_attention qkv ~seed ~rate ~pass =
       eval (Fused_attention { qkv; seed; rate; pass })
     ;;

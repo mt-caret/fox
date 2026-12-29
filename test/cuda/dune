@@ -6,6 +6,7 @@
   fox_core
   fox_jit
   fox_nn
+  fox_loss
   fox_random
   openxla
   unboxed.float32)

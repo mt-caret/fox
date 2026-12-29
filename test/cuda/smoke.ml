@@ -228,6 +228,7 @@ let () =
   Device.run client;
   Attention.run client;
   Layer_norm.run client;
+  Online_loss.run client;
   check_highest client;
   check_bfloat16 client;
   check_bfloat16_gemm client;

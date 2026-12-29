@@ -184,3 +184,16 @@ let%expect_test "Bfloat16 accuracy keeps an odd mask count above 256 until divis
      (jit   (Tensor 0.99609375 Bfloat16)))
     |}]
 ;;
+
+let%expect_test "online loss widens an empty batch and requires CUDA for rows" =
+  let run = Fox.jit ~result:`Host (Sparse.online_cross_entropy ()) in
+  let input rows =
+    Tensor.Typed.create Bfloat16 ~dims:[: rows; 3 :] (Bfloat16.of_float 0.)
+    |> Value.of_typed_tensor
+  in
+  let empty = run ~targets:(Value.indices [::]) (input 0) in
+  print_s [%message (empty : Value.t)];
+  [%expect {| (empty (Tensor 0 Float32)) |}];
+  require_does_raise (fun () -> run ~targets:(Value.indices [: 1 :]) (input 1));
+  [%expect {| (Invalid_argument "Fox.online_log_softmax: requires a CUDA jit") |}]
+;;

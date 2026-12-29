@@ -963,6 +963,7 @@ let eval_unchecked (op : t Op.t) =
          | `Min -> F.infinity, F.min)
   in
   match op with
+  | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
   | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
   | Fused_layer_norm _ -> invalid_arg "Fox.fused_layer_norm: requires a CUDA jit"
   | Random_bits { key; dims } ->

@@ -39,6 +39,23 @@ let prepare ?ignore_index ~targets logits =
                Value.div (Value.sum (exclude x)) (Value.maximum one count))) )
 ;;
 
+let%fox negative_log_likelihood
+  ?(ignore_index : (int option[@static]))
+  (() : (unit[@static]))
+  ~(targets : (Value.t[@shape rows]))
+  (log_probabilities : (Value.t[@shape rows @ [ classes ]]))
+  : (Value.t[@shape []])
+  =
+  let ~targets, ~mean = prepare ?ignore_index ~targets log_probabilities in
+  let dims = Value.dims targets in
+  let indices = Value.reshape targets ~dims:(Iarray.append dims [: 1 :]) in
+  log_probabilities
+  |> Value.take_along_axis ~dim:(-1) ~indices
+  |> Value.reshape ~dims
+  |> Value.neg
+  |> mean
+;;
+
 let%fox cross_entropy
   ?(ignore_index : (int option[@static]))
   (() : (unit[@static]))
@@ -46,14 +63,26 @@ let%fox cross_entropy
   (logits : (Value.t[@shape rows @ [ classes ]]))
   : (Value.t[@shape []])
   =
-  let ~targets, ~mean = prepare ?ignore_index ~targets logits in
-  let dims = Value.dims targets in
-  let indices = Value.reshape targets ~dims:(Iarray.append dims [: 1 :]) in
-  Value.log_softmax logits ~dim:(-1)
-  |> Value.take_along_axis ~dim:(-1) ~indices
-  |> Value.reshape ~dims
-  |> Value.neg
-  |> mean
+  (negative_log_likelihood ?ignore_index () [@fox])
+    ~targets
+    (Value.log_softmax logits ~dim:(-1))
+;;
+
+let%fox online_cross_entropy
+  ?(ignore_index : (int option[@static]))
+  (() : (unit[@static]))
+  ~(targets : (Value.t[@shape rows]))
+  (logits : (Value.t[@shape rows @ [ classes ]]))
+  : (Value.t[@shape []])
+  =
+  if not (Type.Packed.equal (Value.type_ logits) (T Bfloat16))
+  then invalid_arg "Fox_loss.Sparse.online_cross_entropy: expected Bfloat16 logits";
+  let log_probabilities =
+    if Iarray.mem (Value.dims logits) 0 ~equal:Int.equal
+    then Value.cast logits Float32
+    else Value.For_backend.online_log_softmax logits
+  in
+  (negative_log_likelihood ?ignore_index () [@fox]) ~targets log_probabilities
 ;;
 
 let%fox accuracy
