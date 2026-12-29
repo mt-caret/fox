@@ -75,3 +75,7 @@ adds `Aoti_runner.run` to the GC-managed and reference-counted bindings.
 It accepts a precompiled CUDA model and returns its ordered tensor
 outputs. Callers must supply the input count, types, shapes, strides and
 devices the exported model expects. Use `run_unit` for side effects only.
+
+See [the AOTInductor example](../../benchmarks/torch_graph/README.md) for
+a small end-to-end comparison of the two runners. Set `FOX_AOTI=true` to
+build the example after installing the patched binding.
