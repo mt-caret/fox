@@ -1,4 +1,4 @@
-# Reproduce nanoGPT on Tiny Shakespeare
+# Train nanoGPT on Tiny Shakespeare or OpenWebText
 
 Train the [character-level nanoGPT](https://github.com/karpathy/nanoGPT/blob/3adf61e154c3fe3fca428ad6bc3818b27a3b8291/config/train_shakespeare_char.py)
 from the Fox root after following the [CUDA setup](../../../README.md#device-values-and-cuda).
@@ -14,7 +14,7 @@ The shorter run keeps the learning-rate schedule intact. The example defaults
 to Bfloat16 products with Float32 master parameters, residuals and optimizer
 state. Pass `-float32` for Float32 products.
 
-## What to compare
+## Tiny Shakespeare
 
 The reference reports a best validation cross entropy of 1.4697 nats per
 character. Look for the first `validation` line with `val` at or below that
@@ -27,7 +27,7 @@ compilation, training, evaluation and all earlier checkpoint writes. Training
 time includes the first compiled update and excludes validation. Both loops
 read every loss and wait for completion at the end of each interval.
 
-## Recipe
+### Recipe
 
 - Sample 64 windows of 256 characters per update from the first 90% of
   the corpus. Hold out the final 10%. All splits use the same 65 characters.
@@ -40,7 +40,7 @@ read every loss and wait for completion at the end of each interval.
   PyTorch use different random streams and floating-point kernels. Their
   curves will differ even with the same seed.
 
-## Check the saved model
+### Check the saved model
 
 ```sh
 opam exec -- _build/default/example/gpt/nanogpt/run/train.exe \
@@ -53,3 +53,37 @@ evaluation batches and precision to draw the same windows and compare losses.
 Different GPU kernels may round differently. Omit `-eval-only` to continue
 the original schedule. The saved seed takes precedence over `-seed`, and
 `-steps` is the total number of updates including those already completed.
+
+## GPT-2 on OpenWebText
+
+Prepare the [uint16 token files](data/README.md#openwebtext) or use the
+[one-shard pilot](data/README.md#smaller-throughput-trial). Pass their
+directory to select the [124M training preset](https://github.com/karpathy/nanoGPT/blob/3adf61e154c3fe3fca428ad6bc3818b27a3b8291/config/train_gpt2.py).
+A short run on a single GPU uses the reference batch size and learning-rate
+schedule.
+
+```sh
+opam exec -- _build/default/example/gpt/nanogpt/run/train.exe \
+  -cuda -openwebtext corpus -steps 10 -log-interval 1 -eval-iters 2
+```
+
+Each update accumulates 40 microbatches of 12 windows of 1,024 tokens
+on one GPU, for **491,520 tokens per update**. For less device memory, try
+`-batch-size 2 -gradient-accumulation-steps 240`. To compare with another
+implementation, match both values and reuse the same files. A smaller
+product changes the effective batch and the number of tokens seen during
+warmup.
+
+The model uses 12 layers, 12 heads, width 768, tied input and output
+embeddings, a padded vocabulary of 50,304, no biases and no dropout.
+AdamW uses betas 0.9 and 0.95. The learning rate warms up to 0.0006 over
+2,000 updates and decays to 0.00006 over the rest of the 600,000-update
+schedule. Evaluation defaults to 200 batches per split every 1,000 updates.
+
+Each `update` line reports the mean loss over that update's microbatches.
+`tokens_per_s` counts all training tokens since the previous line and
+includes sampling, transfer, gradient accumulation, clipping and AdamW.
+Skip the first update when measuring steady throughput because it includes
+compilation. Evaluation and checkpoint writes are excluded. A few updates
+on a shard check throughput and numerical stability. Reproducing the
+reference validation loss requires the full dataset and training run.

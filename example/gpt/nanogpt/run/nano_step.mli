@@ -2,6 +2,15 @@ open! Core
 open! Fox_core
 open! Nano_model
 
+module Preset : sig
+  type t =
+    | Shakespeare
+    | Gpt2
+  [@@deriving sexp_of]
+
+  val steps : t -> int
+end
+
 module State : sig
   include Treeable.S
 
@@ -24,6 +33,7 @@ val%fox objective
     inside [f] so the gradient buffers can be released promptly. *)
 val with_update
   :  ?transfers:Fox_jit.Transfers.t
+  -> preset:Preset.t
   -> client:Openxla.Client.t
   -> config:Network.Config.t
   -> bf16:bool
