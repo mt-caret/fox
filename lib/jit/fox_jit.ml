@@ -273,7 +273,14 @@ let xla_argmax builder (value, shape) ~dim ~keep_dims =
   |> X.reduce_min_iarray ~axes ~keep_dims
 ;;
 
-let lower (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+let lower
+  ~native_nan_reductions
+  (expr : Value.t Expr.t)
+  arguments
+  ~const_ops
+  ~builder
+  ~bounds
+  =
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -324,6 +331,7 @@ let lower (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
     in
     match Shape.type_ shape with
     | T Int64 -> result
+    | _ when native_nan_reductions -> result
     | _ ->
       let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
       propagate_nan var ~valid result
@@ -543,8 +551,11 @@ let lower (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
   ops, shapes, indices_valid ~builder ~env bounds
 ;;
 
-let xla_subcomp ~aliases expr arguments ~const_ops ~builder ~bounds =
-  let ops, shapes, valid = lower expr arguments ~const_ops ~builder ~bounds in
+let xla_subcomp ~native_nan_reductions ~aliases expr arguments ~const_ops ~builder ~bounds
+  =
+  let ops, shapes, valid =
+    lower ~native_nan_reductions expr arguments ~const_ops ~builder ~bounds
+  in
   let ops, shapes =
     match valid with
     | None -> ops, shapes
@@ -630,7 +641,21 @@ let compile
   in
   let aliases = aliases_with_donors ~donate_captures expr donors in
   let computation, out_shapes =
-    xla_subcomp ~aliases expr xla_params ~const_ops ~builder ~bounds
+    (* XLA's CUDA reductions propagate NaNs by default. The CPU fast min/max setting can
+       drop them, so retain the explicit guard there. *)
+    let native_nan_reductions =
+      match client with
+      | Some client -> String.Caseless.equal (Openxla.Client.platform_name client) "cuda"
+      | None -> false
+    in
+    xla_subcomp
+      ~native_nan_reductions
+      ~aliases
+      expr
+      xla_params
+      ~const_ops
+      ~builder
+      ~bounds
   in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
@@ -920,7 +945,9 @@ include Control.Make (struct
         List.map2_exn (Map.keys expr.consts) captures ~f:(fun var op -> var, pair var op)
         |> Expr.Var.Map.of_alist_exn
       in
-      let ops, _, valid = lower expr arguments ~const_ops ~builder ~bounds in
+      let ops, _, valid =
+        lower ~native_nan_reductions:false expr arguments ~const_ops ~builder ~bounds
+      in
       ops, valid
     ;;
   end)
