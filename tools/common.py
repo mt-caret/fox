@@ -106,7 +106,10 @@ def overlay_cuda(source):
     anchor = '    module_name = "rules_ml_toolchain",'
     if text.count(anchor) != 1:
         raise SystemExit("Expected one rules_ml_toolchain archive override")
-    shutil.copy2(NATIVE / "cudnn-redist.patch", source)
+    # Reusing the preparation directory can leave a read-only patch here.
+    metadata = source / "cudnn-redist.patch"
+    metadata.unlink(missing_ok=True)
+    shutil.copy2(NATIVE / metadata.name, metadata)
     override = anchor + '\n    patches = ["//:cudnn-redist.patch"],\n    patch_strip = 1,'
     # Dune stages read-only inputs. Replace the module in this private copy.
     module.unlink()

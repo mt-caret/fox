@@ -35,11 +35,15 @@ class SourceTests(unittest.TestCase):
             text = 'archive_override(\n    module_name = "rules_ml_toolchain",\n)\n'
             module.write_text(text)
             module.chmod(0o444)
-            (root / "cudnn-redist.patch").write_text("metadata patch")
+            metadata = root / "cudnn-redist.patch"
+            metadata.write_text("metadata patch")
+            metadata.chmod(0o444)
             source = root / "work"
             with patch("common.OPENXLA", checkout), patch("common.NATIVE", root):
-                copy_source(source)
-                overlay_cuda(source)
+                # Repeat preparation in the same work directory.
+                for _ in range(2):
+                    copy_source(source)
+                    overlay_cuda(source)
             self.assertEqual(module.read_text(), text)
             self.assertIn('"//:cudnn-redist.patch"', (source / "MODULE.bazel").read_text())
             self.assertEqual((source / "cudnn-redist.patch").read_text(), "metadata patch")
