@@ -101,7 +101,6 @@ let%expect_test "sparse cross-entropy and its gradient match dense masked target
       require (Tensor.allclose (Value.to_tensor_exn grad) (Value.to_tensor_exn gradient)));
   let ~value:zero, ~gradient = compiled (logits, Value.indices [: -1; -1; -1 :]) in
   print_s [%message "" ~all_ignored:(zero : Value.t) (gradient : Value.t)];
-  require_does_raise (fun () -> compiled (logits, Value.indices [: 1; 2; 0 :]));
   [%expect
     {|
     ((all_ignored (Tensor 0 Float))
@@ -112,7 +111,44 @@ let%expect_test "sparse cross-entropy and its gradient match dense masked target
         (0 0))
        (dims (3 2))
        (type_ Float))))
-    (Invalid_argument "Fox: index out of bounds")
+    |}];
+  require_does_raise (fun () -> compiled (logits, Value.indices [: 1; 2; 0 :]));
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}]
+;;
+
+let%expect_test "tied logits and an ignored row in the sparse loss Hessian" =
+  let targets = Value.indices [: 0; -1 :] in
+  let%fox loss (logits : (Value.t[@shape [ 2; 2 ]])) : (Value.t[@shape []]) =
+    (Sparse.cross_entropy ~ignore_index:(-1) () [@fox]) ~targets logits
+  in
+  let matrix rows = Value.of_tensor (Tensor.of_list2_exn Float rows) in
+  let logits = matrix [ [ 1e30; 1e30 ]; [ 1.; -1. ] ] in
+  let tangents = matrix [ [ 1.; -1. ]; [ 3.; 1. ] ] in
+  let push = Fox.jit ~result:`Host (Fox.jvp (Fox.grad_and_value loss)) in
+  let ~value:(~value, ~gradient), ~tangent:(~value:slope, ~gradient:hessian_vector) =
+    push logits ~tangents
+  in
+  print_s [%message (value : Value.t) (gradient : Value.t)];
+  [%expect
+    {|
+    ((value (Tensor 0.69314718055994529 Float))
+     (gradient (
+       Tensor
+       ((-0.5 0.5)
+        (0    0))
+       (dims (2 2))
+       (type_ Float))))
+    |}];
+  print_s [%message (slope : Value.t) (hessian_vector : Value.t)];
+  [%expect
+    {|
+    ((slope (Tensor -1 Float))
+     (hessian_vector (
+       Tensor
+       ((0.5 -0.5)
+        (0   0))
+       (dims (2 2))
+       (type_ Float))))
     |}]
 ;;
 

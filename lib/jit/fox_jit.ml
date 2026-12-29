@@ -150,11 +150,16 @@ let index_vector (indices, shape) =
   vector, length
 ;;
 
-let index_limit builder ~length n =
+let index_limit builder ~dims n =
   Openxla.Op.broadcast_in_dim_iarray
     (Openxla.Op.scalar_s64 builder (I64.of_int n))
-    ~dims:[: length :]
+    ~dims
     ~axes:[::]
+;;
+
+let clamp_indices builder ~dims ~size indices =
+  let bound = index_limit builder ~dims in
+  Openxla.Op.max (bound 0) indices |> Openxla.Op.min (bound (size - 1))
 ;;
 
 (* Validate the original indices separately from the numerical operations. All checks for
@@ -164,7 +169,7 @@ let indices_valid ~builder ~env bounds =
   Map.to_alist bounds
   |> List.map ~f:(fun (var, size) ->
     let ids, length = index_vector (Map.find_exn env var) in
-    let limit = index_limit builder ~length in
+    let limit = index_limit builder ~dims:[: length :] in
     X.bit_and (X.ge ids (limit 0)) (X.lt ids (limit size))
     |> X.reduce_all_iarray ~axes:[: 0 :])
   |> List.reduce ~f:X.bit_and
@@ -208,11 +213,8 @@ let along_axis_offsets builder ~dims ~dim (indices, shape) =
   if Iarray.mem output 0 ~equal:Int.equal
   then X.reshape_iarray indices [: 0 :]
   else (
-    let fill i =
-      X.scalar_s64 builder (I64.of_int i)
-      |> X.broadcast_in_dim_iarray ~dims:output ~axes:[::]
-    in
-    let clamped = X.max (fill 0) indices |> X.min (fill (dims.:(dim) - 1)) in
+    let fill = index_limit builder ~dims:output in
+    let clamped = clamp_indices builder ~dims:output ~size:dims.:(dim) indices in
     let offset =
       Iarray.foldi dims ~init:None ~f:(fun axis acc n ->
         if n = 1
@@ -225,6 +227,37 @@ let along_axis_offsets builder ~dims ~dim (indices, shape) =
       |> Option.value ~default:clamped
     in
     fst (index_vector (offset, shape)))
+;;
+
+let scatter_add_along_axis builder ~dims ~dim ~indices ~size ~zero value =
+  let module X = Openxla.Op in
+  let dim = Op.normalize_dim dims dim |> ok_exn in
+  let ids, shape = indices in
+  let input = Shape.dims shape in
+  if size > 0 && input.:(dim) = 1
+  then (
+    (* With one update per slice no writes can collide. A select can fuse into subsequent
+       operations, avoiding the dense zero buffer in sparse losses. *)
+    let clamped = clamp_indices builder ~dims:input ~size ids in
+    let axes = Iarray.init (Iarray.length dims) ~f:Fn.id in
+    let expand x = X.broadcast_in_dim_iarray x ~dims ~axes in
+    let mask = X.eq (iota builder ~dims ~axis:dim) (expand clamped) in
+    (* The initial positive zero matters when a masked gradient is negative zero. *)
+    let initial = X.broadcast_in_dim_iarray zero ~dims:input ~axes:[::] in
+    let updates = fst value in
+    let updates =
+      X.select ~mask:(X.eq updates initial) ~on_true:initial ~on_false:updates
+    in
+    X.select
+      ~mask
+      ~on_true:(expand updates)
+      ~on_false:(X.broadcast_in_dim_iarray zero ~dims ~axes:[::]))
+  else (
+    let offsets = along_axis_offsets builder ~dims ~dim indices in
+    let updates, _ = index_vector value in
+    let length = Iarray.fold dims ~init:1 ~f:( * ) in
+    let zeros = X.broadcast_in_dim_iarray zero ~dims:[: length :] ~axes:[::] in
+    X.reshape_iarray (X.index_add zeros ~axis:0 ~indices:offsets ~updates) dims)
 ;;
 
 (* Avoid feeding NaNs or out-of-range values into a backend float-to-int conversion. The
@@ -419,20 +452,15 @@ let lower
           Openxla.Op.reshape_iarray
             (Openxla.Op.index_select flat ~axis:0 ~indices:offsets)
             (Expr.Var.dims var)
-        | Scatter_add_along_axis { value; dim; indices; size = _ } ->
-          let dims = Expr.Var.dims var in
-          let offsets = along_axis_offsets builder ~dims ~dim indices in
-          let updates, _ = index_vector value in
-          let size = Iarray.fold dims ~init:1 ~f:( * ) in
-          let zeros =
-            Openxla.Op.broadcast_in_dim_iarray
-              (scalar var #0.0)
-              ~dims:[: size :]
-              ~axes:[::]
-          in
-          Openxla.Op.reshape_iarray
-            (Openxla.Op.index_add zeros ~axis:0 ~indices:offsets ~updates)
-            dims
+        | Scatter_add_along_axis { value; dim; indices; size } ->
+          scatter_add_along_axis
+            builder
+            ~dims:(Expr.Var.dims var)
+            ~dim
+            ~indices
+            ~size
+            ~zero:(scalar var #0.0)
+            value
         | Unary (kind, (a, _)) ->
           let f =
             match kind with
@@ -530,9 +558,7 @@ let lower
           let clamped =
             match length with
             | 0 -> vector
-            | _ ->
-              let limit = index_limit builder ~length in
-              Openxla.Op.max vector (limit 0) |> Openxla.Op.min (limit (size - 1))
+            | _ -> clamp_indices builder ~dims:[: length :] ~size vector
           in
           let updates = Openxla.Op.reshape_iarray updates (Iarray.set dims dim length) in
           let zeros =
