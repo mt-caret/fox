@@ -5,6 +5,8 @@
   core
   fox
   fox_core
+  fox_jit
+  openxla
   fox_random
   fox_optim
   fox_loss
