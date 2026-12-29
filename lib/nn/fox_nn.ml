@@ -77,6 +77,16 @@ let%fox layer_norm
   affine (affine normalized weight ~f:Value.mul) bias ~f:Value.add
 ;;
 
+let%fox fused_layer_norm
+  ?(eps : (float[@static]) = 1e-5)
+  (() : (unit[@static]))
+  ~(weight : (Value.t[@shape [ width ]]))
+  (x : (Value.t[@shape prefix @ [ width ]]))
+  : (Value.t[@shape prefix @ [ width ]])
+  =
+  Value.For_backend.fused_layer_norm x ~weight ~eps ~pass:Forward
+;;
+
 let%fox attention_weights
   ?(precision : (Matmul_precision.t[@static]) = `Default)
   ?(causal : (bool[@static]) = false)

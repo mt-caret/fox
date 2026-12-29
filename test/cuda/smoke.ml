@@ -227,6 +227,7 @@ let () =
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
   Device.run client;
   Attention.run client;
+  Layer_norm.run client;
   check_highest client;
   check_bfloat16 client;
   check_bfloat16_gemm client;

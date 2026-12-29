@@ -8,6 +8,7 @@ let config : Network.Config.t =
   ; layers = 2
   ; vocabulary = 3
   ; fused_attention = false
+  ; fused_layer_norm = false
   ; dropout = 0.2
   }
 ;;

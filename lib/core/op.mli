@@ -41,6 +41,12 @@ type 'value t =
       ; rate : float
       ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
       }
+  | Fused_layer_norm of
+      { input : 'value
+      ; weight : 'value
+      ; eps : float
+      ; pass : 'value Operators_intf.Layer_norm.pass
+      }
   | Random_bits of
       { key : 'value
       ; dims : int iarray

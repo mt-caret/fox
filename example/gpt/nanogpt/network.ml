@@ -10,11 +10,20 @@ module Config = struct
     ; vocabulary : int
     ; dropout : float
     ; fused_attention : bool
+    ; fused_layer_norm : bool
     }
   [@@deriving sexp_of]
 
   let validate
-    ({ context; width; heads; layers; vocabulary; dropout; fused_attention = _ } as config)
+    ({ context
+     ; width
+     ; heads
+     ; layers
+     ; vocabulary
+     ; dropout
+     ; fused_attention = _
+     ; fused_layer_norm = _
+     } as config)
     =
     if context <= 0
        || width <= 0
@@ -29,6 +38,17 @@ end
 
 let gain width =
   Tensor.Typed.create Float32 ~dims:[: width :] 1.0s |> Value.of_typed_tensor
+;;
+
+let%fox normalize
+  ~(config : (Config.t[@static]))
+  ~(weight : (Value.t[@shape [ width ]]))
+  (x : (Value.t[@shape [ batch; time; width ]]))
+  : (Value.t[@shape [ batch; time; width ]])
+  =
+  match config.fused_layer_norm with
+  | true -> (Fox_nn.fused_layer_norm () [@fox]) ~weight x
+  | false -> (Fox_nn.layer_norm () [@fox]) ~weight x
 ;;
 
 let%fox linear
@@ -98,7 +118,7 @@ module Block = struct
     let width = config.width in
     let heads = config.heads in
     let depth = width / heads in
-    let norm = Fox_nn.layer_norm () [@fox] in
+    let norm = normalize ~config [@fox] in
     let linear = linear ~bf16 [@fox] in
     let key i =
       Option.map keys ~f:(fun keys ->
@@ -194,6 +214,8 @@ let%fox forward
   : (Value.t[@shape [ batch; time; vocabulary ]])
   =
   Config.validate config;
+  if config.fused_layer_norm && not bf16
+  then invalid_arg "nanoGPT: fused layer normalization requires Bfloat16 products";
   let time = (Value.dims ids).:(1) in
   if Iarray.length blocks <> config.layers
      || (not
@@ -234,7 +256,7 @@ let%fox forward
       let keys = Option.map keys ~f:(Value.slice ~dim:0 ~start ~stop:(start + 3)) in
       block ?keys b h)
   in
-  (Fox_nn.layer_norm () [@fox]) ~weight:final_gain h
+  (normalize ~config [@fox]) ~weight:final_gain h
   |> (linear ~bf16 [@fox]) ~weight:(Value.transpose tokens)
   |> fun logits -> Value.cast logits Float32
 ;;

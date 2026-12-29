@@ -168,6 +168,12 @@ module Op = struct
         ; rate : float
         ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
         } [@quickcheck.do_not_generate]
+    | Fused_layer_norm of
+        { input : 'value
+        ; weight : 'value
+        ; eps : float
+        ; pass : 'value Operators_intf.Layer_norm.pass
+        } [@quickcheck.do_not_generate]
     | Random_bits of
         { key : 'value
         ; dims : int iarray
@@ -400,7 +406,7 @@ let op_generator ~values_by_shape =
         Some (Op.Concat { values = [ value; other ]; dim }))
     (* These programs take a floating-point input. Exercise random_bits with dynamic Int64
        keys separately in test_numeric_torch. *)
-    | Fused_attention _ | Random_bits _ -> return None
+    | Fused_attention _ | Fused_layer_norm _ | Random_bits _ -> return None
     | Argsort { value = (); dim = _; descending } ->
       with_axis (fun ~shape ~value ~dim ~size:_ ->
         match shape.type_ with

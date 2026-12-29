@@ -1,5 +1,28 @@
 open! Core
 
+module Layer_norm = struct
+  type 'a pass =
+    | Forward
+    | Tangent of
+        { input : 'a
+        ; weight : 'a
+        }
+    | Backward of
+        { cotangent : 'a
+        ; skip : 'a option
+        ; wrt : [ `Input | `Weight ]
+        }
+  [@@deriving sexp_of, compare, hash, quickcheck]
+
+  let map pass ~f =
+    match pass with
+    | Forward -> Forward
+    | Tangent { input; weight } -> Tangent { input = f input; weight = f weight }
+    | Backward { cotangent; skip; wrt } ->
+      Backward { cotangent = f cotangent; skip = Option.map skip ~f; wrt }
+  ;;
+end
+
 module type S = sig
   type t
 
@@ -20,6 +43,8 @@ module type S = sig
       -> rate:float
       -> pass:[ `Forward | `Tangent of t | `Backward of t ]
       -> t
+
+    val fused_layer_norm : t -> weight:t -> eps:float -> pass:t Layer_norm.pass -> t
   end
 
   (** [random_bits ~dims key] draws an Int64 tensor from SplitMix64, starting at the

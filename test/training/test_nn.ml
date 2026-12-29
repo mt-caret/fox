@@ -362,3 +362,24 @@ let%expect_test "fused attention requires explicit CUDA compilation" =
   require_does_raise (fun () -> run qkv);
   [%expect {| (Invalid_argument "Fox.fused_attention: requires a CUDA jit") |}]
 ;;
+
+let%expect_test "fused layer normalization rejects unsupported backends and types" =
+  let layer = Fox_nn.fused_layer_norm () in
+  let x = Tensor.Typed.create Float32 ~dims:[: 8 :] 1.s |> Value.of_typed_tensor in
+  require_does_raise (fun () -> eval ~f:(fun () -> (layer [@fox]) ~weight:x x));
+  [%expect {| (Invalid_argument "Fox.fused_layer_norm: requires a CUDA jit") |}];
+  require_does_raise (fun () -> Fox.jit layer ~weight:x x);
+  [%expect {| (Invalid_argument "Fox.fused_layer_norm: requires a CUDA jit") |}];
+  let x = vector [ 1.; 2.; 3.; 4.; 5.; 6.; 7.; 8. ] in
+  require_does_raise (fun () -> Fox.jit layer ~weight:x x);
+  [%expect
+    {|
+    ("fused_layer_norm: expected a nonempty Float32 input with 32-bit offsets and a Float32 gain matching its final axis (a multiple of 8 up to 1024)"
+     (op (
+       Fused_layer_norm
+       (input ((dims (8)) (type_ Float)))
+       (weight ((dims (8)) (type_ Float)))
+       (eps  1E-05)
+       (pass Forward))))
+    |}]
+;;

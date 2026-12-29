@@ -161,6 +161,17 @@ let handle t ~f =
             ~pass:(`Tangent dx))
       | Fused_attention _ ->
         invalid_arg "Fox.fused_attention: higher derivatives require unfused attention"
+      | Fused_layer_norm { input; weight; eps; pass = Forward } ->
+        (* Keep both directions in one linear equation. Its transpose computes both
+           gradients with a single CUDA kernel. *)
+        Option.map2 input.tangent weight.tangent ~f:(fun dx dw ->
+          Value.For_backend.fused_layer_norm
+            input.primal
+            ~weight:weight.primal
+            ~eps
+            ~pass:(Tangent { input = dx; weight = dw }))
+      | Fused_layer_norm _ ->
+        invalid_arg "Fox.fused_layer_norm: use layer_norm for higher derivatives"
       | Random_bits _ | Argsort _ | Argmax _ -> None
       | Take_along_axis { value; dim; indices } ->
         Option.map value.tangent ~f:(Value.take_along_axis ~dim ~indices:indices.primal)

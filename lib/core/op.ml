@@ -42,6 +42,12 @@ type 'value t =
       ; rate : float
       ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
       }
+  | Fused_layer_norm of
+      { input : 'value
+      ; weight : 'value
+      ; eps : float
+      ; pass : 'value Operators_intf.Layer_norm.pass
+      }
   | Random_bits of
       { key : 'value
       ; dims : int iarray
@@ -141,6 +147,13 @@ let map t ~f =
       | `Backward x -> `Backward (f x)
     in
     Fused_attention { qkv = f qkv; seed = f seed; rate; pass }
+  | Fused_layer_norm { input; weight; eps; pass } ->
+    Fused_layer_norm
+      { input = f input
+      ; weight = f weight
+      ; eps
+      ; pass = Operators_intf.Layer_norm.map pass ~f
+      }
   | Random_bits { key; dims } -> Random_bits { key = f key; dims }
   | Argsort { value; dim; descending } -> Argsort { value = f value; dim; descending }
   | Cast (a, type_) -> Cast (f a, type_)
@@ -172,6 +185,14 @@ let to_list = function
     (match pass with
      | `Forward -> [ qkv; seed ]
      | `Tangent x | `Backward x -> [ qkv; seed; x ])
+  | Fused_layer_norm { input; weight; eps = _; pass } ->
+    let rest =
+      match pass with
+      | Forward -> []
+      | Tangent { input; weight } -> [ input; weight ]
+      | Backward { cotangent; skip; wrt = _ } -> cotangent :: Option.to_list skip
+    in
+    input :: weight :: rest
   | Argsort { value = a; dim = _; descending = _ }
   | Random_bits { key = a; dims = _ }
   | Cast (a, _)
@@ -227,6 +248,8 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     f a b
   | Fused_attention { qkv; seed; rate; pass } ->
     M.For_backend.fused_attention qkv ~seed ~rate ~pass
+  | Fused_layer_norm { input; weight; eps; pass } ->
+    M.For_backend.fused_layer_norm input ~weight ~eps ~pass
   | Random_bits { key; dims } -> M.random_bits ~dims key
   | Argsort { value; dim; descending } -> M.argsort value ~dim ~descending
   | Cast (value, T type_) -> M.cast value type_
@@ -262,6 +285,23 @@ let to_string t ~f =
       | `Backward x -> [%string " cotangent=%{f x}"]
     in
     [%string "fused_attention %{f qkv} seed=%{f seed} rate=%{rate#Float}%{pass}"]
+  | Fused_layer_norm { input; weight; eps; pass } ->
+    let pass =
+      match pass with
+      | Forward -> ""
+      | Tangent { input; weight } -> [%string " d_input=%{f input} d_weight=%{f weight}"]
+      | Backward { cotangent; skip; wrt } ->
+        let wrt =
+          match wrt with
+          | `Input -> "input"
+          | `Weight -> "weight"
+        in
+        let skip =
+          Option.value_map skip ~default:"" ~f:(fun x -> [%string " skip=%{f x}"])
+        in
+        [%string " cotangent=%{f cotangent}%{skip} wrt=%{wrt}"]
+    in
+    [%string "fused_layer_norm %{f input} weight=%{f weight} eps=%{eps#Float}%{pass}"]
   | Random_bits { key; dims } -> [%string "random_bits %{f key} dims=[%{ints dims}]"]
   | Argsort { value; dim; descending } ->
     [%string "argsort %{f value} dim=%{dim#Int} descending=%{descending#Bool}"]
@@ -345,6 +385,7 @@ let index_bound t ~dims =
   | Scatter_add_along_axis { value = _; dim = _; indices; size }
   | Scatter_add { value = _; dim = _; indices; size } -> Some (indices, size)
   | Fused_attention _
+  | Fused_layer_norm _
   | Random_bits _
   | Argsort _
   | Cast _
@@ -455,6 +496,45 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
        invalid
          "expected nonempty BF16 [batch, time, 3, heads, depth] with depth a multiple of \
           8 and a scalar Int64 key")
+  | Fused_layer_norm { input; weight; eps; pass } ->
+    let invalid reason =
+      Or_error.error_s
+        [%message [%string "fused_layer_norm: %{reason}"] ~op:(t : Shape.t t)]
+    in
+    (* TTIR uses signed 32-bit offsets, including masked lanes in the last tile. *)
+    let elements =
+      Iarray.fold input.dims ~init:1 ~f:(fun n dim ->
+        if dim <= 0 || n > (0x7fff_ffff - 1024) / dim then 0 else n * dim)
+    in
+    let eps = Float32.to_float (Float32.of_float eps) in
+    (match input.type_, weight.type_, weight.dims with
+     | T Float32, T Float32, [: width :]
+       when (not (Iarray.is_empty input.dims))
+            && Iarray.last_exn input.dims = width
+            && width >= 8
+            && width <= 1024
+            && width % 8 = 0
+            && elements > 0 ->
+       let output = { input with type_ = T Bfloat16 } in
+       if not (Float.is_finite eps && Float.(eps > 0.))
+       then invalid "eps must be finite and positive in Float32"
+       else (
+         match pass with
+         | Forward -> Ok output
+         | Tangent { input = dx; weight = dw }
+           when Shape.equal dx input && Shape.equal dw weight -> Ok output
+         | Backward { cotangent; skip; wrt }
+           when Shape.equal cotangent output && Option.for_all skip ~f:(Shape.equal input)
+           ->
+           Ok
+             (match wrt with
+              | `Input -> input
+              | `Weight -> weight)
+         | Tangent _ | Backward _ -> invalid "direction shape or type mismatch")
+     | _ ->
+       invalid
+         "expected a nonempty Float32 input with 32-bit offsets and a Float32 gain \
+          matching its final axis (a multiple of 8 up to 1024)")
   | Random_bits { key; dims } ->
     (match key.type_, key.dims with
      | T Int64, [::] ->
@@ -779,6 +859,10 @@ module Make_operators (M : sig
   module For_backend = struct
     let fused_attention qkv ~seed ~rate ~pass =
       eval (Fused_attention { qkv; seed; rate; pass })
+    ;;
+
+    let fused_layer_norm input ~weight ~eps ~pass =
+      eval (Fused_layer_norm { input; weight; eps; pass })
     ;;
   end
 
