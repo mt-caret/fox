@@ -133,6 +133,7 @@ module Op = struct
       | Sigmoid
       | Tanh
       | Erf
+      | Round_e4m3fn
     [@@deriving quickcheck]
   end
 
@@ -338,8 +339,13 @@ let op_generator ~values_by_shape =
         |> List.filter ~f:(fun shape ->
           Fox_core.Op.infer_shape (make shape) |> Or_error.is_ok)
       in
-      let%map value = choose valid_shapes >>| Map.find_exn values_by_shape >>= choose in
-      Some (make value)
+      (match valid_shapes with
+       | [] -> return None
+       | _ ->
+         let%map value =
+           choose valid_shapes >>| Map.find_exn values_by_shape >>= choose
+         in
+         Some (make value))
     | Binary (kind, (), ()) ->
       let valid_shapes =
         Map.keys values_by_shape
@@ -551,7 +557,7 @@ let%expect_test "expr_generator" =
     {|
     arg[5]: float ->
     v_0[10]: float = concat arg arg dim=0;
-    v_1[10]: float = sqrt v_0;
+    v_1[10]: float = exp v_0;
     ( v_1 )
     |}];
   show 3;

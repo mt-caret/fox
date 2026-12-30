@@ -11,6 +11,7 @@ module Unary : sig
     | Sigmoid
     | Tanh
     | Erf
+    | Round_e4m3fn
   [@@deriving sexp, enumerate, compare, hash]
 end
 

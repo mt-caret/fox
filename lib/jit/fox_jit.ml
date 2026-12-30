@@ -542,6 +542,7 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
             | Sigmoid -> Openxla.Op.sigmoid
             | Tanh -> Openxla.Op.tanh
             | Erf -> Openxla.Op.erf
+            | Round_e4m3fn -> Openxla.Op.round_f8e4m3fn
           in
           f a
         | Binary (kind, (a, _), (b, _)) ->
