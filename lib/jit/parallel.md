@@ -1,0 +1,100 @@
+# Data-parallel training
+
+`Fox.pmap` compiles one Fox function for a group of devices. Each device
+runs a copy of the same program, called a replica. Give every replica
+the same initial model and optimizer state, then train on different
+examples. The replicas exchange gradients before each optimizer update.
+
+## One update on two devices
+
+This model learns the mean of four numbers by minimizing squared error.
+Each device sees two targets. The shape variable `batch` is 2. The outer
+immutable array holds one **packed call** per device, in client order.
+The number of replicas is separate from the tensor shape.
+
+```ocaml
+open! Core
+open! Fox_core
+
+let%fox step ~(weight : (Value.t[@shape []])) ~(targets : (Value.t[@shape [ batch ]]))
+  : (Value.t[@shape []])
+  =
+  let%fox loss (weight : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let weight = Value.broadcast weight ~dims:(Value.dims targets) in
+    let error = Value.sub weight targets in
+    Value.mean (Value.mul error error)
+  in
+  let gradient = Fox.Parallel.pmean ((Fox.grad loss [@fox]) weight) in
+  Value.sub weight (Value.mul (Value.of_float 0.25) gradient)
+;;
+
+let client = Openxla.Client.cpus ~count:2
+let initial = Value.of_float 0.
+let weights = Fox_jit.device_put_replicated (module Value) ~client initial
+let run = Fox.pmap ~client ~donate:(fun (~weight, ~targets:_) -> [ weight ]) step
+let vector xs = Value.of_tensor (Tensor.of_list Float xs)
+
+let updated =
+  run
+    [: (~weight:weights.:(0), ~targets:(vector [ 0.; 2. ]))
+     ; (~weight:weights.:(1), ~targets:(vector [ 4.; 6. ]))
+    :]
+;;
+```
+
+The local gradients are −2 and −10. Both replicas apply the mean gradient
+of −6 and return 1.5. Repeating the update yields 2.25 on both devices.
+[The test](../../test/pmap/test_pmap.ml) also runs the same function with
+`Fox.jit` on all four targets and checks the two trajectories.
+
+To use two GPUs, build the [CUDA backend](../../README.md#device-values-and-cuda)
+with NCCL and replace the client with
+`Openxla.Client.gpus ~devices:[: 0; 1 :] ()`. To run these same tests on both
+GPUs, set `FOX_TEST_MULTI_GPU=1` in the CUDA environment and run
+`dune build @test/pmap/runtest --force`.
+
+## Choosing what to reduce
+
+This follows the [single-program model of JAX
+`pmap`](https://docs.jax.dev/en/latest/_autosummary/jax.pmap.html).
+Fox accepts explicit local inputs and returns explicit local outputs.
+There is one replica group. Fox leaves model partitioning, batch splitting
+and the choice of reduction to the caller.
+
+- For equal-sized batches with a mean loss, apply `Fox.Parallel.pmean` to
+  each local gradient **before** clipping, momentum or AdamW. Averaging
+  after those operations can give a different update. To report the
+  global loss, average it separately.
+- For gradient accumulation, sum the scaled gradients locally and
+  communicate once per optimizer step. Use a different batch and random
+  stream for each replica and microbatch.
+- If masks give replicas different numbers of valid tokens, sum the
+  local gradients of the **summed** losses with `Fox.Parallel.psum` and
+  divide by the global valid count. Handle a zero count explicitly.
+- All replicas participate in every collective in the same order. A
+  replica can read its global number with `Fox.Parallel.axis_index ()`.
+  Both reductions have linear derivatives. Their transposes apply the
+  same collective to incoming cotangents.
+
+## Placement and ownership
+
+Each call uses one executable for all replicas. The input trees, element
+types, shapes and donated positions must agree. The first call traces the
+function. Subsequent calls with the same typed tree reuse the trace and
+can select another executable if the donation layout changes.
+
+Small host captures become constants. Larger captures are copied once
+per local device and trace. Pass device values as inputs. Device placement
+is checked before launch and a value on the wrong device raises. Use
+`Fox_jit.device_put ~client ~device:i` for individual host tensors or
+`Fox_jit.device_put_replicated` to copy a full host tree.
+
+The example donates the old weights. Use `updated` as the next input
+and release the final owners with `Iarray.iter updated ~f:Fox_jit.release`.
+Keep the number of outstanding steps bounded with ``~dispatch:`Async``
+and wait with `Fox_jit.block_until_ready` before timing or shutting down.
+
+Index checks use a common error flag, so a bad index on one replica
+makes the whole call fail. When a runtime check is needed, each process
+reads one scalar and waits even with asynchronous dispatch. A submitted
+replicated execution is never retried.
