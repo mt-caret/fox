@@ -5,6 +5,14 @@ open! Ox
 open! Fox_core
 
 module Config : sig
+  (** Optional per-projection rounding. [scale] multiplies the incoming mean-loss
+      cotangent, including the effect of local accumulation. *)
+  type fp8 =
+    | Disabled
+    | Straight_through
+    | Round_gradients of { scale : float }
+  [@@deriving sexp_of]
+
   type t =
     { width : int
     ; depth : int
@@ -13,6 +21,8 @@ module Config : sig
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool
+    ; fp8_head : fp8
+    ; fp8_mlp : fp8
     }
   [@@deriving sexp_of]
 

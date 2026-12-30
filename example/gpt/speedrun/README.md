@@ -105,3 +105,36 @@ projections of attention, both feed-forward projections and the classifier.
 All start at zero and follow the AdamW schedule of the normalization gains.
 This adds 133,248 parameters at the full width. Compare with and without the
 flag at fixed `-optimizer` and `-record-rates` settings.
+
+## FP8 projections
+
+`-fp8-head` selects the output classifier. `-fp8-mlp` selects both feed-forward
+layers in each block. Each accepts `ste` or `full`, and omitting it keeps the
+ordinary projection. For a paired 65,536-token run, compare this command with
+a second run omitting the two FP8 options and `-fp8-dscale`.
+
+```sh
+XLA_FLAGS=--xla_gpu_enable_triton_gemm=false \
+dune exec --profile release example/gpt/speedrun/train.exe -- \
+  -cuda -shards 1 -batch 16 -accumulation 4 -context 1024 \
+  -steps 1000 -schedule-steps 1000 -gap 200 -validation 80 -seed 1337 \
+  -optimizer normuon12 -record-rates -bias \
+  -fp8-head full -fp8-mlp full -fp8-dscale 64
+```
+
+Both modes train with E4M3FN-rounded operands. `ste` uses straight-through
+derivatives with Bfloat16 cotangents. `full` also rounds the incoming
+cotangent before computing the input and weight gradients. Bias gradients,
+optimizer state and validation keep their usual precision. With `-tiny`,
+enabling either option switches the example from Float32 to Bfloat16
+products, including for validation. CUDA may lower these products to native
+FP8 GEMMs. Compare validation loss and elapsed time as well as tokens/s.
+
+The [ANVIL decoder](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/model/gpt.py)
+inspired the projection choices. This experiment uses E4M3FN for both
+directions, with fixed scales. Normalized inputs use 8, squared ReLU outputs
+use 2 and weights use 512. To compensate for the loss mean and gradient
+accumulation, multiply the per-token gradient scale by the number of tokens
+per replica per update. The classifier uses 256 per token. Feed-forward
+projections use `-fp8-dscale` (default 64). Large values can saturate at
+448 and small values can round to zero before rescaling.
