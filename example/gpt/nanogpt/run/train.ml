@@ -29,6 +29,7 @@ let train
   ~openwebtext
   ~fused_attention
   ~fused_layer_norm
+  ~bf16_residual
   ~tanh_gelu
   ~online_loss
   ~steps
@@ -70,6 +71,8 @@ let train
   let cuda = cuda || Option.is_some devices || distributed in
   if fused_attention && not (cuda && bf16)
   then invalid_arg "-fused-attention requires -cuda and Bfloat16 products";
+  if bf16_residual && not bf16
+  then invalid_arg "-bf16-residual requires Bfloat16 products";
   if fused_layer_norm && not (cuda && bf16)
   then invalid_arg "-fused-layer-norm requires -cuda and Bfloat16 products";
   if online_loss && not (cuda && bf16)
@@ -112,6 +115,7 @@ let train
       ; dropout = 0.
       ; fused_attention
       ; fused_layer_norm
+      ; bf16_residual
       ; tanh_gelu
       ; online_loss
       ; vocabulary
@@ -124,6 +128,7 @@ let train
       ; dropout = 0.2
       ; fused_attention
       ; fused_layer_norm
+      ; bf16_residual
       ; tanh_gelu
       ; online_loss
       ; vocabulary
@@ -166,6 +171,7 @@ let train
        ; "bf16", flag bf16
        ; "fused_attention", flag fused_attention
        ; "fused_layer_norm", flag fused_layer_norm
+       ; "bf16_residual", flag bf16_residual
        ; "tanh_gelu", flag tanh_gelu
        ; "online_loss", flag online_loss
        ; "batch_size", int batch_size
@@ -376,6 +382,8 @@ let command =
        flag "-fused-attention" no_arg ~doc:" Use fused causal attention on CUDA"
      and fused_layer_norm =
        flag "-fused-layer-norm" no_arg ~doc:" Use fused layer normalization on CUDA"
+     and bf16_residual =
+       flag "-bf16-residual" no_arg ~doc:" Keep the residual stream in Bfloat16"
      and tanh_gelu =
        flag "-tanh-gelu" no_arg ~doc:" Use the tanh approximation to GELU in the MLP"
      and online_loss =
@@ -428,6 +436,7 @@ let command =
          ~log_interval
          ~fused_attention
          ~fused_layer_norm
+         ~bf16_residual
          ~tanh_gelu
          ~online_loss
          ~steps

@@ -528,6 +528,7 @@ let%expect_test "one compiled AdamW update on a fixed window" =
     ; vocabulary = 3
     ; fused_attention = false
     ; fused_layer_norm = false
+    ; bf16_residual = false
     ; tanh_gelu = false
     ; online_loss = false
     ; dropout = 0.
@@ -570,6 +571,7 @@ let%expect_test "accumulated updates agree with full batches including both Adam
     ; dropout = 0.
     ; fused_attention = false
     ; fused_layer_norm = false
+    ; bf16_residual = false
     ; tanh_gelu = false
     ; online_loss = false
     }

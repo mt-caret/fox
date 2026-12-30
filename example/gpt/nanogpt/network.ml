@@ -11,6 +11,7 @@ module Config = struct
     ; dropout : float
     ; fused_attention : bool
     ; fused_layer_norm : bool
+    ; bf16_residual : bool
     ; tanh_gelu : bool
     ; online_loss : bool
     }
@@ -25,6 +26,7 @@ module Config = struct
      ; dropout
      ; fused_attention = _
      ; fused_layer_norm = _
+     ; bf16_residual = _
      ; tanh_gelu = _
      ; online_loss = _
      } as config)
@@ -52,7 +54,7 @@ let%fox normalize
   =
   match config.fused_layer_norm with
   | true -> (Fox_nn.fused_layer_norm () [@fox]) ~weight x
-  | false -> (Fox_nn.layer_norm () [@fox]) ~weight x
+  | false -> (Fox_nn.layer_norm () [@fox]) ~weight (Value.cast x Float32)
 ;;
 
 let%fox linear
@@ -156,7 +158,11 @@ module Block = struct
       |> linear ~weight:project
       |> drop 1
     in
-    let residual x = Value.cast x Float32 in
+    let residual x =
+      match config.bf16_residual with
+      | true -> x
+      | false -> Value.cast x Float32
+    in
     let x = Value.add x (residual attended) in
     let activation =
       match config.tanh_gelu with
@@ -223,6 +229,8 @@ let%fox forward
   : (Value.t[@shape [ batch; time; vocabulary ]])
   =
   Config.validate config;
+  if config.bf16_residual && not bf16
+  then invalid_arg "nanoGPT: residuals require Bfloat16 products";
   if config.fused_layer_norm && not bf16
   then invalid_arg "nanoGPT: fused layer normalization requires Bfloat16 products";
   let time = (Value.dims ids).:(1) in
@@ -258,6 +266,11 @@ let%fox forward
   let words = (Fox_nn.embedding [@fox]) ~weight:tokens ids in
   let h = Value.add words (Value.broadcast positions ~dims:(Value.dims words)) in
   let h = (dropout ~rate:config.dropout [@fox]) ?key h in
+  let h =
+    match config.bf16_residual with
+    | true -> Value.cast h Bfloat16
+    | false -> h
+  in
   let block = Block.forward ~config ~bf16 [@fox] in
   let h =
     Iarray.foldi blocks ~init:h ~f:(fun i h b ->

@@ -13,6 +13,7 @@ module Config : sig
     ; dropout : float
     ; fused_attention : bool
     ; fused_layer_norm : bool
+    ; bf16_residual : bool
     ; tanh_gelu : bool
     ; online_loss : bool
     }
@@ -26,7 +27,8 @@ val create : config:Config.t -> seed:int -> t
 
 (** [key] is a scalar Int64 dropout key. Supply a fresh one at each training step. Omit it
     for evaluation. [bf16] uses Bfloat16 matrix products while preserving Float32
-    residuals, normalization, logits and parameter gradients. *)
+    normalization, logits and parameter gradients. [bf16_residual] also stores and adds
+    the activations between blocks in Bfloat16. By default they stay Float32. *)
 val%fox forward
   :  config:(Config.t[@static])
   -> bf16:(bool[@static])
