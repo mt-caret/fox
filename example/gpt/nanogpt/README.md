@@ -47,6 +47,15 @@ opam exec -- "$train" -devices 0,1 -steps 10 -eval-iters 2
 opam exec -- openxla-run --devices 0,1 -- "$train" -distributed -steps 10 -eval-iters 2
 ```
 
+With four GPUs, each of two workers can own two devices. The same global
+batch of 64 windows now gives each GPU 16 windows.
+
+```bash
+opam exec -- openxla-run --devices 0,1,2,3 --devices-per-process 2 -- \
+  "$train" -distributed -steps 10 -eval-iters 2
+```
+
+With `-distributed`, the trainer uses all GPUs assigned to that worker.
 The same flags work with `-openwebtext`. The global `-batch-size` must divide
 evenly among the GPUs. For example, `-batch-size 24 -gradient-accumulation-steps 20`
 on two GPUs gives each one 12 windows per microbatch and still trains on
@@ -57,7 +66,7 @@ gradients locally across microbatches. [The update](run/nano_step.ml) averages
 those gradients across GPUs **before** clipping and AdamW. Training and
 validation report mean losses across the same replicas.
 
-Add `-shard-optimizer` to either launch to split both Adam moments across GPUs.
+Add `-shard-optimizer` to any launch to split both Adam moments across GPUs.
 Each GPU still holds the weights and any accumulated gradients. On two GPUs,
 the weights and moments together take about a third less space per GPU.
 Each device updates its slice of the averaged gradients using one global

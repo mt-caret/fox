@@ -39,6 +39,8 @@ let%fox step
 
 let train ~client ~initial ~sharded ~steps =
   let replicas = Client.device_count client in
+  let rank = Client.process_index client in
+  let first = rank * Client.local_device_count client in
   let before = Client.bytes_in_use client in
   let states =
     ref
@@ -66,29 +68,39 @@ let train ~client ~initial ~sharded ~steps =
       for step = 1 to steps do
         let corrections = Adam.corrections ~type_:Float32 ~step () in
         states
-        := Iarray.mapi !states ~f:(fun replica state ->
-             state, scalar (Float.of_int (replica + 1)), corrections)
+        := Iarray.mapi !states ~f:(fun device state ->
+             state, scalar (Float.of_int (first + device + 1)), corrections)
            |> update
       done;
       let trained_bytes = allocated () in
-      print_s
-        [%message
-          (sharded : bool)
-            (elements : int)
-            (uploaded_bytes : int64 option)
-            (trained_bytes : int64 option)];
+      if rank = 0
+      then
+        print_s
+          [%message
+            (replicas : int)
+              (sharded : bool)
+              (elements : int)
+              (uploaded_bytes : int64 option)
+              (trained_bytes : int64 option)];
       if sharded
-      then Option.value_exn (Adam.Sharded.gather ~client !states)
+      then Adam.Sharded.gather ~client !states
+      else if rank <> 0
+      then None
       else
         State.tree_of_t !states.:(0)
         |> Value_tree.map ~f:(fun x -> Value.of_tensor (Value.to_tensor_exn x))
-        |> State.t_of_tree)
+        |> State.t_of_tree
+        |> Option.some)
 ;;
 
-let run ~cuda ~width ~steps =
+let run ~cuda ~distributed ~width ~steps =
   if width <= 0 || steps <= 0 then invalid_arg "Width and step count must be positive";
   let client =
-    if cuda then Client.gpus ~devices:[: 0; 1 :] () else Client.cpus ~count:2
+    match cuda, distributed with
+    | false, false -> Client.cpus ~count:2
+    | true, false -> Client.gpus ~devices:[: 0; 1 :] ()
+    | false, true -> Client.distributed_gpus_from_env ()
+    | true, true -> invalid_arg "Choose either -cuda or -distributed"
   in
   let initial =
     Tensor.zeros_of_shape { dims = [: width :]; type_ = T Float32 }
@@ -98,21 +110,28 @@ let run ~cuda ~width ~steps =
   let train = train ~client ~initial ~steps in
   let reference = train ~sharded:false in
   let sharded = train ~sharded:true in
-  List.iter2_exn (leaves reference) (leaves sharded) ~f:(fun expected actual ->
-    if not (Tensor.allclose (Value.to_tensor_exn expected) (Value.to_tensor_exn actual))
-    then failwith "Sharded AdamW disagrees with the replicated update");
-  let weight =
-    Tensor.get_exn Float32 (Value.to_tensor_exn (State.params sharded)) [: 0 :]
-  in
-  print_s [%message (steps : int) (weight : Float32.t)]
+  if Client.process_index client = 0
+  then (
+    let reference = Option.value_exn reference in
+    let sharded = Option.value_exn sharded in
+    List.iter2_exn (leaves reference) (leaves sharded) ~f:(fun expected actual ->
+      if not (Tensor.allclose (Value.to_tensor_exn expected) (Value.to_tensor_exn actual))
+      then failwith "Sharded AdamW disagrees with the replicated update");
+    let weight =
+      Tensor.get_exn Float32 (Value.to_tensor_exn (State.params sharded)) [: 0 :]
+    in
+    print_s [%message (steps : int) (weight : Float32.t)]);
+  Client.shutdown client
 ;;
 
 let () =
   Command.basic
     ~summary:"Compare replicated and sharded AdamW"
     (let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Use two GPUs"
+     and distributed =
+       flag "-distributed" no_arg ~doc:" Use the GPUs assigned to each openxla-run worker"
      and width = flag "-width" (optional_with_default 17 int) ~doc:"N Parameter count"
      and steps = flag "-steps" (optional_with_default 16 int) ~doc:"N AdamW updates" in
-     fun () -> run ~cuda ~width ~steps)
+     fun () -> run ~cuda ~distributed ~width ~steps)
   |> Command_unix.run
 ;;

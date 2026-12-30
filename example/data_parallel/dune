@@ -41,4 +41,13 @@
     120
     --
     ./%{exe:train.exe}
+    -distributed)
+   (run
+    %{bin:openxla-run}
+    --devices
+    0,1
+    --timeout-seconds
+    120
+    --
+    ./%{exe:sharded.exe}
     -distributed))))
