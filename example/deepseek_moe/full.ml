@@ -54,27 +54,28 @@ let resident client =
   | Some n -> sprintf "%.3f" (Int64.to_float n /. 0x1p30)
 ;;
 
-let train ~tokens ~layers ~time ~seed ~steps ~memory_fraction ~learning_rate =
+let train ~tokens ~layers ~time ~seed ~steps ~memory_fraction ~learning_rate ~checkpoint =
   let reference = Model.Config.deepseek_moe_16b in
   if layers < 2 || layers > reference.layers || time < 2 || time > reference.context
   then invalid_arg "Expected 2 to 28 layers and a sequence length from 2 to 4096";
   if steps < 2 || not (Float.is_finite learning_rate && Float.(learning_rate > 0.))
   then invalid_arg "Expected at least two steps and a positive finite learning rate";
   let config =
-    { reference with layers; context = time; fused_attention = true; checkpoint = true }
+    { reference with layers; context = time; fused_attention = true; checkpoint }
   in
   let ~total, ~active = Model.Config.parameter_counts config in
   let batch = window ~tokens ~config in
   let client = Openxla.Client.gpu ~memory_fraction ~preallocate:true () in
   printf
-    "DeepSeekMoE %s layers=%d time=%d total=%d active=%d seed=%d lr=%g\n%!"
+    "DeepSeekMoE %s layers=%d time=%d total=%d active=%d seed=%d lr=%g checkpoint=%b\n%!"
     (Openxla.Client.device_kind client)
     layers
     time
     total
     active
     seed
-    learning_rate;
+    learning_rate
+    checkpoint;
   let transfers = Transfers.create () in
   let update =
     Fox.jit
@@ -132,6 +133,8 @@ let command =
   and time = flag "-time" (optional_with_default 4096 int) ~doc:"N Tokens per update"
   and seed = flag "-seed" (optional_with_default 42 int) ~doc:"INT Initializer seed"
   and steps = flag "-steps" (optional_with_default 3 int) ~doc:"N Same-batch updates"
+  and keep_activations =
+    flag "-keep-activations" no_arg ~doc:" Save sparse intermediates for backpropagation"
   and memory_fraction =
     flag
       "-memory-fraction"
@@ -140,7 +143,16 @@ let command =
   and learning_rate =
     flag "-learning-rate" (optional_with_default 0.01 float) ~doc:"RATE SGD step size"
   in
-  fun () -> train ~tokens ~layers ~time ~seed ~steps ~memory_fraction ~learning_rate
+  fun () ->
+    train
+      ~tokens
+      ~layers
+      ~time
+      ~seed
+      ~steps
+      ~memory_fraction
+      ~learning_rate
+      ~checkpoint:(not keep_activations)
 ;;
 
 let () = Command_unix.run command
