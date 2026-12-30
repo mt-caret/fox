@@ -1,6 +1,6 @@
 (library
  (name hnet)
- (modules chunking test_chunking)
+ (modules chunking ssd test_chunking test_ssd)
  (libraries core expect_test_helpers_core fox fox_core fox_nn ox)
  (inline_tests)
  (preprocess
