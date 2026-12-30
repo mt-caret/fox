@@ -50,6 +50,7 @@ let prepare ?ignore_index ~targets logits =
 
 let%fox negative_log_likelihood
   ~(online : (bool[@static]))
+  ?(soft_cap : (float option[@static]))
   ?(ignore_index : (int option[@static]))
   (() : (unit[@static]))
   ~(targets : (Value.t[@shape rows]))
@@ -70,6 +71,11 @@ let%fox negative_log_likelihood
         ~mask:(Value.broadcast mask ~dims)
         ~on_true:(Value.broadcast (Value.scalar_like logits 0.) ~dims)
         ~on_false:logits
+  in
+  let logits =
+    match soft_cap with
+    | None -> logits
+    | Some limit -> Value.For_backend.soft_cap logits ~limit ~part:`Value
   in
   let log_probabilities =
     match online with
@@ -98,6 +104,7 @@ let%fox cross_entropy
 ;;
 
 let%fox online_cross_entropy
+  ?(soft_cap : (float option[@static]))
   ?(ignore_index : (int option[@static]))
   (() : (unit[@static]))
   ~(targets : (Value.t[@shape rows]))
@@ -106,7 +113,7 @@ let%fox online_cross_entropy
   =
   if not (Type.Packed.equal (Value.type_ logits) (T Bfloat16))
   then invalid_arg "Fox_loss.Sparse.online_cross_entropy: expected Bfloat16 logits";
-  (negative_log_likelihood ~online:true ?ignore_index () [@fox]) ~targets logits
+  (negative_log_likelihood ~online:true ?soft_cap ?ignore_index () [@fox]) ~targets logits
 ;;
 
 let%fox accuracy

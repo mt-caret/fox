@@ -173,6 +173,11 @@ module Op = struct
         { value : 'value
         ; replicas : int
         } [@quickcheck.do_not_generate]
+    | Soft_cap of
+        { input : 'value
+        ; limit : float
+        ; part : [ `Value | `Slope ]
+        } [@quickcheck.do_not_generate]
     | Online_log_softmax of 'value [@quickcheck.do_not_generate]
     | Fused_attention of
         { qkv : 'value
@@ -422,6 +427,7 @@ let op_generator ~values_by_shape =
        keys separately in test_numeric_torch. *)
     | All_gather _
     | Psum_scatter _
+    | Soft_cap _
     | Online_log_softmax _
     | Fused_attention _
     | Fused_layer_norm _

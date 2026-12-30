@@ -46,6 +46,11 @@ type 'value t =
       { value : 'value
       ; replicas : int
       }
+  | Soft_cap of
+      { input : 'value
+      ; limit : float
+      ; part : [ `Value | `Slope ]
+      }
   | Online_log_softmax of 'value
   | Fused_attention of
       { qkv : 'value
