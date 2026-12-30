@@ -1337,16 +1337,29 @@ let pmap_scan
   let module Def = Value_tree.Def in
   let local_devices = Openxla.Client.local_device_count client in
   let replicas = Openxla.Client.device_count client in
+  let pair def =
+    let carry = Def.get_exn def "fst" in
+    let other = Def.get_exn def "snd" in
+    if Def.compare def (Def.pair carry other) <> 0
+    then invalid_arg "Fox.pmap_scan: expected exactly two fields, fst and snd";
+    ~carry, ~other
+  in
   let specialize input_def =
-    let carry_def = Def.get_exn input_def "fst" in
-    let ~steps, ~items = scan_items (Def.get_exn input_def "snd") in
+    let ~carry:carry_def, ~other:sequences = pair input_def in
+    let ~steps, ~items = scan_items sequences in
     let trace (carry, item) =
       let next, output = f (carry, item) in
-      (* Check the positions on distinct trace parameters. The same tensors may appear in
-         both parts of a particular invocation. *)
+      (* A step can return its incoming carry as the output. Give each input leaf a fresh
+         identity so a swapped spec cannot pass by aliasing that output. *)
       let first tree = Value_tree.get_exn tree "fst" |> Value_tree.flatten in
-      let before = In.tree_of_t (carry, item) |> first in
-      let after = Out.tree_of_t (carry, output) |> first in
+      let input =
+        In.tree_of_t (carry, item)
+        |> Value_tree.map ~f:(fun (Value.T { value; type_id; shape; id = _ }) ->
+          Value.create ~value ~type_id ~shape)
+      in
+      let probe, _ = In.t_of_tree input in
+      let before = first input in
+      let after = Out.tree_of_t (probe, output) |> first in
       if not (List.equal phys_equal before after)
       then invalid_arg "Fox.pmap_scan: both step specs must put the carry first";
       next, output
@@ -1359,7 +1372,7 @@ let pmap_scan
           ~f:trace
           ~in_tree_def:(Def.pair carry_def items))
     in
-    let next = Def.get_exn expr.out_tree_def "fst" in
+    let ~carry:next, ~other:outputs = pair expr.out_tree_def in
     if Def.compare next carry_def <> 0
     then
       raise_s
@@ -1367,7 +1380,6 @@ let pmap_scan
           "Fox.pmap_scan: the step changed the carry"
             ~before:(carry_def : Def.t)
             ~after:(next : Def.t)];
-    let outputs = Def.get_exn expr.out_tree_def "snd" in
     let def = Def.pair carry_def (Def.map outputs ~f:(Scan_loop.prepend steps)) in
     let expr, bounds = prepare_checked ~replicas ~check_indices expr in
     if Map.exists expr.consts ~f:is_device
