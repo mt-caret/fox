@@ -150,18 +150,23 @@ let check_bfloat16 client =
 ;;
 
 let check_bfloat16_gemm client =
-  let%fox product (x : (Value.t[@shape [ m; k ]])) : (Value.t[@shape [ m; m ]]) =
+  let%fox product (x : (Value.t[@shape batch @ [ m; k ]]))
+    : (Value.t[@shape batch @ [ m; m ]])
+    =
     Value.matmul x (Value.transpose x)
   in
   (* A running BF16 sum of ones stalls at 256. The output can round to BF16 only after the
      full dot product has accumulated in Float32. *)
-  let fill ~columns x =
-    Tensor.Typed.create Bfloat16 ~dims:[: 64; columns :] (Bfloat16.of_float x)
-    |> Value.of_typed_tensor
-  in
   let run = Fox.jit ~client ~result:`Host product in
-  let expected = fill ~columns:64 1024. |> Value.to_tensor_exn in
-  check (run (fill ~columns:1024 1.)) ~expected
+  List.iter
+    [ [::]; [: 2 :]; [: 2; 3 :] ]
+    ~f:(fun batch ->
+      let fill ~columns x =
+        let dims = Iarray.append batch [: 64; columns :] in
+        Tensor.Typed.create Bfloat16 ~dims (Bfloat16.of_float x) |> Value.of_typed_tensor
+      in
+      let expected = fill ~columns:64 1024. |> Value.to_tensor_exn in
+      check (run (fill ~columns:1024 1.)) ~expected)
 ;;
 
 let check_numeric client ~matmul ~expected =
