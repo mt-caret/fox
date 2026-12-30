@@ -99,6 +99,11 @@ let length t ~split =
   ((last * Bigstring.length shards.:(0)) + Bigstring.length shards.:(last)) / 2
 ;;
 
+let capacity data ~targets =
+  (* Upstream advances to the next file when pos + targets + 1 >= length. *)
+  Int.max 0 ((Bigstring.length data / 2) - 2) / targets
+;;
+
 let training_shard t ~targets_per_update ~update =
   if targets_per_update <= 0 || update < 0
   then
@@ -107,13 +112,38 @@ let training_shard t ~targets_per_update ~update =
     if i >= Iarray.length t.train
     then raise_s [%message "Too few training shards for whole updates" (update : int)];
     let data = t.train.:(i) in
-    (* Upstream advances to the next file when pos + targets + 1 >= length. *)
-    let available = Int.max 0 ((Bigstring.length data / 2) - 2) / targets_per_update in
+    let available = capacity data ~targets:targets_per_update in
     if remaining < available
     then { t with train = [: data :] }, remaining
     else find (i + 1) (remaining - available)
   in
   find 0 update
+;;
+
+let training_plan t ~targets_per_microbatch ~counts =
+  if targets_per_microbatch <= 0
+  then invalid_arg "Expected a positive number of targets per microbatch";
+  let shards = Iarray.map t.train ~f:(fun data -> { t with train = [: data :] }) in
+  let shard = ref 0 in
+  let next = ref 0 in
+  Iarray.mapi counts ~f:(fun update count ->
+    if count <= 0
+    then raise_s [%message "Invalid accumulation" (update : int) (count : int)];
+    let rec take () =
+      if !shard = Iarray.length shards
+      then raise_s [%message "Too few training shards for whole updates" (update : int)];
+      let available = capacity t.train.:(!shard) ~targets:targets_per_microbatch in
+      if count <= available - !next
+      then (
+        let step = !next in
+        next := step + count;
+        ~data:shards.:(!shard), ~step)
+      else (
+        Int.incr shard;
+        next := 0;
+        take ())
+    in
+    take ())
 ;;
 
 let batch
@@ -268,6 +298,30 @@ module%test _ = struct
     [%expect {| ((1 2 3)) |}];
     print_s [%sexp (first_window 1 : Tensor.t)];
     [%expect {| ((5 6 7)) |}];
+    let plan = training_plan t ~targets_per_microbatch:1 ~counts:[: 1; 2 :] in
+    let sample i ~count =
+      let ~data, ~step = plan.:(i) in
+      let rows =
+        batch
+          ~count
+          ~sequential:true
+          data
+          ~split:`Train
+          ~batch_size:1
+          ~context:1
+          ~seed:0
+          ~step
+        |> Value.to_tensor_exn
+      in
+      print_s [%sexp (rows : Tensor.t)]
+    in
+    sample 0 ~count:1;
+    [%expect {| ((1 2)) |}];
+    sample 1 ~count:2;
+    [%expect {|
+      ((5 6)
+       (6 7))
+      |}];
     require_does_raise (fun () -> first_window 2);
     [%expect {| ("Too few training shards for whole updates" (update 2)) |}];
     require_does_raise (fun () -> payload ~index:2 (Bigstring.create 14));

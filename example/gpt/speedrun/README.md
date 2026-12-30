@@ -53,6 +53,12 @@ each sublayer and also normalizes queries and keys. Half the head dimensions
 rotate. Feed-forward blocks square their ReLU outputs. A separate zero-initialized
 head and a smooth bound of 15 precede cross entropy.
 
+The online loss applies this bound inside the CUDA kernel when it can
+also compute the gradient in the same kernel. This avoids
+writing separate bounded logits and slope tensors. The kernel can use a
+different reduction order. The ordinary forward function still returns
+Float32 bounded logits.
+
 The default decoder omits biases. It keeps Float32 master weights and optimizer
 state, accumulates **mean** gradients, and reads consecutive tokens across
 shards. CUDA uses Bfloat16 activations and an online loss over Bfloat16
@@ -89,6 +95,29 @@ Both versions use momentum 0.95, second-moment decay 0.95, peak learning rate
 `-record-rates` separately selects the record's AdamW settings for the remaining
 parameters. Embeddings use 0.3, output weights use 0.003125 and normalization
 gains use 0.01, all without weight decay.
+
+## Early multi-token prediction
+
+Pass `-mtp-schedule-steps 1122` to train each position against the next
+three tokens early in the run. They share one causal classifier and one
+normalization. The [schedule](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/config.py#L54-L81)
+starts with weights `1, 0.5, 0.25`. The third falls linearly to zero by
+update 321, then the second reaches zero by update 682. Setting a different
+horizon rescales both transitions independently of the learning rate.
+Omit the flag for ordinary next-token training.
+
+The [record's loss kernel](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/perf/kernels/cross_entropy.py#L187-L223)
+adds the weighted losses at each position. Fox averages this sum over the
+original token count. The extra terms stop at a sequence edge or a new
+document (FineWeb token 50256). A boundary token can itself be a target.
+The three weights stay in the same input shape as they decay, so the
+schedule needs no extra compilation.
+
+Compare runs by time to **validation** loss. Training losses include the
+extra terms. Validation always scores the immediate next token against
+the full vocabulary. Throughput counts real input tokens once.
+
+## Checks
 
 For a smoke test on two virtual CPU replicas, run
 
@@ -213,3 +242,111 @@ dune exec --profile release example/gpt/speedrun/train.exe -- \
   -optimizer normuon12 -record-rates -bias -validation-f32 -shard-local \
   -fp8-head full -fp8-mlp full -fp8-lagged
 ```
+
+## Sampling the classifier during training
+
+At the start of a run, the vocabulary projection and the loss can take
+longer than all the attention blocks together. To spend less time on them,
+try a smaller classifier early and finish training with all the classes.
+
+```sh
+XLA_FLAGS=--xla_gpu_enable_triton_gemm=false \
+  dune exec --profile release example/gpt/speedrun/train.exe -- \
+    -cuda -batch 64 -accumulation 8 -validation 160 -gap 125 \
+    -steps 3300 -optimizer normuon12 -record-rates -bias \
+    -shard-local -validation-f32 -sampled-classes 16384 -sampled-updates 1980
+```
+
+The host includes every distinct target in each local microbatch, then
+fills the remaining slots with other token IDs. A microbatch with too many
+distinct targets raises before dispatch. The 3,300 updates above have at
+most 14,015 distinct targets per microbatch. With 128 sequences the
+maximum rises to 19,544. Changing the data order can change both numbers.
+
+This changes the training objective. The selected logits use ordinary
+cross entropy without a sampling correction. A smaller loss during this
+phase is expected. Compare **full-vocabulary validation loss** at the
+same elapsed time. Validation always scores every class. The training
+timer includes sampling and compilation when the full classifier returns.
+
+For several widths, replace `-sampled-classes` and `-sampled-updates` with
+one `-sampled-stage STEP,CLASSES` per stage. For example, the same run can
+start with 16,384 candidates, grow to 24,576 and finish with all classes.
+
+```text
+-sampled-stage 1,16384 -sampled-stage 1025,24576 -sampled-stage 1981,full
+```
+
+Start at update 1 and list stages in increasing order. Each start is
+inclusive. The last stage continues to the end. For a short prefix,
+keep `-schedule-steps 3300` and lower `-steps`. All stages are checked
+against the full schedule, but only widths reached during training compile.
+The same scan handles different class IDs at a given width.
+
+[Track 1 in modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/sampled_softmax.py#L20-L25)
+used the following widths, with steps converted to Fox's one-based updates.
+
+| Updates | Classes |
+|---|---:|
+| 1–681 | 10,240 |
+| 682–965 | 14,336 |
+| 966–1,107 | 24,576 |
+| 1,108 onward | Full |
+
+Those counts fit the record's own microbatches. With 64 sequences of
+1,024 tokens in the Fox example above, even the first microbatch has
+10,913 distinct targets. Choose counts that cover the distinct targets
+on **each replica** for the chosen batch size, context and data order.
+
+## Change the batch during training
+
+Use `-stage STEP,COUNT` to change the number of microbatches accumulated
+per update starting at a one-based optimizer step. A third field sets a
+multiplier on the current learning rate for that stage. It defaults to
+one. Stages never reset the optimizer, its step counter or the decay
+schedule. Each distinct count may compile a new gradient scan.
+
+For example, on one GPU the following run starts at 131,072 tokens per
+update, doubles the count at update 501 and doubles it again at 1,001.
+
+```bash
+dune exec --profile release example/gpt/speedrun/train.exe -- \
+  -cuda -batch 64 -accumulation 2 -stage 501,4 -stage 1001,8 \
+  -steps 2000 -gap 125 -validation 160 -validation-f32 -shard-local \
+  -optimizer normuon12 -record-rates -bias
+```
+
+This example uses 720,896,000 training targets. Each evaluation still
+scores the same 10,485,760 validation targets. To stop after 600 updates
+while preserving the same learning rates, use `-steps 600 -schedule-steps 2000`.
+`-shard-local` skips a shard tail only when the next whole update would
+reach or exceed the file length including its one lookahead token. Without
+it, consecutive microbatches continue across files.
+
+The [nanoGPT speedrun](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/config.py)
+also varies sequence lengths and attention windows. Here those remain
+fixed so the batch schedule can be studied independently. Compare
+cumulative training tokens and elapsed time to the same validation loss.
+
+## Varying decoder depth
+
+Use `-architecture dense11` to drop one of twelve blocks. Then use
+`-architecture seven` to keep all eleven feed-forward sublayers and place
+attention only before sublayers 0, 1, 2, 3, 5, 7 and 9. This is the
+[ANVIL2 depth schedule](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_1_short/2026-08-30_ANVIL2/README.md#L286-L294)
+after renumbering the remaining blocks from zero. Here each attention
+sublayer still uses six 128-dimensional heads, the same rotary angles and
+the same score scale as the default decoder. Only active projections,
+biases and gains occupy parameter and optimizer slots.
+
+Compare the three architectures with a common seed, optimizer, schedule,
+tokens per update and validation prefix. Check validation loss at equal
+elapsed time as well as equal training tokens.
+
+`-architecture mixed` keeps full 128-dimensional heads in blocks 3 and 9.
+Blocks 0, 1, 2, 5 and 7 use six 64-dimensional heads, full rotary coverage
+and a score scale of 0.13. Both configurations keep the 768-wide residual
+stream. This tests a variant of ANVIL2 within the packed cuDNN interface,
+where Q, K and V share a head dimension. ANVIL2 retains 128-dimensional
+values in blocks 0, 2 and 5. Fox stores each geometry in its own bank and
+keeps the output projections in their optimizer orientation.

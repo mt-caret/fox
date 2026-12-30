@@ -220,13 +220,13 @@ let create ~config ~seed =
   }
 ;;
 
-let%fox forward
+let%fox hidden
   ~(config : (Config.t[@static]))
   ~(bf16 : (bool[@static]))
   ?(key : (Value.t[@shape []]) option)
   ({ tokens; positions; blocks; final_gain } : t)
   (ids : (Value.t[@shape [ batch; time ]]))
-  : (Value.t[@shape [ batch; time; vocabulary ]])
+  : (Value.t[@shape [ batch; time; width ]])
   =
   Config.validate config;
   if config.bf16_residual && not bf16
@@ -279,6 +279,32 @@ let%fox forward
       block ?keys b h)
   in
   (normalize ~config [@fox]) ~weight:final_gain h
-  |> (linear ~bf16 [@fox]) ~weight:(Value.transpose tokens)
+;;
+
+let%fox forward
+  ~(config : (Config.t[@static]))
+  ~(bf16 : (bool[@static]))
+  ?(key : (Value.t[@shape []]) option)
+  (model : t)
+  (ids : (Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape [ batch; time; vocabulary ]])
+  =
+  (hidden ~config ~bf16 [@fox]) ?key model ids
+  |> (linear ~bf16 [@fox]) ~weight:(Value.transpose model.tokens)
+  |> fun logits -> Value.cast logits Float32
+;;
+
+let%fox sampled_logits
+  ~(config : (Config.t[@static]))
+  ~(bf16 : (bool[@static]))
+  ?(key : (Value.t[@shape []]) option)
+  ~(candidate_ids : (Value.t[@shape [ classes ]]))
+  (model : t)
+  (ids : (Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape [ batch; time; classes ]])
+  =
+  let rows = Value.gather model.tokens ~dim:0 ~indices:candidate_ids in
+  (hidden ~config ~bf16 [@fox]) ?key model ids
+  |> (linear ~bf16 [@fox]) ~weight:(Value.transpose rows)
   |> fun logits -> Value.cast logits Float32
 ;;

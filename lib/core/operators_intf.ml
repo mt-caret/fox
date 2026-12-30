@@ -103,6 +103,7 @@ module type S = sig
     (** A marker in a linearized program. Only the transpose interprets this request. *)
     val fp8_pullback : t -> scale:float -> t
 
+    val soft_cap : t -> limit:float -> part:[ `Value | `Slope ] -> t
     val online_log_softmax : t -> t
 
     val fused_qkv

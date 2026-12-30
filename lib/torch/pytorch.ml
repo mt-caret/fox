@@ -129,6 +129,7 @@ module Eval = struct
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
       Tt.reshape value ~shape:(Iarray.to_list out.dims)
     | Fp8_pullback _ -> Operators_intf.Fp8.unsupported ()
+    | Soft_cap _ -> invalid_arg "Fox.soft_cap: requires jit"
     | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
     | Fused_qkv _ -> invalid_arg "Fox.fused_qkv: requires a CUDA jit"
     | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"

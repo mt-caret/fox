@@ -18,6 +18,7 @@ let mean_and_release values =
 ;;
 
 let run
+  ~architecture
   ~tiny
   ~bias
   ~fp8_head
@@ -30,13 +31,18 @@ let run
   ~record_rates
   ~shard_local
   ~validation_f32
+  ~sampled_classes
+  ~sampled_updates
+  ~sampled_stages
   ~cuda
   ~devices
   ~batch
   ~accumulation
+  ~stages
   ~context
   ~steps
   ~schedule_steps
+  ~mtp_schedule_steps
   ~gap
   ~validation
   ~seed
@@ -61,7 +67,15 @@ let run
     | "normuon12" -> Normuon Newton_schulz
     | _ -> invalid_arg "Expected muon, normuon or normuon12"
   in
-  let config = if tiny then Model.Config.tiny else Model.Config.reference in
+  let base = if tiny then Model.Config.tiny else Model.Config.reference in
+  let config =
+    match architecture with
+    | "default" -> base
+    | "dense11" -> { base with layers = 11 }
+    | "seven" -> Model.Config.seven base
+    | "mixed" -> Model.Config.mixed base
+    | _ -> invalid_arg "Expected default, dense11, seven or mixed"
+  in
   let batch = choose batch ~small:2 ~reference:64 in
   let count =
     Option.value_or_thunk accumulation ~default:(fun () ->
@@ -70,6 +84,16 @@ let run
   let time = choose context ~small:8 ~reference:1024 in
   let steps = choose steps ~small:10 ~reference:3250 in
   let schedule_steps = Option.value schedule_steps ~default:steps in
+  let candidates =
+    Step.Candidate_schedule.create
+      ~vocabulary:config.vocabulary
+      ~schedule_steps
+      ~sampled_classes
+      ~sampled_updates
+      ~stages:sampled_stages
+  in
+  Option.iter mtp_schedule_steps ~f:(fun n ->
+    if n <= 0 then invalid_arg "Expected positive -mtp-schedule-steps");
   let gap = choose gap ~small:2 ~reference:250 in
   let validation =
     Option.value_or_thunk validation ~default:(fun () ->
@@ -88,16 +112,9 @@ let run
   in
   let global_batch = product batch devices in
   let microbatch = product global_batch time in
-  let tokens = product microbatch count in
-  (* The loss averages over positions and local accumulation. The device mean is applied
-     after the projection pullbacks. *)
-  let local_tokens = Float.of_int (tokens / devices) in
-  let precision ~scale : string option -> Model.Config.fp8 = function
-    | None -> Disabled
-    | Some "ste" -> Straight_through
-    | Some "full" -> Round_gradients { scale = scale *. local_tokens }
-    | Some _ -> invalid_arg "Expected ste or full for FP8 projections"
-  in
+  let plan = Batch_schedule.create ~initial_count:count ~steps ~schedule_steps stages in
+  let last = Iarray.last_exn plan in
+  let train_tokens = product microbatch (last.first_microbatch + last.count) in
   if lagged && Option.is_none fp8_mlp then invalid_arg "-fp8-lagged requires -fp8-mlp";
   if lagged && unbounded_down
   then invalid_arg "Use -fp8-unbounded-down only with fixed scales";
@@ -106,8 +123,6 @@ let run
   let gradient_scale = Option.value fp8_dscale ~default:64. in
   if Option.is_some fp8_dscale && not ([%equal: string option] fp8_mlp (Some "full"))
   then invalid_arg "-fp8-dscale requires -fp8-mlp full";
-  if not (Operators_intf.Fp8.valid_scale (gradient_scale *. local_tokens))
-  then invalid_arg "Expected a finite positive MLP gradient scale";
   let use_fp8 = Option.is_some fp8_head || Option.is_some fp8_mlp in
   let fp8_updates =
     match fp8_updates with
@@ -119,7 +134,20 @@ let run
       n
   in
   let config = if use_fp8 then { config with bf16 = true } else config in
-  let training =
+  (* The loss averages local tokens across all microbatches before the final mean across
+     replicas. Use the count of the current batch stage for both gradient scales. *)
+  let training ~count =
+    let local_tokens = Float.of_int (product microbatch count / devices) in
+    let precision ~scale : string option -> Model.Config.fp8 = function
+      | None -> Disabled
+      | Some "ste" -> Straight_through
+      | Some "full" ->
+        let scale = scale *. local_tokens in
+        if not (Operators_intf.Fp8.valid_scale scale)
+        then invalid_arg "Expected a positive invertible Float32 FP8 gradient scale";
+        Round_gradients { scale }
+      | Some _ -> invalid_arg "Expected ste or full for FP8 projections"
+    in
     { config with
       fp8_head = precision fp8_head ~scale:256.
     ; fp8_mlp = precision fp8_mlp ~scale:gradient_scale
@@ -127,33 +155,41 @@ let run
         (if unbounded_down then `Straight_through else config.saturated_down_gradient)
     }
   in
-  let train_tokens = product steps tokens in
   let eval_tokens = product validation microbatch in
   if time = Int.max_value then invalid_arg "Window length overflows";
-  ignore (product (product count batch) (time + 1) : int);
+  Iarray.iter plan ~f:(fun stage ->
+    ignore (training ~count:stage.count : Model.Config.t);
+    ignore (product (product stage.count batch) (time + 1) : int));
   let data = if tiny then None else Some (Nano_data.load_fineweb ~shards) in
   Option.iter data ~f:(fun data ->
-    if shard_local
-    then
-      ignore
-        (Nano_data.training_shard data ~targets_per_update:tokens ~update:(steps - 1)
-         : Nano_data.t * int);
     if train_tokens >= Nano_data.length data ~split:`Train
     then invalid_arg "Increase -shards for this many training tokens";
     if eval_tokens >= Nano_data.length data ~split:`Validation
     then invalid_arg "Validation prefix is too long");
-  let windows ~step ~replica ~split ~count =
+  let shard_plan =
+    match data, shard_local with
+    | Some data, true ->
+      Some
+        (Nano_data.training_plan
+           data
+           ~targets_per_microbatch:microbatch
+           ~counts:(Iarray.map plan ~f:(fun stage -> stage.count)))
+    | None, _ | _, false -> None
+  in
+  let windows ~replica ~split ~index =
+    let ~data, ~step, ~count =
+      match split with
+      | `Validation -> ~data, ~step:index, ~count:1
+      | `Train ->
+        let { Batch_schedule.count; first_microbatch; rate_scale = _ } = plan.:(index) in
+        (match shard_plan with
+         | None -> ~data, ~step:first_microbatch, ~count
+         | Some shards ->
+           let ~data, ~step = shards.:(index) in
+           ~data:(Some data), ~step, ~count)
+    in
     match data with
     | Some data ->
-      let data, step =
-        match split with
-        | `Train when shard_local ->
-          let shard, update =
-            Nano_data.training_shard data ~targets_per_update:tokens ~update:(step / count)
-          in
-          shard, update * count
-        | `Train | `Validation -> data, step
-      in
       Nano_data.batch
         ~sequential:true
         ~replicas:devices
@@ -185,15 +221,20 @@ let run
         ()
     | false -> Openxla.Client.cpus ~count:devices
   in
+  let summary =
+    match stages with
+    | [] -> sprintf "tokens_per_update=%d" (microbatch * count)
+    | _ :: _ -> sprintf "train_tokens=%d" train_tokens
+  in
   printf
-    "speedrun batch=%d accumulation=%d replicas=%d tokens_per_update=%d eval_tokens=%d \
-     steps=%d seed=%d optimizer=%s record_rates=%b bias=%b fp8_head=%s fp8_mlp=%s \
-     dscale=%g unbounded_down=%b lagged=%b fp8_updates=%d\n\
+    "speedrun batch=%d accumulation=%d replicas=%d %s eval_tokens=%d steps=%d seed=%d \
+     optimizer=%s record_rates=%b bias=%b fp8_head=%s fp8_mlp=%s dscale=%g \
+     unbounded_down=%b lagged=%b fp8_updates=%d\n\
      %!"
     batch
     count
     devices
-    tokens
+    summary
     eval_tokens
     steps
     seed
@@ -206,8 +247,23 @@ let run
     unbounded_down
     lagged
     fp8_updates;
+  Option.iter mtp_schedule_steps ~f:(fun steps ->
+    printf "mtp_schedule_steps=%d\n%!" steps);
   let state =
     let params = Model.create ~config ~seed ~bias in
+    let parameters =
+      Model.tree_of_t params
+      |> Value_tree.flatten
+      |> List.sum (module Int) ~f:(fun value ->
+        Iarray.fold (Value.dims value) ~init:1 ~f:Int.( * ))
+    in
+    printf
+      "architecture=%s mlps=%d attention=%d narrowed=%d parameters=%d\n%!"
+      architecture
+      config.layers
+      (Model.Config.attention_count config)
+      (Model.Config.narrow_count config)
+      parameters;
     let init =
       Fox.pmap ~client (State.create ~optimizer ~lagged:(lagged && fp8_updates > 0))
     in
@@ -219,18 +275,21 @@ let run
     let config = if validation_f32 then { config with online_loss = false } else config in
     Fox.pmap ~client ~check_indices:false (Step.evaluate ~config)
   in
-  let make_accumulator config =
-    Fox.pmap_scan
-      ~client
-      ~check_indices:false
-      ~dispatch:`Async
-      ~donate:State.leaves
-      (Step.accumulate ~config ~count)
+  (* Each scan caches all the candidate shapes for one accumulation count and one
+     projection precision. Reusing a count in a later stage reuses the scan. *)
+  let fp8_scans = Int.Table.create () in
+  let ordinary_scans = Int.Table.create () in
+  let accumulate ~count ~fp8_active =
+    let scans = if fp8_active then fp8_scans else ordinary_scans in
+    Hashtbl.find_or_add scans count ~default:(fun () ->
+      let config = if fp8_active then training ~count else config in
+      Fox.pmap_scan
+        ~client
+        ~check_indices:false
+        ~dispatch:`Async
+        ~donate:State.leaves
+        (Step.accumulate ~config ~count))
   in
-  (* Retain one accumulation graph. The new graph consumes the existing state, including
-     the optimizer moments, through the same donation interface. *)
-  let initial = if fp8_updates = 0 then config else training in
-  let accumulate = ref (make_accumulator initial) in
   let finish =
     Fox.pmap
       ~client
@@ -243,7 +302,7 @@ let run
     for i = 0 to validation - 1 do
       let inputs =
         Iarray.mapi state ~f:(fun replica (s : State.t) ->
-          State.params s, windows ~step:i ~replica ~count:1 ~split:`Validation)
+          State.params s, windows ~index:i ~replica ~split:`Validation)
       in
       total := !total +. mean_and_release (evaluate inputs)
     done;
@@ -258,7 +317,7 @@ let run
   in
   let state = ref state in
   let last_log = ref 0. in
-  let previous = ref 0 in
+  let previous_tokens = ref 0 in
   Exn.protect
     ~finally:(fun () ->
       Iarray.iter !state ~f:(fun s -> List.iter (State.leaves s) ~f:Fox_jit.release))
@@ -266,20 +325,28 @@ let run
       validate !state ~step:0;
       for step = 1 to steps do
         let before = now () in
-        let schedule = Step.Schedule.create ~step ~steps:schedule_steps in
+        let index = step - 1 in
+        let { Batch_schedule.count; first_microbatch; rate_scale } = plan.:(index) in
+        let schedule = Step.Schedule.create ~step ~steps:schedule_steps ~rate_scale in
+        let classes = Step.Candidate_schedule.classes candidates ~step in
         let inputs =
           Iarray.mapi !state ~f:(fun replica init ->
             let inputs =
-              windows ~step:((step - 1) * count) ~replica ~count ~split:`Train
+              windows ~index ~replica ~split:`Train
               |> Value.to_tensor_exn
               |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
-              |> Value.of_tensor
+              |> Step.Batch.stack
+                   ~step
+                   ~mtp_schedule_steps
+                   ~replica
+                   ~replicas:devices
+                   ~vocabulary:config.vocabulary
+                   ~classes
+                   ~first_microbatch:(first_microbatch + 1)
             in
             ~init, ~inputs)
         in
-        if fp8_updates > 0 && step - 1 = fp8_updates
-        then accumulate := make_accumulator config;
-        let accumulated = !accumulate inputs in
+        let accumulated = accumulate ~count ~fp8_active:(step <= fp8_updates) inputs in
         let updated =
           Iarray.map accumulated ~f:(fun (~carry, ~outputs:()) -> carry, schedule)
           |> finish
@@ -294,16 +361,22 @@ let run
         let report = step % gap = 0 || step = steps in
         if report || step = 1 || step % 25 = 0
         then (
+          let tokens = (first_microbatch + count) * microbatch in
           let rate =
-            Float.of_int ((step - !previous) * tokens) /. (!training -. !last_log)
+            Float.of_int (tokens - !previous_tokens) /. (!training -. !last_log)
           in
           printf
-            "update step=%d loss=%.6f tokens_per_s=%.1f training_s=%.6f\n%!"
+            "update step=%d loss=%.6f tokens=%d accumulation=%d rate_scale=%g \
+             tokens_per_s=%.1f training_s=%.6f\n\
+             %!"
             step
             loss
+            tokens
+            count
+            rate_scale
             rate
             !training;
-          previous := step;
+          previous_tokens := tokens;
           last_log := !training);
         if report then validate !state ~step
       done)
@@ -312,8 +385,12 @@ let run
 let command =
   Command.basic
     ~summary:"Measure a modern decoder on consecutive FineWeb tokens"
-    (let%map_open.Command tiny =
-       flag "-tiny" no_arg ~doc:" Run a small deterministic task"
+    (let%map_open.Command architecture =
+       flag
+         "-architecture"
+         (optional_with_default "default" string)
+         ~doc:"NAME default, dense11, seven or mixed"
+     and tiny = flag "-tiny" no_arg ~doc:" Run a small deterministic task"
      and bias =
        flag
          "-bias"
@@ -364,16 +441,41 @@ let command =
        flag "-shard-local" no_arg ~doc:" Skip shard tails like modded-nanoGPT"
      and validation_f32 =
        flag "-validation-f32" no_arg ~doc:" Score bounded logits in Float32"
+     and sampled_classes =
+       flag
+         "-sampled-classes"
+         (optional int)
+         ~doc:"N Candidate classes per training microbatch"
+     and sampled_updates =
+       flag
+         "-sampled-updates"
+         (optional int)
+         ~doc:"N First updates with a reduced classifier"
+     and sampled_stages =
+       flag
+         "-sampled-stage"
+         (listed (Arg_type.create Step.Candidate_schedule.stage_of_string))
+         ~doc:"STEP,CLASSES Start a stage at STEP, using a candidate count or full"
      and cuda = flag "-cuda" no_arg ~doc:" Use CUDA"
      and devices =
        flag "-devices" (optional_with_default 1 int) ~doc:"N Local device count"
      and batch = flag "-batch" (optional int) ~doc:"N Sequences per device and microbatch"
      and accumulation =
        flag "-accumulation" (optional int) ~doc:"N Microbatches per update"
+     and stages =
+       flag
+         "-stage"
+         (listed (Arg_type.create Batch_schedule.Stage.of_string))
+         ~doc:"STEP,COUNT[,SCALE] Change accumulation and scale the learning rate"
      and context = flag "-context" (optional int) ~doc:"N Tokens in each sequence"
      and steps = flag "-steps" (optional int) ~doc:"N Number of updates"
      and schedule_steps =
        flag "-schedule-steps" (optional int) ~doc:"N Total updates for rate decay"
+     and mtp_schedule_steps =
+       flag
+         "-mtp-schedule-steps"
+         (optional int)
+         ~doc:"N Enable early multi-token prediction over an N-update schedule"
      and gap = flag "-gap" (optional int) ~doc:"N Updates per validation"
      and validation =
        flag "-validation" (optional int) ~doc:"N Global microbatches to score"
@@ -383,6 +485,7 @@ let command =
      in
      fun () ->
        run
+         ~architecture
          ~tiny
          ~bias
          ~fp8_head
@@ -395,13 +498,18 @@ let command =
          ~record_rates
          ~shard_local
          ~validation_f32
+         ~sampled_classes
+         ~sampled_updates
+         ~sampled_stages
          ~cuda
          ~devices
          ~batch
          ~accumulation
+         ~stages
          ~context
          ~steps
          ~schedule_steps
+         ~mtp_schedule_steps
          ~gap
          ~validation
          ~seed

@@ -12,6 +12,67 @@ end
 module Adam = Fox_optim.Make_with_betas (Value) (Betas)
 module Bias_adam = Fox_optim.Make_with_betas (Model.Bias) (Betas)
 
+module Candidate_schedule = struct
+  type stage =
+    { start : int
+    ; classes : int option
+    }
+
+  type t = int option Int.Map.t
+
+  let stage_of_string text =
+    let invalid () =
+      raise_s [%message "Expected STEP,CLASSES or STEP,full" (text : string)]
+    in
+    let number x =
+      match Int.of_string_opt x with
+      | Some n -> n
+      | None -> invalid ()
+    in
+    match String.split text ~on:',' with
+    | [ start; classes ] ->
+      let classes = if String.equal classes "full" then None else Some (number classes) in
+      { start = number start; classes }
+    | _ -> invalid ()
+  ;;
+
+  let create ~vocabulary ~schedule_steps ~sampled_classes ~sampled_updates ~stages : t =
+    let stages =
+      match stages, sampled_classes, sampled_updates with
+      | _ :: _, None, None -> stages
+      | _ :: _, _, _ ->
+        invalid_arg "Use -sampled-stage without -sampled-classes or -sampled-updates"
+      | [], None, (None | Some 0) -> []
+      | [], Some classes, Some updates when updates > 0 && updates <= schedule_steps ->
+        let first = { start = 1; classes = Some classes } in
+        if updates = schedule_steps
+        then [ first ]
+        else [ first; { start = updates + 1; classes = None } ]
+      | [], _, _ ->
+        invalid_arg
+          "Set both -sampled-classes and -sampled-updates within the vocabulary and \
+           schedule"
+    in
+    List.fold stages ~init:Int.Map.empty ~f:(fun t { start; classes } ->
+      (match Map.max_elt t with
+       | None when start <> 1 -> invalid_arg "The first -sampled-stage must start at 1"
+       | Some (previous, _) when start <= previous ->
+         invalid_arg "The -sampled-stage updates must be strictly increasing"
+       | None | Some _ -> ());
+      if start > schedule_steps
+      then
+        raise_s
+          [%message "Stage outside the schedule" (start : int) (schedule_steps : int)];
+      Option.iter classes ~f:(fun classes ->
+        if classes < 1 || classes > vocabulary
+        then
+          raise_s [%message "Invalid candidate count" (classes : int) (vocabulary : int)]);
+      Map.add_exn t ~key:start ~data:classes)
+  ;;
+
+  let classes t ~step = Map.closest_key t `Less_or_equal_to step |> Option.bind ~f:snd
+end
+
 module Schedule = struct
   type t =
     { rate : Value.t [@shape []]
@@ -20,10 +81,10 @@ module Schedule = struct
     }
   [@@deriving fox]
 
-  let create ~step ~steps =
+  let create ~step ~steps ~rate_scale =
     let progress = Float.of_int (step - 1) /. Float.of_int steps in
     let eta = Float.min 1. ((1. -. progress) /. 0.7) in
-    let rate = Value.of_float ~type_:Float32 eta in
+    let rate = Value.of_float ~type_:Float32 (eta *. rate_scale) in
     let ~first_moment:correction1, ~second_moment:correction2 =
       Adam.corrections ~type_:Float32 ~step ()
     in
@@ -36,8 +97,18 @@ type optimizer =
   | Normuon of Fox_optim.Muon.orthogonalization
 
 module Variance = struct
+  module Narrow = struct
+    type t =
+      { qkv : Value.t [@shape [ 3 * narrow_layers; width ]]
+      ; project : Value.t [@shape [ narrow_layers; width ]]
+      }
+    [@@deriving fox]
+  end
+
   type t =
-    { attention : Value.t [@shape [ 4 * layers; width ]]
+    { attention : Value.t [@shape [ attention_projections; width ]]
+    ; narrow :
+        (Narrow.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Narrow))])
     ; up : Value.t [@shape [ layers; 4 * width ]]
     ; down : Value.t [@shape [ layers; 4 * width ]]
     }
@@ -49,7 +120,15 @@ module Variance = struct
       let dims = Value.dims p in
       Value.broadcast zero ~dims:[: dims.:(0); Int.max dims.:(1) dims.:(2) :]
     in
-    { attention = init params.attention; up = init params.up; down = init params.down }
+    let narrow =
+      Option.map params.narrow ~f:(fun { Matrices.Narrow.qkv; project } ->
+        { Narrow.qkv = init qkv; project = init project })
+    in
+    { attention = init params.attention
+    ; narrow
+    ; up = init params.up
+    ; down = init params.down
+    }
   ;;
 end
 
@@ -199,11 +278,65 @@ let%fox evaluate
   (Model.loss ~config [@fox]) params ~inputs ~targets
 ;;
 
+module Batch = struct
+  module Candidate_set = Gpt.Candidate_set
+
+  type t =
+    { windows : Value.t [@shape [ batch; window ]]
+    ; prediction :
+        (Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Const 3 ])])
+    ; candidates :
+        (Candidate_set.t option
+        [@fox.spec Fox.Spec.option (Fox.Spec.tree (module Candidate_set))])
+    }
+  [@@deriving fox]
+
+  let stack
+    ~step
+    ~mtp_schedule_steps
+    ~vocabulary
+    ~classes
+    ~replica
+    ~replicas
+    ~first_microbatch
+    windows
+    =
+    let count = (Tensor.dims windows).:(0) in
+    let prediction =
+      Option.map mtp_schedule_steps ~f:(fun steps ->
+        Prediction.schedule ~step ~steps ~count)
+    in
+    let candidates =
+      Option.map classes ~f:(fun classes ->
+        let slices =
+          Iarray.init count ~f:(fun i ->
+            let rows = Tensor.left_slice windows ~indices:[: i :] |> Value.of_tensor in
+            Candidate_set.create
+              ~vocabulary
+              ~classes
+              ~replica
+              ~replicas
+              ~step:(first_microbatch + i)
+              rows)
+        in
+        let stack f =
+          Iarray.map slices ~f:(fun s -> Value.to_tensor_exn (f s))
+          |> Tensor.stack
+          |> Value.of_tensor
+        in
+        { Candidate_set.ids = stack (fun s -> s.ids)
+        ; targets = stack (fun s -> s.targets)
+        })
+    in
+    { windows = Value.of_tensor windows; candidates; prediction }
+  ;;
+end
+
 let%fox accumulate
   ~(config : (Model.Config.t[@static]))
   ~(count : (int[@static]))
   ~(carry : State.t)
-  ~(input : (Value.t[@shape [ batch; window ]]))
+  ~(input : Batch.t)
   : carry:State.t * output:unit
   =
   let post_steps =
@@ -215,9 +348,20 @@ let%fox accumulate
   let%fox objective (params : Model.t)
     : loss:(Value.t[@shape []]) * peaks:(Value.t[@shape [ layers ]])
     =
-    let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) input in
+    let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) input.windows in
+    let ~classes, ~targets =
+      match input.candidates with
+      | None -> ~classes:None, ~targets
+      | Some { ids; targets } -> ~classes:(Some ids), ~targets
+    in
     let ~loss, ~peaks =
-      (Model.loss_and_peaks ~config [@fox]) ?post_steps params ~inputs ~targets
+      (Model.loss_and_peaks ~config [@fox])
+        ?post_steps
+        ?classes
+        ?prediction:input.prediction
+        params
+        ~inputs
+        ~targets
     in
     ~loss:(Value.scale loss (1. /. Float.of_int count)), ~peaks
   in
@@ -263,8 +407,18 @@ let%fox matrices
   let ~weights:attention, ~velocity:attention_v = update (fun t -> t.attention) in
   let ~weights:up, ~velocity:up_v = update (fun t -> t.up) in
   let ~weights:down, ~velocity:down_v = update (fun t -> t.down) in
-  ( ~params:{ attention; up; down }
-  , ~velocity:{ attention = attention_v; up = up_v; down = down_v } )
+  let ~weights:narrow, ~velocity:narrow_v =
+    match params.narrow with
+    | None -> ~weights:None, ~velocity:None
+    | Some _ ->
+      let get t = Option.value_exn t.Matrices.narrow in
+      let ~weights:qkv, ~velocity:qkv_v = update (fun t -> (get t).qkv) in
+      let ~weights:project, ~velocity:project_v = update (fun t -> (get t).project) in
+      ( ~weights:(Some { Matrices.Narrow.qkv; project })
+      , ~velocity:(Some { Matrices.Narrow.qkv = qkv_v; project = project_v }) )
+  in
+  ( ~params:{ attention; narrow; up; down }
+  , ~velocity:{ attention = attention_v; narrow = narrow_v; up = up_v; down = down_v } )
 ;;
 
 let%fox normuon
@@ -301,9 +455,25 @@ let%fox normuon
   let ~weights:down, ~velocity:down_v, ~second_moment:down_s =
     update (fun t -> t.down) ~second_moment:variance.down
   in
-  ( ~params:{ attention; up; down }
-  , ~velocity:{ attention = attention_v; up = up_v; down = down_v }
-  , ~variance:{ attention = attention_s; up = up_s; down = down_s } )
+  let ~weights:narrow, ~velocity:narrow_v, ~second_moment:narrow_s =
+    match params.narrow with
+    | None -> ~weights:None, ~velocity:None, ~second_moment:None
+    | Some _ ->
+      let get t = Option.value_exn t.Matrices.narrow in
+      let variance = Option.value_exn variance.narrow in
+      let ~weights:qkv, ~velocity:qkv_v, ~second_moment:qkv_s =
+        update (fun t -> (get t).qkv) ~second_moment:variance.qkv
+      in
+      let ~weights:project, ~velocity:project_v, ~second_moment:project_s =
+        update (fun t -> (get t).project) ~second_moment:variance.project
+      in
+      ( ~weights:(Some { Matrices.Narrow.qkv; project })
+      , ~velocity:(Some { Matrices.Narrow.qkv = qkv_v; project = project_v })
+      , ~second_moment:(Some { Variance.Narrow.qkv = qkv_s; project = project_s }) )
+  in
+  ( ~params:{ attention; narrow; up; down }
+  , ~velocity:{ attention = attention_v; narrow = narrow_v; up = up_v; down = down_v }
+  , ~variance:{ attention = attention_s; narrow = narrow_s; up = up_s; down = down_s } )
 ;;
 
 let%fox auxiliary

@@ -35,6 +35,8 @@
     (cat %{dep:kernels/online_log_softmax.mlir})
     (echo "|ttir}\nlet loss = {ttir|")
     (cat %{dep:kernels/fused_sparse_loss.mlir})
+    (echo "|ttir}\nlet bounded = {ttir|")
+    (cat %{dep:kernels/bounded_loss.mlir})
     (echo "|ttir}")))))
 
 (rule
