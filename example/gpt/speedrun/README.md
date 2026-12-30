@@ -172,3 +172,29 @@ For example, `-fp8-updates 800` on the 1,000-update command above keeps
 the last 200 updates in Bfloat16. Use `-fp8-updates 0` for a Bfloat16
 control or omit the flag to keep the selected projections throughout.
 Validation always uses Bfloat16 projections in these comparisons.
+
+### Calibrate squared ReLU between updates
+
+The fixed contraction scale clips squared ReLU values above 224. With
+`-fp8-lagged`, each MLP instead uses the peak from the previous optimizer
+update, following the
+[ANVIL MLP](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/model/gpt.py#L115).
+Each replica measures its own maximum over all local microbatches. It starts
+with a dequantization step of one. For a positive finite peak the next step
+is `max(1e-6, min(peak, 1e12) * 1.03 / 448)`. Otherwise it keeps its current
+step. No host read or cross-device reduction is required.
+
+This mode uses a straight-through derivative even if a sudden increase
+exceeds the 3% headroom. Calibration carries no gradient. It requires
+`-fp8-mlp` and replaces the fixed-scale rule, so leave out
+`-fp8-unbounded-down`. To compare with the bounded rule, run the same
+command twice, once without `-fp8-lagged`.
+
+```sh
+XLA_FLAGS=--xla_gpu_enable_triton_gemm=false \
+dune exec --profile release example/gpt/speedrun/train.exe -- \
+  -cuda -shards 1 -batch 8 -accumulation 8 -context 1024 \
+  -steps 500 -schedule-steps 3300 -gap 25 -validation 8 -seed 1337 \
+  -optimizer normuon12 -record-rates -bias -validation-f32 -shard-local \
+  -fp8-head full -fp8-mlp full -fp8-lagged
+```

@@ -25,6 +25,7 @@ let run
   ~fp8_dscale
   ~fp8_updates
   ~unbounded_down
+  ~lagged
   ~optimizer:optimizer_name
   ~record_rates
   ~cuda
@@ -95,6 +96,9 @@ let run
     | Some "full" -> Round_gradients { scale = scale *. local_tokens }
     | Some _ -> invalid_arg "Expected ste or full for FP8 projections"
   in
+  if lagged && Option.is_none fp8_mlp then invalid_arg "-fp8-lagged requires -fp8-mlp";
+  if lagged && unbounded_down
+  then invalid_arg "Use -fp8-unbounded-down only with fixed scales";
   if unbounded_down && Option.is_none fp8_mlp
   then invalid_arg "-fp8-unbounded-down requires -fp8-mlp";
   let gradient_scale = Option.value fp8_dscale ~default:64. in
@@ -168,7 +172,7 @@ let run
   printf
     "speedrun batch=%d accumulation=%d replicas=%d tokens_per_update=%d eval_tokens=%d \
      steps=%d seed=%d optimizer=%s record_rates=%b bias=%b fp8_head=%s fp8_mlp=%s \
-     dscale=%g unbounded_down=%b fp8_updates=%d\n\
+     dscale=%g unbounded_down=%b lagged=%b fp8_updates=%d\n\
      %!"
     batch
     count
@@ -184,10 +188,13 @@ let run
     (Option.value fp8_mlp ~default:"off")
     gradient_scale
     unbounded_down
+    lagged
     fp8_updates;
   let state =
     let params = Model.create ~config ~seed ~bias in
-    let init = Fox.pmap ~client (State.create ~optimizer) in
+    let init =
+      Fox.pmap ~client (State.create ~optimizer ~lagged:(lagged && fp8_updates > 0))
+    in
     init (Iarray.init devices ~f:(fun _ -> params))
   in
   (* Nano_data checks every token while decoding it. The tiny counter wraps at the
@@ -307,6 +314,11 @@ let command =
          ~doc:
            "N Use the selected FP8 projections for updates 1 through N, then return to \
             Bfloat16"
+     and lagged =
+       flag
+         "-fp8-lagged"
+         no_arg
+         ~doc:" Scale each squared ReLU with the preceding optimizer update's peak"
      and unbounded_down =
        flag
          "-fp8-unbounded-down"
@@ -355,6 +367,7 @@ let command =
          ~fp8_dscale
          ~fp8_updates
          ~unbounded_down
+         ~lagged
          ~optimizer
          ~record_rates
          ~cuda
