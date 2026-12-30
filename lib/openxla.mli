@@ -356,6 +356,21 @@ module Op : sig
       the output type on the dot operation before rounding. [precision] is as in [dot]. *)
   val matmul_f32 : ?precision:[ `Default | `High | `Highest ] -> t -> t -> t
 
+  (** Round an F32 array to the nearest finite E2M1 value and return it as F32. Finite
+      inputs saturate at +/-6. Ties round to even. *)
+  val round_f4e2m1fn : t -> t
+
+  (** Like [round_f4e2m1fn], using E4M3 block scales with range +/-448. *)
+  val round_f8e4m3fn : t -> t
+
+  (** CUDA block-scaled matrix product. For [lhs] of shape [m,k] and [rhs] of shape [n,k],
+      the result has shape [m,n]. Each input row has one scale per 16 consecutive values.
+      All arguments and the result use F32. The inputs round to E2M1, the block scales to
+      E4M3, and the scalar [scale] multiplies the whole product. Dimensions must be
+      positive and [k] divisible by 32. XLA selects a cuDNN kernel on supported Blackwell
+      devices. *)
+  val nvfp4_dot : lhs:t -> rhs:t -> lhs_scales:t -> rhs_scales:t -> scale:t -> t
+
   val eq : t -> t -> t
   val ne : t -> t -> t
   val lt : t -> t -> t

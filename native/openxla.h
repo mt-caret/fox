@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 19
+#define OX_ABI_VERSION 20
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -33,7 +33,8 @@ enum ox_binary {
 enum ox_unary {
   OX_NEG, OX_EXP, OX_LOG, OX_TANH, OX_SQRT, OX_ABS,
   OX_SIN, OX_COS, OX_NOT, OX_EXPM1, OX_LOG1P, OX_RSQRT, OX_ERF,
-  OX_ZEROS_LIKE, OX_ONES_LIKE, OX_OPTIMIZATION_BARRIER, OX_ALL_REDUCE_SUM
+  OX_ZEROS_LIKE, OX_ONES_LIKE, OX_OPTIMIZATION_BARRIER, OX_ALL_REDUCE_SUM,
+  OX_ROUND_F4E2M1FN, OX_ROUND_F8E4M3FN
 };
 
 typedef struct {
@@ -127,6 +128,8 @@ typedef struct {
   int (*triton_call)(const char *config, void *const *operands, int count,
                      const ox_shape *results, int result_count,
                      const ox_alias *aliases, int alias_count, void **out);
+  int (*nvfp4_dot)(void *lhs, void *rhs, void *lhs_scales, void *rhs_scales,
+                   void *scale, void **out);
 } ox_api;
 
 #ifdef __cplusplus
