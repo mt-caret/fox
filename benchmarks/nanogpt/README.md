@@ -1,5 +1,9 @@
 # Benchmark nanoGPT
 
+The [three-way comparison](compare.md) measures full GPT-2 updates
+in Fox, compiled nanoGPT and llm.c on the same B300. It also isolates
+the effects of Bfloat16 residuals and the tanh GELU approximation.
+
 The [B300 comparison](throughput.md) covers both training presets,
 the individual optimizations and the original compiled PyTorch model.
 The [llm.c comparison](llmc.md) times 124M GPT-2 training against
