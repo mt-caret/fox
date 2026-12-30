@@ -298,6 +298,34 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     ~params, ~first_moment:(zeros ()), ~second_moment:(zeros ())
   ;;
 
+  let%fox initialize
+    ~(sharded : (bool[@static]))
+    (params : (Params.t[@fox.spec params_spec]))
+    : (State.t[@fox.spec state_spec])
+    =
+    let _, type_, _ = flatten params in
+    let zero = Value.of_float ~type_ 0. in
+    let init_moment () =
+      Params.tree_of_t params
+      |> Value_tree.map ~f:(fun w ->
+        let dims = Value.dims w in
+        let dims =
+          if sharded
+          then [: Shard.width ~replicas:(Fox.Parallel.axis_size ()) dims :]
+          else dims
+        in
+        Value.broadcast zero ~dims)
+      |> Params.t_of_tree
+    in
+    ~params, ~first_moment:(init_moment ()), ~second_moment:(init_moment ())
+  ;;
+
+  let%fox init_on_device (params : (Params.t[@fox.spec params_spec]))
+    : (State.t[@fox.spec state_spec])
+    =
+    (initialize ~sharded:false [@fox]) params
+  ;;
+
   let%fox clip
     ~(sharded : (bool[@static]))
     ~(max_norm : (float[@static]))
@@ -459,6 +487,12 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
   ;;
 
   module Sharded = struct
+    let%fox init_on_device (params : (Params.t[@fox.spec params_spec]))
+      : (State.t[@fox.spec state_spec])
+      =
+      (initialize ~sharded:true [@fox]) params
+    ;;
+
     let of_state ~replica ~replicas ((~params, ~first_moment, ~second_moment) : State.t) =
       if replica < 0 || replica >= replicas
       then invalid_arg "Fox_optim.Sharded.of_state: expected 0 <= replica < replicas";
