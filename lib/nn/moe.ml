@@ -72,9 +72,9 @@ let%fox dispatch
   let padding = (count * block_size) - assignments in
   (* Check every supplied ID before picking one ID per block. Otherwise an invalid ID in
      the middle of a block could go unnoticed. *)
+  let alphabet = Value.indices (Iarray.init experts ~f:Fn.id) in
   let ids =
-    Value.gather (Value.indices (Iarray.init experts ~f:Fn.id)) ~dim:0 ~indices
-    |> Value.reshape ~dims:[: assignments :]
+    Value.gather alphabet ~dim:0 ~indices |> Value.reshape ~dims:[: assignments :]
   in
   (* Stable sort leaves [block_size - 1] empty rows after each expert except the last. Any
      block containing a real row must therefore end with that row's expert ID, even when
@@ -84,8 +84,13 @@ let%fox dispatch
     match padding with
     | 0 -> ids
     | _ ->
+      (* Derive both real and padding IDs from the same small table. One range check on
+         this table then covers the final IDs, independently of the route order. *)
       let extra =
-        Value.indices (Iarray.init padding ~f:(fun i -> i / (block_size - 1)))
+        Value.reshape alphabet ~dims:[: experts; 1 :]
+        |> Value.broadcast ~dims:[: experts; block_size - 1 :]
+        |> Value.reshape ~dims:[: experts * (block_size - 1) :]
+        |> Value.slice ~dim:0 ~start:0 ~stop:padding
       in
       Value.concat [ ids; extra ] ~dim:0
   in

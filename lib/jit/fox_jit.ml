@@ -780,25 +780,36 @@ let compile ?client ?print_hlo ?donate_captures ?dispatch ~donors ~bounds expr =
     computation
 ;;
 
-(* A slice or reshape introduces no new indices. Group checks by their source so a proof
-   for the whole upload covers every view, including packed inputs and targets. Keep the
-   actual check on the view, since a slice can omit invalid entries. *)
+(* A view or gather only selects existing values. A concatenation also inherits a single
+   source when every input selects from the same table. This lets the range recorded for
+   one upload prove all its uses. If that proof fails, only check the selected entries,
+   since other rows of the source might be invalid. *)
 let checks_by_source (expr : Value.t Expr.t) bounds =
-  let checks = Map.mapi bounds ~f:(fun ~key ~data -> [ key, data ]) in
-  if Map.is_empty checks
-  then checks
-  else
-    List.fold_right expr.equations ~init:checks ~f:(fun { var; op } checks ->
+  if Map.is_empty bounds
+  then Expr.Var.Map.empty
+  else (
+    let sources = Hashtbl.create (module Expr.Var) in
+    let source var = Option.value (Hashtbl.find sources var) ~default:var in
+    List.iter expr.equations ~f:(fun { var; op } ->
+      let record data =
+        match var.shape.type_ with
+        | T Int64 -> Hashtbl.set sources ~key:var ~data
+        | T Bool | T Float | T Float32 | T Bfloat16 -> ()
+      in
       match op with
-      | Slice { value = Var source; dim = _; start = _; stop = _ }
-      | Reshape { value = Var source; dims = _ } ->
-        (match Map.find checks var with
-         | None -> checks
-         | Some views ->
-           Map.update (Map.remove checks var) source ~f:(function
-             | None -> views
-             | Some rest -> List.rev_append views rest))
-      | _ -> checks)
+      | Slice { value = Var v; dim = _; start = _; stop = _ }
+      | Reshape { value = Var v; dims = _ }
+      | Broadcast { value = Var v; dims = _ }
+      | Gather { value = Var v; dim = _; indices = _ } -> record (source v)
+      | Concat { values = Var v :: rest; dim = _ } ->
+        let first = source v in
+        if List.for_all rest ~f:(function
+             | Expr.Atom.Var v -> Expr.Var.equal first (source v)
+             | Value _ -> false)
+        then record first
+      | _ -> ());
+    Map.fold bounds ~init:Expr.Var.Map.empty ~f:(fun ~key ~data checks ->
+      Map.add_multi checks ~key:(source key) ~data:(key, data)))
 ;;
 
 let check_host_indices ~direct checks remaining var value =

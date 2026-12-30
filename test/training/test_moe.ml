@@ -101,6 +101,41 @@ let%fox project
   (Moe.linear [@fox]) ~expert_ids ~weight blocks |> (Moe.combine [@fox]) ~weights ~order
 ;;
 
+let%expect_test "computed expert IDs need no device check in either pass" =
+  let%fox loss
+    ~(weight : (Value.t[@shape [ 4; 1; 1 ]]))
+    ~(logits : (Value.t[@shape [ batch; time; 4 ]]))
+    (x : (Value.t[@shape [ batch; time; 1 ]]))
+    : (Value.t[@shape []])
+    =
+    (project ~block_size:3 [@fox]) ~weight ~logits x |> Value.sum
+  in
+  let weight = floats ~dims:[: 4; 1; 1 :] [ 1.; 2.; 3.; 4. ] in
+  let logits = Value.of_tensor (Tensor.zeros ~dims:[: 1; 4; 4 :]) in
+  let x = floats ~dims:[: 1; 4; 1 :] [ 1.; 2.; 3.; 4. ] in
+  let transfers = Fox_jit.Transfers.create () in
+  let ~value, ~gradient:(~weight, ~logits, dx) =
+    Fox.jit ~transfers (Fox.grad_and_value loss) ~weight ~logits x
+  in
+  let downloads = Fox_jit.Transfers.downloads transfers in
+  print_s [%message (downloads : int) (value : Value.t) (dx : Value.t)];
+  List.iter [ value; weight; logits; dx ] ~f:Fox_jit.release;
+  [%expect
+    {|
+    ((downloads 0)
+     (value (Tensor 7.5 Float))
+     (dx (
+       Tensor
+       ((
+         (0.75)
+         (0.75)
+         (0.75)
+         (0.75)))
+       (dims (1 4 1))
+       (type_ Float))))
+    |}]
+;;
+
 let%expect_test "every token can select the same two experts across many blocks" =
   let x = floats ~dims:[: 1; 7; 1 :] [ 1.; 2.; 3.; 4.; 5.; 6.; 7. ] in
   let weight = floats ~dims:[: 4; 1; 1 :] [ 1.; 3.; 5.; 7. ] in
