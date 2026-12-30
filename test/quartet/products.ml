@@ -112,5 +112,35 @@ let () =
     result
   in
   check "EDEN input scale" dx ~expected:(expected m) ~tolerance:0.;
-  check "EDEN weight scale" dw ~expected:(expected n) ~tolerance:0.
+  check "EDEN weight scale" dw ~expected:(expected n) ~tolerance:0.;
+  (* Both tensor maxima are 6, so each tensor scale is 1/256. In a block with peak 6, a
+     second value 0.625 is equally far from 0.5 and 0.75. Six wins this tie. A peak of 6 *
+     2^-18 gives the six candidate an E4M3 scale exactly halfway between zero and the
+     first subnormal. Four can still represent the peak. *)
+  let probe ~rows ~f =
+    Tensor.init Bfloat16 ~dims:[: rows; k :] ~f:(fun ix ->
+      Bfloat16.of_float (f ~row:ix.:(0) ~column:ix.:(1)))
+    |> Value.of_tensor
+  in
+  let input =
+    probe ~rows:m ~f:(fun ~row ~column ->
+      match row, column with
+      | (0 | 1 | 2), 0 -> 6.
+      | 0, 1 -> 0.625
+      | 1, 1 -> 0.75
+      | 2, 1 -> 0.5
+      | 3, 0 -> 6. *. 0x1p-18
+      | 4, 0 -> 6. *. 0x1p-19
+      | _ -> 0.)
+  in
+  let weight =
+    probe ~rows:n ~f:(fun ~row ~column -> if row < 2 && row = column then 6. else 0.)
+  in
+  let ~value, ~dx:_, ~dw:_ = direct ~key ~weight ~cotangent:zero input in
+  let expected = Array.make_matrix ~dimx:m ~dimy:n 0. in
+  Array.iteri [| 3.; 4.5; 3. |] ~f:(fun i second ->
+    expected.(i).(0) <- 36.;
+    expected.(i).(1) <- second);
+  expected.(3).(0) <- 36. *. 0x1p-18;
+  check "four-over-six rounding" value ~expected ~tolerance:0.
 ;;

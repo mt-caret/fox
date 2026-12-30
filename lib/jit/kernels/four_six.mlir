@@ -51,8 +51,29 @@ module {
     %scale = tt.load %global : !tt.ptr<f32>
     %scales = tt.splat %scale : f32 -> !pair
     %normalized = arith.divf %limits, %scales : !pair
-    %fp8 = tt.fp_to_fp %normalized, rounding = rtne : !pair -> tensor<128x2xf8E4M3FN>
-    %local = tt.fp_to_fp %fp8 : tensor<128x2xf8E4M3FN> -> !pair
+    // E4M3 rounds the 3 retained fraction bits to nearest, ties to even.
+    // Limit the scale to 448, the largest finite value in E4M3FN.
+    %ceiling = arith.constant dense<448.0> : !pair
+    %bounded = arith.minimumf %normalized, %ceiling : !pair
+    %raw = tt.bitcast %bounded : !pair -> tensor<128x2xi32>
+    %shift = arith.constant dense<20> : tensor<128x2xi32>
+    %last = arith.shrui %raw, %shift : tensor<128x2xi32>
+    %one_bit = arith.constant dense<1> : tensor<128x2xi32>
+    %odd = arith.andi %last, %one_bit : tensor<128x2xi32>
+    %base_bias = arith.constant dense<524287> : tensor<128x2xi32>
+    %bias = arith.addi %base_bias, %odd : tensor<128x2xi32>
+    %biased = arith.addi %raw, %bias : tensor<128x2xi32>
+    %keep = arith.constant dense<-1048576> : tensor<128x2xi32>
+    %kept = arith.andi %biased, %keep : tensor<128x2xi32>
+    %normal = tt.bitcast %kept : tensor<128x2xi32> -> !pair
+
+    // Subnormal scales use fixed spacing 2^-9, the Float32 ULP at 2^14.
+    %offset_e4 = arith.constant dense<16384.0> : !pair
+    %stepped = arith.addf %bounded, %offset_e4 : !pair
+    %subnormal = arith.subf %stepped, %offset_e4 : !pair
+    %threshold = arith.constant dense<0.015625> : !pair
+    %tiny = arith.cmpf olt, %bounded, %threshold : !pair
+    %local = arith.select %tiny, %subnormal, %normal : tensor<128x2xi1>, !pair
 
     // Zero scales still reconstruct zero. Only adjust the division.
     %zero = arith.constant dense<0.0> : !pair
