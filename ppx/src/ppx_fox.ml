@@ -60,6 +60,7 @@ let product ~loc labels specs =
 let rec spec statics { loc; desc } =
   match desc with
   | Tensor None -> [%expr Fox.Spec.value]
+  | Unit -> [%expr Fox.Spec.unit]
   | Tensor (Some { prefix; suffix }) ->
     let dims = elist ~loc (List.map (runtime_dim ~loc statics) suffix) in
     (match prefix with

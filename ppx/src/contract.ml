@@ -87,6 +87,7 @@ type t =
 
 and desc =
   | Tensor of tensor_shape option
+  | Unit
   | Tree of Longident.t
   | Custom of expression
   | Option of t
@@ -119,12 +120,13 @@ let rec parse ?field ty =
             }
           , [] ) ) -> Tensor (Option.map tensor_shape dims)
     | None, Some _, _ -> error ~loc "[@shape] requires Value.t"
+    | None, None, Ptyp_constr ({ txt = Lident "unit"; _ }, []) -> Unit
     | None, None, Ptyp_constr ({ txt = Ldot (m, "t"); _ }, []) ->
       Tree (Ldot (m, "fox_spec"))
     | None, None, Ptyp_constr ({ txt = Lident "t"; _ }, []) -> Tree (Lident "fox_spec")
     | None, None, Ptyp_tuple ts ->
       Product (List.map (fun (label, ty) -> label, parse ty) ts)
-    | _ -> error ~loc "use Value.t, Module.t, a tuple or [@fox.spec ...]"
+    | _ -> error ~loc "use Value.t, unit, Module.t, a tuple or [@fox.spec ...]"
   in
   { loc; desc }
 ;;
@@ -170,7 +172,7 @@ let declaration ~loc name manifest =
 let rec has_external_dimensions { desc; _ } =
   match desc with
   | Tree _ | Custom _ -> true
-  | Tensor _ -> false
+  | Tensor _ | Unit -> false
   | Option t -> has_external_dimensions t
   | Product fields -> List.exists (fun (_, field) -> has_external_dimensions field) fields
 ;;
@@ -206,7 +208,7 @@ let encode ~loc ~bind statics =
         suffix
     | Option t -> bind_input t
     | Product fields -> List.iter (fun (_, field) -> bind_input field) fields
-    | Tensor None | Tree _ | Custom _ -> ()
+    | Tensor None | Tree _ | Custom _ | Unit -> ()
   in
   List.iter bind_input bind;
   let rec dim = function
@@ -223,6 +225,7 @@ let encode ~loc ~bind statics =
   let rec spec { loc; desc } =
     match desc with
     | Tensor None -> tag ~loc "Unconstrained" []
+    | Unit -> tag ~loc "Unit" []
     | Tensor (Some { prefix = None; suffix }) -> tag ~loc "Tensor" (List.map dim suffix)
     | Tensor (Some { prefix = Some prefix; suffix }) ->
       let key =

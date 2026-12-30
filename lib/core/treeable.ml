@@ -33,6 +33,18 @@ module Of_typed_fields (T : Of_typed_fields_arg) : S with type t := T.t = struct
   ;;
 end
 
+module Unit = struct
+  type t = unit
+
+  let empty = Value_tree.node String.Map.empty
+  let tree_of_t () = empty
+
+  let t_of_tree tree =
+    if Value_tree.num_children_exn tree <> 0
+    then raise_s [%message "Expected an empty node for unit" (tree : Value_tree.t)]
+  ;;
+end
+
 module Option (T : S) : S with type t = T.t option = struct
   type t = T.t option
 

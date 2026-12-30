@@ -30,6 +30,11 @@ val tensor : ?prefix:string -> Dim.t list -> Value.t t
 
 val scalar : Value.t t
 
+(** An empty node. A staged result as a whole needs at least one tensor. A [Fox.pmap_scan]
+    step that only updates its carry can use [output:unit] to avoid storing per-step
+    results. *)
+val unit : unit t
+
 (** [None] has no tensor leaves and binds no dimensions. [Some x] checks [x] using the
     supplied spec in the surrounding call's dimension environment. *)
 val option : 'a t -> 'a option t

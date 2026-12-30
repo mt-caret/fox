@@ -647,6 +647,40 @@ let%expect_test "one scan exchanges a pair of sequences and returns all step out
     {| (Invalid_argument "Fox.pmap_scan: input sequences must have the same length") |}]
 ;;
 
+let%expect_test "a scan with unit outputs returns just the accumulated state" =
+  let module Fold : sig
+    val%fox step
+      :  carry:(Value.t[@shape []])
+      -> input:(Value.t[@shape []])
+      -> carry:(Value.t[@shape []]) * output:unit
+  end = struct
+    let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+      : carry:(Value.t[@shape []]) * output:unit
+      =
+      ~carry:(Value.add carry (Fox.Parallel.psum input)), ~output:()
+    ;;
+  end
+  in
+  let run = Fox.pmap_scan ~client ~result:`Host Fold.step in
+  let shard ~init inputs = ~init:(Value.of_float init), ~inputs:(vector inputs) in
+  let show shards =
+    Iarray.iter (run shards) ~f:(fun (~carry, ~outputs) ->
+      print_s [%message (carry : Value.t) (outputs : unit)])
+  in
+  show [: shard ~init:1. [ 2.; 3. ]; shard ~init:4. [ 5.; 7. ] :];
+  [%expect
+    {|
+    ((carry (Tensor 18 Float)) (outputs ()))
+    ((carry (Tensor 21 Float)) (outputs ()))
+    |}];
+  show [: shard ~init:1. []; shard ~init:4. [] :];
+  [%expect
+    {|
+    ((carry (Tensor 1 Float)) (outputs ()))
+    ((carry (Tensor 4 Float)) (outputs ()))
+    |}]
+;;
+
 let%expect_test "one donated carry per replica, even with several updates" =
   let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
     : carry:(Value.t[@shape []]) * output:(Value.t[@shape []])
