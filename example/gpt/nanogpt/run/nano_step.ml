@@ -236,13 +236,15 @@ let%fox accumulate
   ~(config : (Network.Config.t[@static]))
   ~(bf16 : (bool[@static]))
   ~(microbatches : (int[@static]))
-  (weights : Network.t)
-  (previous : Accumulator.t)
-  (batch : Batch.t)
-  : Accumulator.t
+  ~carry:((~weights, ~sums) : weights:Network.t * sums:Accumulator.t)
+  ~(input : Batch.t)
+  : carry:(weights:Network.t * sums:Accumulator.t) * output:unit
   =
-  (differentiate ~config ~bf16 ~microbatches [@fox]) weights batch
-  |> (Accumulator.add [@fox]) ~previous
+  let sums =
+    (differentiate ~config ~bf16 ~microbatches [@fox]) weights input
+    |> (Accumulator.add [@fox]) ~previous:sums
+  in
+  ~carry:(~weights, ~sums), ~output:()
 ;;
 
 let%fox finish
@@ -293,7 +295,7 @@ let map_replicas ~client states ~f =
   let local_devices = Openxla.Client.local_device_count client in
   check_local_count ~expected:local_devices states;
   let first = Openxla.Client.process_index client * local_devices in
-  Iarray.mapi states ~f:(fun device state -> f state ~replica:(first + device))
+  Iarray.mapi states ~f:(fun device state -> f state ~device ~replica:(first + device))
 ;;
 
 let check_replica_settings ~client settings =
@@ -369,7 +371,7 @@ let%fox evaluate
 let make_evaluate ~client ~config ~bf16 ~check_indices =
   let run = compile ~client ~check_indices (evaluate ~config ~bf16) in
   fun states ~batch ->
-    map_replicas ~client states ~f:(fun state ~replica ->
+    map_replicas ~client states ~f:(fun state ~device:_ ~replica ->
       State.params state, batch ~replica)
     |> run
     |> one_loss
@@ -407,7 +409,7 @@ let make_updates
       Iarray.init count ~f:(fun i -> Schedule.create ~preset ~step:(first_step + i))
     in
     let outputs =
-      map_replicas ~client states ~f:(fun init ~replica ->
+      map_replicas ~client states ~f:(fun init ~device:_ ~replica ->
         let inputs =
           Iarray.mapi schedules ~f:(fun i schedule ->
             let step = first_step + i in
@@ -465,7 +467,7 @@ let with_update
     f ~update:(fun states ~step ->
       let schedule = Schedule.create ~preset ~step in
       let outputs =
-        map_replicas ~client states ~f:(fun state ~replica ->
+        map_replicas ~client states ~f:(fun state ~device:_ ~replica ->
           state, inputs ~step ~replica, schedule)
         |> run
       in
@@ -473,12 +475,16 @@ let with_update
       let loss = Iarray.map outputs ~f:(fun (~state:_, ~loss) -> loss) |> one_loss in
       ~state, ~loss)
   | _ ->
+    let carry_leaves (~weights, ~sums) =
+      Value_tree.flatten (Network.tree_of_t weights) @ Accumulator.leaves sums
+    in
     let add =
-      compile
+      Fox.pmap_scan
         ?transfers
         ?check_indices
         ~client
-        ~donate:(fun (_, previous, _) -> Accumulator.leaves previous)
+        ~dispatch:`Async
+        ~donate:carry_leaves
         (accumulate ~config ~bf16 ~microbatches)
     in
     let apply =
@@ -502,18 +508,37 @@ let with_update
       let schedule = Schedule.create ~preset ~step in
       if step > Int.max_value / microbatches
       then invalid_arg "nanoGPT: microbatch number exceeds Int.max_value";
-      let weights = Iarray.map states ~f:State.params in
-      for i = 1 to microbatches do
-        let step = ((step - 1) * microbatches) + i in
-        sums
-        := map_replicas
-             ~client
-             (Iarray.zip_exn weights !sums)
-             ~f:(fun (weights, sums) ~replica -> weights, sums, inputs ~step ~replica)
-           |> add
-      done;
+      let first = ((step - 1) * microbatches) + 1 in
+      let accumulated =
+        map_replicas ~client states ~f:(fun state ~device ~replica ->
+          let sums = !sums.:(device) in
+          let inputs =
+            Iarray.init microbatches ~f:(fun i -> inputs ~step:(first + i) ~replica)
+            |> Fox.stack_host (module Batch)
+          in
+          ~init:(~weights:(State.params state), ~sums), ~inputs)
+        |> add
+      in
+      (* The scan consumed the original weight handles. Rejoin the returned weights with
+         the moments, which stay on the device outside the scan. *)
       let outputs =
-        Iarray.map2_exn states !sums ~f:(fun state sums -> state, sums, schedule) |> apply
+        match
+          Iarray.map2_exn
+            states
+            accumulated
+            ~f:
+              (fun
+                (~params:_, ~first_moment, ~second_moment)
+                (~carry:(~weights:params, ~sums), ~outputs:())
+              -> (~params, ~first_moment, ~second_moment), sums, schedule)
+          |> apply
+        with
+        | outputs -> outputs
+        | exception exn ->
+          (* The optimizer might fail before it consumes the scan's output buffers. *)
+          Iarray.iter accumulated ~f:(fun (~carry, ~outputs:()) ->
+            List.iter (carry_leaves carry) ~f:Fox_jit.release);
+          raise exn
       in
       sums := Iarray.map outputs ~f:(fun (~state:_, ~next, ~loss:_) -> next);
       let state = Iarray.map outputs ~f:(fun (~state, ~next:_, ~loss:_) -> state) in
@@ -661,12 +686,15 @@ module%test _ = struct
     let client = Openxla.Client.cpu () in
     let ~config, ~seed, ~state, ~windows = fixed_window () in
     let initial = State.upload ~client ~shard_optimizer:false state in
+    let transfers = Fox_jit.Transfers.create () in
     let batch ~step ~replica:_ =
       print_s [%message "sample" (step : int)];
       windows
     in
     with_update
       ~preset:Shakespeare
+      ~transfers
+      ~check_indices:false
       ~client
       ~config
       ~bf16:false
@@ -675,6 +703,13 @@ module%test _ = struct
       ~batch
       ~initial
       ~f:(fun ~update ->
+        require_does_raise (fun () -> update [::] ~step:1);
+        [%expect
+          {|
+          ("Expected one state per local device"
+            (expected 1)
+            (received 0))
+          |}];
         require_does_raise (fun () -> update initial ~step:0);
         [%expect {| (Invalid_argument "Fox_optim.corrections: steps start at one") |}];
         require_does_raise (fun () -> update initial ~step:Int.max_value);
@@ -690,6 +725,19 @@ module%test _ = struct
           (sample (step 2))
           1.12423
         |}];
+        (* Both windows share one upload. The packed schedule accounts for the other. *)
+        print_s
+          [%message
+            ""
+              ~uploads:(Fox_jit.Transfers.uploads transfers : int)
+              ~elements:(Fox_jit.Transfers.uploaded_elements transfers : int)
+              ~downloads:(Fox_jit.Transfers.downloads transfers : int)];
+        [%expect
+          {|
+          ((uploads   2)
+           (elements  13)
+           (downloads 1))
+          |}];
         Fox_jit.release loss;
         Iarray.iter state ~f:(fun state -> List.iter (leaves state) ~f:Fox_jit.release))
       ()
@@ -790,7 +838,7 @@ let%expect_test "accumulated updates agree with full batches including both Adam
   [%expect
     {|
     ((shard_optimizer false) (replicas 1) (microbatches 2)
-     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 46) (downloads 2))
+     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 46) (downloads 4))
     |}];
   check ~shard_optimizer:false ~replicas:2 ~microbatches:1;
   [%expect
@@ -802,7 +850,7 @@ let%expect_test "accumulated updates agree with full batches including both Adam
   [%expect
     {|
     ((shard_optimizer false) (replicas 2) (microbatches 2)
-     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 52) (downloads 2))
+     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 52) (downloads 4))
     |}];
   check ~shard_optimizer:true ~replicas:1 ~microbatches:1;
   [%expect
@@ -820,7 +868,7 @@ let%expect_test "accumulated updates agree with full batches including both Adam
   [%expect
     {|
     ((shard_optimizer true) (replicas 2) (microbatches 2)
-     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 52) (downloads 2))
+     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 52) (downloads 4))
     |}]
 ;;
 
