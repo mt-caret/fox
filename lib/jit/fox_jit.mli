@@ -122,8 +122,8 @@ val jit
   -> unit
   -> ('a -> 'b) Staged.t
 
-(** Trace [f] once for the shared input tree, shapes and types of all replicas. Supply
-    one input per local device in device order. Each replica receives just its input and
+(** Trace [f] once for the shared input tree, shapes and types of all replicas. Supply one
+    input per local device in device order. Each replica receives just its input and
     returns one output. Use [Value.Parallel] inside [f] to exchange information across the
     full group. All processes must stage and call the same program in the same order.
 
@@ -134,10 +134,10 @@ val jit
     replicated execution is never retried.
 
     Checked indexing reports an error on every process if any replica is out of bounds.
-    With one process, if the bounds can be proven on all replicas from input snapshots
-    or uploads, Fox caches an executable without that check. The fallback executable
-    waits for a device check even in async mode. Multi-process calls keep the collective
-    check for all runtime indices. *)
+    With one process, if the bounds can be proven on all replicas from input snapshots or
+    uploads, Fox caches an executable without that check. The fallback executable waits
+    for a device check even in async mode. Multi-process calls keep the collective check
+    for all runtime indices. *)
 val pmap
   :  (module Treeable.S with type t = 'a)
   -> (module Treeable.S with type t = 'b)
