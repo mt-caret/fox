@@ -7,9 +7,9 @@ let check value ~expected =
   then raise_s [%message "CUDA result mismatch" (expected : Tensor.t) (actual : Tensor.t)]
 ;;
 
-let check_e4m3fn client =
+let check_fp8 client ~name ~round:quantize ~midpoint =
   let%fox round (x : (Value.t[@shape [ elements ]])) : (Value.t[@shape [ elements ]]) =
-    Value.round_e4m3fn x
+    quantize x
   in
   let round = Fox.jit ~client ~result:`Host round in
   let all =
@@ -18,7 +18,7 @@ let check_e4m3fn client =
     |> Value.of_tensor
   in
   let run x =
-    let expected = eval ~f:(fun () -> Value.round_e4m3fn x) |> Value.to_tensor_exn in
+    let expected = eval ~f:(fun () -> quantize x) |> Value.to_tensor_exn in
     let actual = round x |> Value.to_tensor_exn in
     let expected = Tensor.to_typed_exn Float32 expected in
     let actual = Tensor.to_typed_exn Float32 actual in
@@ -28,7 +28,8 @@ let check_e4m3fn client =
       then
         raise_s
           [%message
-            "CUDA E4M3FN mismatch"
+            "CUDA FP8 mismatch"
+              (name : string)
               (index : int iarray)
               (value : Float32.t)
               (got : Float32.t)])
@@ -37,7 +38,7 @@ let check_e4m3fn client =
   let ulp = 0x1p-23 in
   Tensor.of_list
     Float32
-    (List.map [ 1.0625 -. ulp; 1.0625; 1.0625 +. ulp ] ~f:Float32.of_float)
+    (List.map [ midpoint -. ulp; midpoint; midpoint +. ulp ] ~f:Float32.of_float)
   |> Value.of_tensor
   |> run
 ;;
@@ -288,7 +289,8 @@ let () =
   Gelu.run client;
   Layer_norm.run client;
   Online_loss.run client;
-  check_e4m3fn client;
+  check_fp8 client ~name:"E4M3FN" ~round:Value.round_e4m3fn ~midpoint:1.0625;
+  check_fp8 client ~name:"E5M2" ~round:Value.round_e5m2 ~midpoint:1.125;
   check_collectives client;
   check_highest client;
   check_bfloat16 client;

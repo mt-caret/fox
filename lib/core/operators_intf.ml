@@ -159,6 +159,10 @@ module type S = sig
       rounding is defined as zero everywhere. *)
   val round_e4m3fn : t -> t
 
+  (** Like [round_e4m3fn], with the E5M2 range ±57,344 and two fraction bits. The smallest
+      positive subnormal is 2^-16. *)
+  val round_e5m2 : t -> t
+
   (** Exact Gaussian error linear unit. *)
   val gelu : t -> t
 

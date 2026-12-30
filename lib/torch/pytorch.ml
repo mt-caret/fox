@@ -207,6 +207,10 @@ module Eval = struct
        | Round_e4m3fn ->
          Tt.clamp a ~min:(Torch.Scalar.int (-448)) ~max:(Torch.Scalar.int 448)
          |> Tt.to_type ~type_:Kind.(T Float8_e4m3fn)
+         |> Tt.to_type ~type_:Kind.(T Float)
+       | Round_e5m2 ->
+         Tt.clamp a ~min:(Torch.Scalar.int (-57_344)) ~max:(Torch.Scalar.int 57_344)
+         |> Tt.to_type ~type_:Kind.(T Float8_e5m2)
          |> Tt.to_type ~type_:Kind.(T Float))
     | Binary (kind, a, b) ->
       (match kind with

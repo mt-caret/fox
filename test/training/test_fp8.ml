@@ -14,6 +14,22 @@ let weight = bf16 ~dims:[: 2; 1 :] [ 1.1875; -1.0625 ]
 let bias = bf16 ~dims:[: 1 :] [ 0.25 ]
 let print_value value = print_s [%sexp (value : Value.t)]
 
+let%expect_test "E5M2 rounding alone has a zero derivative" =
+  let%fox objective (x : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+    Value.sum (Value.round_e5m2 x)
+  in
+  let x = Tensor.of_list Float32 [ 0.25s; 1.125s; 60_000.s ] |> Value.of_tensor in
+  let ~value, ~tangent = Fox.jit ~result:`Host (Fox.jvp objective) x ~tangents:x in
+  print_s [%message (value : Value.t) (tangent : Value.t)];
+  [%expect
+    {|
+    ((value   (Tensor 57345.25 Float32))
+     (tangent (Tensor 0        Float32)))
+    |}];
+  print_value (Fox.jit ~result:`Host (Fox.grad objective) x);
+  [%expect {| (Tensor (0 0 0) (dims (3)) (type_ Float32)) |}]
+;;
+
 let%expect_test "scaled FP8 projections use the rounded opposite operand in each \
                  derivative"
   =

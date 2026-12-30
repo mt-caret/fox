@@ -49,14 +49,7 @@ let%expect_test "direct Float32 rounding straddles a tie inside a Bfloat16 bin" 
   [%expect {| (Tensor (1 1 1.125) (dims (3)) (type_ Float32)) |}]
 ;;
 
-let%expect_test "E4M3FN round trips all Bfloat16 inputs through eager, Torch and XLA" =
-  let f x = Value.cast (Value.round_e4m3fn (Value.cast x Float32)) Bfloat16 in
-  let xs =
-    [ -0.; 1. /. 1024.; 3. /. 1024.; 1.0625; 1.1875; 500.; Float.neg_infinity; Float.nan ]
-  in
-  show ~f (Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float));
-  [%expect
-    {| (Tensor (-0 0 0.00390625 1 1.25 448 -448 NAN) (dims (8)) (type_ Bfloat16)) |}];
+let compare_bfloat16_rounding ~f =
   let all =
     Tensor.init Bfloat16 ~dims:[: 65536 :] ~f:(fun i -> Bfloat16.of_bits_exn i.:(0))
   in
@@ -75,7 +68,46 @@ let%expect_test "E4M3FN round trips all Bfloat16 inputs through eager, Torch and
     [%message
       ""
         ~torch_differences:(differences torch : int)
-        ~jit_differences:(differences jit : int)];
+        ~jit_differences:(differences jit : int)]
+;;
+
+let%expect_test "E4M3FN round trips all Bfloat16 inputs through eager, Torch and XLA" =
+  let f x = Value.cast (Value.round_e4m3fn (Value.cast x Float32)) Bfloat16 in
+  let xs =
+    [ -0.; 1. /. 1024.; 3. /. 1024.; 1.0625; 1.1875; 500.; Float.neg_infinity; Float.nan ]
+  in
+  show ~f (Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float));
+  [%expect
+    {| (Tensor (-0 0 0.00390625 1 1.25 448 -448 NAN) (dims (8)) (type_ Bfloat16)) |}];
+  compare_bfloat16_rounding ~f;
+  [%expect {|
+    ((torch_differences 0)
+     (jit_differences   0))
+    |}]
+;;
+
+let%expect_test "E5M2 covers subnormals, ties and values outside the E4M3FN range" =
+  let ulp = 0x1p-23 in
+  let input =
+    Tensor.of_list
+      Float32
+      (List.map [ 1.125 -. ulp; 1.125; 1.125 +. ulp; 1.375 ] ~f:Float32.of_float)
+  in
+  show input ~f:Value.round_e5m2;
+  [%expect {| (Tensor (1 1 1.25 1.5) (dims (4)) (type_ Float32)) |}];
+  let f x = Value.cast (Value.round_e5m2 (Value.cast x Float32)) Bfloat16 in
+  let xs =
+    [ -0.; 0x1p-17; 0x1p-16; 0x1.8p-16; 500.; 65536.; Float.neg_infinity; Float.nan ]
+  in
+  show ~f (Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float));
+  [%expect
+    {|
+    (Tensor
+      (-0 0 1.52587891E-05 3.05175781E-05 512 57344 -57344 NAN)
+      (dims (8))
+      (type_ Bfloat16))
+    |}];
+  compare_bfloat16_rounding ~f;
   [%expect {|
     ((torch_differences 0)
      (jit_differences   0))

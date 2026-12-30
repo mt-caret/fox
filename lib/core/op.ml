@@ -12,6 +12,7 @@ module Unary = struct
     | Tanh
     | Erf
     | Round_e4m3fn
+    | Round_e5m2
   [@@deriving sexp, enumerate, compare, hash]
 
   let to_string t = [%sexp_of: t] t |> Sexp.to_string |> String.lowercase
@@ -285,6 +286,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Tanh -> M.tanh
       | Erf -> M.erf
       | Round_e4m3fn -> M.round_e4m3fn
+      | Round_e5m2 -> M.round_e5m2
     in
     f a
   | Binary (kind, a, b) ->
@@ -697,9 +699,11 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
           "infer_shape: Scatter_add_along_axis: invalid updates or size"
             ~op:(t : Shape.t t)]
     else Ok { Shape.dims = Iarray.set dims dim size; type_ }
-  | Unary (Round_e4m3fn, ({ type_ = T Float32; dims = _ } as shape)) -> Ok shape
-  | Unary (Round_e4m3fn, { type_; dims = _ }) ->
-    Or_error.error_s [%message "round_e4m3fn requires Float32" (type_ : Type.Packed.t)]
+  | Unary ((Round_e4m3fn | Round_e5m2), ({ type_ = T Float32; dims = _ } as shape)) ->
+    Ok shape
+  | Unary (((Round_e4m3fn | Round_e5m2) as kind), { type_; dims = _ }) ->
+    let message = Unary.to_string kind ^ " requires Float32" in
+    Or_error.error_s [%message message (type_ : Type.Packed.t)]
   | Unary (Neg, ({ type_ = T Int64; dims = _ } as shape)) -> Ok shape
   | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), { dims; type_ })
     ->
@@ -971,6 +975,7 @@ module Make_operators (M : sig
   let tanh a = eval (Unary (Tanh, a))
   let erf a = eval (Unary (Erf, a))
   let round_e4m3fn a = eval (Unary (Round_e4m3fn, a))
+  let round_e5m2 a = eval (Unary (Round_e5m2, a))
   let add a b = eval (Binary (Add, a, b))
   let sub a b = eval (Binary (Sub, a, b))
   let mul a b = eval (Binary (Mul, a, b))
