@@ -281,10 +281,18 @@ let compile ?transfers ?donate ?check_indices ?(pack_scalars = false) ~client fn
     Fox.pmap ?transfers ?donate ?check_indices ~client ~dispatch:`Async ~pack_scalars fn
 ;;
 
+let check_local_count ~expected states =
+  let received = Iarray.length states in
+  if received <> expected
+  then
+    raise_s
+      [%message "Expected one state per local device" (expected : int) (received : int)]
+;;
+
 let map_replicas ~client states ~f =
-  let first =
-    Openxla.Client.process_index client * Openxla.Client.local_device_count client
-  in
+  let local_devices = Openxla.Client.local_device_count client in
+  check_local_count ~expected:local_devices states;
+  let first = Openxla.Client.process_index client * local_devices in
   Iarray.mapi states ~f:(fun device state -> f state ~replica:(first + device))
 ;;
 
@@ -434,6 +442,7 @@ let with_update
   ()
   =
   if microbatches < 1 then invalid_arg "Expected a positive microbatch count";
+  check_local_count ~expected:(Openxla.Client.local_device_count client) initial;
   let inputs ~step ~replica =
     Batch.create
       ~dropout:config.Network.Config.dropout
@@ -489,6 +498,10 @@ let with_update
            (Iarray.map initial ~f:State.params))
     in
     let update states ~step =
+      (* Reject the entire range before the sampler or accumulator sees any of it. *)
+      let schedule = Schedule.create ~preset ~step in
+      if step > Int.max_value / microbatches
+      then invalid_arg "nanoGPT: microbatch number exceeds Int.max_value";
       let weights = Iarray.map states ~f:State.params in
       for i = 1 to microbatches do
         let step = ((step - 1) * microbatches) + i in
@@ -499,7 +512,6 @@ let with_update
              ~f:(fun (weights, sums) ~replica -> weights, sums, inputs ~step ~replica)
            |> add
       done;
-      let schedule = Schedule.create ~preset ~step in
       let outputs =
         Iarray.map2_exn states !sums ~f:(fun state sums -> state, sums, schedule) |> apply
       in
@@ -571,47 +583,118 @@ let%expect_test "dropout keys depend on the global replica and restart at the sa
     |}]
 ;;
 
-let%expect_test "one compiled AdamW update on a fixed window" =
-  let config : Network.Config.t =
-    { context = 4
-    ; width = 8
-    ; heads = 2
-    ; layers = 1
-    ; vocabulary = 3
-    ; fused_attention = false
-    ; fused_layer_norm = false
-    ; bf16_residual = false
-    ; tanh_gelu = false
-    ; online_loss = false
-    ; dropout = 0.
-    }
-  in
-  let seed = 1337 in
-  let state = Network.create ~config ~seed |> init in
-  let windows =
-    Tensor.indices [: 0; 1; 2; 1; 0 :]
-    |> Tensor.reshape ~dims:[: 1; 5 :]
-    |> Value.of_tensor
-  in
-  let run =
-    Fox.jit
-      ~result:`Host
-      (update ~shard_optimizer:false ~preset:Shakespeare ~config ~bf16:false)
-  in
-  let ~state, ~loss:before =
-    run
-      state
-      (Batch.create ~dropout:config.dropout ~seed ~step:1 ~replica:0 ~windows)
-      (Schedule.create ~preset:Shakespeare ~step:1)
-  in
-  let evaluate = Fox.jit ~result:`Host (objective ~config ~bf16:false) in
-  let after = evaluate ?key:None (State.params state) windows in
-  let rounded x = Float.round_decimal ~decimal_digits:5 (Value.to_float_exn x) in
-  let before = rounded before in
-  let after = rounded after in
-  print_s [%message (before : float) (after : float)];
-  [%expect {| ((before 1.12423) (after 1.12408)) |}]
-;;
+module%test _ = struct
+  let fixed_window () =
+    let config : Network.Config.t =
+      { context = 4
+      ; width = 8
+      ; heads = 2
+      ; layers = 1
+      ; vocabulary = 3
+      ; fused_attention = false
+      ; fused_layer_norm = false
+      ; bf16_residual = false
+      ; tanh_gelu = false
+      ; online_loss = false
+      ; dropout = 0.
+      }
+    in
+    let seed = 1337 in
+    let state = Network.create ~config ~seed |> init in
+    let windows =
+      Tensor.indices [: 0; 1; 2; 1; 0 :]
+      |> Tensor.reshape ~dims:[: 1; 5 :]
+      |> Value.of_tensor
+    in
+    ~config, ~seed, ~state, ~windows
+  ;;
+
+  let%expect_test "one compiled AdamW update on a fixed window" =
+    let ~config, ~seed, ~state, ~windows = fixed_window () in
+    let run =
+      Fox.jit
+        ~result:`Host
+        (update ~shard_optimizer:false ~preset:Shakespeare ~config ~bf16:false)
+    in
+    let ~state, ~loss:before =
+      run
+        state
+        (Batch.create ~dropout:config.dropout ~seed ~step:1 ~replica:0 ~windows)
+        (Schedule.create ~preset:Shakespeare ~step:1)
+    in
+    let evaluate = Fox.jit ~result:`Host (objective ~config ~bf16:false) in
+    let after = evaluate ?key:None (State.params state) windows in
+    let rounded x = Float.round_decimal ~decimal_digits:5 (Value.to_float_exn x) in
+    let before = rounded before in
+    let after = rounded after in
+    print_s [%message (before : float) (after : float)];
+    [%expect {| ((before 1.12423) (after 1.12408)) |}]
+  ;;
+
+  let%expect_test "a single device needs exactly one local state" =
+    let open Expect_test_helpers_core in
+    let client = Openxla.Client.cpu () in
+    let ~config, ~seed:_, ~state, ~windows = fixed_window () in
+    let evaluate = make_evaluate ~client ~config ~bf16:false ~check_indices:true in
+    let batch ~replica:_ =
+      print_endline "sample";
+      windows
+    in
+    require_does_raise (fun () -> evaluate [::] ~batch);
+    [%expect
+      {|
+      ("Expected one state per local device"
+        (expected 1)
+        (received 0))
+      |}];
+    require_does_raise (fun () -> evaluate [: state; state :] ~batch);
+    [%expect
+      {|
+      ("Expected one state per local device"
+        (expected 1)
+        (received 2))
+      |}]
+  ;;
+
+  let%expect_test "bad accumulation steps leave the sampler and weights untouched" =
+    let open Expect_test_helpers_core in
+    let client = Openxla.Client.cpu () in
+    let ~config, ~seed, ~state, ~windows = fixed_window () in
+    let initial = State.upload ~client ~shard_optimizer:false state in
+    let batch ~step ~replica:_ =
+      print_s [%message "sample" (step : int)];
+      windows
+    in
+    with_update
+      ~preset:Shakespeare
+      ~client
+      ~config
+      ~bf16:false
+      ~microbatches:2
+      ~seed
+      ~batch
+      ~initial
+      ~f:(fun ~update ->
+        require_does_raise (fun () -> update initial ~step:0);
+        [%expect {| (Invalid_argument "Fox_optim.corrections: steps start at one") |}];
+        require_does_raise (fun () -> update initial ~step:Int.max_value);
+        [%expect
+          {| (Invalid_argument "nanoGPT: microbatch number exceeds Int.max_value") |}];
+        let ~state, ~loss = update initial ~step:1 in
+        print_s
+          [%sexp
+            (Float.round_decimal ~decimal_digits:5 (Value.to_float_exn loss) : float)];
+        [%expect
+          {|
+          (sample (step 1))
+          (sample (step 2))
+          1.12423
+        |}];
+        Fox_jit.release loss;
+        Iarray.iter state ~f:(fun state -> List.iter (leaves state) ~f:Fox_jit.release))
+      ()
+  ;;
+end
 
 let%expect_test "accumulated updates agree with full batches including both Adam moments" =
   let config : Network.Config.t =
