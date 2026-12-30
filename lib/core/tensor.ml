@@ -1041,6 +1041,7 @@ let eval_unchecked (op : t Op.t) =
   | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
   | Fused_layer_norm { kind; input = _; weight = _; eps = _; pass = _ } ->
     Operators_intf.Layer_norm.requires_cuda kind
+  | Ragged_dot _ -> invalid_arg "Fox.ragged_dot: requires a CUDA jit"
   | Random_bits { key; dims } ->
     let key = Typed.I64.item (to_typed_exn Int64 key) in
     T

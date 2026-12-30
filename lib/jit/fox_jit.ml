@@ -85,6 +85,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     | Fused_qkv _
     | Fused_attention _
     | Fused_layer_norm _
+    | Ragged_dot _
     | Random_bits _
     | Cast _
     | Argmax _
@@ -189,6 +190,28 @@ let indices_valid ~builder ~env bounds =
 
 let iota builder ~dims ~axis =
   Openxla.Op.iota builder ~axis (Openxla.Shape.create_iarray S64 dims)
+;;
+
+(* Scatter row numbers to invert the permutation. When every destination is written
+   exactly once, XLA can fuse the resulting gather with its consumer. *)
+let restore_rows builder ~length ~order ~least updates =
+  let module X = Openxla.Op in
+  let dims = [: length :] in
+  let inverse =
+    X.index_add
+      (index_limit builder ~dims 0)
+      ~axis:0
+      ~indices:order
+      ~updates:(iota builder ~dims ~axis:0)
+  in
+  let restored = X.index_select updates ~axis:0 ~indices:inverse in
+  (* CUDA scatter atomically adds each value to positive zero. This clears -0 and flushes
+     subnormal updates in the Float32 accumulator used for F32 and BF16. A literal
+     addition to zero gets removed by XLA. *)
+  X.select
+    ~mask:(X.lt (X.abs restored) least)
+    ~on_true:(X.zeros_like restored)
+    ~on_false:restored
 ;;
 
 let random_bits builder ~key ~dims =
@@ -462,9 +485,16 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
   (* Constant folding also sees through broadcasts and other operations on literals. *)
   let constants = Hash_set.create (module Expr.Var) in
   let divisors = Hash_set.create (module Expr.Var) in
-  List.iter equations ~f:(fun { op; _ } ->
+  let permutations = Hash_set.create (module Expr.Var) in
+  List.iter equations ~f:(fun { op; var } ->
     match op with
     | Binary (Div, _, Var var) -> Hash_set.add divisors var
+    (* A rank-one argsort covers the full flattened range. Reshaping preserves that
+       property. A slice or a batched sort need not cover the range. *)
+    | Argsort _ when cuda && Iarray.length (Expr.Var.dims var) = 1 ->
+      Hash_set.add permutations var
+    | Reshape { value = Var source; dims = _ }
+      when cuda && Hash_set.mem permutations source -> Hash_set.add permutations var
     | _ -> ());
   let is_constant (atom : Value.t Expr.Atom.t) =
     match atom with
@@ -489,6 +519,12 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
       let constant_divisor =
         match op with
         | Binary (Div, _, divisor) -> is_constant divisor
+        | _ -> false
+      in
+      let permutation =
+        match op with
+        | Scatter_add { indices = Var indices; value = _; dim = _; size = _ } ->
+          Hash_set.mem permutations indices
         | _ -> false
       in
       let op = Op.map op ~f:(read_operand ~env var) in
@@ -559,6 +595,16 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
             ~eps
             ~pass:(Operators_intf.Layer_norm.map pass ~f:fst)
         | Random_bits { key = key, _; dims } -> random_bits builder ~key ~dims
+        | Ragged_dot { lhs = lhs, _; rhs = rhs, _; ids = ids, _; groups; mode } ->
+          if not cuda then invalid_arg "Fox.ragged_dot: requires a CUDA jit";
+          let module R = Openxla.Op.Ragged_dot in
+          let partition () = R.of_ids builder ~groups ids in
+          (match mode with
+           | `Matmul -> R.matmul (partition ()) ~lhs ~rhs
+           | `Matmul_transposed -> R.matmul_transposed (partition ()) ~lhs ~rhs
+           | `Outer_sum ->
+             Grouped_outer.lower ~builder ~groups ~ids ~lhs ~rhs ~fallback:(fun () ->
+               R.outer_sum (partition ()) ~lhs ~rhs))
         | Argsort { value = value, _; dim; descending } ->
           Openxla.Op.argsort value ~axis:dim ~descending
         | Cast ((value, _), type_) -> Openxla.Op.convert value (element_type type_)
@@ -677,18 +723,30 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
           let dims = Expr.Var.dims var in
           let dim = Op.normalize_dim dims dim |> ok_exn in
           let vector, length = index_vector indices in
-          (* XLA gathers clamp, while XLA scatters discard out-of-range updates. Clamp
-             before scattering to make the operations adjoints. *)
-          let clamped =
-            match length with
-            | 0 -> vector
-            | _ -> clamp_indices builder ~dims:[: length :] ~size vector
-          in
           let updates = Openxla.Op.reshape_iarray updates (Iarray.set dims dim length) in
-          let zeros =
-            Openxla.Op.broadcast_in_dim_iarray (scalar var #0.0) ~dims ~axes:[::]
-          in
-          Openxla.Op.index_add zeros ~axis:dim ~indices:clamped ~updates
+          (match dims with
+           (* Inverting a permutation adds a kernel. In a CUDA sweep from 1 to 2,048
+              columns the gain was consistent for wide rows. *)
+           | [: rows; width :]
+             when permutation && dim = 0 && rows = length && length > 0 && width >= 256 ->
+             let least =
+               match Type.Packed.float_exn (Expr.Var.shape var).type_ with
+               | Float -> #0x1p-1074
+               | Float32 | Bfloat16 -> #0x1p-126
+             in
+             restore_rows builder ~length ~order:vector ~least:(scalar var least) updates
+           | _ ->
+             (* XLA gathers clamp, while XLA scatters discard out-of-range updates. Clamp
+                before scattering to make the operations adjoints. *)
+             let clamped =
+               match length with
+               | 0 -> vector
+               | _ -> clamp_indices builder ~dims:[: length :] ~size vector
+             in
+             let zeros =
+               Openxla.Op.broadcast_in_dim_iarray (scalar var #0.0) ~dims ~axes:[::]
+             in
+             Openxla.Op.index_add zeros ~axis:dim ~indices:clamped ~updates)
       in
       let shape = Op.map op ~f:snd |> Op.infer_shape_exn in
       Map.add_exn env ~key:var ~data:(xla_op, shape))
@@ -832,25 +890,36 @@ let compile ?client ?print_hlo ?donate_captures ?dispatch ~donors ~bounds expr =
     computation
 ;;
 
-(* A slice or reshape introduces no new indices. Group checks by their source so a proof
-   for the whole upload covers every view, including packed inputs and targets. Keep the
-   actual check on the view, since a slice can omit invalid entries. *)
+(* A view or gather only selects existing values. A concatenation also inherits a single
+   source when every input selects from the same table. This lets the range recorded for
+   one upload prove all its uses. If that proof fails, only check the selected entries,
+   since other rows of the source might be invalid. *)
 let checks_by_source (expr : Value.t Expr.t) bounds =
-  let checks = Map.mapi bounds ~f:(fun ~key ~data -> [ key, data ]) in
-  if Map.is_empty checks
-  then checks
-  else
-    List.fold_right expr.equations ~init:checks ~f:(fun { var; op } checks ->
+  if Map.is_empty bounds
+  then Expr.Var.Map.empty
+  else (
+    let sources = Hashtbl.create (module Expr.Var) in
+    let source var = Option.value (Hashtbl.find sources var) ~default:var in
+    List.iter expr.equations ~f:(fun { var; op } ->
+      let record data =
+        match var.shape.type_ with
+        | T Int64 -> Hashtbl.set sources ~key:var ~data
+        | T Bool | T Float | T Float32 | T Bfloat16 -> ()
+      in
       match op with
-      | Slice { value = Var source; dim = _; start = _; stop = _ }
-      | Reshape { value = Var source; dims = _ } ->
-        (match Map.find checks var with
-         | None -> checks
-         | Some views ->
-           Map.update (Map.remove checks var) source ~f:(function
-             | None -> views
-             | Some rest -> List.rev_append views rest))
-      | _ -> checks)
+      | Slice { value = Var v; dim = _; start = _; stop = _ }
+      | Reshape { value = Var v; dims = _ }
+      | Broadcast { value = Var v; dims = _ }
+      | Gather { value = Var v; dim = _; indices = _ } -> record (source v)
+      | Concat { values = Var v :: rest; dim = _ } ->
+        let first = source v in
+        if List.for_all rest ~f:(function
+             | Expr.Atom.Var v -> Expr.Var.equal first (source v)
+             | Value _ -> false)
+        then record first
+      | _ -> ());
+    Map.fold bounds ~init:Expr.Var.Map.empty ~f:(fun ~key ~data checks ->
+      Map.add_multi checks ~key:(source key) ~data:(key, data)))
 ;;
 
 let check_host_indices ~direct checks remaining var value =

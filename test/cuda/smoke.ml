@@ -42,6 +42,73 @@ let check_e4m3fn client =
   |> run
 ;;
 
+let check_row_orders client =
+  let%fox scatter
+    ~(batched : (bool[@static]))
+    ~(size : (int[@static]))
+    ~(keys : (Value.t[@shape [ 6 ]]))
+    (rows : (Value.t[@shape [ 2; 3; width ]]))
+    : (Value.t[@shape [ size; width ]])
+    =
+    let dims = [: 2; 3 :] in
+    let indices =
+      match batched with
+      | true -> Value.reshape keys ~dims |> Value.argsort ~dim:1
+      | false -> Value.argsort keys ~dim:0 |> Value.reshape ~dims
+    in
+    Value.scatter_add rows ~dim:0 ~indices ~size
+  in
+  let rows =
+    Tensor.init Float32 ~dims:[: 2; 3; 256 :] ~f:(fun i ->
+      Float32.of_int ((i.:(0) * 768) + (i.:(1) * 256) + i.:(2)))
+    |> Value.of_tensor
+  in
+  let run ~batched ~size =
+    let f = scatter ~batched ~size in
+    let compiled = Fox.jit ~client ~result:`Host f in
+    List.iter
+      [ [: 2; 0; 2; 1; 3; 0 :]; [: 4; 4; 4; 4; 4; 4 :] ]
+      ~f:(fun keys ->
+        let keys = Value.indices keys in
+        let expected = eval ~f:(fun () -> (f [@fox]) ~keys rows) |> Value.to_tensor_exn in
+        check (compiled ~keys rows) ~expected)
+  in
+  run ~batched:false ~size:6;
+  (* An extra output row must stay zero. Sorting per batch repeats destinations. *)
+  run ~batched:false ~size:7;
+  run ~batched:true ~size:6;
+  (* The reverse permutation equals its own argsort. Compare against raw CUDA scatter
+     bitwise because allclose misses zero signs and tiny updates. *)
+  let%fox compare_paths
+    ~(indices : (Value.t[@shape [ 6 ]]))
+    (rows : (Value.t[@shape [ 6; width ]]))
+    : sorted:(Value.t[@shape [ 6; width ]]) * raw:(Value.t[@shape [ 6; width ]])
+    =
+    let restore indices =
+      let result = Value.scatter_add rows ~dim:0 ~indices ~size:6 in
+      Value.cast result Float
+    in
+    ~sorted:(restore (Value.argsort indices ~dim:0)), ~raw:(restore indices)
+  in
+  let compare_paths = Fox.jit ~client ~result:`Host compare_paths in
+  let indices = Value.indices [: 5; 4; 3; 2; 1; 0 :] in
+  let cases = [: -0.; 0x1p-1074; 0x1p-130; -0x1p-130; 0x1p-126; Float.infinity :] in
+  let rows =
+    Tensor.init Float ~dims:[: 6; 256 :] ~f:(fun i -> cases.:(i.:(0))) |> Value.of_tensor
+  in
+  let bits value row =
+    Tensor.get_exn Float (Value.to_tensor_exn value) [: row; 0 :] |> Int64.bits_of_float
+  in
+  List.iter [ Type.Packed.T Float; T Float32; T Bfloat16 ] ~f:(fun (T type_) ->
+    let rows = eval ~f:(fun () -> Value.cast rows type_) in
+    let ~sorted, ~raw = compare_paths ~indices rows in
+    Iarray.iteri cases ~f:(fun row _ ->
+      if not (Int64.equal (bits sorted row) (bits raw row))
+      then
+        raise_s
+          [%message "CUDA row restoration changed bits" (type_ : _ Type.t) (row : int)]))
+;;
+
 let check_collectives client =
   let%fox loss (x : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
     let index = Value.cast (Fox.Parallel.axis_index ()) Bfloat16 in
@@ -288,6 +355,8 @@ let () =
   Gelu.run client;
   Layer_norm.run client;
   Qkv.run client;
+  Ragged.run client;
+  check_row_orders client;
   Online_loss.run client;
   check_e4m3fn client;
   check_collectives client;

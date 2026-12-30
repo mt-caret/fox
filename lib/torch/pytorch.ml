@@ -135,6 +135,7 @@ module Eval = struct
     | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
     | Fused_layer_norm { kind; input = _; weight = _; eps = _; pass = _ } ->
       Operators_intf.Layer_norm.requires_cuda kind
+    | Ragged_dot _ -> invalid_arg "Fox.ragged_dot: requires a CUDA jit"
     | Random_bits { key; dims } ->
       let constant x = of_tensor (Tensor.of_lit Int64 x) in
       let shift_right_logical x n =

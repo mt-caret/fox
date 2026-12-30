@@ -40,6 +40,16 @@ val normal
   -> t
   -> Value.t
 
+(** Draw zero-mean Float32 Gaussian entries inside a computation. Reuse a jitted function
+    with a different scalar Int64 key for each draw. This uses Box–Muller on two
+    SplitMix64 streams, so samples differ from [normal] and the last bits may vary with
+    the backend's math library. *)
+val%fox normal_from_key
+  :  std:(float[@static])
+  -> dims:(int iarray[@static])
+  -> (Value.t[@shape []])
+  -> (Value.t[@fox.spec sample_spec dims])
+
 (** Gaussian initializer with variance [2 / (fan_in + fan_out)]. *)
 val xavier_normal : ?type_:Type.Precision.t -> fan_in:int -> fan_out:int -> t -> Value.t
 
@@ -54,7 +64,7 @@ val%fox dropout_mask_from_key
   :  rate:(float[@static])
   -> dims:(int iarray[@static])
   -> (Value.t[@shape []])
-  -> (Value.t[@fox.spec mask_spec dims])
+  -> (Value.t[@fox.spec sample_spec dims])
 
 (** Inverted dropout for training. Pass the same [rate] as for [dropout_mask]. Accepts a
     boolean mask of the same shape, including a runtime input to a JIT. Skip the function

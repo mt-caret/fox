@@ -261,6 +261,10 @@ let handle t ~f =
             ~on_false:
               (Value.select ~mask:(Value.eq primal a.primal) ~on_true:da ~on_false:db))
       | Binary ((Eq | Gt | Lt), _, _) -> None
+      | Ragged_dot { lhs; rhs; ids; groups; mode } ->
+        let dot = Value.For_backend.ragged_dot ~ids:ids.primal ~groups ~mode in
+        Option.map2 lhs.tangent rhs.tangent ~f:(fun dx dw ->
+          Value.add (dot ~lhs:dx ~rhs:rhs.primal) (dot ~lhs:lhs.primal ~rhs:dw))
       | Select { mask; on_true; on_false } ->
         masked_tangent on_true.tangent on_false.tangent ~f:(fun on_true on_false ->
           Value.select ~mask:mask.primal ~on_true ~on_false)

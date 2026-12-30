@@ -65,6 +65,13 @@ type 'value t =
       ; query_scale : float
       ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
       }
+  | Ragged_dot of
+      { lhs : 'value
+      ; rhs : 'value
+      ; ids : 'value
+      ; groups : int
+      ; mode : [ `Matmul | `Matmul_transposed | `Outer_sum ]
+      }
   | Fused_attention of
       { qkv : 'value
       ; seed : 'value

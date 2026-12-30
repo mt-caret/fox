@@ -66,6 +66,13 @@ type 'value t =
       ; query_scale : float
       ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
       }
+  | Ragged_dot of
+      { lhs : 'value
+      ; rhs : 'value
+      ; ids : 'value
+      ; groups : int
+      ; mode : [ `Matmul | `Matmul_transposed | `Outer_sum ]
+      }
   | Fused_attention of
       { qkv : 'value
       ; seed : 'value
@@ -176,6 +183,8 @@ let map t ~f =
   | Fp8_pullback { value; scale } -> Fp8_pullback { value = f value; scale }
   | Soft_cap { input; limit; part } -> Soft_cap { input = f input; limit; part }
   | Online_log_softmax x -> Online_log_softmax (f x)
+  | Ragged_dot { lhs; rhs; ids; groups; mode } ->
+    Ragged_dot { lhs = f lhs; rhs = f rhs; ids = f ids; groups; mode }
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
   | Fused_qkv { qkv; cos; sin; eps; query_scale; pass } ->
@@ -238,6 +247,7 @@ let to_list = function
     (match pass with
      | `Forward -> [ qkv; cos; sin ]
      | `Tangent x | `Backward x -> [ qkv; cos; sin; x ])
+  | Ragged_dot { lhs; rhs; ids; groups = _; mode = _ } -> [ lhs; rhs; ids ]
   | Fused_attention { qkv; seed; rate = _; pass } ->
     (match pass with
      | `Forward -> [ qkv; seed ]
@@ -337,6 +347,8 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
   | Fp8_pullback { value; scale } -> M.For_backend.fp8_pullback value ~scale
   | Soft_cap { input; limit; part } -> M.For_backend.soft_cap input ~limit ~part
   | Online_log_softmax x -> M.For_backend.online_log_softmax x
+  | Ragged_dot { lhs; rhs; ids; groups; mode } ->
+    M.For_backend.ragged_dot ~lhs ~rhs ~ids ~groups ~mode
   | Random_bits { key; dims } -> M.random_bits ~dims key
   | Argsort { value; dim; descending } -> M.argsort value ~dim ~descending
   | Cast (value, T type_) -> M.cast value type_
@@ -374,6 +386,14 @@ let to_string t ~f =
     [%string
       "fused_qkv %{f qkv} cos=%{f cos} sin=%{f sin} eps=%{eps#Float} \
        query_scale=%{query_scale#Float}%{pass}"]
+  | Ragged_dot { lhs; rhs; ids; groups; mode } ->
+    let pass =
+      match mode with
+      | `Matmul -> "matmul"
+      | `Matmul_transposed -> "matmul_transposed"
+      | `Outer_sum -> "outer_sum"
+    in
+    [%string "ragged_%{pass} %{f lhs} %{f rhs} ids=%{f ids} groups=%{groups#Int}"]
   | Fused_attention { qkv; seed; rate; pass } ->
     let pass =
       match pass with
@@ -494,6 +514,7 @@ let normalize_dim dims dim =
 
 let index_bound t ~dims =
   match t with
+  | Ragged_dot { ids; groups; lhs = _; rhs = _; mode = _ } -> Some (ids, groups)
   | Take_along_axis { value; dim; indices } | Gather { value; dim; indices } ->
     let shape = dims value in
     let dim = normalize_dim shape dim |> ok_exn in
@@ -757,6 +778,31 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
        then Or_error.error_string "random_bits: expected nonnegative dimensions"
        else Ok { Shape.dims; type_ = T Int64 }
      | _ -> Or_error.error_string "random_bits: expected a scalar Int64 key")
+  | Ragged_dot { lhs; rhs; ids; groups; mode } ->
+    let invalid () =
+      Or_error.error_s
+        [%message
+          "ragged_dot: expected nonempty, compatible Float32 or Bfloat16 matrices and an \
+           Int64 group ID per row"
+            ~op:(t : Shape.t t)]
+    in
+    let valid n = n > 0 && n <= 0x7fff_ffff in
+    let result dims = Ok { lhs with dims } in
+    (match lhs.type_, rhs.type_, ids.type_, ids.dims with
+     | T Float32, T Float32, T Int64, [: rows :]
+     | T Bfloat16, T Bfloat16, T Int64, [: rows :]
+       when valid groups
+            && Iarray.for_all lhs.dims ~f:valid
+            && Iarray.for_all rhs.dims ~f:valid ->
+       (match mode, lhs.dims, rhs.dims with
+        | `Matmul, [: n; d :], [: e; k; h :] when n = rows && d = k && groups = e ->
+          result [: n; h :]
+        | `Matmul_transposed, [: n; h :], [: e; d; k :]
+          when n = rows && h = k && groups = e -> result [: n; d :]
+        | `Outer_sum, [: n; d :], [: m; h :] when n = rows && m = rows ->
+          result [: groups; d; h :]
+        | _ -> invalid ())
+     | _ -> invalid ())
   | Argsort { value = { dims; type_ }; dim; descending = _ } ->
     let%bind.Or_error () = require_numeric type_ in
     let%map.Or_error (_ : int) = normalize_dim dims dim in
@@ -1181,6 +1227,10 @@ module Make_operators (M : sig
     let fp8_pullback value ~scale = eval (Fp8_pullback { value; scale })
     let soft_cap input ~limit ~part = eval (Soft_cap { input; limit; part })
     let online_log_softmax x = eval (Online_log_softmax x)
+
+    let ragged_dot ~lhs ~rhs ~ids ~groups ~mode =
+      eval (Ragged_dot { lhs; rhs; ids; groups; mode })
+    ;;
 
     let fused_qkv qkv ~cos ~sin ~eps ~query_scale ~pass =
       eval (Fused_qkv { qkv; cos; sin; eps; query_scale; pass })
