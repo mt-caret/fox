@@ -98,7 +98,7 @@ module Eval = struct
           "Pytorch: unsupported torch kind" ~shape:(Iarray.to_list dims : int list)]
   ;;
 
-  let eval_unchecked (op : t Op.t) : t =
+  let eval_unchecked ~device (op : t Op.t) : t =
     let module Tt = Torch.Tensor in
     (* Torch takes a vector for both index_select and index_add. An empty axis admits only
        an empty vector, so there are no endpoints to clamp to. *)
@@ -126,7 +126,8 @@ module Eval = struct
         ~size:(Iarray.to_list out.dims)
     in
     match op with
-    | Axis_index -> of_tensor (Tensor.of_lit Int64 0L)
+    (* There is no input tensor from which to infer the device. *)
+    | Axis_index -> Tt.zeros ~device ~kind:Kind.(T Int64) []
     | Psum x | Pmean x -> x
     | All_gather { value; replicas = _ } | Psum_scatter { value; replicas = _ } ->
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
@@ -267,11 +268,13 @@ module Eval = struct
         ~source:(Tt.reshape value ~shape:(Iarray.to_list update_dims))
   ;;
 
-  let eval op =
+  let eval_on_device ~device op =
     Option.iter (Op.index_bound op ~dims) ~f:(fun (indices, size) ->
       Tensor.check_indices_exn (to_tensor indices) ~size);
-    eval_unchecked op
+    eval_unchecked ~device op
   ;;
+
+  let eval = eval_on_device ~device:Cpu
 end
 
 module Backend = struct
@@ -281,7 +284,7 @@ module Backend = struct
 end
 
 module For_testing = struct
-  let eval_unchecked = Eval.eval_unchecked
+  let eval_unchecked = Eval.eval_unchecked ~device:Cpu
 end
 
 let handle ~f =
@@ -322,5 +325,5 @@ let device value =
 
 let handle_on_device ~device ~f =
   Fox_effect.handle ~f ~handle:(fun op ->
-    Op.map op ~f:(Storage.tensor ~device) |> Eval.eval |> Storage.wrap)
+    Op.map op ~f:(Storage.tensor ~device) |> Eval.eval_on_device ~device |> Storage.wrap)
 ;;

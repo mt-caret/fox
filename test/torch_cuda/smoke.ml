@@ -9,6 +9,13 @@ let%fox loss (x : (Value.t[@shape [ n; 2 ]])) : (Value.t[@shape []]) =
   Value.gather z ~dim:0 ~indices:ids |> Value.sum
 ;;
 
+let%fox local_row (x : (Value.t[@shape [ n; width ]]))
+  : index:(Value.t[@shape []]) * row:(Value.t[@shape [ width ]])
+  =
+  let index = Fox.Parallel.axis_index () in
+  ~index, ~row:(Value.gather x ~dim:0 ~indices:index)
+;;
+
 let () =
   let device = Torch.Device.Cuda 0 in
   let x =
@@ -18,7 +25,10 @@ let () =
   let ~value:reference, ~gradient:expected = eval ~f:(fun () -> run x) in
   let x = Pytorch.device_put ~device x in
   let ~value, ~gradient = Pytorch.handle_on_device ~device ~f:(fun () -> run x) in
-  List.iter [ x; value; gradient ] ~f:(fun v ->
+  let ~index, ~row =
+    Pytorch.handle_on_device ~device ~f:(fun () -> (local_row [@fox]) x)
+  in
+  List.iter [ x; value; gradient; index; row ] ~f:(fun v ->
     match Pytorch.device v with
     | Some actual when Torch.Device.equal device actual -> ()
     | actual -> raise_s [%message "Unexpected placement" (actual : Torch.Device.t option)]);
@@ -30,5 +40,6 @@ let () =
   in
   check ~expected:reference value;
   check ~expected gradient;
-  print_s [%message (device : Torch.Device.t) (value : Value.t) (gradient : Value.t)]
+  print_s [%message (device : Torch.Device.t) (value : Value.t) (gradient : Value.t)];
+  print_s [%message (index : Value.t) (row : Value.t)]
 ;;
