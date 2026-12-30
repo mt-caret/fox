@@ -51,8 +51,10 @@ let create ~vocabulary ~classes ~replica ~replicas ~step windows =
      stride when the vocabulary is a multiple of that prime. The absolute microbatch
      number makes the stream reproducible on resume. *)
   let stride = if vocabulary % 20_011 = 0 then 1 else 20_011 % vocabulary in
-  let offset = (((step - 1) % vocabulary * replicas) + replica) % vocabulary in
-  let next = ref (offset * classes % vocabulary * stride % vocabulary) in
+  (* Space replicas evenly along the permutation, then advance by one token ID per
+     microbatch. A jump of [classes * replicas] could always land on the same start. *)
+  let offset = replica * vocabulary / replicas * stride % vocabulary in
+  let next = ref ((((step - 1) % vocabulary) + offset) % vocabulary) in
   while !used < classes do
     ignore (include_id !next : int);
     next := (!next + stride) % vocabulary
@@ -95,9 +97,25 @@ module%test _ = struct
     show ~step:2 ~replica:0;
     [%expect
       {|
-      (("Value.to_tensor_exn ids" (7 2 4 9 0))
+      (("Value.to_tensor_exn ids" (7 2 4 1 3))
        ("Value.to_tensor_exn targets" ((0 1) (0 2))))
       |}]
+  ;;
+
+  let%expect_test "replica windows move even when they tile the vocabulary" =
+    let windows = Value.of_tensor (Tensor.of_list2_exn Int64 [ [ 0L; 0L ] ]) in
+    let show ~step ~replica =
+      let { ids; targets = _ } =
+        create ~vocabulary:20 ~classes:5 ~step ~replicas:4 ~replica windows
+      in
+      print_s [%sexp (Value.to_tensor_exn ids : Tensor.t)]
+    in
+    show ~step:1 ~replica:0;
+    [%expect {| (0 11 2 13 4) |}];
+    show ~step:1 ~replica:1;
+    [%expect {| (0 15 6 17 8) |}];
+    show ~step:2 ~replica:0;
+    [%expect {| (0 1 12 3 14) |}]
   ;;
 
   let%expect_test "a missing positive cannot silently become a different target" =
