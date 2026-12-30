@@ -13,12 +13,13 @@ type t =
   ; selected : Var.t
   ; gradient : Var.t
   ; reuse_logits : bool
+  ; cap : float option
   }
 
 (* A Triton alias requires a shared buffer. XLA would have to copy a borrowed argument or
    a live intermediate first. Restrict reuse to a private projection and the single-use
    views and conversions between it and the normalizer. *)
-let private_projection (expr : Value.t Expr.t) ~get logits =
+let private_projection (expr : Value.t Expr.t) ~get ~capped logits =
   let uses = Hashtbl.create (module Var) in
   let count (atom : Value.t Expr.Atom.t) =
     match atom with
@@ -27,16 +28,19 @@ let private_projection (expr : Value.t Expr.t) ~get logits =
   in
   List.iter expr.equations ~f:(fun eq -> List.iter (Op.to_list eq.op) ~f:count);
   Nonempty_list.iter expr.return_vals ~f:count;
-  let rec projection (atom : Value.t Expr.Atom.t) =
+  let rec projection expected (atom : Value.t Expr.Atom.t) =
     match atom with
     | Value _ -> false
     | Var var ->
       (match Hashtbl.find uses var, get var with
-       | Some 1, Some (Op.Matmul _) -> true
-       | Some 1, Some (Cast (x, _) | Reshape { value = x; dims = _ }) -> projection x
+       | Some n, Some (Op.Matmul _) when n = expected -> true
+       | Some n, Some (Cast (x, _) | Reshape { value = x; dims = _ }) when n = expected ->
+         projection 1 x
        | _ -> false)
   in
-  projection logits
+  (* The cap and its derivative each read the raw projection once. Both consumers
+     disappear in the fused call. *)
+  projection (if capped then 2 else 1) logits
 ;;
 
 (* Sparse online cross entropy selects one final-axis log probability per row. Transposing
@@ -103,18 +107,57 @@ let find (expr : Value.t Expr.t) =
        | _ -> None)
     | _ -> None
   in
+  let cap_and_slope ~gradient ~internal =
+    match logits with
+    | Value _ -> None
+    | Var capped ->
+      (match get capped with
+       (* The fused row kernel squares the bound in Float32 and sums exponentials without
+          subtracting a maximum. In this range the square stays normal and 65536 *
+          exp(limit) fits in Float32. Outside it we can still fuse the uncapped part of
+          the loss. *)
+       | Some (Soft_cap { input = Var raw; limit; part = `Value })
+         when Float.between limit ~low:0x1p-63 ~high:20. ->
+         let matches ~slope ~dx =
+           match get slope, get dx with
+           | ( Some (Soft_cap { input = Var source; limit = bound; part = `Slope })
+             , Some (Cast (Var v, T Float32)) )
+             when Var.equal v gradient && Float.equal limit bound && Var.equal source raw
+             -> true
+           | _ -> false
+         in
+         List.find_map equations ~f:(fun { var; op } ->
+           match op with
+           | Cast (Var product, T Bfloat16) ->
+             (match get product with
+              | Some (Binary (Mul, Var a, Var b))
+                when matches ~slope:a ~dx:b || matches ~slope:b ~dx:a ->
+                let hidden = Var.Set.of_list [ capped; a; b; product; gradient ] in
+                Some (Expr.Atom.Var raw, Some limit, var, Set.union internal hidden)
+              | _ -> None)
+           | _ -> None)
+       | _ -> None)
+  in
   List.find_map equations ~f:(fun { var = gradient; op } ->
     match op with
     | Cast (Var value, T Bfloat16) ->
       let%map update, internal = match_add value in
-      let reuse_logits = private_projection expr ~get logits in
-      { logits; indices; update; selected; gradient; reuse_logits }, internal
+      let logits, cap, gradient, internal =
+        match cap_and_slope ~gradient ~internal with
+        | Some result -> result
+        | None -> logits, None, gradient, internal
+      in
+      let reuse_logits =
+        private_projection expr ~get ~capped:(Option.is_some cap) logits
+      in
+      { logits; indices; update; selected; gradient; reuse_logits; cap }, internal
     | _ -> None)
 ;;
 
 let plan (expr : Value.t Expr.t) =
   let open Option.Let_syntax in
-  let%bind ( ({ selected; gradient; logits; update; indices; reuse_logits = _ } as call)
+  let%bind ( ({ selected; gradient; logits; update; indices; reuse_logits = _; cap = _ }
+              as call)
            , internal )
     =
     find expr
@@ -189,7 +232,7 @@ let plan (expr : Value.t Expr.t) =
   ~before, ~call, ~after
 ;;
 
-let lower { logits; indices; update; selected; gradient; reuse_logits } ~read env =
+let lower { logits; indices; update; selected; gradient; reuse_logits; cap } ~read env =
   let op atom = fst (read atom ~env) in
   let input = op logits in
   let labels = op (Expr.Atom.Var indices) in
@@ -216,11 +259,18 @@ let lower { logits; indices; update; selected; gradient; reuse_logits } ~read en
   let rows = Shape.num_elements shape / width in
   (* Keep a bounded tile of running statistics per block. Reverse the first scan so the
      first gradient stores revisit the most recently read columns. *)
-  let block = Int.clamp_exn (Int.ceil_pow2 width) ~min:32 ~max:8192 in
+  let block = Int.clamp_exn (Int.ceil_pow2 width) ~min:32 ~max:4096 in
   let last_tile = (width - 1) / block in
   let aliases = if reuse_logits then [: { X.parameter = 0; output = 1 } :] else [::] in
   let ir =
-    Online_log_softmax_source.loss
+    (match cap with
+     | None -> Online_log_softmax_source.loss
+     | Some limit ->
+       let bits = Float32.to_bits (Float32.of_float limit) in
+       String.substr_replace_all
+         Online_log_softmax_source.bounded
+         ~pattern:"$LIMIT"
+         ~with_:(sprintf "0x%08lX" bits))
     |> String.substr_replace_all ~pattern:"$WIDTH" ~with_:(Int.to_string width)
     |> String.substr_replace_all ~pattern:"$LAST" ~with_:(Int.to_string (width - 1))
     |> String.substr_replace_all ~pattern:"$BLOCK" ~with_:(Int.to_string block)
@@ -257,12 +307,17 @@ let fold ~cuda (expr : Value.t Expr.t) ~init ~read ~f =
 ;;
 
 let%expect_test "fusing a row pullback and reusing a private projection" =
-  let show source ~classes ~labels ~f =
+  let show ?limit source ~classes ~labels ~f =
     let in_tree_def =
       Value_tree.Def.leaf_of_shape { dims = [: 2; classes :]; type_ = T Bfloat16 }
     in
     let indices = Value.indices (Iarray.init (labels * 2) ~f:Fn.id) in
     let loss logits =
+      let logits =
+        match limit with
+        | Some limit -> Value.For_backend.soft_cap logits ~limit ~part:`Value
+        | None -> logits
+      in
       let indices = Value.reshape indices ~dims:[: 2; labels :] in
       Value.For_backend.online_log_softmax logits
       |> Value.take_along_axis ~indices ~dim:(-1)
@@ -292,7 +347,18 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
     in
     match plan expr with
     | None -> print_endline "separate"
-    | Some (~before:_, ~call:{ selected; gradient; reuse_logits; _ }, ~after:_) ->
+    | Some
+        ( ~before:_
+        , ~call:{ selected
+                ; gradient
+                ; reuse_logits
+                ; cap
+                ; logits = _
+                ; indices = _
+                ; update = _
+                }
+        , ~after:_ ) ->
+      if Option.is_some limit then print_s [%message (cap : float option)];
       print_s
         [%message
           "fused"
@@ -301,6 +367,24 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
             (reuse_logits : bool)]
   in
   let scaled x = Value.div x (Value.of_float ~type_:Float32 40.) in
+  show ~limit:15. `Projection ~classes:50_304 ~labels:1 ~f:scaled;
+  [%expect
+    {|
+    (cap (15))
+    (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits true))
+    |}];
+  show ~limit:20. `Shared ~classes:8 ~labels:1 ~f:scaled;
+  [%expect
+    {|
+    (cap (20))
+    (fused (selected (2 1)) (gradient (2 8)) (reuse_logits false))
+    |}];
+  show ~limit:100. `Projection ~classes:8 ~labels:1 ~f:scaled;
+  [%expect
+    {|
+    (cap ())
+    (fused (selected (2 1)) (gradient (2 8)) (reuse_logits false))
+    |}];
   show `Input ~classes:50_304 ~labels:1 ~f:scaled;
   [%expect {| (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits false)) |}];
   show `Projection ~classes:50_304 ~labels:1 ~f:scaled;

@@ -136,7 +136,7 @@ let check_indices client =
 (* The private matmul result can become the gradient buffer. The same logits passed as a
    function argument have to survive the call. Exercise both sides of a tile boundary and
    the last column in a partial tile. *)
-let check_projection client =
+let check_projection client ~soft_cap =
   let labels = [: 0; 8191; 8192; 16_390 :] in
   let rows = Iarray.length labels in
   let targets = Value.indices labels in
@@ -155,7 +155,7 @@ let check_projection client =
   let evaluate ~project =
     let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
       let logits = if project then Value.matmul identity x else x in
-      (Sparse.online_cross_entropy () [@fox]) ~targets logits
+      (Sparse.online_cross_entropy ?soft_cap () [@fox]) ~targets logits
     in
     Fox.jit ~client ~result:`Host (Fox.grad_and_value loss) input
   in
@@ -167,7 +167,7 @@ let check_projection client =
   let through layer =
     let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
       let logits = Value.matmul identity ((layer [@fox]) x) in
-      (Sparse.online_cross_entropy () [@fox]) ~targets logits
+      (Sparse.online_cross_entropy ?soft_cap () [@fox]) ~targets logits
     in
     Fox.jit ~client ~result:`Host (Fox.grad_and_value loss) input
   in
@@ -224,7 +224,8 @@ let check_soft_cap client ~ignored =
 let run client =
   check_soft_cap client ~ignored:false;
   check_soft_cap client ~ignored:true;
-  check_projection client;
+  check_projection client ~soft_cap:None;
+  check_projection client ~soft_cap:(Some 15.);
   check_indices client;
   check_rounded_logits client ~classes:1;
   check_rounded_logits client ~classes:2;
