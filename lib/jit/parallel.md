@@ -121,3 +121,42 @@ workers on the same sequence of collectives.
 An unproven bound uses a common error flag, so a bad index on one replica
 makes the whole call fail. Each process reads one scalar and waits even
 with asynchronous dispatch. A submitted replicated execution is never retried.
+
+## Several updates in one call
+
+A small step can finish on the GPU before the host has submitted its
+successor. `Fox.pmap_scan` submits a sequence of steps as one XLA loop.
+It carries state from one iteration to the next. Each replica reads the
+next slice of its own input, performs any collectives and saves one
+slice of the output.
+
+```ocaml
+let%fox advance ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+  : carry:(Value.t[@shape []]) * output:(Value.t[@shape []])
+  =
+  let next = Value.add carry (Fox.Parallel.pmean input) in
+  ~carry:next, ~output:next
+;;
+
+let advance_all = Fox.pmap_scan ~client ~result:`Host advance
+
+let results =
+  advance_all
+    [: (~init:(Value.of_float 5.), ~inputs:(vector [ 1.; 2.; 3. ]))
+     ; (~init:(Value.of_float 5.), ~inputs:(vector [ 3.; 4.; 5. ]))
+    :]
+;;
+```
+
+Both replicas return a final `carry` of 14 and `outputs` of `[7; 10; 14]`.
+The shape contracts describe a single iteration. With a tree of input
+tensors, every leaf needs the same leading length. Output leaves gain
+that axis. An empty sequence leaves the carry unchanged.
+
+This is a standalone call. Compile the step directly with
+`Fox.pmap_scan`, outside any other trace. All workers must agree on the
+number of iterations. Sequence length participates in the compilation
+cache key. Larger groups reduce submission overhead, require storage for
+all inputs and outputs, and postpone feedback. An index error anywhere
+in the loop reaches every worker at the end of the call. Only the input
+carry is eligible for donation.

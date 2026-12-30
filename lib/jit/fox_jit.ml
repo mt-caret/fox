@@ -1130,6 +1130,7 @@ let per_replica
   (type a)
   (module In : Treeable.S with type t = a)
   ~local_devices
+  ~name
   ~donate
   ~specialize
   =
@@ -1139,7 +1140,7 @@ let per_replica
     if count <> local_devices
     then
       invalid_arg
-        [%string "Fox.pmap: expected %{local_devices#Int} local inputs, got %{count#Int}"];
+        [%string "%{name}: expected %{local_devices#Int} local inputs, got %{count#Int}"];
     let flatten input =
       let tree = In.tree_of_t input in
       let values = Value_tree.flatten tree in
@@ -1155,15 +1156,18 @@ let per_replica
         else (
           let ~def:other, ~donors:positions, ~values = flatten shard in
           if Value_tree.Def.compare def other <> 0
-          then
+          then (
+            let message = [%string "%{name}: input trees, shapes and types must agree"] in
             raise_s
               [%message
-                "Fox.pmap: input trees, shapes and types must agree"
+                message
                   (device : int)
                   ~expected:(def : Value_tree.Def.t)
-                  ~actual:(other : Value_tree.Def.t)];
+                  ~actual:(other : Value_tree.Def.t)]);
           if not ([%equal: int list] positions donors)
-          then invalid_arg "Fox.pmap: donate the same input positions on every replica";
+          then
+            invalid_arg
+              [%string "%{name}: donate the same input positions on every replica"];
           values))
     in
     let run = Hashtbl.find_or_add traces def ~default:(fun () -> specialize def) in
@@ -1231,7 +1235,7 @@ let pmap
       let outputs = run ~transfers ~result ~inputs ~consts in
       unpack_replicas (module Out) ~def:expr.out_tree_def outputs
   in
-  per_replica (module In) ~local_devices ~donate ~specialize
+  per_replica (module In) ~name:"Fox.pmap" ~local_devices ~donate ~specialize
 ;;
 
 let jit'
@@ -1443,6 +1447,7 @@ let pmap_scan
   in
   per_replica
     (module In)
+    ~name:"Fox.pmap_scan"
     ~local_devices
     ~donate:(fun (state, _) -> donate state)
     ~specialize
