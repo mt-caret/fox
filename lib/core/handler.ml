@@ -1,4 +1,5 @@
 open! Core
+open! Ox_kernel
 module Partial_value = Partial_eval.Partial_value
 
 let partially_apply_expr_flat = Partial_eval.partially_apply_expr_flat
@@ -298,16 +299,60 @@ let transpose_matmul ~precision ~side var v cotangent =
     |> reshape_if_needed ~dims
 ;;
 
+(* The transpose visits the slices of a split projection from right to left. Join adjacent
+   pieces once. On a gap, overlap or change of axis, materialize the current run and
+   resume ordinary addition in the original order. *)
+module Gradient = struct
+  type t =
+    | Full of Value.t
+    | Run of
+        { dim : int
+        ; start : int
+        ; stop : int
+        ; pieces : Value.t Nonempty_list.t
+        }
+
+  let value var = function
+    | Full x -> x
+    | Run { dim; start; stop; pieces } ->
+      let dims = Expr.Var.dims var in
+      let x =
+        match pieces with
+        | [ x ] -> x
+        | _ ->
+          let x = Value.concat pieces ~dim in
+          (* Each piece would have received at least one positive padding zero. Preserve
+             the resulting sign even when x contains negative zeros. *)
+          Value.add x (Value.broadcast (Value.scalar_like x 0.) ~dims:(Value.dims x))
+      in
+      let pad size =
+        Value.broadcast (Value.scalar_like x 0.) ~dims:(Iarray.set dims dim size)
+      in
+      (match start, dims.:(dim) - stop with
+       | 0, 0 -> x
+       | 0, after -> Value.concat [ x; pad after ] ~dim
+       | before, 0 -> Value.concat [ pad before; x ] ~dim
+       | before, after -> Value.concat [ pad before; x; pad after ] ~dim)
+  ;;
+
+  let accumulate ~ct_env var next =
+    Map.update ct_env var ~f:(fun previous ->
+      match previous, next with
+      | None, _ -> next
+      | Some (Run rest), Run { dim; start; stop; pieces = [ x ] }
+        when dim = rest.dim && stop = rest.start ->
+        Run { rest with start; pieces = Nonempty_list.cons x rest.pieces }
+      | Some previous, _ -> Full (Value.add (value var previous) (value var next)))
+  ;;
+end
+
 let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
   (* Only replay values read by the transpose. For example, the tangent of [x @ w] can
      contain a known [x @ zero] summand whose value the pullback never needs. *)
   let materialize = materializer ~blocks in
   let replay = replayer ~blocks in
-  let accum_gradient ~ct_env var value =
-    Map.update ct_env var ~f:(function
-      | None -> value
-      | Some existing -> Value.O.(existing + value))
-  in
+  let accum_gradient ~ct_env var value = Gradient.accumulate ~ct_env var (Full value) in
+  let find ct_env var = Map.find ct_env var |> Option.map ~f:(Gradient.value var) in
   let ct_env =
     List.zip_exn (Nonempty_list.to_list expr.return_vals) cotangents
     |> List.fold ~init:Expr.Var.Map.empty ~f:(fun ct_env (return_val, cotangent) ->
@@ -323,7 +368,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
     |> List.fold ~init:ct_env ~f:(fun ct_env { var; op } ->
       (* An unused result has no path to the output. Transposing it with a numerical zero
          could replay a failed operation or introduce a NaN. *)
-      Option.value_map (Map.find ct_env var) ~default:ct_env ~f:(fun cotangent ->
+      Option.value_map (find ct_env var) ~default:ct_env ~f:(fun cotangent ->
         replay var ~f:(fun () ->
           (* All uses of this result have contributed their cotangents. Keep only the
              gradients still needed by earlier equations. *)
@@ -388,7 +433,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
                describe the same call so XLA can share them. *)
             let skip =
               match dx with
-              | Var var -> Map.find ct_env var
+              | Var var -> find ct_env var
               | Value _ -> None
             in
             let input = materialize input in
@@ -403,7 +448,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
             let ct_env =
               match dx with
               | Value _ -> ct_env
-              | Var var -> Map.set ct_env ~key:var ~data:(gradient `Input)
+              | Var var -> Map.set ct_env ~key:var ~data:(Full (gradient `Input))
             in
             (match dw with
              | Value _ -> ct_env
@@ -453,23 +498,14 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
             Value.reshape cotangent ~dims:(Expr.Var.dims var)
             |> accum_gradient ~ct_env var
           | Slice { value = Var var; dim; start; stop } ->
-            let dims = Expr.Var.dims var in
-            let pad size =
-              Value.broadcast
-                (Value.scalar_like cotangent 0.)
-                ~dims:(Iarray.set dims dim size)
-            in
             if Iarray.mem (Value.dims cotangent) 0 ~equal:Int.equal
             then ct_env
             else (
-              let padded =
-                match start, dims.:(dim) - stop with
-                | 0, 0 -> cotangent
-                | 0, after -> Value.concat [ cotangent; pad after ] ~dim
-                | before, 0 -> Value.concat [ pad before; cotangent ] ~dim
-                | before, after -> Value.concat [ pad before; cotangent; pad after ] ~dim
-              in
-              accum_gradient ~ct_env var padded)
+              let slice = Gradient.Run { dim; start; stop; pieces = [ cotangent ] } in
+              (* Keep checkpointed slices inside their replay blocks. *)
+              if Map.is_empty blocks
+              then Gradient.accumulate ~ct_env var slice
+              else accum_gradient ~ct_env var (Gradient.value var slice))
           | Concat { values; dim } ->
             (* Even a constant operand consumes its segment of the cotangent. *)
             Nonempty_list.fold values ~init:(ct_env, 0) ~f:(fun (ct_env, start) atom ->
@@ -543,7 +579,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
                   ~expr:(Expr.to_string_hum expr ~value_to_string:Value.to_string)])))
   in
   List.map args ~f:(fun var ->
-    Map.find ct_env var
+    find ct_env var
     |> Option.value_or_thunk ~default:(fun () -> Jvp.zero_tangent (Expr.Var.shape var)))
 ;;
 
