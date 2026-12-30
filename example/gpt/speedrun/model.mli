@@ -83,9 +83,11 @@ val%fox forward
   -> (Value.t[@shape [ batch; time; vocabulary ]])
 
 (** Mean cross entropy in nats across all positions. The targets are already shifted by
-    one token. Bound the logits smoothly before normalization. *)
+    one token. Bound the logits smoothly before normalization. With [prediction],
+    supervise the next three tokens using the supplied weights. *)
 val%fox loss
   :  config:(Config.t[@static])
+  -> ?prediction:(Value.t[@shape [ 3 ]])
   -> t
   -> inputs:(Value.t[@shape [ batch; time ]])
   -> targets:(Value.t[@shape [ batch; time ]])

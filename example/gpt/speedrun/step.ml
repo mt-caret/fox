@@ -105,15 +105,34 @@ let%fox evaluate
   (Model.loss ~config [@fox]) params ~inputs ~targets
 ;;
 
+module Batch = struct
+  type t =
+    { windows : Value.t [@shape [ batch; window ]]
+    ; prediction :
+        (Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Const 3 ])])
+    }
+  [@@deriving fox]
+
+  let stack ~step ~mtp_schedule_steps windows =
+    let count = (Tensor.dims windows).:(0) in
+    let prediction =
+      Option.map mtp_schedule_steps ~f:(fun steps ->
+        Prediction.schedule ~step ~steps ~count)
+    in
+    { windows = Value.of_tensor windows; prediction }
+  ;;
+end
+
 let%fox accumulate
   ~(config : (Model.Config.t[@static]))
   ~(count : (int[@static]))
   ~(carry : State.t)
-  ~(input : (Value.t[@shape [ batch; window ]]))
+  ~(input : Batch.t)
   : carry:State.t * output:unit
   =
   let%fox objective (params : Model.t) : (Value.t[@shape []]) =
-    (evaluate ~config [@fox]) params input
+    let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) input.windows in
+    (Model.loss ~config [@fox]) ?prediction:input.prediction params ~inputs ~targets
     |> fun x -> Value.scale x (1. /. Float.of_int count)
   in
   let ~value, ~gradient = (Fox.grad_and_value objective [@fox]) carry.params in

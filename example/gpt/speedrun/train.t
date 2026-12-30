@@ -40,3 +40,17 @@ Train biases for all projections, including the classifier.
   0 3.4657
   5 3.2230
   10 3.1096
+
+Supervise three horizons during early training. The initial validation
+still measures ordinary next-token cross entropy. Each replica receives
+the same weights at every step.
+
+  $ train 1 4 -mtp-schedule-steps 10
+  0 3.4657
+  5 3.1845
+  10 3.0272
+
+  $ train 2 2 -mtp-schedule-steps 10
+  0 3.4657
+  5 3.1845
+  10 3.0272

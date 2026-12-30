@@ -63,12 +63,26 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
     |> Model.t_of_tree
   in
   let gains = Tensor.Typed.F32.create ~dims:[: 6; 16 :] #1.1s |> Value.of_typed_tensor in
-  show { params with auxiliary = { params.auxiliary with gains } };
+  let params = { params with auxiliary = { params.auxiliary with gains } } in
+  show params;
   [%expect
     {|
     ((loss 3.70143) (attention 0.8524) (up 1.1649) (down 1.0207)
      (embedding 1.5527) (head 1.2933) (gains 0.3433))
-    |}]
+    |}];
+  (* Lookahead targets supervise the same causal logits. Change every token after the
+     third and compare the distributions at the first three positions. *)
+  let altered = tokens [: 1; 0; 4; 1; 2; 3; 9; 10; 7; 1; 2; 3 :] in
+  let run = Fox.jit ~result:`Host (Model.forward ~config) in
+  let original = run params inputs in
+  let changed = run params altered in
+  let error =
+    eval ~f:(fun () ->
+      let delta = Value.sub original changed |> Value.slice ~dim:1 ~start:0 ~stop:3 in
+      Value.mul delta delta |> Value.sum)
+  in
+  print_s [%message "" ~prefix_squared_error:(Value.to_float_exn error : float)];
+  [%expect {| (prefix_squared_error 0) |}]
 ;;
 
 let%expect_test "zero biases preserve features and all projections learn a bias" =
@@ -128,4 +142,47 @@ let%expect_test "zero biases preserve features and all projections learn a bias"
     ((loss 3.48398) (attention 0.21924) (up 0.27703) (down 0.14109)
      (head 1.74646))
     |}]
+;;
+
+let%expect_test "three horizons taper to ordinary next-token prediction" =
+  let show step =
+    let weights = Prediction.schedule ~count:1 ~step ~steps:1122 in
+    print_s [%sexp (Value.to_tensor_exn weights : Tensor.t)]
+  in
+  show 1;
+  [%expect {| ((1 0.5 0.25)) |}];
+  show 321;
+  [%expect {| ((1 0.5 0)) |}];
+  show 682;
+  [%expect {| ((1 0 0)) |}]
+;;
+
+let%expect_test "prediction masks respect document starts and sequence ends" =
+  let schedule = Value.of_tensor (Tensor.of_list Float32 [ 1.s; 0.5s; 0.25s ]) in
+  let show ~inputs ~targets =
+    let ids rows = Tensor.of_list2_exn Int64 rows |> Value.of_tensor in
+    let ~labels, ~weights =
+      eval ~f:(fun () ->
+        (Prediction.align [@fox]) ~inputs:(ids inputs) ~targets:(ids targets) ~schedule)
+    in
+    print_s
+      [%message
+        ""
+          ~labels:(Value.to_tensor_exn labels : Tensor.t)
+          ~weights:(Value.to_tensor_exn weights : Tensor.t)]
+  in
+  (* Token 50256 maps to candidate index 0. Index 0 can also be a valid label. *)
+  show
+    ~inputs:[ [ 4L; 5L; 50256L; 8L ]; [ 50256L; 6L; 7L; 8L ] ]
+    ~targets:[ [ 2L; 0L; 3L; 1L ]; [ 4L; 5L; 3L; 0L ] ];
+  [%expect
+    {|
+    ((labels
+      (((2 0 3) (0 3 1) (3 1 0) (1 0 0)) ((4 5 3) (5 3 0) (3 0 0) (0 0 0))))
+     (weights
+      (((1 0.5 0) (1 0 0) (1 0.5 0) (1 0 0))
+       ((1 0.5 0.25) (1 0.5 0.25) (1 0.5 0) (1 0 0)))))
+    |}];
+  show ~inputs:[ [ 1L ] ] ~targets:[ [ 0L ] ];
+  [%expect {| ((labels (((0 0 0)))) (weights (((1 0 0))))) |}]
 ;;

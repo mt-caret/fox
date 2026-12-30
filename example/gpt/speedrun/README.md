@@ -81,6 +81,29 @@ Both versions use momentum 0.95, second-moment decay 0.95, peak learning rate
 parameters. Embeddings use 0.3, output weights use 0.003125 and normalization
 gains use 0.01, all without weight decay.
 
+## Early multi-token prediction
+
+Pass `-mtp-schedule-steps 1122` to train each position against the next
+three tokens early in the run. They share one causal classifier and one
+normalization. The [schedule](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/config.py#L54-L81)
+starts with weights `1, 0.5, 0.25`. The third falls linearly to zero by
+update 321, then the second reaches zero by update 682. Setting a different
+horizon rescales both transitions independently of the learning rate.
+Omit the flag for ordinary next-token training.
+
+The [record's loss kernel](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/perf/kernels/cross_entropy.py#L187-L223)
+adds the weighted losses at each position. Fox averages this sum over the
+original token count. The extra terms stop at a sequence edge or a new
+document (FineWeb token 50256). A boundary token can itself be a target.
+The three weights stay in the same input shape as they decay, so the
+schedule needs no extra compilation.
+
+Compare runs by time to **validation** loss. Training losses include the
+extra terms. Validation always scores the immediate next token against
+the full vocabulary. Throughput counts real input tokens once.
+
+## Checks
+
 For a smoke test on two virtual CPU replicas, run
 
 ```sh

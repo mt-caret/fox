@@ -33,13 +33,20 @@ val%fox evaluate
   -> (Value.t[@shape [ batch; window ]])
   -> (Value.t[@shape []])
 
+module Batch : sig
+  type t [@@deriving fox]
+
+  (** Stack windows and, if requested, weights for three prediction horizons. *)
+  val stack : step:int -> mtp_schedule_steps:int option -> Tensor.t -> t
+end
+
 (** Add one of [count] equally sized microbatches. Each window has one more token than the
     number of next-token predictions. *)
 val%fox accumulate
   :  config:(Model.Config.t[@static])
   -> count:(int[@static])
   -> carry:State.t
-  -> input:(Value.t[@shape [ batch; window ]])
+  -> input:Batch.t
   -> carry:State.t * output:unit
 
 (** Average gradients across replicas, update the projection banks and auxiliary
