@@ -174,3 +174,29 @@ the same weights at every step.
   0 3.4657
   5 3.1845
   10 3.0272
+
+Use a separate scan for each precision and microbatch count. Three
+microbatches make an incorrect FP8 gradient multiplier visible even when
+a factor of two would leave the quantized result unchanged. Revisit one
+microbatch with a full vocabulary, then switch to Bfloat16 at count three.
+
+  $ ./train.exe -tiny -devices 2 -batch 2 -context 11 -steps 8 -gap 2 \
+  >   -accumulation 1 -stage 3,3,1.5 -stage 5,1 -stage 7,3 \
+  >   -sampled-stage 1,22 -sampled-stage 3,26 -sampled-stage 5,full \
+  >   -mtp-schedule-steps 6 -optimizer normuon12 -record-rates -bias \
+  >   -architecture mixed -fp8-head full -fp8-mlp full -fp8-lagged \
+  >   -fp8-updates 6 -seed 1337 >training.log
+  $ awk -F'[ =]' '
+  >   /^update / {print $3, $7, $9}
+  >   /^validation / {printf "loss %.4f\n", $5}
+  > ' training.log
+  loss 3.4657
+  1 44 1
+  2 88 1
+  loss 3.3859
+  4 352 3
+  loss 3.2579
+  6 440 1
+  loss 3.1877
+  8 704 3
+  loss 3.1593
