@@ -136,7 +136,7 @@ let check_indices client =
 (* The private matmul result can become the gradient buffer. The same logits passed as a
    function argument have to survive the call. Exercise both sides of a tile boundary and
    the last column in a partial tile. *)
-let check_projection client ~soft_cap =
+let check_projection client ~soft_cap ~with_bias =
   let labels = [: 0; 8191; 8192; 16_390 :] in
   let rows = Iarray.length labels in
   let targets = Value.indices labels in
@@ -152,10 +152,23 @@ let check_projection client ~soft_cap =
     |> Value.of_tensor
   in
   let input = Fox_jit.device_put ~client weights in
+  let bias =
+    Tensor.init Bfloat16 ~dims:[: 16_391 :] ~f:(fun i ->
+      Bfloat16.of_float (if i.:(0) % 2 = 0 then 0.25 else -0.5))
+    |> Value.of_tensor
+  in
+  let%fox affine ~(project : (bool[@static])) (x : (Value.t[@shape [ rows; classes ]]))
+    : (Value.t[@shape [ rows; classes ]])
+    =
+    let y = if project then Value.matmul identity x else x in
+    if with_bias then Value.add y (Value.broadcast bias ~dims:(Value.dims y)) else y
+  in
+  let%fox objective (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+    (Sparse.online_cross_entropy ?soft_cap () [@fox]) ~targets x
+  in
   let evaluate ~project =
     let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
-      let logits = if project then Value.matmul identity x else x in
-      (Sparse.online_cross_entropy ?soft_cap () [@fox]) ~targets logits
+      (objective [@fox]) ((affine ~project [@fox]) x)
     in
     Fox.jit ~client ~result:`Host (Fox.grad_and_value loss) input
   in
@@ -163,6 +176,20 @@ let check_projection client ~soft_cap =
   let ~value:y, ~gradient:g = evaluate ~project:false in
   compare_result "projected loss" ~expected:y ~actual:value;
   compare_result "projected gradient" ~expected:g ~actual:gradient;
+  if with_bias
+  then (
+    let%fox retain (x : (Value.t[@shape [ rows; classes ]]))
+      : logits:(Value.t[@shape [ rows; classes ]])
+        * gradient:(Value.t[@shape [ rows; classes ]])
+      =
+      let logits = (affine ~project:true [@fox]) x in
+      let gradient = (Fox.grad objective [@fox]) logits in
+      ~logits, ~gradient
+    in
+    let ~logits, ~gradient = Fox.jit ~client ~result:`Host retain input in
+    let expected = eval ~f:(fun () -> (affine ~project:false [@fox]) weights) in
+    compare_result "live logits" ~expected ~actual:logits;
+    compare_result "live gradient" ~expected:g ~actual:gradient);
   let%fox layer (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) = Value.sin x in
   let through layer =
     let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
@@ -224,8 +251,9 @@ let check_soft_cap client ~ignored =
 let run client =
   check_soft_cap client ~ignored:false;
   check_soft_cap client ~ignored:true;
-  check_projection client ~soft_cap:None;
-  check_projection client ~soft_cap:(Some 15.);
+  check_projection client ~soft_cap:None ~with_bias:false;
+  check_projection client ~soft_cap:(Some 15.) ~with_bias:false;
+  check_projection client ~soft_cap:(Some 15.) ~with_bias:true;
   check_indices client;
   check_rounded_logits client ~classes:1;
   check_rounded_logits client ~classes:2;
