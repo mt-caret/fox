@@ -1,5 +1,10 @@
 # Training the 4B CloverLM model on B300s
 
+The [eight-GPU follow-up](eight.md) looks at the cost of FP4 quantization
+and measures the effects of three changes to the generated GPU code.
+
+## Four GPUs
+
 The fastest of these four short runs used **Bfloat16 and saved activations**.
 It processed 43,227 training tokens/s per GPU. Quartet II used the same
 model and processed 27,970. Both trained all 4,026,219,820 parameters.
