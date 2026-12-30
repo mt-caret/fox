@@ -1,7 +1,27 @@
 (library
  (name speed_model)
- (modules model test_model)
- (libraries core fox fox_core fox_nn fox_random fox_loss ox)
+ (modules model step test_model)
+ (libraries core fox fox_core fox_nn fox_optim fox_random fox_loss ox gpt)
  (inline_tests)
  (preprocess
   (pps ppx_jane ppx_fox)))
+
+(executable
+ (name train)
+ (modules train)
+ (libraries
+  core
+  core_unix
+  core_unix.command_unix
+  fox
+  fox_core
+  fox_jit
+  nano_data
+  openxla
+  ox
+  speed_model)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(cram
+ (deps train.exe))
