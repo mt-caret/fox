@@ -24,11 +24,22 @@ val%fox linear
     beyond [448 / scale] in magnitude saturate. The bias is added in Bfloat16. [precision]
     defaults to [`Highest].
 
-    Training uses a straight-through estimator. The derivative of each quantizer is the
-    identity, even at saturation. The input gradient uses the rounded weight and the
-    weight gradient uses the rounded input. This differs from the zero derivative of
-    [Value.round_e4m3fn] itself. Native FP8 acceleration depends on XLA, matrix dimensions
-    and hardware.
+    Omit [input_scale] or [weight_scale] to compute that operand's scale on the device for
+    each call. The largest absolute value maps to 448. The inverse scale is at least
+    2⁻¹²⁰, so zero tensors stay zero. For a nonfinite maximum the scale is one. Passing
+    both scales avoids both reductions.
+
+    By default the straight-through estimator uses the identity derivative even at
+    saturation. The input gradient uses the rounded weight and the weight gradient uses
+    the rounded input. This differs from the zero derivative of [Value.round_e4m3fn]
+    itself. Native FP8 acceleration depends on XLA, matrix dimensions and hardware.
+
+    Set [saturated_input_gradient] to [`Zero] to stop the input derivative where
+    [abs (x * input_scale) > 448]. This can prevent large activations from amplifying
+    gradients after the forward projection has saturated. The derivative passes through at
+    both endpoints and when small values round to zero. This option leaves the forward
+    computation and weight derivative unchanged. It applies only to a fixed [input_scale].
+    Automatic scaling already covers the observed input range.
 
     By default cotangents remain Bfloat16. Setting [gradient_scale] rounds the incoming
     cotangent before computing the input and weight gradients. Pass [gradient_format] only
@@ -40,13 +51,35 @@ val%fox linear
     first-order reverse mode only. Omit [gradient_scale] to use forward mode or higher
     derivatives. *)
 val%fox fp8_linear
-  :  input_scale:(float[@static])
-  -> weight_scale:(float[@static])
+  :  ?input_scale:(float[@static])
+  -> ?weight_scale:(float[@static])
+  -> ?gradient_scale:(float[@static])
+  -> ?gradient_format:([ `E4m3fn | `E5m2 ][@static])
+  -> ?saturated_input_gradient:([ `Straight_through | `Zero ][@static])
+  -> ?precision:(Matmul_precision.t[@static])
+  -> (unit[@static])
+  -> ?bias:(Value.t[@shape [ outputs ]])
+  -> weight:(Value.t[@shape [ inputs; outputs ]])
+  -> (Value.t[@shape prefix @ [ inputs ]])
+  -> (Value.t[@shape prefix @ [ outputs ]])
+
+(** As [fp8_linear] with a runtime Float32 dequantization step. Each Bfloat16 input [x]
+    becomes [round_e4m3fn (x / input_step) * input_step]. This uses straight-through input
+    derivatives, including at saturation. The step carries no gradient. This lets a caller
+    change the calibration between updates without recompiling the projection.
+
+    Nonpositive or nonfinite steps use one. Finite positive steps are clamped to
+    [2⁻¹²⁰, 2¹¹⁹] so both the reciprocal and the largest dequantized value fit in Float32.
+    [weight_scale], [gradient_scale] and [gradient_format] have the same meaning and
+    checks as in [fp8_linear]. *)
+val%fox fp8_linear_step
+  :  ?weight_scale:(float[@static])
   -> ?gradient_scale:(float[@static])
   -> ?gradient_format:([ `E4m3fn | `E5m2 ][@static])
   -> ?precision:(Matmul_precision.t[@static])
   -> (unit[@static])
   -> ?bias:(Value.t[@shape [ outputs ]])
+  -> input_step:(Value.t[@shape []])
   -> weight:(Value.t[@shape [ inputs; outputs ]])
   -> (Value.t[@shape prefix @ [ inputs ]])
   -> (Value.t[@shape prefix @ [ outputs ]])
