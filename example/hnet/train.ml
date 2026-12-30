@@ -30,10 +30,10 @@ let read_metrics ({ nats; ratio; fraction } as metrics : Metrics.t) =
       ~bpb:(read nats /. Float.log 2.), ~fraction:(read fraction), ~ratio:(read ratio))
 ;;
 
-let with_plan ~client ~config ~context ~bucket =
+let with_plan ~client ~config ~context ~bucket ~capacity =
   let plan = Fox.jit ~client (Training.plan ~config) in
   fun ~weights window ~f ->
-    if bucket = 0
+    if bucket = 0 && capacity = 0
     then f ~slots:context ~boundaries:None window
     else (
       let window = Fox_jit.device_put ~client window in
@@ -47,7 +47,16 @@ let with_plan ~client ~config ~context ~bucket =
               Fox_jit.release required)
             ~f:(fun () ->
               let count = Value.to_i64_exn required |> I64.to_int_exn in
-              let slots = Int.min context (Int.round_up ~to_multiple_of:bucket count) in
+              (* Capacity is a fast path, never a limit on the number of boundaries.
+                 Choose before dispatch so a long row cannot lose a chunk or require
+                 rolling back an optimizer update. *)
+              let slots =
+                if capacity = 0
+                then Int.min context (Int.round_up ~to_multiple_of:bucket count)
+                else if count <= capacity
+                then capacity
+                else context
+              in
               f ~slots ~boundaries:(Some boundaries) window)))
 ;;
 
@@ -58,6 +67,7 @@ let train
   ~context
   ~batch
   ~bucket
+  ~capacity
   ~steps
   ~peak
   ~seed
@@ -74,6 +84,8 @@ let train
   then
     invalid_arg
       "Expected positive steps, intervals and rate, and a bucket within the context";
+  if capacity < 0 || capacity >= context || (capacity <> 0 && bucket <> 0)
+  then invalid_arg "Use -capacity below the context length and without -bucket";
   let started = now () in
   let bytes =
     match data with
@@ -92,7 +104,7 @@ let train
     let weights = Network.create ~config ~seed in
     printf
       "parameters=%d corpus_bytes=%d context=%d batch=%d steps=%d seed=%d bucket=%d \
-       peak=%g held_out_targets=%d\n\
+       capacity=%d peak=%g held_out_targets=%d\n\
        %!"
       (parameter_count weights)
       (String.length bytes)
@@ -101,6 +113,7 @@ let train
       steps
       seed
       bucket
+      capacity
       peak
       (eval_batches * batch * context);
     print_s [%sexp (config : Network.Config.t)];
@@ -137,7 +150,7 @@ let train
       !cached_s
       (step * batch * context)
   in
-  let with_plan = with_plan ~client ~config ~context ~bucket in
+  let with_plan = with_plan ~client ~config ~context ~bucket ~capacity in
   let updates = Int.Table.create () in
   let compile slots =
     Fox.jit
@@ -148,6 +161,7 @@ let train
   let train_bpb = ref 0. in
   let retained = ref 0. in
   let allocated = ref 0 in
+  let full_steps = ref 0 in
   let update step =
     let before = now () in
     let learning_rate =
@@ -180,6 +194,7 @@ let train
     train_bpb := !train_bpb +. bpb;
     retained := !retained +. fraction;
     allocated := !allocated + slots;
+    if slots = context then Int.incr full_steps;
     if (not cached) || step % log_every = 0 || step = steps
     then
       printf
@@ -215,7 +230,7 @@ let train
         "wall_s=%.3f train_s=%.3f train_bytes_per_s=%.0f cached_bytes_per_s=%.0f \
          first_uses=%d mean_train_bpb=%.4f bytes_per_chunk=%.3f allocated_fraction=%.4f \
          train_bytes=%d wall_bytes_per_s=%.0f setup_s=%.3f eval_s=%.3f first_use_s=%.3f \
-         cached_s=%.3f\n\
+         cached_s=%.3f full_context_steps=%d\n\
          %!"
         wall_s
         !training_s
@@ -230,7 +245,8 @@ let train
         setup_s
         !eval_s
         (!training_s -. !cached_s)
-        !cached_s)
+        !cached_s
+        !full_steps)
 ;;
 
 let command =
@@ -258,6 +274,11 @@ let command =
       "-bucket"
       (optional_with_default 0 int)
       ~doc:"N Round maximum chunks up to this multiple, zero uses full context"
+  and capacity =
+    flag
+      "-capacity"
+      (optional_with_default 0 int)
+      ~doc:"N Use N slots if every row fits, otherwise use the full context"
   and steps = flag "-steps" (optional_with_default 500 int) ~doc:"N Optimizer updates"
   and peak =
     flag
@@ -301,7 +322,8 @@ let command =
     if fused_attention && not (cuda && bf16)
     then invalid_arg "-fused-attention requires -cuda and -bf16";
     (match architecture with
-     | Flat when bucket <> 0 -> invalid_arg "A flat model has no chunk buckets"
+     | Flat when bucket <> 0 || capacity <> 0 ->
+       invalid_arg "A flat model has no chunk buckets"
      | _ -> ());
     let layers = Option.value layers ~default:config.layers in
     let config = { config with architecture; layers; target; bf16; fused_attention } in
@@ -312,6 +334,7 @@ let command =
       ~context
       ~batch
       ~bucket
+      ~capacity
       ~steps
       ~peak
       ~seed
