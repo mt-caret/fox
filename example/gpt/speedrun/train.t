@@ -40,3 +40,10 @@ Train biases for all projections, including the classifier.
   0 3.4657
   5 3.2230
   10 3.1096
+
+Eleven feed-forward blocks share the sequence with seven attention sublayers.
+
+  $ train 1 4 -architecture seven -optimizer normuon12 -record-rates -bias
+  0 3.4657
+  5 3.2257
+  10 3.1120

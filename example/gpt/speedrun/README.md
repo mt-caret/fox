@@ -105,3 +105,18 @@ projections of attention, both feed-forward projections and the classifier.
 All start at zero and follow the AdamW schedule of the normalization gains.
 This adds 133,248 parameters at the full width. Compare with and without the
 flag at fixed `-optimizer` and `-record-rates` settings.
+
+## Varying decoder depth
+
+Use `-architecture dense11` to drop one of twelve blocks. Then use
+`-architecture seven` to keep all eleven feed-forward sublayers and place
+attention only before sublayers 0, 1, 2, 3, 5, 7 and 9. This is the
+[ANVIL2 depth schedule](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_1_short/2026-08-30_ANVIL2/README.md#L286-L294)
+after renumbering the remaining blocks from zero. Here each attention
+sublayer still uses six 128-dimensional heads, the same rotary angles and
+the same score scale as the default decoder. Only active projections,
+biases and gains occupy parameter and optimizer slots.
+
+Compare the three architectures with a common seed, optimizer, schedule,
+tokens per update and validation prefix. Check validation loss at equal
+elapsed time as well as equal training tokens.

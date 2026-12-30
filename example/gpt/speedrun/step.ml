@@ -37,7 +37,7 @@ type optimizer =
 
 module Variance = struct
   type t =
-    { attention : Value.t [@shape [ 4 * layers; width ]]
+    { attention : Value.t [@shape [ attention_projections; width ]]
     ; up : Value.t [@shape [ layers; 4 * width ]]
     ; down : Value.t [@shape [ layers; 4 * width ]]
     }
