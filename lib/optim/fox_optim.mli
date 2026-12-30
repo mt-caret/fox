@@ -141,4 +141,28 @@ module Muon : sig
     -> gradients:(Value.t[@shape [ matrices; outputs; inputs ]])
     -> weights:(Value.t[@shape [ matrices; outputs; inputs ]])
        * velocity:(Value.t[@shape [ matrices; outputs; inputs ]])
+
+  type orthogonalization =
+    | Polar_express
+    | Newton_schulz
+
+  (** NorMuon rescales each row of a tall or square update, or each column of a wide
+      update, by its running RMS before restoring the matrix's Frobenius norm. Initialize
+      [second_moment] as Float32 zeros of shape [matrices; max outputs inputs]. [beta2] is
+      the decay of this average. [Polar_express] uses the same five polynomials as
+      [update]. [Newton_schulz] uses twelve iterations as in modded-nanoGPT's optimization
+      track. *)
+  val%fox normuon
+    :  orthogonalization:(orthogonalization[@static])
+    -> momentum:(float[@static])
+    -> beta2:(float[@static])
+    -> weight_decay:(float[@static])
+    -> learning_rate:(Value.t[@shape []])
+    -> weights:(Value.t[@shape [ matrices; outputs; inputs ]])
+    -> velocity:(Value.t[@shape [ matrices; outputs; inputs ]])
+    -> gradients:(Value.t[@shape [ matrices; outputs; inputs ]])
+    -> second_moment:(Value.t[@shape [ matrices; neurons ]])
+    -> weights:(Value.t[@shape [ matrices; outputs; inputs ]])
+       * velocity:(Value.t[@shape [ matrices; outputs; inputs ]])
+       * second_moment:(Value.t[@shape [ matrices; neurons ]])
 end
