@@ -46,6 +46,11 @@ type t [@@deriving fox]
 (** Initialize Float32 weights and unit RMSNorm gains. *)
 val create : config:Config.t -> seed:int -> t
 
+(** Initialize directly on [client], compiling one normal sampler per matrix shape. This
+    uses [Fox_random.normal_from_key] and has the same distribution as [create] with
+    different draws. The caller owns every leaf. *)
+val create_on_device : client:Openxla.Client.t -> config:Config.t -> seed:int -> t
+
 (** [Tiled n] packs [n] rows per routed matrix. [Ragged] uses unpadded, contiguous
     projections on CUDA. [bf16] rounds projection operands and products to Bfloat16.
     [config.fused_attention] also runs CUDA causal attention in Bfloat16 after Float32
