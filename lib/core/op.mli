@@ -47,6 +47,13 @@ type 'value t =
       ; replicas : int
       }
   | Online_log_softmax of 'value
+  | Ragged_dot of
+      { lhs : 'value
+      ; rhs : 'value
+      ; ids : 'value
+      ; groups : int
+      ; mode : [ `Matmul | `Matmul_transposed | `Outer_sum ]
+      }
   | Fused_attention of
       { qkv : 'value
       ; seed : 'value

@@ -121,6 +121,24 @@ let%fox linear
   Value.matmul x (Value.gather weight ~dim:0 ~indices:expert_ids)
 ;;
 
+let%fox ragged_linear
+  ~(expert_ids : (Value.t[@shape [ rows ]]))
+  ~(weight : (Value.t[@shape [ experts; inputs; outputs ]]))
+  (x : (Value.t[@shape [ rows; 1; inputs ]]))
+  : (Value.t[@shape [ rows; 1; outputs ]])
+  =
+  let rows = (Value.dims x).:(0) in
+  let dims = Value.dims weight in
+  let lhs = Value.reshape x ~dims:[: rows; dims.:(1) :] in
+  Value.For_backend.ragged_dot
+    ~mode:`Matmul
+    ~groups:dims.:(0)
+    ~ids:expert_ids
+    ~lhs
+    ~rhs:weight
+  |> Value.reshape ~dims:[: rows; 1; dims.:(2) :]
+;;
+
 let%fox combine
   ~(weights : (Value.t[@shape [ batch; time; k ]]))
   ~(order : (Value.t[@shape [ blocks; block_size ]]))

@@ -82,6 +82,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     | Online_log_softmax _
     | Fused_attention _
     | Fused_layer_norm _
+    | Ragged_dot _
     | Random_bits _
     | Cast _
     | Argmax _
@@ -508,6 +509,14 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
             ~eps
             ~pass:(Operators_intf.Layer_norm.map pass ~f:fst)
         | Random_bits { key = key, _; dims } -> random_bits builder ~key ~dims
+        | Ragged_dot { lhs = lhs, _; rhs = rhs, _; ids = ids, _; groups; mode } ->
+          if not cuda then invalid_arg "Fox.ragged_dot: requires a CUDA jit";
+          let module R = Openxla.Op.Ragged_dot in
+          let partition = R.of_ids builder ~groups ids in
+          (match mode with
+           | `Matmul -> R.matmul partition ~lhs ~rhs
+           | `Matmul_transposed -> R.matmul_transposed partition ~lhs ~rhs
+           | `Outer_sum -> R.outer_sum partition ~lhs ~rhs)
         | Argsort { value = value, _; dim; descending } ->
           Openxla.Op.argsort value ~axis:dim ~descending
         | Cast ((value, _), type_) -> Openxla.Op.convert value (element_type type_)
