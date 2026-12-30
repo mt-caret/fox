@@ -266,3 +266,16 @@ FP8 calibration slots to update.
   0 3.4657
   4 3.2744
   8 3.1810
+
+The suffix predictor changes only validation. Its output stays separate
+from the learned model's loss, even when both use the copy head.
+
+  $ ./train.exe -tiny -copy-head -validation-f32 -bias -accumulation 2 \
+  >   -steps 6 -gap 3 -context 40 -devices 2 -batch 2 -score-suffix >suffix.log
+  $ awk -F'[ =]' '/^(suffix|validation) / {printf "%s %d %.4f\n", $1,$3,$5}' suffix.log
+  suffix 0 3.3748
+  validation 0 3.4886
+  suffix 3 3.2213
+  validation 3 3.3183
+  suffix 6 3.1393
+  validation 6 3.2302

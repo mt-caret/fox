@@ -278,10 +278,10 @@ end
    instead of the row maximum keeps every exponential in [exp(-30), exp(30)]. The target
    contributes exactly one. This avoids a reduction over the vocabulary and never
    subtracts two nearly equal numbers after taking the logarithm. *)
-let%fox relative_loss
+let%fox relative_nll
   ~(targets : (Value.t[@shape [ batch; time ]]))
   (logits : (Value.t[@shape [ batch; time; classes ]]))
-  : (Value.t[@shape []])
+  : (Value.t[@shape [ batch; time ]])
   =
   let dims = Value.dims logits in
   let indices = Value.reshape targets ~dims:(Iarray.set dims 2 1) in
@@ -290,7 +290,36 @@ let%fox relative_loss
   |> Value.exp
   |> Value.sum ~dims:(`Just [ 2 ])
   |> Value.log
-  |> Value.mean
+;;
+
+let%fox score_model
+  ~(config : (Model.Config.t[@static]))
+  (params : Model.t)
+  (windows : (Value.t[@shape [ batch; window ]]))
+  : model:(Value.t[@shape []]) * nll:(Value.t[@shape [ batch; window - 1 ]])
+  =
+  let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
+  let hidden = (Model.features ~config [@fox]) params inputs in
+  let logits = (Model.classify ~config [@fox]) params hidden in
+  let base = (relative_nll [@fox]) ~targets logits in
+  let ~model, ~nll =
+    match params.auxiliary.pointer with
+    | None -> ~model:(Value.mean base), ~nll:base
+    | Some head ->
+      let probability =
+        (Copy_head.probability ~bf16:config.bf16 [@fox])
+          ~inputs
+          ~observed:targets
+          head
+          hidden
+      in
+      let bonus =
+        (Copy_head.bonus_per_token ~online:false [@fox]) ~targets ~probability logits
+      in
+      (* Keep the same reduction order as ordinary validation. *)
+      ~model:(Value.sub (Value.mean base) (Value.mean bonus)), ~nll:(Value.sub base bonus)
+  in
+  ~model, ~nll
 ;;
 
 let%fox evaluate
@@ -299,28 +328,35 @@ let%fox evaluate
   (windows : (Value.t[@shape [ batch; window ]]))
   : (Value.t[@shape []])
   =
-  let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
   match config.online_loss with
-  | true -> (Model.loss ~config [@fox]) params ~inputs ~targets
+  | true ->
+    let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
+    (Model.loss ~config [@fox]) params ~inputs ~targets
   | false ->
-    let hidden = (Model.features ~config [@fox]) params inputs in
-    let logits = (Model.classify ~config [@fox]) params hidden in
-    let loss = (relative_loss [@fox]) ~targets logits in
-    (match params.auxiliary.pointer with
-     | None -> loss
-     | Some head ->
-       let probability =
-         (Copy_head.probability ~bf16:config.bf16 [@fox])
-           ~inputs
-           ~observed:targets
-           head
-           hidden
-       in
-       let bonus = (Copy_head.bonus ~online:false [@fox]) ~targets ~probability logits in
-       Value.sub loss bonus)
+    let ~model, ~nll:_ = (score_model ~config [@fox]) params windows in
+    model
+;;
+
+let%fox evaluate_suffix
+  ~(config : (Model.Config.t[@static]))
+  (params : Model.t)
+  (windows : (Value.t[@shape [ batch; window ]]))
+  (suffix : Suffix.t)
+  : model:(Value.t[@shape []]) * mixture:(Value.t[@shape []])
+  =
+  let ~model, ~nll = (score_model ~config [@fox]) params windows in
+  let mixture = (Suffix.mix [@fox]) suffix nll |> Value.mean in
+  ~model, ~mixture
 ;;
 
 let%expect_test "a capped row with either extreme as the target" =
+  let%fox relative_loss
+    ~(targets : (Value.t[@shape [ batch; time ]]))
+    (logits : (Value.t[@shape [ batch; time; classes ]]))
+    : (Value.t[@shape []])
+    =
+    (relative_nll [@fox]) ~targets logits |> Value.mean
+  in
   let check logits ~target =
     let logits =
       Tensor.of_list2_exn Float32 [ logits ]
