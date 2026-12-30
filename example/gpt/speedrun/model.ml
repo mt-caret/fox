@@ -238,7 +238,11 @@ let%fox features
   in
   let norm i x =
     let gain = slice gains ~start:i ~dims:[: width :] in
-    (Fox_nn.rms_norm ~eps:0x1p-23 () [@fox]) ~weight:gain (Value.cast x Float32) |> round
+    if config.fused
+    then (Fox_nn.fused_rms_norm ~eps:0x1p-23 () [@fox]) ~weight:gain x
+    else
+      (Fox_nn.rms_norm ~eps:0x1p-23 () [@fox]) ~weight:gain (Value.cast x Float32)
+      |> round
   in
   let block i x =
     let qkv = slice projections ~start:(3 * i) ~length:3 ~dims:[: 3 * width; width :] in
