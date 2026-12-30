@@ -1,0 +1,7 @@
+(library
+ (name speed_model)
+ (modules model test_model)
+ (libraries core fox fox_core fox_nn fox_random fox_loss ox)
+ (inline_tests)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
