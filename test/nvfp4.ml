@@ -47,3 +47,36 @@ let%expect_test "each NVFP4 row has one scale per 16 columns" =
   [%expect
     {| ("Openxla.Error(\"INVALID_ARGUMENT: NVFP4 global scale must be an F32 scalar\")") |}]
 ;;
+
+let%expect_test "a transposed weight still contracts over contiguous blocks" =
+  Backend.load "../native/libopenxla.so";
+  let b = Builder.create "transposed_weight" in
+  let matrix index ~rows ~cols =
+    Op.parameter b ~index (Shape.create_iarray F32 [: rows; cols :])
+  in
+  let transpose x = Op.transpose_iarray x [: 1; 0 :] in
+  let dot =
+    Op.nvfp4_dot
+      ~lhs:(matrix 0 ~rows:128 ~cols:64)
+      ~rhs:(transpose (matrix 1 ~rows:64 ~cols:256))
+      ~lhs_scales:(matrix 2 ~rows:128 ~cols:4)
+      ~rhs_scales:(transpose (matrix 3 ~rows:4 ~cols:256))
+      ~scale:(Op.parameter b ~index:4 (Shape.create_iarray F32 [::]))
+  in
+  let hlo = Computation.build dot |> Computation.to_hlo_text in
+  String.split_lines hlo
+  |> List.iter ~f:(fun line ->
+    let pattern = "operand_layout_constraints=" in
+    Option.iter (String.substr_index line ~pattern) ~f:(fun pos ->
+      String.drop_prefix line pos
+      |> String.substr_replace_all ~pattern:", " ~with_:"\n"
+      |> print_endline));
+  [%expect
+    {|
+    operand_layout_constraints={f4e2m1fn[128,64]{1,0}
+    f4e2m1fn[256,64]{1,0}
+    f8e4m3fn[128,4]{1,0}
+    f8e4m3fn[256,4]{1,0}
+    f32[]}
+    |}]
+;;
