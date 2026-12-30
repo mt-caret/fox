@@ -19,6 +19,7 @@ module Config = struct
     ; online_loss : bool
     ; fp8_head : fp8
     ; fp8_mlp : fp8
+    ; saturated_down_gradient : [ `Zero | `Straight_through ]
     }
   [@@deriving sexp_of]
 
@@ -32,6 +33,7 @@ module Config = struct
     ; online_loss = true
     ; fp8_head = Disabled
     ; fp8_mlp = Disabled
+    ; saturated_down_gradient = `Zero
     }
   ;;
 
@@ -45,6 +47,7 @@ module Config = struct
     ; online_loss = false
     ; fp8_head = Disabled
     ; fp8_mlp = Disabled
+    ; saturated_down_gradient = `Zero
     }
   ;;
 
@@ -54,8 +57,17 @@ module Config = struct
   ;;
 
   let validate
-    ({ width; depth; vocabulary; layers; fused; bf16; online_loss; fp8_head; fp8_mlp } as
-     t)
+    ({ width
+     ; depth
+     ; vocabulary
+     ; layers
+     ; fused
+     ; bf16
+     ; online_loss
+     ; fp8_head
+     ; fp8_mlp
+     ; saturated_down_gradient = _
+     } as t)
     =
     if depth < 8
        || depth % 4 <> 0
@@ -118,6 +130,7 @@ let create ~(config : Config.t) ~seed ~bias =
       ; online_loss = _
       ; fp8_head = _
       ; fp8_mlp = _
+      ; saturated_down_gradient = _
       }
     =
     config
@@ -176,6 +189,8 @@ let%fox linear
   ~(bf16 : (bool[@static]))
   ?(fp8 : (Config.fp8[@static]) = Disabled)
   ?(input_scale : (float[@static]) = 8.)
+  ?(saturated_input_gradient : ([ `Straight_through | `Zero ][@static]) =
+    `Straight_through)
   (() : (unit[@static]))
   ?(bias : (Value.t[@shape [ outputs ]]) option)
   ~(weight : (Value.t[@shape [ outputs; inputs ]]))
@@ -188,11 +203,62 @@ let%fox linear
   let layer =
     match fp8 with
     | Disabled -> Fox_nn.linear ~precision:`Highest ()
-    | Straight_through -> Fox_nn.fp8_linear ~input_scale ~weight_scale:512. ()
+    | Straight_through ->
+      Fox_nn.fp8_linear ~input_scale ~weight_scale:512. ~saturated_input_gradient ()
     | Round_gradients { scale } ->
-      Fox_nn.fp8_linear ~input_scale ~weight_scale:512. ~gradient_scale:scale ()
+      Fox_nn.fp8_linear
+        ~input_scale
+        ~weight_scale:512.
+        ~saturated_input_gradient
+        ~gradient_scale:scale
+        ()
   in
   (layer [@fox]) ?bias ~weight (round x)
+;;
+
+(* The contraction rounds squared ReLU outputs to E4M3FN. At a multiplier of two, a
+   preactivation of 100 already gives the same input as 15. Continuing to differentiate
+   its unbounded square would amplify the incoming gradient. *)
+let%fox contraction
+  ~(config : (Config.t[@static]))
+  ?(bias : (Value.t[@shape [ width ]]) option)
+  ~(weight : (Value.t[@shape [ width; 4 * width ]]))
+  (h : (Value.t[@shape [ batch; time; 4 * width ]]))
+  : (Value.t[@shape [ batch; time; width ]])
+  =
+  (linear
+     ~bf16:config.bf16
+     ~fp8:config.fp8_mlp
+     ~input_scale:2.
+     ~saturated_input_gradient:config.saturated_down_gradient
+     () [@fox])
+    ?bias
+    ~weight
+    (Value.mul h h)
+;;
+
+let%expect_test "only saturated squares stop propagating into the expansion" =
+  let config =
+    { Config.tiny with bf16 = true; fp8_mlp = Round_gradients { scale = 64. } }
+  in
+  let x = Tensor.of_list Float32 [ 1.s; 10.s; 15.s; 100.s ] |> Value.of_tensor in
+  let run config =
+    let%fox objective (x : (Value.t[@shape [ 4 ]])) : (Value.t[@shape []]) =
+      let h = Value.cast x Bfloat16 |> Value.reshape ~dims:[: 1; 1; 4 :] in
+      let weight = fill [: 1; 4 :] 0.5s in
+      let y = (contraction ~config [@fox]) ?bias:None ~weight h in
+      Value.sum (Value.cast y Float32)
+    in
+    let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) x in
+    let tensor = Value.to_tensor_exn in
+    print_s
+      [%message
+        "" ~value:(tensor value : Tensor.t) ~gradient:(tensor gradient : Tensor.t)]
+  in
+  run config;
+  [%expect {| ((value 272) (gradient (1 10 0 0))) |}];
+  run { config with saturated_down_gradient = `Straight_through };
+  [%expect {| ((value 272) (gradient (1 10 15 100))) |}]
 ;;
 
 let%fox attention
@@ -212,6 +278,7 @@ let%fox attention
       ; online_loss = _
       ; fp8_head = _
       ; fp8_mlp = _
+      ; saturated_down_gradient = _
       }
     =
     config
@@ -277,6 +344,7 @@ let%fox features
       ; online_loss = _
       ; fp8_head = _
       ; fp8_mlp
+      ; saturated_down_gradient = _
       }
     =
     config
@@ -284,8 +352,6 @@ let%fox features
   let time = (Value.dims ids).:(1) in
   let positions = positions ~time ~depth in
   let expand_layer = linear ~bf16 ~fp8:fp8_mlp () in
-  (* Squared ReLU has a wider dynamic range than normalized features. *)
-  let contract_layer = linear ~bf16 ~fp8:fp8_mlp ~input_scale:2. () in
   let linear = linear ~bf16 () [@fox] in
   let round = round_activation ~bf16 [@fox] in
   let slice ?(length = 1) x ~start ~dims =
@@ -329,7 +395,7 @@ let%fox features
       |> (expand_layer [@fox]) ?bias:up_bias ~weight:expand
       |> (Fox_nn.relu [@fox])
     in
-    Value.add x ((contract_layer [@fox]) ?bias:down_bias ~weight:contract (Value.mul h h))
+    Value.add x ((contraction ~config [@fox]) ?bias:down_bias ~weight:contract h)
   in
   let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> norm 0 in
   List.fold (List.range 0 layers) ~init:initial ~f:(fun x i -> block i x)

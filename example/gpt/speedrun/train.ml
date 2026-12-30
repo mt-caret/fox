@@ -23,6 +23,7 @@ let run
   ~fp8_head
   ~fp8_mlp
   ~fp8_dscale
+  ~unbounded_down
   ~optimizer:optimizer_name
   ~record_rates
   ~cuda
@@ -93,6 +94,8 @@ let run
     | Some "full" -> Round_gradients { scale = scale *. local_tokens }
     | Some _ -> invalid_arg "Expected ste or full for FP8 projections"
   in
+  if unbounded_down && Option.is_none fp8_mlp
+  then invalid_arg "-fp8-unbounded-down requires -fp8-mlp";
   let gradient_scale = Option.value fp8_dscale ~default:64. in
   if Option.is_some fp8_dscale && not ([%equal: string option] fp8_mlp (Some "full"))
   then invalid_arg "-fp8-dscale requires -fp8-mlp full";
@@ -107,6 +110,8 @@ let run
     { config with
       fp8_head = precision fp8_head ~scale:256.
     ; fp8_mlp = precision fp8_mlp ~scale:gradient_scale
+    ; saturated_down_gradient =
+        (if unbounded_down then `Straight_through else config.saturated_down_gradient)
     }
   in
   let train_tokens = product steps tokens in
@@ -156,7 +161,7 @@ let run
   printf
     "speedrun batch=%d accumulation=%d replicas=%d tokens_per_update=%d eval_tokens=%d \
      steps=%d seed=%d optimizer=%s record_rates=%b bias=%b fp8_head=%s fp8_mlp=%s \
-     dscale=%g\n\
+     dscale=%g unbounded_down=%b\n\
      %!"
     batch
     count
@@ -170,7 +175,8 @@ let run
     bias
     (Option.value fp8_head ~default:"off")
     (Option.value fp8_mlp ~default:"off")
-    gradient_scale;
+    gradient_scale
+    unbounded_down;
   let state =
     let params = Model.create ~config ~seed ~bias in
     let init = Fox.pmap ~client (State.create ~optimizer) in
@@ -280,6 +286,13 @@ let command =
          "-fp8-mlp"
          (optional string)
          ~doc:"MODE ste or full for the feed-forward projections"
+     and unbounded_down =
+       flag
+         "-fp8-unbounded-down"
+         no_arg
+         ~doc:
+           " Reproduce the original, potentially unstable derivative through saturated \
+            squared ReLU inputs"
      and fp8_dscale =
        flag
          "-fp8-dscale"
@@ -319,6 +332,7 @@ let command =
          ~fp8_head
          ~fp8_mlp
          ~fp8_dscale
+         ~unbounded_down
          ~optimizer
          ~record_rates
          ~cuda
