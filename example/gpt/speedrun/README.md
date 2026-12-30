@@ -53,6 +53,11 @@ in Muon. Embeddings, classifier and normalization gains use AdamW. These
 choices affect the learning curve. Compare against a rerun of this recipe
 when measuring an optimization.
 
+The CUDA configuration fuses the input, residual and final RMS normalizations.
+Their reductions and gain gradients use Float32. Keep a fixed microbatch size
+and device count when comparing learning curves. Changing the order of the
+reductions can affect the last digits and eventually the training trajectory.
+
 ## NorMuon
 
 `-optimizer normuon` uses the decoder's five Polar Express iterations. It tracks
