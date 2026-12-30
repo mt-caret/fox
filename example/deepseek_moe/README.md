@@ -99,7 +99,9 @@ space for the 61 GiB weights, their gradients and compiler temporaries.
 The initializer compiles one Gaussian sampler for each matrix shape,
 then supplies a fresh scalar key for every parameter. Projections use
 Bfloat16, with fused attention and unpadded expert kernels. Each sparse
-layer is recomputed during backpropagation. The step clips the global
+layer is recomputed during backpropagation by default. On a device with
+more free memory, add `-keep-activations` to reuse the saved intermediates
+and skip the extra expert projections. The step clips the global
 gradient norm to one and donates the Float32 weights to a plain SGD
 update to avoid storing Adam moments.
 
@@ -109,7 +111,7 @@ This checks whether the full architecture trains on one batch. It
 does not measure held-out quality or reproduce DeepSeek's pretraining.
 `update_s` includes compilation on the first step. Transfer and donation
 counts are cumulative for the update function. `resident_gib` measures
-live allocations between updates, which excludes temporary workspaces.
+live allocations between updates and excludes temporary workspaces.
 
 ## Architecture
 
