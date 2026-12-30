@@ -235,6 +235,13 @@ implementation, match both values and reuse the same files. A smaller
 product changes the effective batch and the number of tokens seen during
 warmup.
 
+For more than one microbatch the trainer uploads the sampled windows for
+one update together. [A device loop](run/nano_step.ml) accumulates the
+gradients and loss in order. Only one microbatch of activations is live
+at a time. The replicas synchronize the sums once before clipping and
+AdamW. The default 40 microbatches use about 3.8 MiB of token IDs in
+total, including the final target in each window.
+
 On CUDA, add `-online-loss` to compute the softmax normalizer in one pass
 over each row of Bfloat16 logits. The kernel accumulates in Float32. It can
 change the last bits of the loss because it sums the classes in a different
