@@ -99,6 +99,25 @@ on one device. The same-total comparison makes the feed-forward layers
 unusually wide to isolate the effect of routing at fixed model width and
 depth. Changing the width or depth could give a faster dense model.
 
+Use `-size medium` to repeat the comparison with larger matrix products.
+This keeps three layers and the same expert counts, scales the hidden
+width to 512 and each expert to 352 units, and uses 128 characters per
+sequence. Each attention head has 128 features, as in the full model.
+There are 78,852,608 parameters, with 16,134,656 active per token. The
+peak learning rate defaults to 0.0006 for all three medium models.
+These commands train on 3,072,000 characters, the same count as above.
+
+```sh
+set -- -size medium -cuda -bf16 -fused-attention -shakespeare -steps 1000 \
+  -seed 42 -batch-size 24 -eval-interval 50 -eval-iters 16 -check
+"$trainer" "$@" -ragged
+"$trainer" "$@" -dense active
+"$trainer" "$@" -dense total
+```
+
+Compare within one size. Changing the sequence length changes both
+the prediction task and the validation windows.
+
 ## Exercise all 28 layers
 
 `full.exe` runs a short descent check at the original widths with a fixed

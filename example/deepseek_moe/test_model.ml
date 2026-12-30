@@ -59,6 +59,8 @@ let%expect_test "DeepSeekMoE configurations include one dense layer and untied e
   [%expect {| ((total 16375728128) (active 2828650496)) |}];
   show (Model.Config.tiny ~vocabulary:65);
   [%expect {| ((total 1350208) (active 281152)) |}];
+  show (Model.Config.medium ~vocabulary:65);
+  [%expect {| ((total 78852608) (active 16134656)) |}];
   show config;
   [%expect {| ((total 2376) (active 1992)) |}];
   let actual =
