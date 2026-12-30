@@ -28,6 +28,11 @@ targets. The model averaged 4.48 bytes per chunk in training. Padding
 brought the Transformer sequence length to 43% of the input length on
 average. The updates compiled four distinct shapes (`first_uses`).
 
+Each stack stores corresponding parameters together in layer order.
+The optimizer updates one tensor per named field. Concatenating at the
+first axis preserves the distinction between weight matrices and
+vectors, so gains and biases still have no weight decay.
+
 ## Compare with a byte Transformer
 
 Use the same file, seed, split, batch and context for every model.

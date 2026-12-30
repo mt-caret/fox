@@ -141,7 +141,10 @@ module Stack = struct
     let blocks =
       Iarray.init blocks ~f:(fun _ -> Transformer.create ~width ~residuals rng)
     in
-    { mixers; blocks; gain = Layers.gain width }
+    { mixers = Mixers.create mixers
+    ; blocks = Blocks.create blocks
+    ; gain = Layers.gain width
+    }
   ;;
 
   let%fox forward
@@ -152,11 +155,11 @@ module Stack = struct
     =
     let { Config.products; fused_attention; heads; block; _ } = config in
     let x =
-      Iarray.fold mixers ~init:x ~f:(fun x m ->
+      Mixers.fold mixers ~layers:config.outer_layers ~init:x ~f:(fun x m ->
         (Mamba2.forward ~products ~block [@fox]) m x)
     in
     let x =
-      if Iarray.is_empty blocks
+      if Blocks.is_empty blocks
       then x
       else (
         let dims = Value.dims x in
@@ -166,7 +169,10 @@ module Stack = struct
         let rotary =
           Fox_nn.Rotary.create ~time:dims.:(1) ~depth:(dims.:(2) / heads / 2) ()
         in
-        Iarray.fold blocks ~init:x ~f:(fun x layer ->
+        let layers =
+          if dims.:(2) = config.width then config.layers else config.outer_layers
+        in
+        Blocks.fold blocks ~layers ~init:x ~f:(fun x layer ->
           (Transformer.forward ~products ~heads ~fused_attention [@fox]) ~rotary layer x))
     in
     (Layers.norm [@fox]) ~weight:gain x

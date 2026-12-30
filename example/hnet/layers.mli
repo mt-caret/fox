@@ -29,9 +29,18 @@ val%fox norm
   -> (Value.t[@shape prefix @ [ width ]])
   -> (Value.t[@shape prefix @ [ width ]])
 
-(** Parameter tree for a variable number of layers, stored in execution order. *)
+(** Store each named parameter across a stack of identical layers in execution order. Each
+    tensor retains its rank, so the matrix-only weight decay policy still excludes gains
+    and biases. *)
 module Stack (Block : Treeable.S) : sig
-  include Treeable.S with type t = Block.t iarray
+  include Treeable.S
 
+  (** Join host tensors with equal shapes along their first axis. *)
+  val create : Block.t iarray -> t
+
+  (** Supply the layer count used by [create]. Empty stacks always return [init]. *)
+  val fold : t -> layers:int -> init:'a -> f:('a -> Block.t -> 'a) -> 'a
+
+  val is_empty : t -> bool
   val fox_spec : t Fox.Spec.t
 end

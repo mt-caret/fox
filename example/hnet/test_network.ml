@@ -111,3 +111,51 @@ let%expect_test "Bfloat16 outputs round the upstream gradient before the backwar
      (dx (Tensor ((1.5 0.001953125)) (dims (1 2)) (type_ Float32))))
     |}]
 ;;
+
+module Affine = struct
+  type t =
+    { weight : Value.t [@shape [ width; width ]]
+    ; bias : Value.t [@shape [ width ]]
+    }
+  [@@deriving fox]
+end
+
+module Stack = Layers.Stack (Affine)
+
+let%expect_test "one matrix and one vector across two layers, with gradients in order" =
+  let block ~weight ~bias : Affine.t =
+    { weight = Value.of_tensor (Tensor.of_list2_exn Float [ [ weight ] ])
+    ; bias = Value.of_tensor (Tensor.of_list Float [ bias ])
+    }
+  in
+  let stack = Stack.create [: block ~weight:2. ~bias:3.; block ~weight:5. ~bias:7. :] in
+  let%fox objective (stack : Stack.t) : (Value.t[@shape []]) =
+    let init = Value.of_tensor (Tensor.of_list Float [ 11. ]) in
+    Stack.fold stack ~layers:2 ~init ~f:(fun x { weight; bias } ->
+      Value.add (Value.matmul x weight) bias)
+    |> Value.sum
+  in
+  let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) stack in
+  let show stack =
+    let field name =
+      Value_tree.get_exn (Stack.tree_of_t stack) name |> Value_tree.to_value_exn
+    in
+    let weight = field "weight" in
+    let bias = field "bias" in
+    print_s [%message (weight : Value.t) (bias : Value.t)]
+  in
+  show stack;
+  [%expect
+    {|
+    ((weight (Tensor ((2) (5)) (dims (2 1)) (type_ Float)))
+     (bias (Tensor (3 7) (dims (2)) (type_ Float))))
+    |}];
+  print_s [%message (value : Value.t)];
+  show gradient;
+  [%expect
+    {|
+    (value (Tensor 132 Float))
+    ((weight (Tensor ((55) (25)) (dims (2 1)) (type_ Float)))
+     (bias (Tensor (5 1) (dims (2)) (type_ Float))))
+    |}]
+;;
