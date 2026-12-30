@@ -1,0 +1,6 @@
+(executable
+ (name openxla_run)
+ (public_name openxla-run)
+ (libraries base ox unix)
+ (preprocess
+  (pps ppx_jane)))

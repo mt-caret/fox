@@ -1,4 +1,11 @@
 (executable
+ (name distributed_worker)
+ (modules distributed_worker)
+ (libraries base bigarray openxla ox)
+ (preprocess
+  (pps ppx_jane)))
+
+(executable
  (name bindings)
  (modules
   bindings
