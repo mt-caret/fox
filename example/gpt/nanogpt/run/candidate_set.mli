@@ -1,4 +1,5 @@
 open! Core
+open! Ox
 open! Fox_core
 
 (** A shared output vocabulary for one local microbatch. [targets] indexes [ids]. *)

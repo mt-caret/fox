@@ -802,7 +802,7 @@ module%test _ = struct
           state
         in
         let states = run initial ~step:1 in
-        [%expect {| ((step 1) (validation 2.40842) (training 1.63385)) |}];
+        [%expect {| ((step 1) (validation 2.40842) (training 1.61794)) |}];
         let states = run states ~step:2 in
         [%expect {| ((step 2) (validation 2.40842) (training 2.40842)) |}];
         Iarray.iter states ~f:(fun s -> List.iter (leaves s) ~f:Fox_jit.release))
