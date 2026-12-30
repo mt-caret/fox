@@ -178,33 +178,44 @@ let%fox attention
   let dims = Value.dims qkv in
   let batch = dims.:(0) in
   let time = dims.:(1) in
-  let split i =
-    Value.slice qkv ~dim:2 ~start:(i * width) ~stop:((i + 1) * width)
-    |> Value.reshape ~dims:[: batch; time; heads; depth :]
-    |> Value.permute ~axes:[: 0; 2; 1; 3 :]
-  in
-  let normalize x =
-    let weight = fill [: depth :] 1.s in
-    (Fox_nn.rms_norm ~eps:0x1p-23 () [@fox]) ~weight (Value.cast x Float32)
-    |> (Fox_nn.Rotary.apply ~layout:`Split_half [@fox]) position
-  in
-  let query =
-    normalize (split 0) |> fun q -> Value.scale q (0.12 *. Float.sqrt (Float.of_int depth))
-  in
-  let key = normalize (split 1) in
-  let value = split 2 in
+  let query_scale = 0.12 *. Float.sqrt (Float.of_int depth) in
+  let eps = 0x1p-23 in
   let round = round_activation ~bf16 [@fox] in
+  let unpack () =
+    let split i =
+      Value.slice qkv ~dim:2 ~start:(i * width) ~stop:((i + 1) * width)
+      |> Value.reshape ~dims:[: batch; time; heads; depth :]
+      |> Value.permute ~axes:[: 0; 2; 1; 3 :]
+    in
+    let normalize x =
+      let weight = fill [: depth :] 1.s in
+      (Fox_nn.rms_norm ~eps () [@fox]) ~weight (Value.cast x Float32)
+      |> (Fox_nn.Rotary.apply ~layout:`Split_half [@fox]) position
+    in
+    ( ~query:(Value.scale (normalize (split 0)) query_scale)
+    , ~key:(normalize (split 1))
+    , ~value:(split 2) )
+  in
   let y =
     match fused with
     | true ->
-      let pack x =
-        round x
-        |> Value.permute ~axes:[: 0; 2; 1; 3 :]
-        |> Value.reshape ~dims:[: batch; time; 1; heads; depth :]
+      let packed =
+        if Int.is_pow2 depth && depth <= 256
+        then
+          Value.reshape qkv ~dims:[: batch; time; 3; heads; depth :]
+          |> (Fox_nn.Rotary.fused_qkv ~eps ~query_scale position [@fox])
+        else (
+          let ~query, ~key, ~value = unpack () in
+          let pack x =
+            round x
+            |> Value.permute ~axes:[: 0; 2; 1; 3 :]
+            |> Value.reshape ~dims:[: batch; time; 1; heads; depth :]
+          in
+          Value.concat [ pack query; pack key; pack value ] ~dim:2)
       in
-      Value.concat [ pack query; pack key; pack value ] ~dim:2
-      |> (Fox_nn.fused_causal_attention ~dropout:0. [@fox])
+      (Fox_nn.fused_causal_attention ~dropout:0. [@fox]) packed
     | false ->
+      let ~query, ~key, ~value = unpack () in
       (Fox_nn.scaled_dot_product_attention ~causal:true ~precision:`Highest () [@fox])
         ~query
         ~key
