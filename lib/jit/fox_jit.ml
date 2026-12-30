@@ -108,7 +108,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
 
 (* The same IDs may occur in a gather and its transpose. Check them once against the
    smallest axis size, including on cache hits. *)
-let gather_index_bounds (expr : Value.t Expr.t) =
+let gather_index_bounds ~replicas (expr : Value.t Expr.t) =
   (* Argsort and argmax produce indices into their input axis. Even a one-element slice
      can contain any index from that original range. *)
   let limits = Hashtbl.create (module Expr.Var) in
@@ -128,6 +128,7 @@ let gather_index_bounds (expr : Value.t Expr.t) =
   List.fold expr.equations ~init:Expr.Var.Map.empty ~f:(fun bounds { op; var } ->
     let record limit = Hashtbl.set limits ~key:var ~data:limit in
     (match op with
+     | Axis_index -> record replicas
      | Argsort { value; dim; descending = _ } | Argmax { value; dim; keep_dims = _ } ->
        let dims = Expr.Atom.dims value in
        let axis = Op.normalize_dim dims dim |> ok_exn in
@@ -141,9 +142,9 @@ let gather_index_bounds (expr : Value.t Expr.t) =
     | None -> bounds)
 ;;
 
-let index_bounds ~check_indices expr =
+let index_bounds ~replicas ~check_indices expr =
   match check_indices with
-  | true -> gather_index_bounds expr
+  | true -> gather_index_bounds ~replicas expr
   | false -> Expr.Var.Map.empty
 ;;
 
@@ -841,8 +842,8 @@ let embed_small_captures ?(keep = Value.On_id.Set.empty) expr =
 
 (* Leave indexed captures in the environment so the device can check them. A host check
    here could reject an untaken branch or only one process. *)
-let prepare_checked ~check_indices expr =
-  let bounds = index_bounds ~check_indices expr in
+let prepare_checked ~replicas ~check_indices expr =
+  let bounds = index_bounds ~replicas ~check_indices expr in
   let keep =
     Map.fold bounds ~init:Value.On_id.Set.empty ~f:(fun ~key ~data:_ keep ->
       match Map.find expr.Expr.consts key with
@@ -919,7 +920,7 @@ let compile_for_host ?client ?print_hlo ~bounds expr =
 ;;
 
 let xla_callable ?client ?print_hlo ?(check_indices = true) expr =
-  let bounds = index_bounds ~check_indices expr in
+  let bounds = index_bounds ~replicas:1 ~check_indices expr in
   let run = compile_for_host ?client ?print_hlo ~bounds expr in
   Staged.stage (fun args consts -> run args consts |> Nonempty_list.of_list_exn)
 ;;
@@ -979,7 +980,7 @@ let specialize
   cache
   (expr : Value.t Expr.t)
   =
-  let bounds = index_bounds ~check_indices expr in
+  let bounds = index_bounds ~replicas:1 ~check_indices expr in
   let checks = checks_by_source expr bounds in
   let check_host_indices = check_host_indices ~direct:`Validate checks in
   let expr, after_captures =
@@ -1129,7 +1130,7 @@ let pmap
     let expr, bounds =
       Fox_effect.Private.with_axis_size ~replicas ~f:(fun () ->
         build_expr (module In) (module Out) ~f ~in_tree_def)
-      |> prepare_checked ~check_indices
+      |> prepare_checked ~replicas ~check_indices
     in
     (* A device capture names just one buffer. Keep placement explicit and only replicate
        host captures, once per typed trace. *)
@@ -1237,7 +1238,7 @@ include Control.Make (struct
       fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
     ;;
 
-    let prepare = prepare_checked
+    let prepare = prepare_checked ~replicas:1
 
     let snapshot ?client ~transfers captures =
       with_snapshot ?client ~transfers (fun f -> List.map captures ~f)
