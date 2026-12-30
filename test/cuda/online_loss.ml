@@ -135,6 +135,18 @@ let check_projection client =
   let ~value:y, ~gradient:g = evaluate ~project:false in
   compare_result "projected loss" ~expected:y ~actual:value;
   compare_result "projected gradient" ~expected:g ~actual:gradient;
+  let%fox layer (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) = Value.sin x in
+  let through layer =
+    let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+      let logits = Value.matmul identity ((layer [@fox]) x) in
+      (Sparse.online_cross_entropy () [@fox]) ~targets logits
+    in
+    Fox.jit ~client ~result:`Host (Fox.grad_and_value loss) input
+  in
+  let ~value:y, ~gradient:g = through layer in
+  let ~value, ~gradient = through (Fox.remat layer) in
+  compare_result "projection after checkpoint" ~expected:y ~actual:value;
+  compare_result "gradient through checkpoint" ~expected:g ~actual:gradient;
   compare_result "borrowed weights" ~expected:weights ~actual:input;
   Fox_jit.release input
 ;;

@@ -114,17 +114,25 @@ let find (expr : Value.t Expr.t) =
 
 let plan (expr : Value.t Expr.t) =
   let open Option.Let_syntax in
-  (* Never move an operation across a rematerialization boundary. *)
-  let%bind () = Option.some_if (Map.is_empty expr.replay_blocks) () in
   let%bind ( ({ selected; gradient; logits; update; indices; reuse_logits = _ } as call)
            , internal )
     =
     find expr
   in
-  let removed, other =
-    List.partition_tf expr.equations ~f:(fun { var; _ } ->
-      Set.mem internal var || Var.equal var selected || Var.equal var gradient)
+  (* Restrict the rewrite to the prefix before the first replay. No operation may cross a
+     replay boundary or move its operands outside a barrier. *)
+  let prefix, suffix =
+    if Map.is_empty expr.replay_blocks
+    then expr.equations, []
+    else
+      List.split_while expr.equations ~f:(fun eq ->
+        not (Map.mem expr.replay_blocks eq.var))
   in
+  let replaced (eq : Value.t Expr.Eq.t) =
+    Set.mem internal eq.var || Var.equal eq.var selected || Var.equal eq.var gradient
+  in
+  let%bind () = Option.some_if (not (List.exists suffix ~f:replaced)) () in
+  let removed, other = List.partition_tf prefix ~f:replaced in
   (* The ordinary lowering infers each result shape. Check the equations we would bypass
      here too, including the broadcast and the dimensions of the update. *)
   let%bind () =
@@ -141,13 +149,15 @@ let plan (expr : Value.t Expr.t) =
     | Var var -> Set.mem internal var
     | Value _ -> false
   in
+  let needs_hidden (eq : Value.t Expr.Eq.t) = List.exists (Op.to_list eq.op) ~f:hidden in
   let arguments = [ logits; update; Expr.Atom.Var indices ] in
   let%bind () =
     Option.some_if
       (not
          (List.exists arguments ~f:hidden
           || Nonempty_list.exists expr.return_vals ~f:hidden
-          || List.exists other ~f:(fun eq -> List.exists (Op.to_list eq.op) ~f:hidden)))
+          || List.exists other ~f:needs_hidden
+          || List.exists suffix ~f:needs_hidden))
       ()
   in
   (* Delay all consumers of the two outputs until the incoming cotangent is available. For
@@ -174,7 +184,9 @@ let plan (expr : Value.t Expr.t) =
         if collective then delayed_collective := true);
       wait)
   in
-  Option.some_if (not (List.exists arguments ~f:delayed)) (~before, ~call, ~after)
+  let%map () = Option.some_if (not (List.exists arguments ~f:delayed)) () in
+  let after = if List.is_empty suffix then after else after @ suffix in
+  ~before, ~call, ~after
 ;;
 
 let lower { logits; indices; update; selected; gradient; reuse_logits } ~read env =
@@ -262,6 +274,7 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
         match source with
         | `Input -> grad_and_value' ~x ~f:loss
         | `Checkpoint -> grad_and_value' ~x ~f:(fun x -> loss (remat ~f:Value.sin x))
+        | `Checkpoint_loss -> grad_and_value' ~x ~f:(remat ~f:loss)
         | (`Projection | `Shared | `Returned) as use ->
           let ones = Value.broadcast (Value.scalar_like x 1.) ~dims:[: 2; 2 :] in
           let product = Value.matmul ones x in
@@ -297,6 +310,8 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
   show `Returned ~classes:50_304 ~labels:1 ~f:scaled;
   [%expect {| (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits false)) |}];
   show `Checkpoint ~classes:50_304 ~labels:1 ~f:scaled;
+  [%expect {| (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits false)) |}];
+  show `Checkpoint_loss ~classes:50_304 ~labels:1 ~f:scaled;
   [%expect {| separate |}];
   show `Input ~classes:50_304 ~labels:1 ~f:(fun x -> Value.mul x x);
   [%expect {| separate |}];

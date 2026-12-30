@@ -7,9 +7,10 @@ module Env : sig
   type t = (Openxla.Op.t * Shape.t) Expr.Var.Map.t
 end
 
-(** Fold over the graph in dependency order. On CUDA one eligible pair of outputs is
-    inserted directly into the environment by the fused kernel. All other equations,
-    including every collective in its original order, go through [f]. *)
+(** Fold over the graph in dependency order. On CUDA the fused kernel inserts an eligible
+    pair of outputs directly into the environment before the first checkpoint replay. Keep
+    the entire suffix from that replay in order. All other equations, including every
+    collective in its original order, go through [f]. *)
 val fold
   :  cuda:bool
   -> Value.t Expr.t
