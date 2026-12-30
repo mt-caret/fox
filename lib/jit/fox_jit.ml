@@ -191,7 +191,7 @@ let iota builder ~dims ~axis =
 
 (* Scatter row numbers to invert the permutation. When every destination is written
    exactly once, XLA can fuse the resulting gather with its consumer. *)
-let restore_rows builder ~length ~order ~zero updates =
+let restore_rows builder ~length ~order ~least updates =
   let module X = Openxla.Op in
   let dims = [: length :] in
   let inverse =
@@ -201,8 +201,14 @@ let restore_rows builder ~length ~order ~zero updates =
       ~indices:order
       ~updates:(iota builder ~dims ~axis:0)
   in
-  (* Preserve the addition to +0, including its effect on negative zero. *)
-  X.add zero (X.index_select updates ~axis:0 ~indices:inverse)
+  let restored = X.index_select updates ~axis:0 ~indices:inverse in
+  (* CUDA scatter atomically adds each value to positive zero. This clears -0 and flushes
+     subnormal updates in the Float32 accumulator used for F32 and BF16. A literal
+     addition to zero gets removed by XLA. *)
+  X.select
+    ~mask:(X.lt (X.abs restored) least)
+    ~on_true:(X.zeros_like restored)
+    ~on_false:restored
 ;;
 
 let random_bits builder ~key ~dims =
@@ -669,7 +675,12 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
               columns the gain was consistent for wide rows. *)
            | [: rows; width :]
              when permutation && dim = 0 && rows = length && length > 0 && width >= 256 ->
-             restore_rows builder ~length ~order:vector ~zero:(scalar var #0.0) updates
+             let least =
+               match Type.Packed.float_exn (Expr.Var.shape var).type_ with
+               | Float -> #0x1p-1074
+               | Float32 | Bfloat16 -> #0x1p-126
+             in
+             restore_rows builder ~length ~order:vector ~least:(scalar var least) updates
            | _ ->
              (* XLA gathers clamp, while XLA scatters discard out-of-range updates. Clamp
                 before scattering to make the operations adjoints. *)
