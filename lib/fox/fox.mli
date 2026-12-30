@@ -241,7 +241,8 @@ val scan
 (** Compile one loop across all devices. Each local replica supplies an initial carry and
     a tree of stacked inputs. All input leaves must agree on the leading axis. [step]
     receives one slice of each input, and may use [Parallel] collectives. The carry keeps
-    its tree, shapes and types. The output tree gains a leading axis for the steps.
+    its tree, shapes and types. The output tree gains a leading axis for the steps. Use
+    [output:unit] when only the final carry is needed.
 
     Placement, dispatch and capture rules follow [pmap]. Only the initial carry may be
     donated. A run containing dynamic index checks waits for one shared validity flag at

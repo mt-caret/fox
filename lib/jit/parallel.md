@@ -153,6 +153,10 @@ The shape contracts describe a single iteration. With a tree of input
 tensors, every leaf needs the same leading length. Output leaves gain
 that axis. An empty sequence leaves the carry unchanged.
 
+When only the final carry is needed, give the step an `output:unit`
+field and return `~output:()`. The loop then allocates no tensor for
+the per-step outputs. The caller receives `~outputs:()`.
+
 This is a standalone call. Compile the step directly with
 `Fox.pmap_scan`, outside any other trace. All workers must agree on the
 number of iterations. Sequence length participates in the compilation

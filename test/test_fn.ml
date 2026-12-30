@@ -6,6 +6,18 @@ let vector xs = Tensor.of_list Float xs |> Value.of_tensor
 let matrix xs = Tensor.of_list2_exn Float xs |> Value.of_tensor
 let show value = print_s [%sexp (value : Value.t)]
 
+let%expect_test "unit has no leaves, including inside a labelled result" =
+  let%fox start (() : unit) : state:(Value.t[@shape []]) * output:unit =
+    ~state:(Value.of_float 7.), ~output:()
+  in
+  let ~state, ~output = Fox.jit start () in
+  print_s [%message (state : Value.t) (output : unit)];
+  [%expect {| ((state (Tensor 7 Float)) (output ())) |}];
+  let%fox discard (_ : (Value.t[@shape []])) : unit = () in
+  require_does_raise (fun () -> Fox.jit discard state);
+  [%expect {| (Invalid_argument "Fox: a staged result needs at least one tensor") |}]
+;;
+
 let%expect_test "function transformations retain the dictionaries and shape contract" =
   let input = Fox.Spec.tensor [ Var "n" ] in
   let f =

@@ -38,6 +38,7 @@ let tensor ?prefix dims =
 ;;
 
 let scalar = tensor []
+let unit = tree ~schema:(Node []) (module Treeable.Unit)
 
 let option (type a) (t : a t) : a option t =
   let module T = (val t.treeable) in

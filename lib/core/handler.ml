@@ -110,8 +110,9 @@ let build_expr
       List.map parameters ~f:(Staging.value_of_var staging) |> f)
   in
   let return_vals =
-    Nonempty_list.of_list_exn result
-    |> Nonempty_list.map ~f:(Staging.intern_value staging)
+    match Nonempty_list.of_list result with
+    | None -> invalid_arg "Fox: a staged result needs at least one tensor"
+    | Some values -> Nonempty_list.map values ~f:(Staging.intern_value staging)
   in
   Expr.create
     ~parameters
