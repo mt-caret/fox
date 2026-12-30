@@ -65,6 +65,13 @@ type t [@@deriving fox]
     one and each learned attention scale starts at the square root of the head depth. *)
 val create : config:Config.t -> seed:int -> t
 
+(** Initialize from a runtime Int64 key inside [jit] or [pmap]. Every matrix gets a
+    separate random stream. The distributions match [create], but the draws differ. *)
+val%fox create_from_key
+  :  config:(Config.t[@static])
+  -> (Value.t[@shape []])
+  -> (t[@fox.spec initial_spec config])
+
 (** Pass a fresh scalar Int64 [key] for each microbatch. The built-in precisions are
     deterministic. Both return Float32 logits. Fused causal attention uses CUDA and
     Bfloat16 and its pullback requires at least two time steps. *)
