@@ -163,8 +163,15 @@ flag at fixed `-optimizer` and `-record-rates` settings.
 `-fp8-head` selects the output classifier. `-fp8-mlp` selects both feed-forward
 layers in each block. Use `-fp8-qkv` for the packed query, key and value
 projection, and `-fp8-attention-output` for the projection back to model width.
-All four accept `ste` or `full`. Omit a flag to keep that projection at its
+All accept `ste` or `full`. Omit a flag to keep that projection at its
 ordinary precision.
+
+To choose the two feed-forward precisions separately, replace `-fp8-mlp`
+with `-fp8-mlp-up`, `-fp8-mlp-down` or both. For example, `-fp8-mlp-up full`
+uses FP8 for the expansion and leaves the projection after the squared
+ReLU in Bfloat16. This keeps the effect of large activations in that
+projection while accelerating the first matrix product and its gradients.
+The compact MLPs keep their existing precision.
 
 For a paired 65,536-token run, compare this command with
 a second run omitting the two FP8 options and `-fp8-dscale`.
@@ -245,7 +252,7 @@ step. No host read or cross-device reduction is required.
 
 This mode uses a straight-through derivative even if a sudden increase
 exceeds the 3% headroom. Calibration carries no gradient. It requires
-`-fp8-mlp` and replaces the fixed-scale rule, so leave out
+an FP8 contraction (`-fp8-mlp` or `-fp8-mlp-down`) and replaces the fixed-scale rule, so leave out
 `-fp8-unbounded-down`. To compare with the bounded rule, run the same
 command twice, once without `-fp8-lagged`.
 

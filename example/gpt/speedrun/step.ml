@@ -477,7 +477,7 @@ let%fox accumulate
   : carry:State.t * output:unit
   =
   let post_steps =
-    match config.fp8_mlp with
+    match config.fp8_down with
     | Disabled -> None
     | Straight_through | Round_gradients _ ->
       Option.map carry.calibration ~f:(fun t -> t.steps)
