@@ -226,6 +226,46 @@ let%expect_test "zero biases preserve features and all projections learn a bias"
     |}]
 ;;
 
+let training_expr config =
+  let in_tree_def =
+    Model.create ~config ~seed:109 ~bias:true |> Model.tree_of_t |> Value_tree.to_def
+  in
+  let%fox objective (params : Model.t) : (Value.t[@shape []]) =
+    (Model.loss ~config [@fox]) params ~inputs ~targets
+  in
+  build_expr (module Model) (module Model) ~in_tree_def ~f:(fun params ->
+    (Fox.grad objective [@fox]) params)
+;;
+
+let%expect_test "round wide and narrow attention projections independently" =
+  let show ~qkv ~project =
+    let config =
+      { Model.Config.tiny with
+        bf16 = true
+      ; attention_layers = `At [: 0, `Wide; 1, `Narrow :]
+      ; fp8_qkv = qkv
+      ; fp8_project = project
+      }
+    in
+    (* In forward order each projection rounds its activation and matrix. In reverse order
+       only full precision emulation rounds the incoming cotangent as well. *)
+    let rounded =
+      List.filter_map (training_expr config).equations ~f:(fun { var; op } ->
+        match op with
+        | Unary (Round_e4m3fn, _) -> Some (Expr.Var.dims var)
+        | _ -> None)
+    in
+    print_s [%sexp (rounded : int iarray list)]
+  in
+  let full = Model.Config.Round_gradients { scale = 448. } in
+  show ~qkv:full ~project:Disabled;
+  [%expect {| ((2 6 16) (16 48) (2 6 16) (16 24) (2 6 24) (2 6 48)) |}];
+  show ~qkv:Disabled ~project:full;
+  [%expect {| ((2 6 16) (16 16) (2 6 8) (8 16) (2 6 16) (2 6 16)) |}];
+  show ~qkv:Straight_through ~project:Straight_through;
+  [%expect {| ((2 6 16) (16 48) (2 6 16) (16 16) (2 6 16) (16 24) (2 6 8) (8 16)) |}]
+;;
+
 let%expect_test "training keeps QKV packed around CUDA attention when the depth permits" =
   let trace ~depth =
     let config =
@@ -236,16 +276,7 @@ let%expect_test "training keeps QKV packed around CUDA attention when the depth 
       ; layers = 1
       }
     in
-    let in_tree_def =
-      Model.create ~config ~seed:109 ~bias:true |> Model.tree_of_t |> Value_tree.to_def
-    in
-    let%fox objective (params : Model.t) : (Value.t[@shape []]) =
-      (Model.loss ~config [@fox]) params ~inputs ~targets
-    in
-    let expr =
-      build_expr (module Model) (module Model) ~in_tree_def ~f:(fun params ->
-        (Fox.grad objective [@fox]) params)
-    in
+    let expr = training_expr config in
     let stage name pass var =
       let direction =
         match pass with
