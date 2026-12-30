@@ -348,16 +348,31 @@ let%fox forward
 
 let%fox loss
   ~(config : (Config.t[@static]))
+  ?(prediction : (Value.t[@shape [ 3 ]]) option)
   (params : t)
   ~(inputs : (Value.t[@shape [ batch; time ]]))
   ~(targets : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape []])
   =
-  match config.online_loss with
-  | true ->
-    let logits = (raw_logits ~config [@fox]) params inputs in
-    (Fox_loss.Sparse.online_cross_entropy ~soft_cap:15. () [@fox]) ~targets logits
-  | false ->
-    let logits = (forward ~config [@fox]) params inputs in
-    (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits
+  let logits =
+    match config.online_loss with
+    | true -> (raw_logits ~config [@fox]) params inputs
+    | false -> (forward ~config [@fox]) params inputs
+  in
+  match prediction with
+  | None ->
+    (match config.online_loss with
+     | true ->
+       (Fox_loss.Sparse.online_cross_entropy ~soft_cap:15. () [@fox]) ~targets logits
+     | false -> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits)
+  | Some schedule ->
+    let ~labels, ~weights = (Prediction.align [@fox]) ~inputs ~targets ~schedule in
+    let soft_cap = Option.some_if config.online_loss 15. in
+    (Fox_loss.Sparse.weighted_cross_entropy
+       ~online:config.online_loss
+       ?soft_cap
+       () [@fox])
+      ~targets:labels
+      ~weights
+      logits
 ;;
