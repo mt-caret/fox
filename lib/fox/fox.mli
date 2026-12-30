@@ -152,6 +152,31 @@ val jit_uncurried
   -> 'a
   -> 'b
 
+(** Run the same function on every device. Pass an immutable array of packed inputs, one
+    per local device in client order. Each input has the shape declared by the function.
+    The outer array is separate from the tensor axes. The result has one entry per local
+    device in the same order.
+
+    Use [Parallel.psum], [Parallel.pmean] and [Parallel.axis_index] in the function to
+    communicate across all replicas. In a training step, compute a local gradient, average
+    it with [Parallel.pmean], then update the weights. All processes must run the same
+    computations in the same order.
+
+    Device results can be passed directly to the next step. The donation selector is
+    applied to each packed input and must choose the same positions. See [Fox_jit.pmap]
+    for placement, capture and index checking rules. *)
+val pmap
+  :  client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?check_indices:bool
+  -> ?dispatch:[ `Blocking | `Async ]
+  -> ?result:[ `Host | `Device ]
+  -> ?donate:('a -> Value.t list)
+  -> ?transfers:Fox_jit.Transfers.t
+  -> ('a -> 'b, _, _, _) Fn.descriptor
+  -> 'a iarray
+  -> 'b iarray
+
 (** The original arguments followed by [~tangents] with the input structure. Returns
     [(~value, ~tangent)], both with the output structure. The singular result label names
     the entire tangent tree and leaves the input [tangents] binding in scope. *)

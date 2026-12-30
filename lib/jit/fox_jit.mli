@@ -27,14 +27,30 @@ module Transfers : sig
   val donations : t -> int
 end
 
-(** Upload a tensor or acquire another owner of a value on the same client. Each owner can
+(** Upload a tensor or acquire another owner on the same client and device. [device] is a
+    zero-based index into the client's local devices and defaults to zero. Each owner can
     be released independently. Retaining a second owner prevents storage reuse.
 
     For host Int64 tensors up to 1 MiB, [device_put] scans a temporary snapshot and
     remembers the maximum if every index is nonnegative. The device value retains no host
     tensor. [jit] can then validate indices without downloading a scalar, including after
     slicing and reshaping. *)
-val device_put : ?client:Openxla.Client.t -> ?transfers:Transfers.t -> Value.t -> Value.t
+val device_put
+  :  ?client:Openxla.Client.t
+  -> ?device:int
+  -> ?transfers:Transfers.t
+  -> Value.t
+  -> Value.t
+
+(** Copy a host tree once to each local device in client order. Each copy has independent
+    ownership, suitable for donation to a [pmap] step. Pass the same initial parameters on
+    every process. *)
+val device_put_replicated
+  :  (module Treeable.S with type t = 'a)
+  -> client:Openxla.Client.t
+  -> ?transfers:Transfers.t
+  -> 'a
+  -> 'a iarray
 
 (** Tests storage location, including released or donated device values. *)
 val is_device : Value.t -> bool
@@ -97,6 +113,33 @@ val jit
   -> f:('a -> 'b)
   -> unit
   -> ('a -> 'b) Staged.t
+
+(** Compile [f] once for the shared input tree, shapes and types of all replicas. Supply
+    one input per local device in device order. Each replica receives just its input and
+    returns one output. Use [Value.Parallel] inside [f] to exchange information across the
+    full group. All processes must stage and call the same program in the same order.
+
+    Device inputs must already be on the corresponding device. Host inputs are uploaded as
+    needed. Host captures are snapshotted once per typed trace. Pass device buffers as
+    explicit inputs. Donation must select the same leaf positions everywhere. Preparation
+    on every local device completes before any owner is consumed. Once submitted, a failed
+    replicated execution is never retried.
+
+    Checked indexing reports an error on every process if any replica is out of bounds. As
+    with [jit], this check waits for the device even in async mode. *)
+val pmap
+  :  (module Treeable.S with type t = 'a)
+  -> (module Treeable.S with type t = 'b)
+  -> client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?check_indices:bool
+  -> ?dispatch:[ `Blocking | `Async ]
+  -> ?result:[ `Host | `Device ]
+  -> ?donate:('a -> Value.t list)
+  -> ?transfers:Transfers.t
+  -> f:('a -> 'b)
+  -> unit
+  -> ('a iarray -> 'b iarray) Staged.t
 
 (** Single-input, single-output version of [jit]. *)
 val jit'

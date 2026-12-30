@@ -632,14 +632,28 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
   ops, shapes, indices_valid ~builder ~env bounds
 ;;
 
-let xla_subcomp ~cuda ~aliases expr arguments ~const_ops ~builder ~bounds =
+(* Every process must either continue or raise. Checking just the local flag would leave a
+   peer blocked in the next collective after a bad index on this rank. *)
+let all_valid builder ~replicas valid =
+  if replicas = 1
+  then valid
+  else
+    let module X = Openxla.Op in
+    let zero = X.scalar_s64 builder #0L in
+    let error = X.select ~mask:valid ~on_true:zero ~on_false:(X.scalar_s64 builder #1L) in
+    X.eq (X.all_reduce_sum error) zero
+;;
+
+let xla_subcomp ~cuda ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds =
   let ops, shapes, valid =
-    lower ~cuda ~replicas:1 expr arguments ~const_ops ~builder ~bounds
+    lower ~cuda ~replicas expr arguments ~const_ops ~builder ~bounds
   in
   let ops, shapes =
     match valid with
     | None -> ops, shapes
-    | Some valid -> ops @ [ valid ], shapes @ [ { Shape.dims = [::]; type_ = T Bool } ]
+    | Some valid ->
+      ( ops @ [ all_valid builder ~replicas valid ]
+      , shapes @ [ { Shape.dims = [::]; type_ = T Bool } ] )
   in
   let aliases = Iarray.Local.of_list aliases in
   Openxla.Computation.tuple_iarray ~aliases (Iarray.Local.of_list ops), shapes
@@ -688,11 +702,11 @@ let aliases_with_donors ~donate_captures expr donors =
       not (List.exists extra ~f:(fun paired -> paired.output = a.output)))
 ;;
 
-let compile
+let build_computation
   ?client
   ?(print_hlo = false)
   ?(donate_captures = true)
-  ?dispatch
+  ~replicas
   ~donors
   ~bounds
   (expr : Value.t Expr.t)
@@ -701,7 +715,7 @@ let compile
      it from every subsequent [build], so a single process-global builder would let one
      failed compilation poison every later (even unrelated, valid) one. *)
   let builder = Openxla.Builder.create "xla_call" in
-  let xla_params =
+  let arguments =
     List.mapi expr.parameters ~f:(fun index { name; shape } ->
       parameter builder ~index ~name shape)
   in
@@ -723,15 +737,23 @@ let compile
   let computation, out_shapes =
     xla_subcomp
       ~cuda:(is_cuda client)
+      ~replicas
       ~aliases
       expr
-      xla_params
+      arguments
       ~const_ops
       ~builder
       ~bounds
   in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
+  ~computation, ~out_shapes
+;;
+
+let compile ?client ?print_hlo ?donate_captures ?dispatch ~donors ~bounds expr =
+  let ~computation, ~out_shapes =
+    build_computation ?client ?print_hlo ?donate_captures ~replicas:1 ~donors ~bounds expr
+  in
   Runtime.compile
     ?client
     ?dispatch
@@ -796,23 +818,68 @@ let embed_small_captures ?(keep = Value.On_id.Set.empty) expr =
       |> Option.map ~f:Value.of_tensor)
 ;;
 
+(* Leave indexed captures in the environment so the device can check them. A host check
+   here could reject an untaken branch or only one process. *)
+let prepare_checked ~check_indices expr =
+  let bounds = index_bounds ~check_indices expr in
+  let keep =
+    Map.fold bounds ~init:Value.On_id.Set.empty ~f:(fun ~key ~data:_ keep ->
+      match Map.find expr.Expr.consts key with
+      | None -> keep
+      | Some value -> Set.add keep value)
+  in
+  embed_small_captures ~keep expr, bounds
+;;
+
 (* Device captures keep their original owner so explicit release and donation remain
    observable. The trace owns only the uploads it made itself. *)
-let with_snapshot ?client ~transfers f =
+let with_uploads ?client ~transfers f =
   let uploaded = ref [] in
-  let snapshot value =
+  let snapshot ~device value =
     match is_device value with
     | true -> value
     | false ->
-      let device = device_put ?client ~transfers value in
-      uploaded := device :: !uploaded;
-      device
+      let copy = device_put ?client ~device ~transfers value in
+      uploaded := copy :: !uploaded;
+      copy
   in
   match f snapshot with
   | result -> result
   | exception exn ->
     List.iter !uploaded ~f:release;
     raise exn
+;;
+
+let with_snapshot ?client ~transfers f =
+  with_uploads ?client ~transfers (fun snapshot -> f (snapshot ~device:0))
+;;
+
+let replicate ~client ~transfers values =
+  if List.exists values ~f:is_device
+  then invalid_arg "Fox: only host tensors can be replicated";
+  with_uploads ~client ~transfers (fun upload ->
+    Iarray.init (Openxla.Client.local_device_count client) ~f:(fun device ->
+      List.map values ~f:(upload ~device)))
+;;
+
+let unpack_replicas (type a) (module T : Treeable_intf.S with type t = a) ~def rows =
+  match Iarray.map rows ~f:(fun row -> Value_tree.unflatten row ~def |> T.t_of_tree) with
+  | result -> result
+  | exception exn ->
+    Iarray.iter rows ~f:(List.iter ~f:release);
+    raise exn
+;;
+
+let device_put_replicated
+  (type a)
+  (module T : Treeable_intf.S with type t = a)
+  ~client
+  ?(transfers = Transfers.create ())
+  (value : a)
+  =
+  let tree = T.tree_of_t value in
+  let copies = replicate ~client ~transfers (Value_tree.flatten tree) in
+  unpack_replicas (module T) ~def:(Value_tree.to_def tree) copies
 ;;
 
 let snapshot ?client ~transfers expr =
@@ -962,6 +1029,99 @@ let jit
       raise exn)
 ;;
 
+let pmap
+  (type in_ out)
+  (module In : Treeable_intf.S with type t = in_)
+  (module Out : Treeable_intf.S with type t = out)
+  ~client
+  ?print_hlo
+  ?(check_indices = true)
+  ?(dispatch = `Blocking)
+  ?(result = `Device)
+  ?(donate = fun _ -> [])
+  ?(transfers = Transfers.create ())
+  ~f
+  ()
+  : (in_ iarray -> out iarray) Staged.t
+  =
+  let local_devices = Openxla.Client.local_device_count client in
+  let replicas = Openxla.Client.device_count client in
+  let traces = Hashtbl.create (module Value_tree.Def) in
+  let specialize in_tree_def =
+    let expr, bounds =
+      build_expr (module In) (module Out) ~f ~in_tree_def
+      |> prepare_checked ~check_indices
+    in
+    (* A device capture names just one buffer. Keep placement explicit and only replicate
+       host captures, once per typed trace. *)
+    if Map.exists expr.consts ~f:is_device
+    then invalid_arg "Fox.pmap: pass device values as inputs instead of capturing them";
+    let consts = replicate ~client ~transfers (Map.data expr.consts) in
+    let module Donors = struct
+      type t = int list [@@deriving hash, compare, sexp_of]
+    end
+    in
+    let cache = Hashtbl.create (module Donors) in
+    let compile donors =
+      let ~computation, ~out_shapes =
+        build_computation
+          ~client
+          ?print_hlo
+          ~donate_captures:false
+          ~replicas
+          ~donors
+          ~bounds
+          expr
+      in
+      Runtime.compile_replicated
+        ~client
+        ~dispatch
+        ~out_shapes
+        ~checked:(not (Map.is_empty bounds))
+        ~donors
+        computation
+    in
+    fun ~donors inputs ->
+      let run = Hashtbl.find_or_add cache donors ~default:(fun () -> compile donors) in
+      let outputs = run ~transfers ~result ~inputs ~consts in
+      unpack_replicas (module Out) ~def:expr.out_tree_def outputs
+  in
+  Staged.stage (fun shards ->
+    let count = Iarray.length shards in
+    if count <> local_devices
+    then
+      invalid_arg
+        [%string "Fox.pmap: expected %{local_devices#Int} local inputs, got %{count#Int}"];
+    let flatten input =
+      let tree = In.tree_of_t input in
+      let values = Value_tree.flatten tree in
+      ( ~def:(Value_tree.to_def tree)
+      , ~donors:(donor_positions values (donate input))
+      , ~values )
+    in
+    let ~def, ~donors, ~values = flatten shards.:(0) in
+    let inputs =
+      Iarray.mapi shards ~f:(fun device shard ->
+        if device = 0
+        then values
+        else (
+          let ~def:other, ~donors:positions, ~values = flatten shard in
+          if Value_tree.Def.compare def other <> 0
+          then
+            raise_s
+              [%message
+                "Fox.pmap: input trees, shapes and types must agree"
+                  (device : int)
+                  ~expected:(def : Value_tree.Def.t)
+                  ~actual:(other : Value_tree.Def.t)];
+          if not ([%equal: int list] positions donors)
+          then invalid_arg "Fox.pmap: donate the same input positions on every replica";
+          values))
+    in
+    let run = Hashtbl.find_or_add traces def ~default:(fun () -> specialize def) in
+    run ~donors inputs)
+;;
+
 let jit'
   ?client
   ?print_hlo
@@ -994,18 +1154,7 @@ include Control.Make (struct
       fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
     ;;
 
-    (* Keep checked index captures as parameters. A failing check belongs to the executed
-       branch or iteration, so it must not raise while tracing both branches. *)
-    let prepare ~check_indices expr =
-      let bounds = index_bounds ~check_indices expr in
-      let keep =
-        Map.fold bounds ~init:Value.On_id.Set.empty ~f:(fun ~key ~data:_ keep ->
-          match Map.find expr.Expr.consts key with
-          | None -> keep
-          | Some value -> Set.add keep value)
-      in
-      embed_small_captures ~keep expr, bounds
-    ;;
+    let prepare = prepare_checked
 
     let snapshot ?client ~transfers captures =
       with_snapshot ?client ~transfers (fun f -> List.map captures ~f)

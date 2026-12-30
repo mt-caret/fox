@@ -15,7 +15,13 @@ module Transfers : sig
   val donations : t -> int
 end
 
-val device_put : ?client:Openxla.Client.t -> ?transfers:Transfers.t -> Value.t -> Value.t
+val device_put
+  :  ?client:Openxla.Client.t
+  -> ?device:int
+  -> ?transfers:Transfers.t
+  -> Value.t
+  -> Value.t
+
 val is_device : Value.t -> bool
 
 (** True only when an upload proves [0 <= i < size] for every index. *)
@@ -41,3 +47,18 @@ val compile
   -> Value.t list
   -> Value.t list
   -> Value.t list
+
+(** One argument list per local device. All devices share one executable and donation
+    layout. The bounds predicate, if present, is global. *)
+val compile_replicated
+  :  client:Openxla.Client.t
+  -> dispatch:[ `Blocking | `Async ]
+  -> out_shapes:Shape.t list
+  -> checked:bool
+  -> donors:int list
+  -> Openxla.Computation.t
+  -> transfers:Transfers.t
+  -> result:[ `Device | `Host ]
+  -> inputs:Value.t list iarray
+  -> consts:Value.t list iarray
+  -> Value.t list iarray

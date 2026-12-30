@@ -182,6 +182,32 @@ let jit_uncurried
   |> Staged.unstage
 ;;
 
+let pmap
+  (type a b)
+  ~client
+  ?print_hlo
+  ?check_indices
+  ?dispatch
+  ?result
+  ?donate
+  ?transfers
+  (Fn.Fn fn as t : (a -> b, _, _, _) Fn.descriptor)
+  =
+  Fox_jit.pmap
+    (Spec.treeable fn.input)
+    (Spec.treeable fn.output)
+    ~client
+    ?print_hlo
+    ?check_indices
+    ?dispatch
+    ?result
+    ?donate
+    ?transfers
+    ~f:(Fn.call t)
+    ()
+  |> Staged.unstage
+;;
+
 let jit
   (type a b c)
   ?client

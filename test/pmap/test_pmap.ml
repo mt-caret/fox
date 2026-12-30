@@ -1,0 +1,307 @@
+open! Core
+open! Ox
+open! Expect_test_helpers_core
+open! Fox_core
+module Transfers = Fox_jit.Transfers
+
+let client =
+  match Sys.getenv "FOX_TEST_MULTI_GPU" with
+  | Some "1" -> Openxla.Client.gpus ~devices:[: 0; 1 :] ~memory_fraction:0.2 ()
+  | _ -> Openxla.Client.cpus ~count:2
+;;
+
+let vector xs = Value.of_tensor (Tensor.of_list Float xs)
+let show values = print_s [%sexp (values : Value.t iarray)]
+
+let%fox reduce (x : (Value.t[@shape [ n ]]))
+  : index:(Value.t[@shape []])
+    * sum:(Value.t[@shape [ n ]])
+    * mean:(Value.t[@shape [ n ]])
+  =
+  let open Fox.Parallel in
+  ~index:(axis_index ()), ~sum:(psum x), ~mean:(pmean x)
+;;
+
+let%expect_test "each replica sees its index and the same global reductions" =
+  let run = Fox.pmap ~client ~result:`Host reduce in
+  let reduced = run [: vector [ 1.; 4. ]; vector [ 3.; 2. ] :] in
+  Iarray.iter reduced ~f:(fun (~index, ~sum, ~mean) ->
+    print_s [%message (index : Value.t) (sum : Value.t) (mean : Value.t)]);
+  [%expect
+    {|
+    ((index (Tensor 0 Int64))
+     (sum (Tensor (4 6) (dims (2)) (type_ Float)))
+     (mean (Tensor (2 3) (dims (2)) (type_ Float))))
+    ((index (Tensor 1 Int64))
+     (sum (Tensor (4 6) (dims (2)) (type_ Float)))
+     (mean (Tensor (2 3) (dims (2)) (type_ Float))))
+    |}];
+  let bf16 xs =
+    Value.of_tensor (Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float))
+  in
+  Iarray.iter
+    (run [: bf16 [ 1.; 4. ]; bf16 [ 3.; 2. ] :])
+    ~f:(fun (~index, ~sum, ~mean) ->
+      print_s [%message (index : Value.t) (sum : Value.t) (mean : Value.t)]);
+  [%expect
+    {|
+    ((index (Tensor 0 Int64))
+     (sum (Tensor (4 6) (dims (2)) (type_ Bfloat16)))
+     (mean (Tensor (2 3) (dims (2)) (type_ Bfloat16))))
+    ((index (Tensor 1 Int64))
+     (sum (Tensor (4 6) (dims (2)) (type_ Bfloat16)))
+     (mean (Tensor (2 3) (dims (2)) (type_ Bfloat16))))
+    |}]
+;;
+
+let%expect_test "sum and mean exchange tangents and cotangents between replicas" =
+  let%fox product (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    Value.mul (Fox.Parallel.psum x) (Fox.Parallel.pmean x)
+  in
+  let pair ~primal ~direction = Value.of_float primal, Value.of_float direction in
+  let inputs = [: pair ~primal:1. ~direction:2.; pair ~primal:3. ~direction:4. :] in
+  let jvp = Fox.pmap ~client ~result:`Host (Fox.jvp product) in
+  Iarray.iter (jvp inputs) ~f:(fun (~value, ~tangent) ->
+    print_s [%message (value : Value.t) (tangent : Value.t)]);
+  [%expect
+    {|
+    ((value   (Tensor 8  Float))
+     (tangent (Tensor 24 Float)))
+    ((value   (Tensor 8  Float))
+     (tangent (Tensor 24 Float)))
+    |}];
+  let vjp = Fox.pmap ~client ~result:`Host (Fox.vjp (Fox.remat product)) in
+  Iarray.iter (vjp inputs) ~f:(fun (~value, ~cotangent) ->
+    print_s [%message (value : Value.t) (cotangent : Value.t)]);
+  [%expect
+    {|
+    ((value     (Tensor 8  Float))
+     (cotangent (Tensor 24 Float)))
+    ((value     (Tensor 8  Float))
+     (cotangent (Tensor 24 Float)))
+    |}]
+;;
+
+let%fox average (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+  Fox.Parallel.pmean x
+;;
+
+let%expect_test "one trace for two replicas, fresh inputs and asynchronous feedback" =
+  let transfers = Transfers.create () in
+  let traces = ref 0 in
+  let%fox step (state : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    Int.incr traces;
+    Value.add state ((average [@fox]) state)
+  in
+  let run =
+    Fox.pmap ~client ~transfers ~print_hlo:true ~dispatch:`Async ~donate:List.return step
+  in
+  let inputs =
+    Iarray.mapi
+      [: vector [ 1. ]; vector [ 3. ] :]
+      ~f:(fun device x -> Fox_jit.device_put ~client ~device ~transfers x)
+  in
+  let next = run inputs in
+  let final = run next in
+  Iarray.iter final ~f:Fox_jit.block_until_ready;
+  let compilations =
+    String.split_lines [%expect.output]
+    |> List.count ~f:(String.is_prefix ~prefix:"HloModule ")
+  in
+  let uploads = Transfers.uploads transfers in
+  let downloads = Transfers.downloads transfers in
+  print_s
+    [%message
+      "" ~traces:(!traces : int) (compilations : int) (uploads : int) (downloads : int)];
+  [%expect
+    {|
+    ((traces       1)
+     (compilations 1)
+     (uploads      2)
+     (downloads    0))
+    |}];
+  require_does_raise (fun () -> Fox_jit.block_until_ready inputs.:(0));
+  [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
+  require_does_raise (fun () -> Fox_jit.block_until_ready next.:(1));
+  [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
+  show final;
+  Iarray.iter final ~f:Fox_jit.release;
+  [%expect
+    {|
+    ((Tensor (7) (dims (1)) (type_ Float))
+     (Tensor (9) (dims (1)) (type_ Float)))
+    |}]
+;;
+
+let%expect_test "placement errors on a later device do not consume earlier inputs" =
+  let run = Fox.pmap ~client ~donate:List.return average in
+  let first = Fox_jit.device_put ~client ~device:0 (vector [ 0. ]) in
+  let second = Fox_jit.device_put ~client ~device:0 (vector [ 1. ]) in
+  require_does_raise (fun () -> ignore (run [: first; second :] : Value.t iarray));
+  [%expect {| (Invalid_argument "Fox: expected local device 1, got 0") |}];
+  show [: first; second :];
+  Fox_jit.release first;
+  Fox_jit.release second;
+  [%expect
+    {|
+    ((Tensor (0) (dims (1)) (type_ Float))
+     (Tensor (1) (dims (1)) (type_ Float)))
+    |}]
+;;
+
+let%expect_test "every local input must have the same tree, types and donation positions" =
+  let a = vector [ 1. ] in
+  let b = vector [ 2. ] in
+  let run = Fox.pmap ~client average in
+  require_does_raise (fun () -> ignore (run [: a :] : Value.t iarray));
+  [%expect {| (Invalid_argument "Fox.pmap: expected 2 local inputs, got 1") |}];
+  require_does_raise (fun () ->
+    ignore (run [: a; Value.indices [: 0 :] :] : Value.t iarray));
+  [%expect
+    {|
+    ("Fox.pmap: input trees, shapes and types must agree"
+     (device 1)
+     (expected (Leaf ((dims (1)) (type_ Float))))
+     (actual (Leaf ((dims (1)) (type_ Int64)))))
+    |}];
+  let donate x = if phys_equal a x then [ x ] else [] in
+  let run = Fox.pmap ~client ~donate average in
+  require_does_raise (fun () -> ignore (run [: a; b :] : Value.t iarray));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.pmap: donate the same input positions on every replica")
+    |}]
+;;
+
+let%expect_test "one bad index fails the entire group, then the same executable recovers" =
+  let table = vector [ 2.; -1. ] in
+  let%fox gather (indices : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    Value.gather table ~dim:0 ~indices |> Fox.Parallel.psum
+  in
+  let checked = Fox.pmap ~client ~result:`Host gather in
+  let unchecked = Fox.pmap ~client ~result:`Host ~check_indices:false gather in
+  let inputs = [: Value.indices [: 0; 1 :]; Value.indices [: -1; 0 :] :] in
+  require_does_raise (fun () -> ignore (checked inputs : Value.t iarray));
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  show (checked [: inputs.:(0); Value.indices [: 1; 1 :] :]);
+  [%expect
+    {|
+    ((Tensor (1 -2) (dims (2)) (type_ Float))
+     (Tensor (1 -2) (dims (2)) (type_ Float)))
+    |}];
+  show (unchecked inputs);
+  [%expect
+    {|
+    ((Tensor (4 1) (dims (2)) (type_ Float))
+     (Tensor (4 1) (dims (2)) (type_ Float)))
+    |}]
+;;
+
+let%expect_test "copies of the same tree have independent owners and matching placement" =
+  let module Pair = Treeable.Tuple2 (Value) (Value) in
+  let replicas =
+    Fox_jit.device_put_replicated
+      (module Pair)
+      ~client
+      (vector [ 0. ], Value.indices [: 1 :])
+  in
+  let first, first_id = replicas.:(0) in
+  let second, second_id = replicas.:(1) in
+  Fox_jit.release first;
+  Fox_jit.release first_id;
+  print_s [%sexp (second : Value.t), (second_id : Value.t)];
+  [%expect
+    {|
+    ((Tensor (0) (dims (1)) (type_ Float))
+     (Tensor (1) (dims (1)) (type_ Int64)))
+    |}];
+  let%fox use_capture (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    Value.add x second
+  in
+  let run = Fox.pmap ~client use_capture in
+  require_does_raise (fun () ->
+    ignore (run [: vector [ 0. ]; vector [ 0. ] :] : Value.t iarray));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.pmap: pass device values as inputs instead of capturing them")
+    |}];
+  Fox_jit.release second;
+  Fox_jit.release second_id
+;;
+
+let%expect_test "a large host capture is uploaded once per device, then reused" =
+  let transfers = Transfers.create () in
+  let captured = vector (List.init 256 ~f:Float.of_int) in
+  let%fox add (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    Value.add x (Value.sum captured)
+  in
+  let run = Fox.pmap ~client ~transfers ~result:`Host add in
+  let call x =
+    let results = run [: Value.of_float x; Value.of_float (x +. 1.) :] in
+    let uploads = Transfers.uploaded_elements transfers in
+    print_s [%message (results : Value.t iarray) (uploads : int)]
+  in
+  call 0.;
+  [%expect
+    {|
+    ((results (
+       (Tensor 32640 Float)
+       (Tensor 32641 Float)))
+     (uploads 514))
+    |}];
+  call 2.;
+  [%expect
+    {|
+    ((results (
+       (Tensor 32642 Float)
+       (Tensor 32643 Float)))
+     (uploads 516))
+    |}]
+;;
+
+let%expect_test "a replicated SGD step agrees with training on the global batch" =
+  let%fox step ~(weight : (Value.t[@shape []])) ~(targets : (Value.t[@shape [ batch ]]))
+    : (Value.t[@shape []])
+    =
+    let%fox loss (weight : (Value.t[@shape []])) : (Value.t[@shape []]) =
+      let weight = Value.broadcast weight ~dims:(Value.dims targets) in
+      let error = Value.sub weight targets in
+      Value.mean (Value.mul error error)
+    in
+    let gradient = Fox.Parallel.pmean ((Fox.grad loss [@fox]) weight) in
+    Value.sub weight (Value.mul (Value.of_float 0.25) gradient)
+  in
+  let run = Fox.pmap ~client ~donate:(fun (~weight, ~targets:_) -> [ weight ]) step in
+  let reference = Fox.jit ~result:`Host step in
+  let initial = Value.of_float 0. in
+  let weights = Fox_jit.device_put_replicated (module Value) ~client initial in
+  let shards = [: vector [ 0.; 2. ]; vector [ 4.; 6. ] :] in
+  let global = vector [ 0.; 2.; 4.; 6. ] in
+  let update weights ~single =
+    let replicas =
+      run (Iarray.mapi weights ~f:(fun i weight -> ~weight, ~targets:shards.:(i)))
+    in
+    let single = reference ~weight:single ~targets:global in
+    print_s [%message (single : Value.t) (replicas : Value.t iarray)];
+    ~single, ~replicas
+  in
+  let ~single, ~replicas = update weights ~single:initial in
+  [%expect
+    {|
+    ((single (Tensor 1.5 Float))
+     (replicas (
+       (Tensor 1.5 Float)
+       (Tensor 1.5 Float))))
+    |}];
+  let ~single:_, ~replicas = update replicas ~single in
+  [%expect
+    {|
+    ((single (Tensor 2.25 Float))
+     (replicas (
+       (Tensor 2.25 Float)
+       (Tensor 2.25 Float))))
+    |}];
+  Iarray.iter replicas ~f:Fox_jit.release
+;;

@@ -376,6 +376,12 @@ outer function can still propagate gradients through the capture.
 
 ### Replica collectives
 
+[Data-parallel training](lib/jit/parallel.md) uses `Fox.pmap ~client step`
+to run one copy of a function per device. Pass an immutable array with one
+packed input per local device. The result has the same outer structure.
+For equal-sized batches, average gradients across replicas before clipping
+and updating the replicated weights.
+
 Use `Fox.Parallel.psum x` to sum corresponding elements across replicas or
 `Fox.Parallel.pmean x` to average floating-point values, for example a
 gradient leaf from equal-sized local batches. Each replica gets the same
