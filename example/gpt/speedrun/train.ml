@@ -28,6 +28,7 @@ let run
   ~devices
   ~batch
   ~accumulation
+  ~stages
   ~context
   ~steps
   ~schedule_steps
@@ -82,34 +83,43 @@ let run
   in
   let global_batch = product batch devices in
   let microbatch = product global_batch time in
-  let tokens = product microbatch count in
-  let train_tokens = product steps tokens in
+  let plan = Batch_schedule.create ~initial_count:count ~steps ~schedule_steps stages in
+  let last = Iarray.last_exn plan in
+  let train_tokens = product microbatch (last.first_microbatch + last.count) in
   let eval_tokens = product validation microbatch in
   if time = Int.max_value then invalid_arg "Window length overflows";
-  ignore (product (product count batch) (time + 1) : int);
+  Iarray.iter plan ~f:(fun stage ->
+    ignore (product (product stage.count batch) (time + 1) : int));
   let data = if tiny then None else Some (Nano_data.load_fineweb ~shards) in
   Option.iter data ~f:(fun data ->
-    if shard_local
-    then
-      ignore
-        (Nano_data.training_shard data ~targets_per_update:tokens ~update:(steps - 1)
-         : Nano_data.t * int);
     if train_tokens >= Nano_data.length data ~split:`Train
     then invalid_arg "Increase -shards for this many training tokens";
     if eval_tokens >= Nano_data.length data ~split:`Validation
     then invalid_arg "Validation prefix is too long");
-  let windows ~step ~replica ~split ~count =
+  let shard_plan =
+    match data, shard_local with
+    | Some data, true ->
+      Some
+        (Nano_data.training_plan
+           data
+           ~targets_per_microbatch:microbatch
+           ~counts:(Iarray.map plan ~f:(fun stage -> stage.count)))
+    | None, _ | _, false -> None
+  in
+  let windows ~replica ~split ~index =
+    let ~data, ~step, ~count =
+      match split with
+      | `Validation -> ~data, ~step:index, ~count:1
+      | `Train ->
+        let { Batch_schedule.count; first_microbatch; rate_scale = _ } = plan.:(index) in
+        (match shard_plan with
+         | None -> ~data, ~step:first_microbatch, ~count
+         | Some shards ->
+           let ~data, ~step = shards.:(index) in
+           ~data:(Some data), ~step, ~count)
+    in
     match data with
     | Some data ->
-      let data, step =
-        match split with
-        | `Train when shard_local ->
-          let shard, update =
-            Nano_data.training_shard data ~targets_per_update:tokens ~update:(step / count)
-          in
-          shard, update * count
-        | `Train | `Validation -> data, step
-      in
       Nano_data.batch
         ~sequential:true
         ~replicas:devices
@@ -141,14 +151,19 @@ let run
         ()
     | false -> Openxla.Client.cpus ~count:devices
   in
+  let summary =
+    match stages with
+    | [] -> sprintf "tokens_per_update=%d" (microbatch * count)
+    | _ :: _ -> sprintf "train_tokens=%d" train_tokens
+  in
   printf
-    "speedrun batch=%d accumulation=%d replicas=%d tokens_per_update=%d eval_tokens=%d \
-     steps=%d seed=%d optimizer=%s record_rates=%b bias=%b\n\
+    "speedrun batch=%d accumulation=%d replicas=%d %s eval_tokens=%d steps=%d seed=%d \
+     optimizer=%s record_rates=%b bias=%b\n\
      %!"
     batch
     count
     devices
-    tokens
+    summary
     eval_tokens
     steps
     seed
@@ -166,13 +181,15 @@ let run
     let config = if validation_f32 then { config with online_loss = false } else config in
     Fox.pmap ~client ~check_indices:false (Step.evaluate ~config)
   in
-  let accumulate =
-    Fox.pmap_scan
-      ~client
-      ~check_indices:false
-      ~dispatch:`Async
-      ~donate:State.leaves
-      (Step.accumulate ~config ~count)
+  let accumulators = Int.Table.create () in
+  let accumulate ~count =
+    Hashtbl.find_or_add accumulators count ~default:(fun () ->
+      Fox.pmap_scan
+        ~client
+        ~check_indices:false
+        ~dispatch:`Async
+        ~donate:State.leaves
+        (Step.accumulate ~config ~count))
   in
   let finish =
     Fox.pmap
@@ -187,7 +204,7 @@ let run
     for i = 0 to validation - 1 do
       let inputs =
         Iarray.mapi state ~f:(fun replica (s : State.t) ->
-          State.params s, windows ~step:i ~replica ~count:1 ~split:`Validation)
+          State.params s, windows ~index:i ~replica ~split:`Validation)
       in
       total := !total +. mean_and_release (evaluate inputs)
     done;
@@ -202,7 +219,7 @@ let run
   in
   let state = ref state in
   let last_log = ref 0. in
-  let previous = ref 0 in
+  let previous_tokens = ref 0 in
   Exn.protect
     ~finally:(fun () ->
       Iarray.iter !state ~f:(fun s -> List.iter (State.leaves s) ~f:Fox_jit.release))
@@ -210,18 +227,20 @@ let run
       validate !state ~step:0;
       for step = 1 to steps do
         let before = now () in
-        let schedule = Step.Schedule.create ~step ~steps:schedule_steps in
+        let index = step - 1 in
+        let { Batch_schedule.count; first_microbatch; rate_scale } = plan.:(index) in
+        let schedule = Step.Schedule.create ~step ~steps:schedule_steps ~rate_scale in
         let inputs =
           Iarray.mapi !state ~f:(fun replica init ->
             let inputs =
-              windows ~step:((step - 1) * count) ~replica ~count ~split:`Train
+              windows ~index ~replica ~split:`Train
               |> Value.to_tensor_exn
               |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
               |> Value.of_tensor
             in
             ~init, ~inputs)
         in
-        let accumulated = accumulate inputs in
+        let accumulated = accumulate ~count inputs in
         let updated =
           Iarray.map accumulated ~f:(fun (~carry, ~outputs:()) -> carry, schedule)
           |> finish
@@ -236,16 +255,22 @@ let run
         let report = step % gap = 0 || step = steps in
         if report || step = 1 || step % 25 = 0
         then (
+          let tokens = (first_microbatch + count) * microbatch in
           let rate =
-            Float.of_int ((step - !previous) * tokens) /. (!training -. !last_log)
+            Float.of_int (tokens - !previous_tokens) /. (!training -. !last_log)
           in
           printf
-            "update step=%d loss=%.6f tokens_per_s=%.1f training_s=%.6f\n%!"
+            "update step=%d loss=%.6f tokens=%d accumulation=%d rate_scale=%g \
+             tokens_per_s=%.1f training_s=%.6f\n\
+             %!"
             step
             loss
+            tokens
+            count
+            rate_scale
             rate
             !training;
-          previous := step;
+          previous_tokens := tokens;
           last_log := !training);
         if report then validate !state ~step
       done)
@@ -281,6 +306,11 @@ let command =
      and batch = flag "-batch" (optional int) ~doc:"N Sequences per device and microbatch"
      and accumulation =
        flag "-accumulation" (optional int) ~doc:"N Microbatches per update"
+     and stages =
+       flag
+         "-stage"
+         (listed (Arg_type.create Batch_schedule.Stage.of_string))
+         ~doc:"STEP,COUNT[,SCALE] Change accumulation and scale the learning rate"
      and context = flag "-context" (optional int) ~doc:"N Tokens in each sequence"
      and steps = flag "-steps" (optional int) ~doc:"N Number of updates"
      and schedule_steps =
@@ -304,6 +334,7 @@ let command =
          ~devices
          ~batch
          ~accumulation
+         ~stages
          ~context
          ~steps
          ~schedule_steps

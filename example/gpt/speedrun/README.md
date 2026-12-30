@@ -113,3 +113,33 @@ projections of attention, both feed-forward projections and the classifier.
 All start at zero and follow the AdamW schedule of the normalization gains.
 This adds 133,248 parameters at the full width. Compare with and without the
 flag at fixed `-optimizer` and `-record-rates` settings.
+
+## Change the batch during training
+
+Use `-stage STEP,COUNT` to change the number of microbatches accumulated
+per update starting at a one-based optimizer step. A third field sets a
+multiplier on the current learning rate for that stage. It defaults to
+one. Stages never reset the optimizer, its step counter or the decay
+schedule. Each distinct count may compile a new gradient scan.
+
+For example, on one GPU the following run starts at 131,072 tokens per
+update, doubles the count at update 501 and doubles it again at 1,001.
+
+```bash
+dune exec --profile release example/gpt/speedrun/train.exe -- \
+  -cuda -batch 64 -accumulation 2 -stage 501,4 -stage 1001,8 \
+  -steps 2000 -gap 125 -validation 160 -validation-f32 -shard-local \
+  -optimizer normuon12 -record-rates -bias
+```
+
+This example uses 720,896,000 training targets. Each evaluation still
+scores the same 10,485,760 validation targets. To stop after 600 updates
+while preserving the same learning rates, use `-steps 600 -schedule-steps 2000`.
+`-shard-local` skips a shard tail only when the next whole update would
+reach or exceed the file length including its one lookahead token. Without
+it, consecutive microbatches continue across files.
+
+The [nanoGPT speedrun](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/config.py)
+also varies sequence lengths and attention windows. Here those remain
+fixed so the batch schedule can be studied independently. Compare
+cumulative training tokens and elapsed time to the same validation loss.
