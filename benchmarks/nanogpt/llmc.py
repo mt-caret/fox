@@ -15,6 +15,10 @@ from pathlib import Path
 
 VARIANTS = ("fox", "llmc", "llmc-ge1", "llmc-ge2")
 BATCHES = (12, 24, 40, 64)
+METRICS = [
+    "training_seconds", "wall_seconds", "tokens_per_second", "wall_tokens_per_second",
+    "val_0", "val_20", "val_40", "val_60",
+]
 
 
 def batches():
@@ -108,7 +112,7 @@ def measure(variant, lines):
     return seconds, wall, losses
 
 
-def run(cmd, directory):
+def run(cmd, directory, *, cuda_cache=None):
     directory.mkdir()
     cmd = ["stdbuf", "-oL", "-eL", *map(str, cmd)]
     (directory / "command.txt").write_text(shlex.join(cmd) + "\n")
@@ -117,7 +121,8 @@ def run(cmd, directory):
         env.pop(flag, None)
     env.update(
         OMP_NUM_THREADS="4", OPENBLAS_NUM_THREADS="1", TF_CPP_MIN_LOG_LEVEL="2",
-        CUDA_CACHE_PATH=str(directory / "cuda"), TRITON_CACHE_DIR=str(directory / "triton"),
+        CUDA_CACHE_PATH=str(cuda_cache or directory / "cuda"),
+        TRITON_CACHE_DIR=str(directory / "triton"),
     )
     with (directory / "run.log").open("wb") as out:
         start = time.monotonic()
@@ -130,6 +135,13 @@ def run(cmd, directory):
                 yield elapsed, data.decode(errors="replace").strip()
             if child.wait():
                 raise subprocess.CalledProcessError(child.returncode, cmd)
+
+
+def metrics(variant, tokens, cmd, directory, *, cuda_cache=None):
+    seconds, wall, losses = measure(variant, run(cmd, directory, cuda_cache=cuda_cache))
+    speed = round(40 * tokens / seconds)
+    print(directory.name, speed, "tokens/s", flush=True)
+    return [f"{seconds:.6f}", f"{wall:.6f}", speed, round(40 * tokens / wall), *losses]
 
 
 def main():
@@ -145,20 +157,17 @@ def main():
         writer = csv.writer(out, lineterminator="\n")
         writer.writerow([
             "trial", "position", "model", "batch_size", "microbatches", "tokens_per_update",
-            "training_seconds", "wall_seconds", "tokens_per_second", "wall_tokens_per_second",
-            "val_0", "val_20", "val_40", "val_60",
+            *METRICS,
         ])
         for trial, pos, batch, tokens, variant in batches():
             if trial > args.trials or (args.batch_size and batch != args.batch_size):
                 continue
             directory = args.output / f"r{trial}-b{batch}-{variant}"
             cmd = command(args, variant, batch, tokens)
-            seconds, wall, losses = measure(variant, run(cmd, directory))
-            speed = round(40 * tokens / seconds)
-            print(directory.name, speed, "tokens/s", flush=True)
+            result = metrics(variant, tokens, cmd, directory)
             writer.writerow([
                 trial, pos, variant, batch, tokens // (batch * 1024), tokens,
-                f"{seconds:.6f}", f"{wall:.6f}", speed, round(40 * tokens / wall), *losses,
+                *result,
             ])
             out.flush()
 
