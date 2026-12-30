@@ -1560,3 +1560,71 @@ let%expect_test "optional gradient leaves and tangent seeds follow the primal tr
     (dx (Tensor (16 20) (dims (2)) (type_ Float)))
     |}]
 ;;
+
+let%expect_test "stack host records without changing token or scalar precision" =
+  let module Sample = struct
+    type t =
+      { tokens : Value.t [@shape [ n ]]
+      ; rate : Value.t [@shape []]
+      }
+    [@@deriving fox, sexp_of]
+  end
+  in
+  let sample tokens ~rate : Sample.t =
+    { tokens = Value.indices tokens; rate = Value.of_float ~type_:Float32 rate }
+  in
+  let a = sample [: 4; 7 :] ~rate:0.5 in
+  let b = sample [: 2; 3 :] ~rate:0.25 in
+  let stack = Fox.stack_host (module Sample) in
+  print_s [%sexp (stack [: a; b :] : Sample.t)];
+  [%expect
+    {|
+    ((tokens (
+       Tensor
+       ((4 7)
+        (2 3))
+       (dims (2 2))
+       (type_ Int64)))
+     (rate (Tensor (0.5 0.25) (dims (2)) (type_ Float32))))
+    |}];
+  require_does_raise (fun () -> stack [: a; sample [: 2 :] ~rate:0. :]);
+  [%expect
+    {|
+    ("Fox.stack_host: input trees, shapes and types must agree"
+     (index 1)
+     (expected (
+       Node (
+         (rate (Leaf ((dims ()) (type_ Float32))))
+         (tokens (Leaf ((dims (2)) (type_ Int64)))))))
+     (actual (
+       Node (
+         (rate (Leaf ((dims ()) (type_ Float32))))
+         (tokens (Leaf ((dims (1)) (type_ Int64))))))))
+    |}];
+  let device = Fox_jit.device_put a.tokens in
+  require_does_raise (fun () -> stack [: a; { b with tokens = device } :]);
+  Fox_jit.release device;
+  [%expect {| (Invalid_argument "Fox.stack_host: expected a host value") |}]
+;;
+
+let%expect_test "stack copies even zero-sized tensors and slices" =
+  let show tensors = print_s [%sexp (Tensor.stack tensors : Tensor.t)] in
+  let rows = Tensor.of_list2_exn Float [ [ 1.; 2. ]; [ 3.; 4. ] ] in
+  let row i = Tensor.left_slice rows ~indices:[: i :] in
+  show [: row 1; row 0 :];
+  [%expect {|
+    ((3 4)
+     (1 2))
+    |}];
+  let empty = Tensor.of_list Bool [] in
+  let result = Tensor.stack [: empty; empty :] in
+  print_s [%sexp (Tensor.shape result : Shape.t)];
+  [%expect {| ((dims (2 0)) (type_ Bool)) |}];
+  let rounded x = Tensor.of_float ~type_:Bfloat16 x in
+  show [: rounded 3.5; rounded (-2.) :];
+  [%expect {| (3.5 -2) |}];
+  require_does_raise (fun () -> show [::]);
+  [%expect {| (Invalid_argument "Tensor.stack: expected at least one tensor") |}];
+  require_does_raise (fun () -> show [: rounded 3.5; Tensor.of_float 3.5 :]);
+  [%expect {| (Invalid_argument "Tensor.stack: tensor types must agree") |}]
+;;

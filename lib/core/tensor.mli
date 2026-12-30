@@ -96,6 +96,11 @@ val get_exn : 'a Type.t -> t -> int iarray -> 'a
 val left_slice : t -> indices:int iarray -> t
 val sub_left : t -> pos:int -> len:int -> t
 val init : 'a Type.t -> dims:int iarray -> f:(int iarray -> 'a) -> t
+
+(** Copy equally shaped and typed host tensors into one tensor with an additional leading
+    axis. The input must be nonempty. *)
+val stack : t iarray -> t
+
 val of_list : 'a Type.t -> 'a list -> t
 val of_list2_exn : 'a Type.t -> 'a list list -> t
 val of_lit : 'a Type.t -> 'a -> t

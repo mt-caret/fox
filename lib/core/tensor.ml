@@ -653,6 +653,41 @@ let type_ (T t) : Type.Packed.t = T (Typed.type_ t)
 let shape (T t) = Typed.shape t
 let num_dims (T t) = Typed.num_dims t
 let length (T t) = Typed.length t
+
+let storage
+  (type a b c)
+  (expected : (a, b, c) Typed.mapping)
+  (T (T { bigarray; mapping; flat = _; dims = _ }))
+  : (a, b, Bigarray.c_layout) Bigarray.Genarray.t
+  =
+  match expected, mapping with
+  | Float, Float -> bigarray
+  | Float32, Float32 -> bigarray
+  | Bfloat16, Bfloat16 -> bigarray
+  | Bool, Bool -> bigarray
+  | Int64, Int64 -> bigarray
+  | _ -> invalid_arg "Tensor.stack: tensor types must agree"
+;;
+
+let stack xs =
+  let module B = Bigarray.Genarray in
+  let n = Iarray.length xs in
+  if n = 0 then invalid_arg "Tensor.stack: expected at least one tensor";
+  let (T (T { mapping; bigarray; flat = _; dims = inner })) = xs.:(0) in
+  let sources =
+    Iarray.map xs ~f:(fun x ->
+      if not ([%equal: int iarray] (dims x) inner)
+      then invalid_arg "Tensor.stack: tensor dimensions must agree";
+      storage mapping x)
+  in
+  let sizes = Iarray.append [: n :] inner |> Iarray.to_array in
+  let out = B.create (B.kind bigarray) Bigarray.c_layout sizes in
+  (* [slice_left] requires an addressable element at each slice offset. *)
+  if B.size_in_bytes bigarray > 0
+  then Iarray.iteri sources ~f:(fun i x -> B.blit x (B.slice_left out [| i |]));
+  T (Typed.of_bigarray mapping out)
+;;
+
 let item_exn type_ t = Typed.item (to_typed_exn type_ t)
 let get_exn type_ t index = Typed.get (to_typed_exn type_ t) index
 let left_slice (T t) ~indices = T (Typed.left_slice t ~indices)

@@ -267,3 +267,10 @@ val pmap_scan
   -> ((carry:'a * input:'b) -> carry:'a * output:'c, _, _, _) Fn.descriptor
   -> (init:'a * inputs:'b) iarray
   -> (carry:'a * outputs:'c) iarray
+
+(** Stack host examples into one batch. Each tensor gets a new leading axis in input
+    order. Supply a nonempty array of identically structured host values. Corresponding
+    leaves must agree in shape and type. For example, a batch of records containing tokens
+    and learning rates can serve as the [inputs] to one [pmap_scan] replica. This host
+    operation runs outside tracing and rejects device buffers. *)
+val stack_host : (module Treeable.S with type t = 'a) -> 'a iarray -> 'a
