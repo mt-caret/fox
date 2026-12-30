@@ -27,7 +27,7 @@ module Config : sig
     ; dense_baseline : [ `Active | `Total | `Uniform ] option
     ; init_std : float
     ; fused_attention : bool
-    ; checkpoint : bool
+    ; checkpoint : [ `Recompute | `Save_products ] option
     }
   [@@deriving sexp_of]
 
@@ -89,9 +89,10 @@ val%fox split
 (** [Tiled n] packs [n] rows per routed matrix. [Ragged] uses unpadded, contiguous
     projections on CUDA. [bf16] rounds projection operands and products to Bfloat16.
     [config.fused_attention] also runs CUDA causal attention in Bfloat16 after Float32
-    RoPE. [config.checkpoint] recomputes sparse layers during backpropagation. Router
-    scores, residuals, normalization and outputs stay Float32. [balance] sums the
-    per-sequence auxiliary losses across sparse layers, before weighting. *)
+    RoPE. [config.checkpoint] selects a [Fox.remat] policy for all layers after the first,
+    with [None] retaining the activations used by the backward pass. Router scores,
+    residuals, normalization and outputs stay Float32. [balance] sums the per-sequence
+    auxiliary losses across sparse layers, before weighting. *)
 val%fox forward
   :  config:(Config.t[@static])
   -> routing:(Routing.t[@static])

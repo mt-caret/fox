@@ -73,7 +73,7 @@ let train
   let client = Openxla.Client.gpu ~memory_fraction ~preallocate:true () in
   printf
     "DeepSeekMoE %s layers=%d time=%d batch=%d total=%d active=%d seed=%d lr=%g \
-     checkpoint=%b cache_experts=%b\n\
+     checkpoint=%s cache_experts=%b\n\
      %!"
     (Openxla.Client.device_kind client)
     layers
@@ -83,7 +83,10 @@ let train
     active
     seed
     learning_rate
-    checkpoint
+    (match checkpoint with
+     | None -> "none"
+     | Some `Recompute -> "recompute"
+     | Some `Save_products -> "save-products")
     cache_experts;
   let transfers = Transfers.create () in
   let update =
@@ -210,6 +213,11 @@ let command =
       ~doc:"N Updates between validation passes with -epoch"
   and keep_activations =
     flag "-keep-activations" no_arg ~doc:" Save sparse intermediates for backpropagation"
+  and save_products =
+    flag
+      "-save-products"
+      no_arg
+      ~doc:" Save projections and attention, replay other activations"
   and cache_experts =
     flag "-cache-experts" no_arg ~doc:" Refresh Bfloat16 expert weights during SGD"
   and memory_fraction =
@@ -221,6 +229,14 @@ let command =
     flag "-learning-rate" (optional_with_default 0.01 float) ~doc:"RATE SGD step size"
   in
   fun () ->
+    let checkpoint =
+      match keep_activations, save_products with
+      | true, true ->
+        invalid_arg "-keep-activations and -save-products are mutually exclusive"
+      | true, false -> None
+      | false, true -> Some `Save_products
+      | false, false -> Some `Recompute
+    in
     train
       ~tokens
       ~layers
@@ -232,7 +248,7 @@ let command =
       ~eval_interval
       ~memory_fraction
       ~learning_rate
-      ~checkpoint:(not keep_activations)
+      ~checkpoint
       ~cache_experts
 ;;
 

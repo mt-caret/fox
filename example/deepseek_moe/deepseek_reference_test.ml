@@ -163,20 +163,21 @@ let%test_unit "the decoder and all its parameter gradients agree with dense PyTo
   let ~logits:actual, ~balance:aux = Fox.jit ~result:`Host forward model ids in
   check [ "logits" ] ~expected:logits ~actual;
   check [ "balance" ] ~expected:balance ~actual:aux;
-  let config = { config with checkpoint = true } in
-  let%fox objective (weights : Model.t) : (Value.t[@shape []]) =
-    (Model.loss ~config ~routing:(Model.Routing.Tiled 3) ~bf16:false [@fox])
-      ~targets
-      weights
-      ids
-  in
-  let run = Fox.jit ~result:`Host (Fox.grad_and_value objective) in
-  let ~value, ~gradient = run model in
-  check [ "loss" ] ~expected:loss ~actual:value;
-  let tree = Model.tree_of_t gradient in
-  let expected = List.length gradients in
-  let actual = List.length (Value_tree.flatten tree) in
-  if expected <> actual then raise_s [%message (actual : int) (expected : int)];
-  List.iter gradients ~f:(fun (path, expected) ->
-    check path ~expected ~actual:(lookup tree path))
+  List.iter [ `Recompute; `Save_products ] ~f:(fun policy ->
+    let config = { config with checkpoint = Some policy } in
+    let%fox objective (weights : Model.t) : (Value.t[@shape []]) =
+      (Model.loss ~config ~routing:(Model.Routing.Tiled 3) ~bf16:false [@fox])
+        ~targets
+        weights
+        ids
+    in
+    let run = Fox.jit ~result:`Host (Fox.grad_and_value objective) in
+    let ~value, ~gradient = run model in
+    check [ "loss" ] ~expected:loss ~actual:value;
+    let tree = Model.tree_of_t gradient in
+    let expected = List.length gradients in
+    let actual = List.length (Value_tree.flatten tree) in
+    if expected <> actual then raise_s [%message (actual : int) (expected : int)];
+    List.iter gradients ~f:(fun (path, expected) ->
+      check path ~expected ~actual:(lookup tree path)))
 ;;

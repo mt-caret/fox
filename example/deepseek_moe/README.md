@@ -159,8 +159,12 @@ then supplies a fresh scalar key for every parameter. Projections use
 Bfloat16, with fused attention and unpadded expert kernels. Each sparse
 layer is recomputed during backpropagation by default. On a device with
 more free memory, add `-keep-activations` to reuse the saved intermediates
-and skip the extra expert projections. The step clips the global
-gradient norm to one and donates the Float32 weights to a plain SGD
+and skip the extra expert projections. As a middle ground, `-save-products`
+retains matrix products and fused attention and replays the surrounding
+operations, including routing and SwiGLU. In a 28-layer gradient trace
+this reduces forward expert projections from 108 to 54. The backward
+products that compute gradients are the same in both cases. The step
+clips the global gradient norm to one and donates the Float32 weights to a plain SGD
 update to avoid storing Adam moments.
 
 `-cache-experts` keeps a Bfloat16 working copy of each sparse layer's
@@ -170,7 +174,7 @@ combine the conversion with the parameter write and saves reading
 those weights again on the next forward pass. Budget an extra 1.03 GiB
 between steps per sparse layer (27.84 GiB for the full model). Peak
 memory also depends on how many temporary casts and activations XLA
-would otherwise keep. The flag works with either checkpoint policy.
+would otherwise keep. The flag works with all three memory strategies.
 
 Each objective is measured **before** the corresponding update, on
 the same batch each time. The last objective must beat the first.
