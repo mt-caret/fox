@@ -77,6 +77,34 @@ let%fox layer_norm
   affine (affine normalized weight ~f:Value.mul) bias ~f:Value.add
 ;;
 
+let%fox rms_norm
+  ?(eps : (float[@static]) = 1e-6)
+  (() : (unit[@static]))
+  ~(weight : (Value.t[@shape [ width ]]))
+  (x : (Value.t[@shape prefix @ [ width ]]))
+  : (Value.t[@shape prefix @ [ width ]])
+  =
+  let dims = Value.dims x in
+  if Iarray.last_exn dims = 0
+  then invalid_arg "Fox_nn.rms_norm: expected a nonempty feature axis";
+  let normalize x =
+    let eps = Value.scalar_like x eps in
+    let rounded = Value.to_float_exn eps in
+    if not (Float.is_finite rounded && Float.(rounded > 0.))
+    then invalid_arg "Fox_nn.rms_norm: eps must be finite and positive";
+    let squares = Value.mul x x in
+    let mean = Value.mean squares ~dims:(`Just [ -1 ]) ~keep_dims:true in
+    let rms = Value.sqrt (Value.add mean (Value.broadcast eps ~dims:(Value.dims mean))) in
+    Value.div x (Value.broadcast rms ~dims)
+  in
+  let normalized =
+    match Value.type_ x with
+    | T Bfloat16 -> Value.cast (normalize (Value.cast x Float32)) Bfloat16
+    | T Float | T Float32 | T Bool | T Int64 -> normalize x
+  in
+  Value.mul normalized (Value.broadcast weight ~dims)
+;;
+
 let%fox fused_layer_norm
   ?(eps : (float[@static]) = 1e-5)
   (() : (unit[@static]))
@@ -86,6 +114,8 @@ let%fox fused_layer_norm
   =
   Value.For_backend.fused_layer_norm x ~weight ~eps ~pass:Forward
 ;;
+
+module Rotary = Rotary
 
 let%fox attention_weights
   ?(precision : (Matmul_precision.t[@static]) = `Default)

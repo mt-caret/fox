@@ -1,6 +1,6 @@
 (library
  (name fox_nn)
  (public_name fox.nn)
- (libraries core fox_core fox)
+ (libraries core fox_core fox ox.kernel unboxed.float32)
  (preprocess
   (pps ppx_jane ppx_fox)))

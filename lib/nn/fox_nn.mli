@@ -38,6 +38,16 @@ val%fox layer_norm
   -> (Value.t[@shape prefix @ [ width ]])
   -> (Value.t[@shape prefix @ [ width ]])
 
+(** Multiply each feature by [weight] after dividing each row by
+    [sqrt (mean (x * x) + eps)]. The default [eps] is 1e-6. For Bfloat16, normalize in
+    Float32 and round back before applying the gain. *)
+val%fox rms_norm
+  :  ?eps:(float[@static])
+  -> (unit[@static])
+  -> weight:(Value.t[@shape [ width ]])
+  -> (Value.t[@shape prefix @ [ width ]])
+  -> (Value.t[@shape prefix @ [ width ]])
+
 (** CUDA JIT only. Normalize Float32 or Bfloat16 rows with a Float32 gain. This widens
     inputs to Float32 for [layer_norm () ~weight] and rounds the result to Bfloat16. Input
     gradients have the input type. Parallel reductions may round differently. Supports
@@ -49,6 +59,9 @@ val%fox fused_layer_norm
   -> weight:(Value.t[@shape [ width ]])
   -> (Value.t[@shape prefix @ [ width ]])
   -> (Value.t[@shape prefix @ [ width ]])
+
+(** Rotary position embeddings for attention queries and keys. *)
+module Rotary = Rotary
 
 (** Normalized attention weights before multiplying by the values. For Bfloat16 scores,
     compute the softmax in Float32 and round the probabilities back to Bfloat16. *)
