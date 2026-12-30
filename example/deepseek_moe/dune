@@ -14,3 +14,33 @@
  (libraries core deepseek_moe fox fox_core fox_torch torch)
  (preprocess
   (pps ppx_jane ppx_fox)))
+
+(executable
+ (name train)
+ (modules train)
+ (libraries
+  core
+  core_unix
+  core_unix.command_unix
+  deepseek_moe
+  fox
+  fox_core
+  fox_jit
+  fox_loss
+  fox_optim
+  gpt
+  nano_data
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(rule
+ (alias runtest)
+ (action
+  (run %{exe:train.exe} -steps 64 -eval-iters 2 -check)))
+
+(rule
+ (alias runtest-gpu)
+ (action
+  (run %{exe:train.exe} -cuda -bf16 -steps 64 -eval-iters 2 -check)))
