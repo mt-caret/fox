@@ -359,6 +359,57 @@ let make_evaluate ~client ~config ~bf16 ~check_indices =
     |> one_loss
 ;;
 
+module Inputs = Treeable.Tuple2 (Batch) (Schedule)
+
+let make_updates
+  ?transfers
+  ?check_indices
+  ~shard_optimizer
+  ~preset
+  ~client
+  ~config
+  ~bf16
+  ~seed
+  ~batch
+  ()
+  =
+  let%fox step ~(carry : (State.t[@fox.spec state_spec])) ~(input : Batch.t * Schedule.t)
+    : carry:(State.t[@fox.spec state_spec]) * output:(Value.t[@shape []])
+    =
+    let batch, schedule = input in
+    let ~state, ~loss =
+      (update ~shard_optimizer ~preset ~config ~bf16 [@fox]) carry batch schedule
+    in
+    ~carry:state, ~output:loss
+  in
+  let run =
+    Fox.pmap_scan ?transfers ~client ~dispatch:`Async ?check_indices ~donate:leaves step
+  in
+  fun states ~first_step ~count ->
+    if count < 1 then invalid_arg "Expected a positive update count";
+    let schedules =
+      Iarray.init count ~f:(fun i -> Schedule.create ~preset ~step:(first_step + i))
+    in
+    let outputs =
+      map_replicas ~client states ~f:(fun init ~replica ->
+        let inputs =
+          Iarray.mapi schedules ~f:(fun i schedule ->
+            let step = first_step + i in
+            let windows = batch ~step ~replica in
+            let input =
+              Batch.create ~dropout:config.dropout ~seed ~step ~replica ~windows
+            in
+            input, schedule)
+          |> Fox.stack_host (module Inputs)
+        in
+        ~init, ~inputs)
+      |> run
+    in
+    let state = Iarray.map outputs ~f:(fun (~carry, ~outputs:_) -> carry) in
+    let loss = Iarray.map outputs ~f:(fun (~carry:_, ~outputs) -> outputs) |> one_loss in
+    ~state, ~loss
+;;
+
 let with_update
   ?(shard_optimizer = false)
   ?transfers
@@ -705,4 +756,132 @@ let%expect_test "GPT-2 warmup, peak, midpoint and final scheduled rate" =
   [%expect {| ((update 301001) (rate 0.00033) (correct_m 1) (correct_v 1)) |}];
   show 600001;
   [%expect {| ((update 600001) (rate 6E-05) (correct_m 1) (correct_v 1)) |}]
+;;
+
+let%expect_test "two scans across the warmup boundary match four individual updates" =
+  let seed = 1337 in
+  let client = Openxla.Client.cpus ~count:2 in
+  let compare ~shard_optimizer ~dropout ~bf16 =
+    let config : Network.Config.t =
+      { context = 4
+      ; width = 8
+      ; heads = 2
+      ; layers = 1
+      ; vocabulary = 3
+      ; dropout
+      ; fused_attention = false
+      ; fused_layer_norm = false
+      ; bf16_residual = false
+      ; tanh_gelu = false
+      ; online_loss = false
+      }
+    in
+    let host = Network.create ~config ~seed |> init in
+    let upload () = State.upload ~client ~shard_optimizer host in
+    let batch ~step ~replica =
+      Tensor.Typed.I64.init_flat ~dims:[: 2; 5 :] ~f:(fun i ->
+        let j = (((step * 2) + replica) * 10) + i in
+        I64.of_int ((j + (j / 4)) % 3))
+      |> Value.of_typed_tensor
+    in
+    let download values =
+      let result = Value.to_tensor_exn values in
+      Fox_jit.release values;
+      result
+    in
+    let initial = upload () in
+    let single, losses =
+      with_update
+        ~shard_optimizer
+        ~preset:Shakespeare
+        ~client
+        ~config
+        ~bf16
+        ~microbatches:1
+        ~seed
+        ~batch
+        ~initial
+        ~f:(fun ~update ->
+          List.fold_map [ 99; 100; 101; 102 ] ~init:initial ~f:(fun state step ->
+            let ~state, ~loss = update state ~step in
+            state, download loss))
+        ()
+    in
+    let module T = Fox_jit.Transfers in
+    let transfers = T.create () in
+    let update =
+      make_updates
+        ~transfers
+        ~check_indices:false
+        ~shard_optimizer
+        ~preset:Shakespeare
+        ~client
+        ~config
+        ~bf16
+        ~seed
+        ~batch
+        ()
+    in
+    let ~state, ~loss:first = update (upload ()) ~first_step:99 ~count:3 in
+    let ~state, ~loss:last = update state ~first_step:102 ~count:1 in
+    let observed = Tensor.concat ~dim:0 [ download first; download last ] in
+    let expected = Tensor.stack (Iarray.of_list losses) in
+    if not (Tensor.allclose expected observed)
+    then raise_s [%message (expected : Tensor.t) (observed : Tensor.t)];
+    let losses =
+      List.init (Tensor.length observed) ~f:(fun i ->
+        Tensor.get_exn Float32 observed [: i :]
+        |> Float32.to_float
+        |> Float.round_decimal ~decimal_digits:5)
+    in
+    (* Only the windows, three schedule values and any dropout key cross the device
+       boundary on input. Read one vector of global losses per call. *)
+    print_s
+      [%message
+        (shard_optimizer : bool)
+          (dropout : float)
+          (bf16 : bool)
+          (losses : float list)
+          (T.uploaded_elements transfers : int)
+          (T.downloaded_elements transfers : int)
+          (T.donations transfers : int)];
+    Iarray.iter2_exn single state ~f:(fun single state ->
+      List.iter2_exn (leaves single) (leaves state) ~f:(fun expected actual ->
+        let expected = download expected in
+        let actual = download actual in
+        if not (Tensor.allclose expected actual)
+        then raise_s [%message (expected : Tensor.t) (actual : Tensor.t)]))
+  in
+  compare ~shard_optimizer:false ~dropout:0.2 ~bf16:false;
+  [%expect
+    {|
+    ((shard_optimizer false) (dropout 0.2) (bf16 false)
+     (losses (1.11589 1.137 1.12293 1.1055))
+     ("T.uploaded_elements transfers" 112) ("T.downloaded_elements transfers" 4)
+     ("T.donations transfers" 108))
+    |}];
+  compare ~shard_optimizer:true ~dropout:0.2 ~bf16:false;
+  [%expect
+    {|
+    ((shard_optimizer true) (dropout 0.2) (bf16 false)
+     (losses (1.11589 1.137 1.12293 1.1055))
+     ("T.uploaded_elements transfers" 112) ("T.downloaded_elements transfers" 4)
+     ("T.donations transfers" 108))
+    |}];
+  compare ~shard_optimizer:false ~dropout:0. ~bf16:true;
+  [%expect
+    {|
+    ((shard_optimizer false) (dropout 0) (bf16 true)
+     (losses (1.1209 1.1359 1.12079 1.10357))
+     ("T.uploaded_elements transfers" 104) ("T.downloaded_elements transfers" 4)
+     ("T.donations transfers" 108))
+    |}];
+  compare ~shard_optimizer:true ~dropout:0. ~bf16:true;
+  [%expect
+    {|
+    ((shard_optimizer true) (dropout 0) (bf16 true)
+     (losses (1.1209 1.1359 1.12079 1.10357))
+     ("T.uploaded_elements transfers" 104) ("T.downloaded_elements transfers" 4)
+     ("T.donations transfers" 108))
+    |}]
 ;;

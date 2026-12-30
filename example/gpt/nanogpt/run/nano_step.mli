@@ -76,3 +76,21 @@ val with_update
   -> f:(update:(State.t iarray -> step:int -> state:State.t iarray * loss:Value.t) -> 'a)
   -> unit
   -> 'a
+
+(** Queue [count] complete optimizer updates in one program. Each step uses one
+    microbatch. Disable index checks only when the sampler validates every token. *)
+val make_updates
+  :  ?transfers:Fox_jit.Transfers.t
+  -> ?check_indices:bool
+  -> shard_optimizer:bool
+  -> preset:Preset.t
+  -> client:Openxla.Client.t
+  -> config:Network.Config.t
+  -> bf16:bool
+  -> seed:int
+  -> batch:(step:int -> replica:int -> Value.t)
+  -> unit
+  -> State.t iarray
+  -> first_step:int
+  -> count:int
+  -> state:State.t iarray * loss:Value.t
