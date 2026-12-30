@@ -60,7 +60,17 @@ let tokens t = function
 
 let length t ~split = Bigstring.length (tokens t split) / 2
 
-let batch ?(replicas = 1) ?(replica = 0) t ~split ~batch_size ~context ~seed ~step =
+let batch
+  ?(replicas = 1)
+  ?(replica = 0)
+  ?(count = 1)
+  t
+  ~split
+  ~batch_size
+  ~context
+  ~seed
+  ~step
+  =
   let n = length t ~split in
   if batch_size <= 0 || context <= 0 || context >= n
   then
@@ -80,25 +90,41 @@ let batch ?(replicas = 1) ?(replica = 0) t ~split ~batch_size ~context ~seed ~st
           (replicas : int)
           (replica : int)];
   let local_size = batch_size / replicas in
-  let rng = Splittable_random.of_int seed in
-  let rng =
-    match split with
-    | `Train -> rng
-    | `Validation -> Splittable_random.split rng
+  if count < 1 || count > Int.max_value / local_size / (context + 1)
+  then raise_s [%message "Invalid number of nanoGPT batches" (count : int)];
+  if step > Int.max_value - (count - 1)
+  then raise_s [%message "nanoGPT batch index overflow" (step : int) (count : int)];
+  let draw_batch index =
+    let rng = Splittable_random.of_int seed in
+    let rng =
+      match split with
+      | `Train -> rng
+      | `Validation -> Splittable_random.split rng
+    in
+    Splittable_random.perturb rng (step + index);
+    (* Consume exactly the same draws as the unsharded sampler. Only the local windows
+       need to touch the token file. *)
+    let draw () = Splittable_random.int rng ~lo:0 ~hi:(n - context - 1) in
+    for _ = 1 to replica * local_size do
+      ignore (draw () : int)
+    done;
+    draw
   in
-  Splittable_random.perturb rng step;
-  (* Consume exactly the same draws as the unsharded sampler. Only the local windows need
-     to touch the token file. *)
-  let draw () = Splittable_random.int rng ~lo:0 ~hi:(n - context - 1) in
-  for _ = 1 to replica * local_size do
-    ignore (draw () : int)
-  done;
+  let draw =
+    if count = 1
+    then (
+      let draw = draw_batch 0 in
+      fun ~row:_ -> draw ())
+    else (
+      let draws = Iarray.init count ~f:draw_batch in
+      fun ~row -> draws.:(row / local_size) ())
+  in
   let data = tokens t split in
   let width = context + 1 in
   (* Fill contiguous rows directly so that decoding a token needs no division or
      remainder. *)
-  Tensor.Typed.I64.init_rows ~rows:local_size ~columns:width ~f:(fun ~row:_ ->
-    let start = draw () in
+  Tensor.Typed.I64.init_rows ~rows:(count * local_size) ~columns:width ~f:(fun ~row ->
+    let start = draw ~row in
     fun ~column ->
       let pos = start + column in
       let id = Bigstring.get_uint16_le data ~pos:(2 * pos) in
@@ -142,6 +168,51 @@ module%test _ = struct
         (batch_size 2)
         (replicas   3)
         (replica    0))
+      |}]
+  ;;
+
+  let%expect_test "a group keeps each replica's windows in step order" =
+    let t = of_text "abcdefghijklmnopqrstuvwxyz" in
+    let sample ~count ~step =
+      batch
+        ~replicas:2
+        ~replica:1
+        ~count
+        t
+        ~split:`Train
+        ~batch_size:4
+        ~context:3
+        ~seed:7
+        ~step
+    in
+    print_s [%sexp (sample ~count:1 ~step:0 : Value.t)];
+    [%expect
+      {|
+      (Tensor
+        ((16 17 18 19)
+         (0  1  2  3))
+        (dims (2 4))
+        (type_ Int64))
+      |}];
+    print_s [%sexp (sample ~count:1 ~step:1 : Value.t)];
+    [%expect
+      {|
+      (Tensor
+        ((18 19 20 21)
+         (1  2  3  4))
+        (dims (2 4))
+        (type_ Int64))
+      |}];
+    print_s [%sexp (sample ~count:2 ~step:0 : Value.t)];
+    [%expect
+      {|
+      (Tensor
+        ((16 17 18 19)
+         (0  1  2  3)
+         (18 19 20 21)
+         (1  2  3  4))
+        (dims (4 4))
+        (type_ Int64))
       |}]
   ;;
 

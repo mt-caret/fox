@@ -22,10 +22,13 @@ val length : t -> split:[ `Train | `Validation ] -> int
     shape [[batch_size / replicas; context + 1]]. Consecutive columns provide the inputs
     and next-token labels in a single upload. A given [seed], [step] and [split] always
     reproduce the same windows. [replica] selects a contiguous, equal share of the global
-    batch, numbered from zero. By default return the whole batch. *)
+    batch, numbered from zero. By default return the whole batch. With [count > 1],
+    concatenate this shard of [count] consecutive batches starting at [step] along the row
+    axis. This multiplies the number of rows by [count]. *)
 val batch
   :  ?replicas:int
   -> ?replica:int
+  -> ?count:int
   -> t
   -> split:[ `Train | `Validation ]
   -> batch_size:int
