@@ -141,7 +141,10 @@ let eden b ~matrix ~noise input : Quantized.t =
       ~on_true:base
       ~on_false:(X.mul base (X.div xx (nonzero xy)))
   in
-  let corrected = X.convert (X.convert corrected BF16) F32 in
+  (* XLA can eliminate a Float32 -> Bfloat16 -> Float32 conversion on CUDA. The rounded
+     block scales determine both the global maximum and the E4M3 draws. *)
+  let rounded = X.optimization_barrier (X.convert corrected BF16) in
+  let corrected = X.convert rounded F32 in
   let scale =
     X.mul (X.reduce_max_iarray corrected ~axes:[: 0; 1 :]) (scalar b (1. /. 256.))
   in
