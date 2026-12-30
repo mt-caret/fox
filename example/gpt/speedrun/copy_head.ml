@@ -83,17 +83,11 @@ let%fox probability
   |> (mass [@fox]) ~inputs ~observed
 ;;
 
-(* Reserve the last class for the copy head. With bounded logits z, a copy logit g and a
-   distribution C on previous inputs, the probability of y is (exp(z_y) + C(y) exp(g)) /
-   (sum_i exp(z_i) + exp(g)). Keep the ordinary sparse loss for the denominator and add
-   the correction only for the next-token numerator. The exponential is bounded by
-   exp(30). *)
-let%fox bonus
+let%fox gap
   ~(online : (bool[@static]))
   ~(targets : (Value.t[@shape [ batch; time ]]))
-  ~(probability : (Value.t[@shape [ batch; time ]]))
   (logits : (Value.t[@shape [ batch; time; classes ]]))
-  : (Value.t[@shape []])
+  : (Value.t[@shape [ batch; time ]])
   =
   let dims = Value.dims logits in
   let stop = dims.:(2) in
@@ -110,11 +104,77 @@ let%fox bonus
   let indices = Value.reshape targets ~dims:(Iarray.set dims 2 1) in
   let target = Value.take_along_axis logits ~dim:2 ~indices |> score in
   let gate = Value.slice logits ~dim:2 ~start:(stop - 1) ~stop |> score in
+  Value.sub gate target
+;;
+
+(* Reserve the last class for the copy head. With bounded logits z, a copy logit g and a
+   distribution C on previous inputs, the probability of y is (exp(z_y) + C(y) exp(g)) /
+   (sum_i exp(z_i) + exp(g)). Keep the ordinary sparse loss for the denominator and add
+   the correction only for the next-token numerator. The exponential is bounded by
+   exp(30). *)
+let%fox bonus
+  ~(online : (bool[@static]))
+  ~(targets : (Value.t[@shape [ batch; time ]]))
+  ~(probability : (Value.t[@shape [ batch; time ]]))
+  (logits : (Value.t[@shape [ batch; time; classes ]]))
+  : (Value.t[@shape []])
+  =
   let one =
     Value.broadcast (Value.scalar_like probability 1.) ~dims:(Value.dims targets)
   in
-  let odds = Value.exp (Value.sub gate target) in
+  let odds = Value.exp ((gap ~online [@fox]) ~targets logits) in
   Value.add one (Value.mul odds probability) |> Value.log |> Value.mean
+;;
+
+(* Given the observed token, infer which part of the mixture predicted it. The classifier
+   gradient has two targets weighted by this posterior. Freeze that split when
+   differentiating and keep the exact first derivative for the pointer in [bonus]. This
+   avoids two further writes to the wide logits. Restrict this path to first-order
+   training. *)
+let%fox joint_loss
+  ~(online : (bool[@static]))
+  ~(probability : (Value.t[@shape [ batch; time ]]))
+  ~(labels : (Value.t[@shape [ batch; time; n ]]))
+  ~(weights : (Value.t[@shape [ batch; time; n ]]))
+  (logits : (Value.t[@shape [ batch; time; classes ]]))
+  : (Value.t[@shape []])
+  =
+  let dims = Value.dims logits in
+  let cls = dims.:(2) in
+  let unit_column = Iarray.set dims 2 1 in
+  let column x = Value.reshape x ~dims:unit_column in
+  let targets =
+    Value.slice labels ~dim:2 ~start:0 ~stop:1
+    |> Value.reshape ~dims:(Value.dims probability)
+  in
+  let diff = (gap ~online [@fox]) ~targets (Value.stop_gradient logits) |> column in
+  let ratio = Value.mul (column probability) (Value.exp diff) in
+  let one = Value.broadcast (Value.scalar_like diff 1.) ~dims:unit_column in
+  let total = Value.add one ratio in
+  let weight = Value.slice weights ~dim:2 ~start:0 ~stop:1 in
+  let posterior = Value.stop_gradient (Value.div ratio total) in
+  let copy = Value.mul weight posterior in
+  let regular = Value.sub weight copy in
+  let n = (Value.dims weights).:(2) in
+  let parts : Value.t Nonempty_list.t =
+    if n = 1
+    then [ regular; copy ]
+    else [ regular; Value.slice weights ~dim:2 ~start:1 ~stop:n; copy ]
+  in
+  let weights = Value.concat parts ~dim:2 in
+  let gate_id = Value.broadcast (Value.of_i64 (I64.of_int (cls - 1))) ~dims:unit_column in
+  let targets = Value.concat [ labels; gate_id ] ~dim:2 in
+  let soft_cap = Option.some_if online 15. in
+  let loss =
+    (Fox_loss.Sparse.weighted_cross_entropy ~online ?soft_cap () [@fox])
+      ~targets
+      ~weights
+      logits
+  in
+  (* Moving [copy] of the label weight to the gate already subtracts [copy * diff]. Undo
+     this when subtracting the exact bonus. *)
+  let bonus = Value.sub (Value.mul weight (Value.log total)) (Value.mul copy diff) in
+  Value.sub loss (Value.mean bonus)
 ;;
 
 let%expect_test "copy mass is causal and stays within the current document" =
@@ -201,5 +261,25 @@ let%expect_test "the pointer gradient moves mass to earlier occurrences of the l
   let scores = twelfths scores in
   let logits = twelfths logits in
   print_s [%message (scores : int list list) (logits : int list list)];
-  [%expect {| ((scores ((0 0) (-1 1))) (logits ((2 -4 2) (-2 2 0)))) |}]
+  [%expect {| ((scores ((0 0) (-1 1))) (logits ((2 -4 2) (-2 2 0)))) |}];
+  let%fox joint
+    ~(scores : (Value.t[@shape [ 1; 2; 2 ]]))
+    (logits : (Value.t[@shape [ 1; 2; 3 ]]))
+    : (Value.t[@shape []])
+    =
+    let probability = (mass [@fox]) ~inputs ~observed:targets scores in
+    let labels = Value.reshape targets ~dims:[: 1; 2; 1 :] in
+    let weights =
+      Value.broadcast (Value.scalar_like logits 1.) ~dims:(Value.dims labels)
+    in
+    (joint_loss ~online:false [@fox]) ~probability ~labels ~weights logits
+  in
+  let ~value, ~gradient:(~scores, logits) =
+    Fox.jit ~result:`Host (Fox.grad_and_value joint) ~scores:(zeros 2) (zeros 3)
+  in
+  let loss = Float.round_decimal (Value.to_float_exn value) ~decimal_digits:6 in
+  let scores = twelfths scores in
+  let logits = twelfths logits in
+  print_s [%message (loss : float) (scores : int list list) (logits : int list list)];
+  [%expect {| ((loss 0.89588) (scores ((0 0) (-1 1))) (logits ((2 -4 2) (-2 2 0)))) |}]
 ;;

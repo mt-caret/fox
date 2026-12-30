@@ -29,3 +29,14 @@ val%fox bonus
   -> probability:(Value.t[@shape [ batch; time ]])
   -> (Value.t[@shape [ batch; time; classes ]])
   -> (Value.t[@shape []])
+
+(** Combine the first target and the gate into one weighted loss. [online] has the same
+    meaning as in [bonus]. Use only for first-order training. This holds the posterior
+    over the two predictions fixed during differentiation. *)
+val%fox joint_loss
+  :  online:(bool[@static])
+  -> probability:(Value.t[@shape [ batch; time ]])
+  -> labels:(Value.t[@shape [ batch; time; n ]])
+  -> weights:(Value.t[@shape [ batch; time; n ]])
+  -> (Value.t[@shape [ batch; time; classes ]])
+  -> (Value.t[@shape []])
