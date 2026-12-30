@@ -438,3 +438,32 @@ let%expect_test "fused layer normalization rejects unsupported backends and type
        (pass Forward))))
     |}]
 ;;
+
+let%expect_test "a checkpoint preserves the custom GELU derivative in a nonlinear loss" =
+  let%fox loss (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let y = Value.sub ((Fox_nn.gelu_tanh [@fox]) x) (Value.of_float 1e200) in
+    Value.mul y y
+  in
+  let show f =
+    let ~value, ~tangent =
+      Fox.jit
+        ~result:`Host
+        (Fox.jvp (Fox.grad f))
+        (Value.of_float 1e200)
+        ~tangents:(Value.of_float 1.)
+    in
+    print_s
+      [%message
+        "" ~d1:(Value.to_float_exn value : float) ~d2:(Value.to_float_exn tangent : float)]
+  in
+  show loss;
+  [%expect {|
+    ((d1 0)
+     (d2 2))
+    |}];
+  show (Fox.remat loss);
+  [%expect {|
+    ((d1 0)
+     (d2 2))
+    |}]
+;;
