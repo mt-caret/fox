@@ -7,7 +7,7 @@ let model = Network.create ~config ~seed:123
 
 let window =
   Tensor.indices
-    [: 1; 10; 3; 9; 5; 4; 3; 1; 9; 9; 5; 3; 4; 3; 9; 1; 10; 3; 5; 5; 4; 9; 4; 5 :]
+    [: 1; 10; 3; 9; 5; 4; 3; 1; 9; 9; 5; 3; 4; 4; 4; 4; 9; 3; 3; 4; 4; 4; 4; 9 :]
   |> Tensor.reshape ~dims:[: 2; 12 :]
   |> Value.of_tensor
 ;;
@@ -30,7 +30,7 @@ let norm model =
 ;;
 
 (* The reference values use a separate serial torch.autograd recurrence and separate
-   ragged inner sequences. The optimized path uses seven slots for eleven input bytes,
+   ragged inner sequences. The two rows retain seven and four chunks out of eleven bytes,
    spanning two state-space blocks per row. *)
 let%expect_test "a compact byte model and its end-to-end gradient" =
   let ~boundaries, ~required = plan model.outer tokens in
@@ -41,7 +41,7 @@ let%expect_test "a compact byte model and its end-to-end gradient" =
     ((boundaries
       (Tensor
        ((true false false true true false true true true false true)
-        (true true true true false false true false false true true))
+        (true false false false true true false true false false false))
        (dims (2 11)) (type_ Bool)))
      (slots 7))
     |}];
@@ -55,7 +55,7 @@ let%expect_test "a compact byte model and its end-to-end gradient" =
   let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) model in
   let loss = Value.to_float_exn value |> rounded in
   print_s [%message (loss : float) ~gradient_norm:(norm gradient : float)];
-  [%expect {| ((loss 5.58591) (gradient_norm 2.95117)) |}]
+  [%expect {| ((loss 5.57454) (gradient_norm 4.17933)) |}]
 ;;
 
 let%expect_test "changing the future and the slot count preserves prefix logits" =
