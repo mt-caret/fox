@@ -83,6 +83,12 @@ opam exec -- dune exec example/hnet/train.exe -- \
   -learning-rate 0.0006 -seed 1337 -capacity 160
 ```
 
+Use `-outer-layers` and `-outer-width` to vary the encoder and decoder
+together. The inner Transformer takes `-layers` and `-inner-width`.
+Its head depth stays fixed at the profile default (64 for medium).
+For example, `-outer-layers 1 -outer-width 192 -layers 8 -inner-width 512`
+uses one Mamba-2 layer per side around eight Transformer layers.
+
 For a flat Transformer, replace `-capacity 160` with one of the following.
 
 | Arguments | Layers | Width | Heads | Parameters | Match |
