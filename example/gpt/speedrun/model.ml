@@ -740,7 +740,7 @@ let%fox loss_and_peaks
     | true -> raw
     | false -> (cap [@fox]) raw
   in
-  let loss =
+  let standard () =
     match prediction with
     | None ->
       (match config.online_loss with
@@ -760,7 +760,7 @@ let%fox loss_and_peaks
   in
   let loss =
     match params.auxiliary.pointer with
-    | None -> loss
+    | None -> standard ()
     | Some head ->
       let observed =
         match classes with
@@ -770,19 +770,35 @@ let%fox loss_and_peaks
       let probability =
         (Copy_head.probability ~bf16:config.bf16 [@fox]) ~inputs ~observed head hidden
       in
-      let bonus =
-        (Copy_head.bonus ~online:config.online_loss [@fox]) ~targets ~probability logits
-      in
-      let bonus =
-        match prediction with
-        | None -> bonus
-        | Some schedule ->
-          let primary =
-            Value.slice schedule ~dim:0 ~start:0 ~stop:1 |> Value.reshape ~dims:[::]
-          in
-          Value.mul bonus primary
-      in
-      Value.sub loss bonus
+      (match config.online_loss, config.fp8_head with
+       | true, Round_gradients _ ->
+         let ~labels, ~weights =
+           match prediction with
+           | Some schedule -> (Prediction.align [@fox]) ~inputs ~targets ~schedule
+           | None ->
+             let dims = Iarray.set (Value.dims logits) 2 1 in
+             let labels = Value.reshape targets ~dims in
+             let weights = Value.broadcast (Value.scalar_like probability 1.) ~dims in
+             ~labels, ~weights
+         in
+         (Copy_head.joint_loss ~online:true [@fox]) ~probability ~labels ~weights logits
+       | false, _ | true, (Disabled | Straight_through) ->
+         let bonus =
+           (Copy_head.bonus ~online:config.online_loss [@fox])
+             ~targets
+             ~probability
+             logits
+         in
+         let bonus =
+           match prediction with
+           | None -> bonus
+           | Some schedule ->
+             let primary =
+               Value.slice schedule ~dim:0 ~start:0 ~stop:1 |> Value.reshape ~dims:[::]
+             in
+             Value.mul bonus primary
+         in
+         Value.sub (standard ()) bonus)
   in
   ~loss, ~peaks
 ;;
