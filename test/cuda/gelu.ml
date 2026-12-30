@@ -9,7 +9,59 @@ let%fox expand
   (Fox_nn.linear ~precision:`Highest () [@fox]) ~weight x |> (Fox_nn.gelu_tanh [@fox])
 ;;
 
+(* Cover every BF16 bit pattern. The odd stride also shows each possible cotangent once.
+   Use the ordinary small-array lowering as the reference. Expand on device, download only
+   the first row of either result. *)
+let check_exact client =
+  let%fox broadcast ~(rows : (int[@static])) (x : (Value.t[@shape [ 65536 ]]))
+    : (Value.t[@shape [ rows; 65536 ]])
+    =
+    Value.broadcast x ~dims:[: rows; 65536 :]
+  in
+  let%fox activate (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) = Value.gelu x in
+  let%fox row (x : (Value.t[@shape [ rows; 65536 ]])) : (Value.t[@shape [ 1; 65536 ]]) =
+    Value.slice x ~dim:0 ~start:0 ~stop:1
+  in
+  let first = Fox.jit ~client ~result:`Host row in
+  let vjp = Fox.jit ~client (Fox.vjp activate) in
+  let run ~rows =
+    let expand = Fox.jit ~client (broadcast ~rows) in
+    let init f =
+      Tensor.init Bfloat16 ~dims:[: 65536 :] ~f:(fun i -> Bfloat16.of_bits_exn (f i.:(0)))
+      |> Value.of_tensor
+      |> expand
+    in
+    let input = init Fn.id in
+    let cotangents = init (fun i -> ((i * 0x9e37) + 0x4071) land 0xffff) in
+    let ~value, ~cotangent = vjp input ~cotangents in
+    let read v = Value.to_typed_tensor_exn Bfloat16 (first v) in
+    let result = ~y:(read value), ~dx:(read cotangent) in
+    List.iter [ input; cotangents; value; cotangent ] ~f:Fox_jit.release;
+    result
+  in
+  let check name ~expected ~actual =
+    let bits = Bfloat16.to_bits in
+    let nan x = Float.is_nan (Bfloat16.to_float x) in
+    Tensor.Typed.iteri expected ~f:(fun index x ->
+      let y = Tensor.Typed.get actual index in
+      if bits x <> bits y && not (nan x && nan y)
+      then
+        raise_s
+          [%message
+            "CUDA GELU changed the result"
+              (name : string)
+              ~input_bits:(index.:(1) : int)
+              ~expected:(bits x : int)
+              ~actual:(bits y : int)])
+  in
+  let ~y:expected_y, ~dx:expected_dx = run ~rows:1 in
+  let ~y, ~dx = run ~rows:256 in
+  check "output" ~expected:expected_y ~actual:y;
+  check "pullback" ~expected:expected_dx ~actual:dx
+;;
+
 let run client =
+  check_exact client;
   (* With identity input and unit output cotangent, the weight gradient is exactly the
      derivative at each preactivation. In particular this checks the auxiliary output of
      cuBLASLt's GELU_AUX epilogue. *)

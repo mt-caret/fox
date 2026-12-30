@@ -83,6 +83,13 @@ on every backend.
 scalars. For example, `Tensor.Typed.F32.of_iarray [: #1.0s; #2.0s :]` builds
 a vector and `Value.of_f32 #1.0s` builds a scalar.
 
+For large Bfloat16 GELUs on CUDA compute capability 9.0 and later, the JIT can
+evaluate the error-function formula and its derivative terms once per possible
+input. The GPU builds a shared 384 KiB table for each execution. Looking up
+the result and the two derivative terms avoids keeping an extra activation
+per layer. Inputs or outputs fused with other pointwise operations, checkpoint
+replay, and the optional tanh approximation keep their usual lowering.
+
 Matrix products accept an optional XLA precision request. Use
 ``Value.matmul ~precision:`Highest x w`` for the highest available operand
 precision in the forward and backward passes. The default lets XLA choose

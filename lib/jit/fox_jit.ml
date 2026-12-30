@@ -335,7 +335,9 @@ let fused_attention qkv ~seed ~rate ~pass =
     A.backward call ~cotangent
 ;;
 
-let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+let lower ~client ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+  let cuda = is_cuda client in
+  let gelu = Gelu.prepare ~client ~builder expr in
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -553,7 +555,8 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
           (match kind with
            | Add -> Openxla.Op.add a b
            | Sub -> Openxla.Op.sub a b
-           | Mul -> Openxla.Op.mul a b
+           | Mul ->
+             Option.value_or_thunk (gelu ~env var) ~default:(fun () -> Openxla.Op.mul a b)
            | Div ->
              (* A rounded reciprocal can turn [x / x] into a value just below one and
                 amplify the error in the derivative at small [x]. *)
@@ -661,9 +664,9 @@ let all_valid builder ~replicas valid =
     X.eq (X.all_reduce_sum error) zero
 ;;
 
-let xla_subcomp ~cuda ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds =
+let xla_subcomp ~client ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds =
   let ops, shapes, valid =
-    lower ~cuda ~replicas expr arguments ~const_ops ~builder ~bounds
+    lower ~client ~replicas expr arguments ~const_ops ~builder ~bounds
   in
   let ops, shapes =
     match valid with
@@ -873,15 +876,7 @@ let build_computation
     |> List.map ~f:(fun alias -> { alias with parameter = physical alias.parameter })
   in
   let computation, out_shapes =
-    xla_subcomp
-      ~cuda:(is_cuda client)
-      ~replicas
-      ~aliases
-      expr
-      arguments
-      ~const_ops
-      ~builder
-      ~bounds
+    xla_subcomp ~client ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds
   in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
@@ -1458,7 +1453,7 @@ let lower_body
     |> Expr.Var.Map.of_alist_exn
   in
   let ops, _, valid =
-    lower ~cuda:(is_cuda client) ~replicas expr arguments ~const_ops ~builder ~bounds
+    lower ~client ~replicas expr arguments ~const_ops ~builder ~bounds
   in
   ops, valid
 ;;
