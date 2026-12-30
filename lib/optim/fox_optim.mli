@@ -130,8 +130,11 @@ module Make (Params : Treeable.S) :
 module Muon : sig
   (** Host scalars [momentum] and [weight_decay] fix the update rule. [weights],
       [velocity], [gradients] and [learning_rate] must be Float32. Initialize [velocity]
-      to zeros. Matrix products inside Polar Express use Bfloat16 operands. The step size
-      scales by [sqrt (max 1 (outputs / inputs))]. *)
+      to zeros. The step size scales by [sqrt (max 1 (outputs / inputs))].
+
+      Matrix products inside Polar Express use Bfloat16 operands. CUDA may keep extra
+      precision in the linear terms. Pass [--xla_allow_excess_precision=false] in
+      [XLA_FLAGS] to preserve intermediate casts throughout the computation. *)
   val%fox update
     :  momentum:(float[@static])
     -> weight_decay:(float[@static])

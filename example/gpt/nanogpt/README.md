@@ -338,6 +338,14 @@ It uses Nesterov momentum 0.95, decoupled weight decay 0.05 and five
 The iterations use Bfloat16 products even with `-float32`. Master weights,
 velocity, norm calculation and the final update stay in Float32.
 
+On CUDA, XLA can remove a Float32 → Bfloat16 → Float32 round trip.
+A matrix product then reads a rounded operand while the linear term
+added to that product can use the original Float32 value. This can
+change the training trajectory. To preserve the intermediate rounding,
+append `--xla_allow_excess_precision=false` to `XLA_FLAGS` before
+launching each worker. This setting affects the whole computation.
+CPU and GPU reductions can still round differently.
+
 AdamW still trains the tied token embedding and output head, positions
 and normalization gains. Both optimizers use the same warmup and cosine
 schedule relative to their own peaks. All gradients are averaged across
