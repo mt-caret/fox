@@ -236,14 +236,21 @@ let%fox finish
 
 let leaves state = Value_tree.flatten (State.tree_of_t state)
 
-let compile ?transfers ?donate ?(pack_scalars = false) ~client fn =
+let compile ?transfers ?donate ?check_indices ?(pack_scalars = false) ~client fn =
   if Openxla.Client.device_count client = 1
   then (
     let run =
-      Fox.jit_uncurried ?transfers ?donate ~client ~dispatch:`Async ~pack_scalars fn
+      Fox.jit_uncurried
+        ?transfers
+        ?donate
+        ?check_indices
+        ~client
+        ~dispatch:`Async
+        ~pack_scalars
+        fn
     in
     fun shards -> [: run shards.:(0) :])
-  else Fox.pmap ?transfers ?donate ~client ~dispatch:`Async fn
+  else Fox.pmap ?transfers ?donate ?check_indices ~client ~dispatch:`Async fn
 ;;
 
 let map_replicas ~client states ~f =
@@ -269,8 +276,8 @@ let%fox evaluate
   (objective ~config ~bf16 [@fox]) ?key:None weights windows |> Fox.Parallel.pmean
 ;;
 
-let make_evaluate ~client ~config ~bf16 =
-  let run = compile ~client (evaluate ~config ~bf16) in
+let make_evaluate ~client ~config ~bf16 ~check_indices =
+  let run = compile ~client ~check_indices (evaluate ~config ~bf16) in
   fun states ~batch ->
     map_replicas ~client states ~f:(fun state ~replica ->
       State.params state, batch ~replica)
@@ -280,6 +287,7 @@ let make_evaluate ~client ~config ~bf16 =
 
 let with_update
   ?transfers
+  ?check_indices
   ~preset
   ~client
   ~config
@@ -305,6 +313,7 @@ let with_update
     let run =
       compile
         ?transfers
+        ?check_indices
         ~client
         ~pack_scalars:true
         ~donate:(fun (state, _, _) -> leaves state)
@@ -324,6 +333,7 @@ let with_update
     let add =
       compile
         ?transfers
+        ?check_indices
         ~client
         ~donate:(fun (_, previous, _) -> Accumulator.leaves previous)
         (accumulate ~config ~bf16 ~microbatches)
@@ -509,7 +519,7 @@ let%expect_test "accumulated updates agree with full batches including both Adam
     in
     let uploads = Fox_jit.Transfers.uploaded_elements transfers in
     let downloads = Fox_jit.Transfers.downloaded_elements transfers in
-    let evaluate = make_evaluate ~client ~config ~bf16:false in
+    let evaluate = make_evaluate ~client ~config ~bf16:false ~check_indices:true in
     let loss = evaluate final ~batch:(batch ~batch_size:(4 / replicas) ~step:1) in
     let evaluation = Float.round_decimal ~decimal_digits:5 (Value.to_float_exn loss) in
     Fox_jit.release loss;
