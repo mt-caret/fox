@@ -62,16 +62,18 @@ let train
   ~peak
   ~seed
   ~log_every
+  ~eval_every
   ~eval_batches
   =
   if steps <= 0
      || log_every <= 0
+     || eval_every <= 0
      || bucket < 0
      || bucket > context
      || not Float.(is_finite peak && peak > 0.)
   then
     invalid_arg
-      "Expected positive steps, log interval and rate, and a bucket within the context";
+      "Expected positive steps, intervals and rate, and a bucket within the context";
   let started = now () in
   let bytes =
     match data with
@@ -109,7 +111,11 @@ let train
   in
   let state = ref initial in
   let evaluate = Fox.jit ~client ~result:`Host (Training.evaluate ~config) in
+  let training_s = ref 0. in
+  let eval_s = ref 0. in
+  let cached_s = ref 0. in
   let report step =
+    let before = now () in
     let weights = State.weights !state in
     let bpb = ref 0. in
     let retained = ref 0. in
@@ -118,12 +124,18 @@ let train
       bpb := !bpb +. loss;
       retained := !retained +. fraction);
     let count = Float.of_int eval_batches in
+    eval_s := !eval_s +. (now () -. before);
     printf
-      "step=%d elapsed_s=%.3f valid_bpb=%.5f valid_bytes_per_chunk=%.3f\n%!"
+      "step=%d elapsed_s=%.3f valid_bpb=%.5f valid_bytes_per_chunk=%.3f train_s=%.3f \
+       cached_s=%.3f train_bytes=%d\n\
+       %!"
       step
       (now () -. started)
       (!bpb /. count)
       (count /. !retained)
+      !training_s
+      !cached_s
+      (step * batch * context)
   in
   let with_plan = with_plan ~client ~config ~context ~bucket in
   let updates = Int.Table.create () in
@@ -133,8 +145,6 @@ let train
       ~donate:(fun (~boundaries:_, state, _, _) -> leaves state)
       (Training.step ~config ~slots)
   in
-  let training_s = ref 0. in
-  let cached_s = ref 0. in
   let train_bpb = ref 0. in
   let retained = ref 0. in
   let allocated = ref 0 in
@@ -187,11 +197,13 @@ let train
   Exn.protect
     ~finally:(fun () -> List.iter (leaves !state) ~f:Fox_jit.release)
     ~f:(fun () ->
+      let setup_s = now () -. started in
       report 0;
       for step = 1 to steps do
-        update step
+        update step;
+        if step % eval_every = 0 || step = steps then report step
       done;
-      report steps;
+      let wall_s = now () -. started in
       let n = Float.of_int steps in
       let specialized = Hashtbl.length updates in
       let bytes_per_s steps seconds =
@@ -201,16 +213,24 @@ let train
       in
       printf
         "wall_s=%.3f train_s=%.3f train_bytes_per_s=%.0f cached_bytes_per_s=%.0f \
-         first_uses=%d mean_train_bpb=%.4f bytes_per_chunk=%.3f allocated_fraction=%.4f\n\
+         first_uses=%d mean_train_bpb=%.4f bytes_per_chunk=%.3f allocated_fraction=%.4f \
+         train_bytes=%d wall_bytes_per_s=%.0f setup_s=%.3f eval_s=%.3f first_use_s=%.3f \
+         cached_s=%.3f\n\
          %!"
-        (now () -. started)
+        wall_s
         !training_s
         (bytes_per_s steps !training_s)
         (bytes_per_s (steps - specialized) !cached_s)
         specialized
         (!train_bpb /. n)
         (n /. !retained)
-        (Float.of_int !allocated /. (n *. Float.of_int context)))
+        (Float.of_int !allocated /. (n *. Float.of_int context))
+        (steps * batch * context)
+        (bytes_per_s steps wall_s)
+        setup_s
+        !eval_s
+        (!training_s -. !cached_s)
+        !cached_s)
 ;;
 
 let command =
@@ -250,6 +270,11 @@ let command =
     flag "-seed" (optional_with_default 1337 int) ~doc:"N Parameter and data seed"
   and log_every =
     flag "-log-every" (optional_with_default 50 int) ~doc:"N Print every N updates"
+  and eval_every =
+    flag
+      "-eval-every"
+      (optional int)
+      ~doc:"N Validate every N steps (default: ten intervals)"
   and eval_batches =
     flag "-eval-batches" (optional_with_default 4 int) ~doc:"N Fixed held-out batches"
   and bf16 = flag "-bf16" no_arg ~doc:" Use Bfloat16 operands for dense layers"
@@ -291,6 +316,7 @@ let command =
       ~peak
       ~seed
       ~log_every
+      ~eval_every:(Option.value eval_every ~default:((steps + 9) / 10))
       ~eval_batches
 ;;
 
