@@ -206,6 +206,34 @@ let%fox project_experts
     |> fun y -> Value.cast y Float32
 ;;
 
+let%fox routed
+  ~(k : (int[@static]))
+  ~(block_size : (int[@static]))
+  ~(bf16 : (bool[@static]))
+  ~(router : (Value.t[@shape [ width; experts ]]))
+  ~(down : (Value.t[@shape [ experts; middle; width ]]))
+  ~(gate_up : (Value.t[@shape [ experts; width; 2 * middle ]]))
+  (x : (Value.t[@shape [ batch; time; width ]]))
+  : output:(Value.t[@shape [ batch; time; width ]]) * balance:(Value.t[@shape []])
+  =
+  let experts = (Value.dims router).:(1) in
+  let middle = (Value.dims down).:(1) in
+  let ~weights, ~indices, ~balance =
+    (project ~bf16:false [@fox]) ~weight:router x |> (Moe.top_k ~k [@fox])
+  in
+  let ~blocks, ~expert_ids, ~order =
+    (Moe.dispatch ~experts ~block_size [@fox]) ~indices x
+  in
+  let linear = (project_experts ~bf16 [@fox]) ~expert_ids in
+  let output =
+    linear ~weight:gate_up blocks
+    |> (swiglu ~middle [@fox])
+    |> linear ~weight:down
+    |> (Moe.combine [@fox]) ~weights ~order
+  in
+  ~output, ~balance
+;;
+
 module Sparse = struct
   type t =
     { attention : Attention.t
@@ -243,19 +271,12 @@ module Sparse = struct
     in
     (* Concatenating the two shared SwiGLU hidden axes makes their sum one dense FFN. *)
     let shared = (Dense.forward ~bf16 [@fox]) shared normalized in
-    let ~weights, ~indices, ~balance =
-      (project ~bf16:false [@fox]) ~weight:router normalized
-      |> (Moe.top_k ~k:config.experts_per_token [@fox])
-    in
-    let ~blocks, ~expert_ids, ~order =
-      (Moe.dispatch ~experts:config.routed_experts ~block_size [@fox]) ~indices normalized
-    in
-    let linear = (project_experts ~bf16 [@fox]) ~expert_ids in
-    let routed =
-      linear ~weight:gate_up blocks
-      |> (swiglu ~middle:config.expert_width [@fox])
-      |> linear ~weight:down
-      |> (Moe.combine [@fox]) ~weights ~order
+    let ~output:routed, ~balance =
+      (routed ~k:config.experts_per_token ~block_size ~bf16 [@fox])
+        ~router
+        ~down
+        ~gate_up
+        normalized
     in
     ~output:(Value.add residual (Value.add shared routed)), ~balance
   ;;
@@ -326,6 +347,7 @@ let%fox forward
      || (Value.dims dense.down).:(0) <> config.dense_width
      || Iarray.exists blocks ~f:(fun block ->
        (Value.dims block.router).:(1) <> config.routed_experts
+       || (Value.dims block.down).:(1) <> config.expert_width
        || (Value.dims block.shared.down).:(0)
           <> config.shared_experts * config.expert_width)
   then invalid_arg "DeepSeekMoE: configuration and parameter shapes disagree";

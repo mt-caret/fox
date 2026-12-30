@@ -44,3 +44,37 @@
  (alias runtest-gpu)
  (action
   (run %{exe:train.exe} -cuda -bf16 -steps 64 -eval-iters 2 -check)))
+
+(executable
+ (name benchmark)
+ (modules benchmark)
+ (libraries
+  core
+  core_unix
+  core_unix.command_unix
+  deepseek_moe
+  fox
+  fox_core
+  fox_jit
+  fox_nn
+  fox_random
+  gpt
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(rule
+ (alias runtest)
+ (action
+  (run
+   %{exe:benchmark.exe}
+   -skewed
+   -batch-size
+   2
+   -time
+   5
+   -block-size
+   3
+   -iterations
+   1)))
