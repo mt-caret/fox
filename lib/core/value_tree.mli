@@ -28,6 +28,7 @@ module Def : sig
   val pair : t -> t -> t
   val get_exn : t -> string -> t
   val length : t -> int
+  val map : t -> f:(Shape.t -> Shape.t) -> t
   val flatten : t -> Shape.t list
 end
 

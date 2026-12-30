@@ -81,6 +81,7 @@ module Def = struct
   let get_exn = General.get_exn ~sexp_of_value:Shape.sexp_of_t
   let create tree = General.map tree ~f:Value0.shape
   let length = General.length
+  let map = General.map
   let flatten = flatten
 end
 

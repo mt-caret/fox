@@ -244,3 +244,23 @@ module Private : sig
     -> unit
     -> (init:'a -> Value.t -> carry:'a * outputs:Value.t) Staged.t
 end
+
+(** Run a fixed-length loop on all replicas. Supply one pair of initial carry and stacked
+    inputs per local device. Every sequence has the same leading dimension. The step
+    receives a single slice of each sequence. Its carry must retain its tree, shapes and
+    types. The result pairs the final carry with all outputs stacked on the leading
+    dimension. Both dictionaries must store the carry as [fst] and the remaining tree as
+    [snd]. *)
+val pmap_scan
+  :  (module Treeable.S with type t = 'a * 'b)
+  -> (module Treeable.S with type t = 'a * 'c)
+  -> client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?check_indices:bool
+  -> ?dispatch:[ `Blocking | `Async ]
+  -> ?result:[ `Host | `Device ]
+  -> ?donate:('a -> Value.t list)
+  -> ?transfers:Transfers.t
+  -> f:('a * 'b -> 'a * 'c)
+  -> unit
+  -> (('a * 'b) iarray -> ('a * 'c) iarray) Staged.t

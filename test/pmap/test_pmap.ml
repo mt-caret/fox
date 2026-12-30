@@ -597,3 +597,114 @@ let%expect_test "a replica index needs a check only when the table has too few r
   require_does_raise (fun () -> run [: vector [ 1. ]; vector [ 2. ] :]);
   [%expect {| (Invalid_argument "Fox: index out of bounds") |}]
 ;;
+
+let%expect_test "one scan exchanges a pair of sequences and returns all step outputs" =
+  let%fox step
+    ~(carry : (Value.t[@shape []]))
+    ~(input : scale:(Value.t[@shape []]) * x:(Value.t[@shape []]))
+    : carry:(Value.t[@shape []])
+      * output:(total:(Value.t[@shape []]) * local_value:(Value.t[@shape []]))
+    =
+    let ~scale, ~x = input in
+    let local_value = Value.mul scale x in
+    let total = Fox.Parallel.psum local_value in
+    ~carry:(Value.add carry total), ~output:(~total, ~local_value)
+  in
+  let run = Fox.pmap_scan ~client ~result:`Host step in
+  let inputs ~init ~scale ~x =
+    ~init:(Value.of_float init), ~inputs:(~scale:(vector scale), ~x:(vector x))
+  in
+  let show shards =
+    Iarray.iter (run shards) ~f:(fun (~carry, ~outputs:(~total, ~local_value)) ->
+      print_s [%message (carry : Value.t) (total : Value.t) (local_value : Value.t)])
+  in
+  show
+    [: inputs ~init:1. ~scale:[ 2.; 3. ] ~x:[ 5.; 7. ]
+     ; inputs ~init:2. ~scale:[ 1.; 1. ] ~x:[ 1.; 2. ]
+    :];
+  [%expect
+    {|
+    ((carry (Tensor 35 Float))
+     (total (Tensor (11 23) (dims (2)) (type_ Float)))
+     (local_value (Tensor (10 21) (dims (2)) (type_ Float))))
+    ((carry (Tensor 36 Float))
+     (total (Tensor (11 23) (dims (2)) (type_ Float)))
+     (local_value (Tensor (1 2) (dims (2)) (type_ Float))))
+    |}];
+  show [: inputs ~init:7. ~scale:[] ~x:[]; inputs ~init:8. ~scale:[] ~x:[] :];
+  [%expect
+    {|
+    ((carry (Tensor 7 Float))
+     (total (Tensor ((dims (0))) (dims (0)) (type_ Float)))
+     (local_value (Tensor ((dims (0))) (dims (0)) (type_ Float))))
+    ((carry (Tensor 8 Float))
+     (total (Tensor ((dims (0))) (dims (0)) (type_ Float)))
+     (local_value (Tensor ((dims (0))) (dims (0)) (type_ Float))))
+    |}];
+  let uneven = inputs ~init:0. ~scale:[ 1. ] ~x:[ 0.; 1. ] in
+  require_does_raise (fun () -> show [: uneven; uneven :]);
+  [%expect
+    {| (Invalid_argument "Fox.pmap_scan: input sequences must have the same length") |}]
+;;
+
+let%expect_test "one donated carry per replica, even with several updates" =
+  let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+    : carry:(Value.t[@shape []]) * output:(Value.t[@shape []])
+    =
+    let next = Value.add carry (Fox.Parallel.pmean input) in
+    ~carry:next, ~output:carry
+  in
+  let transfers = Transfers.create () in
+  let run = Fox.pmap_scan ~client ~transfers ~donate:List.return ~dispatch:`Async step in
+  let first = Fox_jit.device_put_replicated (module Value) ~client (Value.of_float 5.) in
+  let outputs =
+    Iarray.mapi first ~f:(fun i init ->
+      ~init, ~inputs:(vector (if i = 0 then [ 1.; 2.; 3. ] else [ 3.; 4.; 5. ])))
+    |> run
+  in
+  print_s
+    [%message (Transfers.donations transfers : int) (Transfers.downloads transfers : int)];
+  [%expect
+    {|
+    (("Transfers.donations transfers" 2)
+     ("Transfers.downloads transfers" 0))
+    |}];
+  require_does_raise (fun () -> Value.to_tensor_exn first.:(0));
+  [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
+  Iarray.iter outputs ~f:(fun (~carry, ~outputs) ->
+    print_s [%message (carry : Value.t) (outputs : Value.t)];
+    Fox_jit.release carry;
+    Fox_jit.release outputs);
+  [%expect
+    {|
+    ((carry (Tensor 14 Float))
+     (outputs (Tensor (5 7 10) (dims (3)) (type_ Float))))
+    ((carry (Tensor 14 Float))
+     (outputs (Tensor (5 7 10) (dims (3)) (type_ Float))))
+    |}]
+;;
+
+let%expect_test "a valid initial index can go out of bounds on one replica mid-loop" =
+  let table = vector [ 2.; 7. ] in
+  let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+    : carry:(Value.t[@shape []]) * output:(Value.t[@shape []])
+    =
+    ~carry:input, ~output:(Value.gather table ~dim:0 ~indices:carry)
+  in
+  let run = Fox.pmap_scan ~client ~result:`Host step in
+  let shard ids =
+    ~init:(Value.of_tensor (Tensor.of_lit Int64 0L)), ~inputs:(Value.indices ids)
+  in
+  let good = shard [: 0; 1; 1 :] in
+  require_does_raise (fun () -> run [: good; shard [: 2; 0; 1 :] :]);
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  Iarray.iter
+    (run [: good; shard [: 1; 0; 2 :] :])
+    ~f:(fun (~carry, ~outputs) ->
+      print_s [%message (carry : Value.t) (outputs : Value.t)]);
+  [%expect
+    {|
+    ((carry (Tensor 1 Int64)) (outputs (Tensor (2 2 7) (dims (3)) (type_ Float))))
+    ((carry (Tensor 2 Int64)) (outputs (Tensor (2 7 2) (dims (3)) (type_ Float))))
+    |}]
+;;

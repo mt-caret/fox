@@ -389,3 +389,49 @@ let scan
     ()
   |> Staged.unstage
 ;;
+
+let pmap_scan
+  (type a b c)
+  ~client
+  ?print_hlo
+  ?check_indices
+  ?dispatch
+  ?result
+  ?donate
+  ?transfers
+  (step : ((carry:a * input:b) -> carry:a * output:c, _, _, _) Fn.descriptor)
+  =
+  let input =
+    Spec.map
+      (Fn.input step)
+      ~f:(fun (~carry, ~input) -> carry, input)
+      ~f_inverse:(fun (carry, input) -> ~carry, ~input)
+  in
+  let output =
+    Spec.map
+      (Fn.output step)
+      ~f:(fun (~carry, ~output) -> carry, output)
+      ~f_inverse:(fun (carry, output) -> ~carry, ~output)
+  in
+  let run =
+    Fox_jit.pmap_scan
+      (Spec.treeable input)
+      (Spec.treeable output)
+      ~client
+      ?print_hlo
+      ?check_indices
+      ?dispatch
+      ?result
+      ?donate
+      ?transfers
+      ~f:(fun (carry, input) ->
+        let ~carry, ~output = Fn.call step (~carry, ~input) in
+        carry, output)
+      ()
+    |> Staged.unstage
+  in
+  fun shards ->
+    Iarray.map shards ~f:(fun (~init, ~inputs) -> init, inputs)
+    |> run
+    |> Iarray.map ~f:(fun (carry, outputs) -> ~carry, ~outputs)
+;;

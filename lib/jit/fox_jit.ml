@@ -1288,6 +1288,50 @@ let replica_checks ~all_local (expr : Value.t Expr.t) ~bounds ~consts =
       inputs, !checked)
 ;;
 
+let per_replica
+  (type a)
+  (module In : Treeable.S with type t = a)
+  ~local_devices
+  ~donate
+  ~specialize
+  =
+  let traces = Hashtbl.create (module Value_tree.Def) in
+  Staged.stage (fun shards ->
+    let count = Iarray.length shards in
+    if count <> local_devices
+    then
+      invalid_arg
+        [%string "Fox.pmap: expected %{local_devices#Int} local inputs, got %{count#Int}"];
+    let flatten input =
+      let tree = In.tree_of_t input in
+      let values = Value_tree.flatten tree in
+      ( ~def:(Value_tree.to_def tree)
+      , ~donors:(donor_positions ~inputs:values ~selected:(donate input))
+      , ~values )
+    in
+    let ~def, ~donors, ~values = flatten shards.:(0) in
+    let inputs =
+      Iarray.mapi shards ~f:(fun device shard ->
+        if device = 0
+        then values
+        else (
+          let ~def:other, ~donors:positions, ~values = flatten shard in
+          if Value_tree.Def.compare def other <> 0
+          then
+            raise_s
+              [%message
+                "Fox.pmap: input trees, shapes and types must agree"
+                  (device : int)
+                  ~expected:(def : Value_tree.Def.t)
+                  ~actual:(other : Value_tree.Def.t)];
+          if not ([%equal: int list] positions donors)
+          then invalid_arg "Fox.pmap: donate the same input positions on every replica";
+          values))
+    in
+    let run = Hashtbl.find_or_add traces def ~default:(fun () -> specialize def) in
+    run ~donors inputs)
+;;
+
 let pmap
   (type in_ out)
   (module In : Treeable_intf.S with type t = in_)
@@ -1306,7 +1350,6 @@ let pmap
   =
   let local_devices = Openxla.Client.local_device_count client in
   let replicas = Openxla.Client.device_count client in
-  let traces = Hashtbl.create (module Value_tree.Def) in
   let specialize in_tree_def =
     let expr, bounds =
       Fox_effect.Private.with_axis_size ~replicas ~f:(fun () ->
@@ -1361,40 +1404,7 @@ let pmap
       let outputs = run inputs in
       unpack_replicas (module Out) ~def:expr.out_tree_def outputs
   in
-  Staged.stage (fun shards ->
-    let count = Iarray.length shards in
-    if count <> local_devices
-    then
-      invalid_arg
-        [%string "Fox.pmap: expected %{local_devices#Int} local inputs, got %{count#Int}"];
-    let flatten input =
-      let tree = In.tree_of_t input in
-      let values = Value_tree.flatten tree in
-      ( ~def:(Value_tree.to_def tree)
-      , ~donors:(donor_positions ~inputs:values ~selected:(donate input))
-      , ~values )
-    in
-    let ~def, ~donors, ~values = flatten shards.:(0) in
-    let inputs =
-      Iarray.mapi shards ~f:(fun device shard ->
-        if device = 0
-        then values
-        else (
-          let ~def:other, ~donors:positions, ~values = flatten shard in
-          if Value_tree.Def.compare def other <> 0
-          then
-            raise_s
-              [%message
-                "Fox.pmap: input trees, shapes and types must agree"
-                  (device : int)
-                  ~expected:(def : Value_tree.Def.t)
-                  ~actual:(other : Value_tree.Def.t)];
-          if not ([%equal: int list] positions donors)
-          then invalid_arg "Fox.pmap: donate the same input positions on every replica";
-          values))
-    in
-    let run = Hashtbl.find_or_add traces def ~default:(fun () -> specialize def) in
-    run ~donors inputs)
+  per_replica (module In) ~local_devices ~donate ~specialize
 ;;
 
 let jit'
@@ -1424,37 +1434,180 @@ let jit'
     ()
 ;;
 
-include Control.Make (struct
-    let parameter builder ~index shape =
-      fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
-    ;;
+let control_parameter builder ~index shape =
+  fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
+;;
 
+let lower_body
+  ?client
+  ~replicas
+  builder
+  (expr : Value.t Expr.t)
+  ~bounds
+  ~arguments
+  ~captures
+  =
+  let pair var op = op, Expr.Var.shape var in
+  let arguments = List.map2_exn expr.parameters arguments ~f:pair in
+  let const_ops =
+    List.map2_exn (Map.keys expr.consts) captures ~f:(fun var op -> var, pair var op)
+    |> Expr.Var.Map.of_alist_exn
+  in
+  let ops, _, valid =
+    lower ~cuda:(is_cuda client) ~replicas expr arguments ~const_ops ~builder ~bounds
+  in
+  ops, valid
+;;
+
+include Control.Make (struct
+    let parameter = control_parameter
     let prepare = prepare_checked ~replicas:1
 
     let snapshot ?client ~transfers captures =
       with_snapshot ?client ~transfers (fun f -> List.map captures ~f)
     ;;
 
-    let lower ?client builder (expr : Value.t Expr.t) ~bounds ~arguments ~captures =
-      let pair var op = op, Expr.Var.shape var in
-      let arguments = List.map2_exn expr.parameters arguments ~f:pair in
-      let const_ops =
-        List.map2_exn (Map.keys expr.consts) captures ~f:(fun var op -> var, pair var op)
-        |> Expr.Var.Map.of_alist_exn
-      in
-      let ops, _, valid =
-        lower
-          ~cuda:(is_cuda client)
-          ~replicas:1
-          expr
-          arguments
-          ~const_ops
-          ~builder
-          ~bounds
-      in
-      ops, valid
-    ;;
+    let lower ?client = lower_body ?client ~replicas:1
   end)
+
+let scan_items sequences =
+  let module Def = Value_tree.Def in
+  let leading_axis (shape : Shape.t) =
+    if Iarray.is_empty shape.dims
+    then invalid_arg "Fox.pmap_scan: each input must have a leading axis";
+    shape.dims.:(0)
+  in
+  let steps =
+    match Def.flatten sequences with
+    | [] -> invalid_arg "Fox.pmap_scan: expected at least one input sequence"
+    | first :: _ -> leading_axis first
+  in
+  let items =
+    Def.map sequences ~f:(fun shape ->
+      if leading_axis shape <> steps
+      then invalid_arg "Fox.pmap_scan: input sequences must have the same length";
+      { shape with
+        dims = Iarray.sub shape.dims ~pos:1 ~len:(Iarray.length shape.dims - 1)
+      })
+  in
+  ~steps, ~items
+;;
+
+let pmap_scan
+  (type a b c)
+  (module In : Treeable.S with type t = a * b)
+  (module Out : Treeable.S with type t = a * c)
+  ~client
+  ?(print_hlo = false)
+  ?(check_indices = true)
+  ?(dispatch = `Blocking)
+  ?(result = `Device)
+  ?(donate = fun _ -> [])
+  ?(transfers = Transfers.create ())
+  ~f
+  ()
+  =
+  let module Def = Value_tree.Def in
+  let local_devices = Openxla.Client.local_device_count client in
+  let replicas = Openxla.Client.device_count client in
+  let specialize input_def =
+    let carry_def = Def.get_exn input_def "fst" in
+    let ~steps, ~items = scan_items (Def.get_exn input_def "snd") in
+    let trace (carry, item) =
+      let next, output = f (carry, item) in
+      (* Check the positions on distinct trace parameters. The same tensors may appear in
+         both parts of a particular invocation. *)
+      let first tree = Value_tree.get_exn tree "fst" |> Value_tree.flatten in
+      let before = In.tree_of_t (carry, item) |> first in
+      let after = Out.tree_of_t (carry, output) |> first in
+      if not (List.equal phys_equal before after)
+      then invalid_arg "Fox.pmap_scan: both step specs must put the carry first";
+      next, output
+    in
+    let expr =
+      Fox_effect.Private.with_axis_size ~replicas ~f:(fun () ->
+        build_expr
+          (module In)
+          (module Out)
+          ~f:trace
+          ~in_tree_def:(Def.pair carry_def items))
+    in
+    let next = Def.get_exn expr.out_tree_def "fst" in
+    if Def.compare next carry_def <> 0
+    then
+      raise_s
+        [%message
+          "Fox.pmap_scan: the step changed the carry"
+            ~before:(carry_def : Def.t)
+            ~after:(next : Def.t)];
+    let outputs = Def.get_exn expr.out_tree_def "snd" in
+    let def = Def.pair carry_def (Def.map outputs ~f:(Scan_loop.prepend steps)) in
+    let expr, bounds = prepare_checked ~replicas ~check_indices expr in
+    if Map.exists expr.consts ~f:is_device
+    then
+      invalid_arg "Fox.pmap_scan: pass device values as inputs instead of capturing them";
+    let captures = if steps = 0 then [] else Map.data expr.consts in
+    let consts = lazy (replicate ~client ~transfers captures) in
+    let module Donors = struct
+      type t = int list [@@deriving compare, hash, sexp_of]
+    end
+    in
+    let cache = Hashtbl.create (module Donors) in
+    let compile donors =
+      let main = Openxla.Builder.create "pmap_scan" in
+      let values, valid =
+        Scan_loop.lower
+          main
+          ~parameter:control_parameter
+          ~steps
+          ~carry:(Def.flatten carry_def)
+          ~items:(Def.flatten items)
+          ~outputs:(Def.flatten outputs)
+          ~captures:(List.map captures ~f:Value.shape)
+          ~step:(fun builder ~arguments ~captures ->
+            lower_body ~client ~replicas builder expr ~bounds ~arguments ~captures)
+      in
+      (* A valid initial carry says nothing about indices produced by later steps. Reduce
+         validity across replicas once, after the last iteration. *)
+      let valid = Option.map valid ~f:(all_valid main ~replicas) in
+      let checked = Option.is_some valid in
+      let out_shapes =
+        Def.flatten def
+        @ if checked then [ { Shape.dims = [::]; type_ = T Bool } ] else []
+      in
+      let aliases =
+        List.map donors ~f:(fun parameter ->
+          if parameter >= Def.length carry_def
+          then invalid_arg "Fox.pmap_scan: only the carry may be donated";
+          { Openxla.Computation.parameter; output = parameter })
+        |> Iarray.of_list
+      in
+      let computation =
+        Openxla.Computation.tuple_iarray
+          ~aliases
+          (Iarray.of_list (values @ Option.to_list valid))
+      in
+      if print_hlo
+      then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
+      Runtime.compile_replicated
+        ~client
+        ~dispatch
+        ~out_shapes
+        ~checked
+        ~donors
+        computation
+    in
+    fun ~donors inputs ->
+      let run = Hashtbl.find_or_add cache donors ~default:(fun () -> compile donors) in
+      run ~transfers ~result ~inputs ~consts:(Lazy.force consts)
+      |> unpack_replicas (module Out) ~def
+  in
+  per_replica
+    (module In)
+    ~local_devices
+    ~donate:(fun (state, _) -> donate state)
+    ~specialize
+;;
 
 module Private = struct
   let scan_pair = scan_pair
