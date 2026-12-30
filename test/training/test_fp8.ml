@@ -319,3 +319,83 @@ let%expect_test "zeroing saturated input derivatives preserves both endpoints an
   print_s [%sexp (tensor tangent : Tensor.t)];
   [%expect {| ((14)) |}]
 ;;
+
+let%expect_test "a single projection uses each device step and ignores invalid ones" =
+  let%fox project (input_step : (Value.t[@shape []])) : (Value.t[@shape [ 2; 1 ]]) =
+    let x = bf16 ~dims:[: 2; 1 :] [ 1.; 256. ] in
+    let weight = bf16 ~dims:[: 1; 1 :] [ 1. ] in
+    (Fox_nn.fp8_linear_step ~weight_scale:256. () [@fox]) ?bias:None ~input_step ~weight x
+  in
+  let run = Fox.jit ~result:`Host project in
+  let show step =
+    run (Value.of_float32 step) |> Value.to_tensor_exn |> [%sexp_of: Tensor.t] |> print_s
+  in
+  show 0.5s;
+  [%expect {|
+    ((1)
+     (224))
+    |}];
+  show 1.s;
+  [%expect {|
+    ((1)
+     (256))
+    |}];
+  show 0.s;
+  [%expect {|
+    ((1)
+     (256))
+    |}];
+  show (-1.s);
+  [%expect {|
+    ((1)
+     (256))
+    |}];
+  show Float32.nan;
+  [%expect {|
+    ((1)
+     (256))
+    |}];
+  show Float32.infinity;
+  [%expect {|
+    ((1)
+     (256))
+    |}]
+;;
+
+let%expect_test "calibration carries no tangent and the gradient scale must be valid" =
+  let%fox objective
+    ~(gradient_scale : (float[@static]))
+    ~(input_step : (Value.t[@shape []]))
+    ~(weight : (Value.t[@shape [ 1; 1 ]]))
+    (x : (Value.t[@shape [ 2; 1 ]]))
+    : (Value.t[@shape []])
+    =
+    let layer = Fox_nn.fp8_linear_step ~weight_scale:128. ~gradient_scale () in
+    let y = (layer [@fox]) ?bias:None ~input_step ~weight x in
+    Value.sum (Value.cast y Float32)
+  in
+  let x = bf16 ~dims:[: 2; 1 :] [ 1.; 256. ] in
+  let weight = bf16 ~dims:[: 1; 1 :] [ 2. ] in
+  let input_step = Value.of_float32 0.5s in
+  let run ~gradient_scale =
+    Fox.jit ~result:`Host (Fox.grad (objective ~gradient_scale)) ~input_step ~weight x
+  in
+  let ~input_step:ds, ~weight:dw, dx = run ~gradient_scale:1. in
+  let tensor = Value.to_tensor_exn in
+  print_s
+    [%message
+      "" ~ds:(tensor ds : Tensor.t) ~dx:(tensor dx : Tensor.t) ~dw:(tensor dw : Tensor.t)];
+  [%expect {|
+    ((ds 0)
+     (dx (
+       (2)
+       (2)))
+     (dw ((225))))
+    |}];
+  require_does_raise (fun () -> run ~gradient_scale:0.);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox_nn.fp8_linear: gradient_scale and its reciprocal must be positive finite Float32 values")
+    |}]
+;;
