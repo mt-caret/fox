@@ -51,6 +51,25 @@ let%expect_test "split and interleaved rotary embeddings group different pairs" 
   [%expect {| ((1 2 3 4) (-1.14264 1.92208 2.58568 4.27952)) |}]
 ;;
 
+let%expect_test "rotate the first pair clockwise and leave the second pair alone" =
+  let x = Tensor.of_list2_exn Float32 [ [ 1.s; 2.s; 3.s; 4.s ] ] |> Value.of_tensor in
+  let rotate = Fox.jit ~result:`Host (Fox_nn.Rotary.apply ~layout:`Split_half) in
+  let show offset =
+    let table = Fox_nn.Rotary.of_frequencies ~time:1 ~offset [: -1.s; 0.s :] in
+    let y = rotate table x |> Value.to_typed_tensor_exn Float32 in
+    let rounded =
+      Tensor.Typed.map Float y ~f:(fun x ->
+        Float.round_decimal ~decimal_digits:5 (Float32.to_float x))
+      |> Tensor.of_typed
+    in
+    print_s [%sexp (rounded : Tensor.t)]
+  in
+  show 0;
+  [%expect {| ((1 2 3 4)) |}];
+  show 1;
+  [%expect {| ((3.06472 2 0.77944 4)) |}]
+;;
+
 let%test_unit "rotary offsets match a full table and preserve the squared norm gradient" =
   let table = Fox_nn.Rotary.create ~offset:37 ~time:3 ~depth:16 () in
   let full = Fox_nn.Rotary.create ~time:40 ~depth:16 () in
