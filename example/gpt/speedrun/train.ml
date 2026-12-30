@@ -19,6 +19,7 @@ let mean_and_release values =
 
 let run
   ~architecture
+  ~width
   ~tiny
   ~bias
   ~copy_head
@@ -74,6 +75,15 @@ let run
   let base =
     if tiny && copy_head then { base with vocabulary = base.vocabulary + 1 } else base
   in
+  let width = Option.value width ~default:base.width in
+  if width <= 0 || width % base.depth <> 0
+  then
+    raise_s
+      [%message
+        "Expected positive -width divisible by head depth"
+          (width : int)
+          (base.depth : int)];
+  let base = { base with width } in
   let config =
     match architecture with
     | "default" -> base
@@ -266,12 +276,15 @@ let run
         Iarray.fold (Value.dims value) ~init:1 ~f:Int.( * ))
     in
     printf
-      "architecture=%s mlps=%d attention=%d narrowed=%d parameters=%d\n%!"
+      "architecture=%s mlps=%d attention=%d narrowed=%d parameters=%d width=%d heads=%d\n\
+       %!"
       architecture
       config.layers
       (Model.Config.attention_count config)
       (Model.Config.narrow_count config)
-      parameters;
+      parameters
+      width
+      (width / config.depth);
     let init =
       Fox.pmap ~client (State.create ~optimizer ~lagged:(lagged && fp8_updates > 0))
     in
@@ -399,6 +412,13 @@ let command =
          "-architecture"
          (optional_with_default "default" string)
          ~doc:"NAME default, dense11, seven or mixed"
+     and width =
+       flag
+         "-width"
+         (optional int)
+         ~doc:
+           "N Residual width in multiples of 128 (default 768), or 8 with -tiny (default \
+            16)"
      and tiny = flag "-tiny" no_arg ~doc:" Run a small deterministic task"
      and bias =
        flag
@@ -500,6 +520,7 @@ let command =
      fun () ->
        run
          ~architecture
+         ~width
          ~tiny
          ~bias
          ~copy_head

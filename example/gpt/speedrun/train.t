@@ -161,6 +161,16 @@ Narrow attention in five of the blocks, keeping the same feed-forward widths.
   5 3.1605
   10 3.0112
 
+A 24-wide tiny decoder has three heads, including in its narrow blocks.
+The hidden projection in each feed-forward sublayer is 96-wide.
+
+  $ train 1 4 -architecture mixed -width 24
+  0 3.4657
+  5 3.0114
+  10 2.7924
+  $ grep '^architecture=' training.log
+  architecture=mixed mlps=11 attention=7 narrowed=5 parameters=63072 width=24 heads=3
+
 Supervise three horizons during early training. The initial validation
 still measures ordinary next-token cross entropy. Each replica receives
 the same weights at every step.
