@@ -438,7 +438,7 @@ let derive ~loc ~path:_ decl =
         let s = evar ~loc spec_name in
         let schema = [%expr [%e key], Fox.Spec.schema [%e s]] in
         let write =
-          [%expr [%e key], Fox.Spec.tree_of_t [%e s] [%e pexp_field ~loc [%expr x] label]]
+          [%expr Fox.Spec.tree_of_t [%e s] [%e pexp_field ~loc [%expr x] label]]
         in
         let read = label, [%expr Fox.Spec.field [%e s] tree [%e key]] in
         binding, schema, write, read)
@@ -446,14 +446,23 @@ let derive ~loc ~path:_ decl =
   in
   let bindings = List.map (fun (b, _, _, _) -> b) specs in
   let schemas = elist ~loc (List.map (fun (_, s, _, _) -> s) specs) in
-  let write = elist ~loc (List.map (fun (_, _, w, _) -> w) specs) in
+  let names =
+    elist ~loc (List.map (fun (field, _) -> estring ~loc field.pld_name.txt) fields)
+  in
+  let write =
+    Ppxlib_jane.Ast_builder.Default.pexp_array
+      ~loc
+      Immutable
+      (List.map (fun (_, _, w, _) -> w) specs)
+  in
   let read = pexp_record ~loc (List.map (fun (_, _, _, r) -> r) specs) None in
   let expr =
     [%expr
       let module T = struct
         type nonrec t = t
 
-        let tree_of_t (x : t) = Fox.Spec.node [%e write]
+        let record = Fox.Spec.record [%e names]
+        let tree_of_t (x : t) = record [%e write]
         let t_of_tree tree : t = [%e read]
       end
       in

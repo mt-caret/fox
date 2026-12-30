@@ -51,6 +51,10 @@ val map : 'a t -> f:('a -> 'b) -> f_inverse:('b -> 'a) -> 'b t
 (** Helpers used by [@@deriving fox]. *)
 val node : (string * Value_tree.t) list -> Value_tree.t
 
+(** Prepare the field positions once. The generated code supplies values in declaration
+    order. Children of the value tree remain sorted by name. *)
+val record : string list -> Value_tree.t iarray -> Value_tree.t
+
 val field : 'a t -> Value_tree.t -> string -> 'a
 
 (** Input axes and shape prefixes are bound afresh for each call. *)

@@ -92,6 +92,15 @@ let map (type a b) (t : a t) ~(f : a -> b) ~(f_inverse : b -> a) =
 ;;
 
 let node fields = Value_tree.node (String.Map.of_alist_exn fields)
+
+let record names =
+  let positions = List.mapi names ~f:(fun i name -> name, i) |> String.Map.of_alist_exn in
+  fun fields ->
+    if Iarray.length fields <> Map.length positions
+    then invalid_arg "Fox.Spec.record: wrong number of fields";
+    Value_tree.node (Map.map positions ~f:(Iarray.get fields))
+;;
+
 let field t tree name = t_of_tree t (Value_tree.get_exn tree name)
 
 type bindings =
