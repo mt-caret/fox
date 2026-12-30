@@ -86,6 +86,7 @@ let scalar x =
 
 let train
   ~cuda
+  ~size
   ~bf16
   ~fused_attention
   ~shakespeare
@@ -109,6 +110,12 @@ let train
   then invalid_arg "-dense does not use -ragged or -block-size";
   let routing = Model.Routing.of_flags ~cuda ~ragged ~block_size ~default:16 in
   let block_size = Model.Routing.block_size routing in
+  let ~name, ~create, ~default_peak =
+    match size with
+    | `Tiny -> ~name:"tiny", ~create:Model.Config.tiny, ~default_peak:0.003
+    | `Medium -> ~name:"medium", ~create:Model.Config.medium, ~default_peak:0.0006
+  in
+  let peak = Option.value peak ~default:default_peak in
   if List.exists [ steps; batch_size; block_size; eval_interval; eval_iters ] ~f:(fun i ->
        i <= 0)
      || not (Float.is_finite peak && Float.(peak > 0.))
@@ -122,7 +129,7 @@ let train
           Nano_data.batch data ~batch_size ~seed ~context ~split ~step )
     | false -> 32, patterns ~vocabulary:32 ~batch_size ~seed
   in
-  let config = { (Model.Config.tiny ~vocabulary) with fused_attention; dense_baseline } in
+  let config = { (create ~vocabulary) with fused_attention; dense_baseline } in
   let windows = windows ~context:config.context in
   let client = if cuda then Openxla.Client.gpu () else Openxla.Client.cpu () in
   let ~total, ~active = Model.Config.parameter_counts config in
@@ -132,9 +139,10 @@ let train
     | Some width -> sprintf "dense middle=%d" width
   in
   printf
-    "DeepSeekMoE tiny  %s  %s  total=%d active=%d batch=%d context=%d %s seed=%d bf16=%b \
-     fused_attention=%b\n\
+    "DeepSeekMoE %s  %s  %s  total=%d active=%d batch=%d context=%d %s seed=%d bf16=%b \
+     fused_attention=%b lr=%g\n\
      %!"
+    name
     (Openxla.Client.device_kind client)
     (if shakespeare then "Shakespeare" else "patterns")
     total
@@ -144,7 +152,8 @@ let train
     architecture
     seed
     bf16
-    fused_attention;
+    fused_attention
+    peak;
   let update =
     Fox.jit
       ~client
@@ -237,6 +246,17 @@ let command =
   Command.basic ~summary:"Train a small DeepSeekMoE decoder on a single device"
   @@
   let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Use the first CUDA device"
+  and size =
+    let size =
+      Arg_type.create (function
+        | "tiny" -> `Tiny
+        | "medium" -> `Medium
+        | _ -> invalid_arg "Expected tiny or medium")
+    in
+    flag
+      "-size"
+      (optional_with_default `Tiny size)
+      ~doc:"tiny|medium Model size (default tiny)"
   and bf16 = flag "-bf16" no_arg ~doc:" Compute projections with Bfloat16 operands"
   and shakespeare =
     flag "-shakespeare" no_arg ~doc:" Use Tiny Shakespeare instead of repeating patterns"
@@ -269,13 +289,14 @@ let command =
   and peak =
     flag
       "-learning-rate"
-      (optional_with_default 0.003 float)
-      ~doc:"RATE Peak learning rate"
+      (optional float)
+      ~doc:"RATE Peak learning rate (tiny 0.003, medium 0.0006)"
   and seed = flag "-seed" (optional_with_default 42 int) ~doc:"INT Model and data seed"
   and check = flag "-check" no_arg ~doc:" Require lower final validation cross-entropy" in
   fun () ->
     train
       ~cuda
+      ~size
       ~bf16
       ~fused_attention
       ~shakespeare

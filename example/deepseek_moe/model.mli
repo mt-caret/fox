@@ -38,6 +38,10 @@ module Config : sig
   (** Three layers, preserving the two shared and six of 64 routed experts. *)
   val tiny : vocabulary:int -> t
 
+  (** Three layers at a quarter of the reference width, preserving the 128 features per
+      head and the exact expert-to-model width ratio. *)
+  val medium : vocabulary:int -> t
+
   (** With [dense_baseline], replace each sparse layer's entire feed-forward path with one
       dense SwiGLU. Match either the selected or all experts including the router, rounded
       to the nearest 16 hidden units. *)

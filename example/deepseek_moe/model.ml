@@ -72,6 +72,19 @@ module Config = struct
     }
   ;;
 
+  let medium ~vocabulary =
+    { deepseek_moe_16b with
+      vocabulary
+    ; context = 128
+    ; layers = 3
+    ; width = 512
+    ; heads = 4
+    ; dense_width = 2736
+    ; expert_width = 352
+    ; init_std = 0.012
+    }
+  ;;
+
   let validate t =
     if t.vocabulary <= 0
        || t.context <= 0
