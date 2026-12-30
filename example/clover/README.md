@@ -79,6 +79,14 @@ The weights, gradients and moments stay on the devices. Validation uses one
 fixed microbatch per replica. Rates include sampling and synchronized updates.
 The first update includes compilation. The rate excludes validation and checkpoint I/O.
 
+For new runs, `-device-init` sends the same scalar key to every replica.
+Each replica creates its Float32 weights and zero moments locally. With
+`-shard-optimizer` it allocates only its part of each moment. This saves
+about 45 GiB of host tensors in the reference configuration. The device
+sampler uses a different Gaussian stream from the default host initializer.
+Keep this option fixed when comparing two training runs. A resumed checkpoint
+always supplies the saved weights and moments through the host path.
+
 For the reference model size, start with a single Bfloat16 update on a machine
 with enough memory. The weights and two Adam moments alone take about 45 GiB
 per process on the host. Training also requires device space for the gradients,
@@ -87,7 +95,7 @@ activations and compiled programs.
 ```sh
 dune exec example/clover/run/train.exe -- -preset reference -data /path/to/climbmix \
   -devices 0,1,2,3 -precision bfloat16 -fused-attention -online-loss -remat \
-  -shard-optimizer -steps 1
+  -shard-optimizer -device-init -steps 1
 ```
 
 Use `-devices 0,1,2,3,4,5,6,7` for the original eight-way split. For

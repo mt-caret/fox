@@ -76,6 +76,7 @@ let loop
 
 let train
   ~client
+  ~device_init
   ~recipe
   ~data
   ~precision
@@ -108,11 +109,19 @@ let train
   let execution : Clover_model.Execution.t =
     { precision = Precision.model precision; fused_attention; checkpoint = remat }
   in
-  let initial = Step.initial ~recipe ~seed in
-  let ~step:start, ~seed, ~state =
+  let ~step:start, ~seed, ~initialization =
     match resume with
-    | None -> ~step:0, ~seed, ~state:initial
-    | Some path -> Fox_checkpoint.load_exn (module Step.State) ~path ~like:initial
+    | None ->
+      let initialization =
+        if device_init then Step.On_device else Step.Host (Step.initial ~recipe ~seed)
+      in
+      ~step:0, ~seed, ~initialization
+    | Some path ->
+      let like = Step.initial ~recipe ~seed in
+      let ~step, ~seed, ~state =
+        Fox_checkpoint.load_exn (module Step.State) ~path ~like
+      in
+      ~step, ~seed, ~initialization:(Step.Host state)
   in
   if start > steps then invalid_arg "-steps precedes the saved update";
   let int = Int64.of_int in
@@ -138,6 +147,7 @@ let train
      ; "online_loss", flag online_loss
      ; "remat", flag remat
      ; "shard_optimizer", flag shard_optimizer
+     ; "device_init", flag device_init
      ; "seed", int seed
      ; "start", int start
      ; "steps", int steps
@@ -152,7 +162,7 @@ let train
     ~data
     ~seed
     ~start
-    state
+    initialization
     ~f:(loop ~recipe ~primary ~start ~steps ~checkpoint)
 ;;
 
@@ -209,6 +219,11 @@ let command =
          no_arg
          ~doc:" Use the CUDA online cross-entropy kernel with Bfloat16"
      and remat = flag "-remat" no_arg ~doc:" Recompute each block during backpropagation"
+     and device_init =
+       flag
+         "-device-init"
+         no_arg
+         ~doc:" Initialize new weights and Adam state on the device"
      and shard_optimizer =
        flag "-shard-optimizer" no_arg ~doc:" Distribute the Adam moments over replicas"
      and checkpoint =
@@ -276,6 +291,7 @@ let command =
            ~f:(fun () ->
              train
                ~client
+               ~device_init
                ~recipe
                ~data
                ~precision
