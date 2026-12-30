@@ -1,8 +1,9 @@
 (library
  (name gpt)
- (modules model corpus device_state gpt_inputs test_gpt)
+ (modules model candidate_set corpus device_state gpt_inputs test_gpt)
  (libraries
   core
+  expect_test_helpers_core
   fox
   fox_core
   fox_jit

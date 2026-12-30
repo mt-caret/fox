@@ -2,6 +2,7 @@ open! Core
 open! Ox
 open! Fox_core
 open! Nano_model
+module Candidate_set = Gpt.Candidate_set
 
 module Opt =
   Fox_optim.Make_with_betas
