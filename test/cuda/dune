@@ -9,6 +9,7 @@
   fox_loss
   fox_random
   openxla
+  ox
   unboxed.float32)
  (preprocess
   (pps ppx_jane ppx_fox)))
