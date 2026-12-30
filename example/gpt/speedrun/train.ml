@@ -545,8 +545,7 @@ let command =
          "-fp8-attention-output"
          (optional mode)
          ~doc:"MODE Attention output projection"
-     and fp8_mlp =
-       flag "-fp8-mlp" (optional mode) ~doc:"MODE Ordinary MLP projections"
+     and fp8_mlp = flag "-fp8-mlp" (optional mode) ~doc:"MODE Ordinary MLP projections"
      and fp8_updates =
        flag
          "-fp8-updates"
