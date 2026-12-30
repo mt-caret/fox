@@ -1,7 +1,23 @@
+(library
+ (name training_launch)
+ (modules training_launch)
+ (libraries core expect_test_helpers_core ox)
+ (inline_tests)
+ (preprocess
+  (pps ppx_jane)))
+
 (executable
  (name train)
  (modules train)
- (libraries core core_unix.command_unix fox fox_core fox_jit openxla ox)
+ (libraries
+  core
+  core_unix.command_unix
+  fox
+  fox_core
+  fox_jit
+  openxla
+  ox
+  training_launch)
  (preprocess
   (pps ppx_jane ppx_fox)))
 
@@ -16,7 +32,8 @@
   fox_jit
   fox_optim
   openxla
-  ox)
+  ox
+  training_launch)
  (preprocess
   (pps ppx_jane ppx_fox)))
 

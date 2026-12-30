@@ -34,6 +34,7 @@
   nano_model
   nano_data
   openxla
-  ox)
+  ox
+  training_launch)
  (preprocess
   (pps ppx_jane ppx_fox)))

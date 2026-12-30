@@ -2,10 +2,13 @@
 
 Train the [character-level nanoGPT](https://github.com/karpathy/nanoGPT/blob/3adf61e154c3fe3fca428ad6bc3818b27a3b8291/config/train_shakespeare_char.py)
 from the Fox root after following the [CUDA setup](../../../README.md#device-values-and-cuda).
+Use its `ox` and `cuda_work` variables below. The wrapper supplies the CUDA
+libraries to the trainer and all its workers.
 
 ```sh
 opam exec -- dune build --profile release example/gpt/nanogpt/run/train.exe
-opam exec -- _build/default/example/gpt/nanogpt/run/train.exe -cuda -checkpoint best.fox
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- \
+  _build/default/example/gpt/nanogpt/run/train.exe -cuda -checkpoint best.fox
 ```
 
 The first run fetches the shared Tiny Shakespeare corpus. Omit the checkpoint
@@ -39,7 +42,8 @@ model. For example, on two GPUs run
 
 ```sh
 train=_build/default/example/gpt/nanogpt/run/train.exe
-opam exec -- openxla-run --devices 0,1 -- "$train" -distributed \
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- \
+  openxla-run --devices 0,1 -- "$train" -distributed \
   -fused-attention -fused-layer-norm -updates-per-call 10
 ```
 
@@ -66,21 +70,25 @@ into 32 per GPU.
 train=_build/default/example/gpt/nanogpt/run/train.exe
 
 # One process with two GPUs
-opam exec -- "$train" -devices 0,1 -steps 10 -eval-iters 2
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- "$train" -devices 0,1 -steps 10 -eval-iters 2
 
 # Two processes with one GPU each
-opam exec -- openxla-run --devices 0,1 -- "$train" -distributed -steps 10 -eval-iters 2
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- \
+  openxla-run --devices 0,1 -- "$train" -distributed -steps 10 -eval-iters 2
 ```
 
 With four GPUs, each of two workers can own two devices. The same global
 batch of 64 windows now gives each GPU 16 windows.
 
 ```bash
-opam exec -- openxla-run --devices 0,1,2,3 --devices-per-process 2 -- \
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- \
+  openxla-run --devices 0,1,2,3 --devices-per-process 2 -- \
   "$train" -distributed -steps 10 -eval-iters 2
 ```
 
-With `-distributed`, the trainer uses all GPUs assigned to that worker.
+When using `openxla-run`, pass `-distributed` to the trainer. Each worker uses all
+its assigned GPUs. The trainer checks the flag before loading data so separate
+workers cannot accidentally train independent models and save to the same path.
 The same flags work with `-openwebtext`. The global `-batch-size` must divide
 evenly among the GPUs. For example, `-batch-size 24 -gradient-accumulation-steps 20`
 on two GPUs gives each one 12 windows per microbatch and still trains on
@@ -172,7 +180,8 @@ read every loss and wait for completion at the end of each interval.
 ### Check the saved model
 
 ```sh
-opam exec -- _build/default/example/gpt/nanogpt/run/train.exe \
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- \
+  _build/default/example/gpt/nanogpt/run/train.exe \
   -cuda -resume best.fox -eval-only
 ```
 
@@ -192,7 +201,8 @@ For a short comparison, pass the same absolute path to the `corpus`
 directory to both implementations.
 
 ```sh
-opam exec -- _build/default/example/gpt/nanogpt/run/train.exe \
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- \
+  _build/default/example/gpt/nanogpt/run/train.exe \
   -cuda -openwebtext /absolute/path/to/corpus -steps 60 \
   -eval-interval 20 -eval-iters 3 -log-interval 2 \
   -fused-attention -fused-layer-norm -online-loss
