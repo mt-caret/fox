@@ -70,6 +70,35 @@ The counts include the separate input embeddings and output projection.
 `Model.Config.deepseek_moe_16b` gives the full dimensions. The Float32
 parameters alone need 61 GiB.
 
+## Compare training with dense layers
+
+Replace each sparse layer's router and experts with one dense SwiGLU.
+`-dense active` matches the parameter count used per token and
+`-dense total` matches the full parameter count, including the router
+in both budgets. Rounding hidden widths to multiples of 16 gives 279,104
+and 1,348,160 parameters in the tiny models. The embeddings, first
+layer, attention, optimizer, seed and validation batches stay the same.
+
+```sh
+opam exec -- dune build example/deepseek_moe/train.exe
+trainer=_build/default/example/deepseek_moe/train.exe
+export XLA_FLAGS="--xla_gpu_enable_triton_gemm=false"
+set -- -cuda -bf16 -fused-attention -shakespeare -steps 3000 -seed 42 \
+  -batch-size 32 -eval-interval 100 -eval-iters 16 -check
+"$trainer" "$@" -ragged
+"$trainer" "$@" -dense active
+"$trainer" "$@" -dense total
+```
+
+For each run, find the first evaluation whose `validation_ce` reaches
+the same target, measured in nats per character. `wall_s` includes
+initialization, compilation and evaluation. Cache the dataset before
+comparing wall time. `training_s` counts just the updates, and `steady_s`
+also excludes the first update. Divide seconds by 3,600 for GPU-hours
+on one device. The same-total comparison makes the feed-forward layers
+unusually wide to isolate the effect of routing at fixed model width and
+depth. Changing the width or depth could give a faster dense model.
+
 ## Exercise all 28 layers
 
 `full.exe` runs a short descent check at the original widths with a fixed

@@ -34,6 +34,7 @@ module Config = struct
     ; shared_experts : int
     ; routed_experts : int
     ; experts_per_token : int
+    ; dense_baseline : [ `Active | `Total ] option
     ; init_std : float
     ; fused_attention : bool
     ; checkpoint : bool
@@ -51,6 +52,7 @@ module Config = struct
     ; shared_experts = 2
     ; routed_experts = 64
     ; experts_per_token = 6
+    ; dense_baseline = None
     ; init_std = 0.006
     ; fused_attention = false
     ; checkpoint = false
@@ -87,6 +89,21 @@ module Config = struct
     then raise_s [%message "Invalid DeepSeekMoE configuration" (t : t)]
   ;;
 
+  let baseline_width t =
+    Option.map t.dense_baseline ~f:(fun budget ->
+      let routed =
+        match budget with
+        | `Active -> t.experts_per_token
+        | `Total -> t.routed_experts
+      in
+      (* A SwiGLU column uses three weights per model feature. Include the router in the
+         budget and round to the nearest multiple of 16 columns. *)
+      let per_feature =
+        (3 * t.expert_width * (t.shared_experts + routed)) + t.routed_experts
+      in
+      Int.max 1 ((per_feature + 24) / 48) * 16)
+  ;;
+
   let parameter_counts t =
     validate t;
     let common =
@@ -96,9 +113,15 @@ module Config = struct
       + (3 * t.width * t.dense_width)
     in
     let count routed =
-      let router = t.width * t.routed_experts in
-      let experts = 3 * t.width * t.expert_width * (t.shared_experts + routed) in
-      common + ((t.layers - 1) * (router + experts))
+      let feed_forward =
+        match baseline_width t with
+        | Some middle -> 3 * t.width * middle
+        | None ->
+          let router = t.width * t.routed_experts in
+          let experts = 3 * t.width * t.expert_width * (t.shared_experts + routed) in
+          router + experts
+      in
+      common + ((t.layers - 1) * feed_forward)
     in
     ~total:(count t.routed_experts), ~active:(count t.experts_per_token)
   ;;
@@ -236,6 +259,34 @@ module Dense = struct
   ;;
 end
 
+module Dense_layer = struct
+  type t =
+    { attention : Attention.t
+    ; dense : Dense.t
+    }
+  [@@deriving fox]
+
+  let create ~init config key ~middle =
+    { attention = Attention.create ~init config (Fox_random.fold_in key 0)
+    ; dense = Dense.create ~init config (Fox_random.fold_in key 1) ~middle
+    }
+  ;;
+
+  let%fox forward
+    ~(config : (Config.t[@static]))
+    ~(bf16 : (bool[@static]))
+    ~(positions : Rotary.t)
+    ({ attention; dense } : t)
+    (x : (Value.t[@shape [ batch; time; width ]]))
+    : (Value.t[@shape [ batch; time; width ]])
+    =
+    let ~residual, ~normalized =
+      (Attention.forward ~config ~bf16 [@fox]) ~positions attention x
+    in
+    Value.add residual ((Dense.forward ~bf16 [@fox]) dense normalized)
+  ;;
+end
+
 let%fox project_experts
   ~(routing : (Routing.t[@static]))
   ~(bf16 : (bool[@static]))
@@ -356,14 +407,17 @@ module By_layer (Layer : Treeable.S) = struct
 end
 
 module Blocks = By_layer (Sparse)
+module Dense_layers = By_layer (Dense_layer)
 
 let blocks_spec = Fox.Spec.tree (module Blocks)
+let dense_layers_spec = Fox.Spec.tree (module Dense_layers)
 
 type t =
   { tokens : Value.t [@shape [ vocabulary; width ]]
   ; attention : Attention.t
   ; dense : Dense.t
   ; blocks : (Blocks.t[@fox.spec blocks_spec])
+  ; dense_layers : (Dense_layers.t[@fox.spec dense_layers_spec])
   ; final_gain : Value.t [@shape [ width ]]
   ; head : Value.t [@shape [ width; vocabulary ]]
   }
@@ -435,12 +489,20 @@ let create_with ~init ~config ~seed =
   let key = Fox_random.key seed in
   let key i = Fox_random.fold_in key i in
   let w = config.width in
+  let layers create =
+    Iarray.init (config.layers - 1) ~f:(fun i -> create (key (i + 4)))
+  in
+  let ~blocks, ~dense_layers =
+    match Config.baseline_width config with
+    | None -> ~blocks:(layers (Sparse.create_with ~init config)), ~dense_layers:[::]
+    | Some middle ->
+      ~blocks:[::], ~dense_layers:(layers (Dense_layer.create ~init config ~middle))
+  in
   { tokens = weight init (key 0) 0 ~dims:[: config.vocabulary; w :]
   ; attention = Attention.create ~init config (key 1)
   ; dense = Dense.create ~init config (key 2) ~middle:config.dense_width
-  ; blocks =
-      Iarray.init (config.layers - 1) ~f:(fun i ->
-        Sparse.create_with ~init config (key (i + 4)))
+  ; blocks
+  ; dense_layers
   ; final_gain = init.gain w
   ; head = weight init (key 3) 0 ~dims:[: w; config.vocabulary :]
   }
@@ -489,7 +551,7 @@ let%fox forward
   ~(config : (Config.t[@static]))
   ~(routing : (Routing.t[@static]))
   ~(bf16 : (bool[@static]))
-  ({ tokens; attention; dense; blocks; final_gain; head } : t)
+  ({ tokens; attention; dense; blocks; dense_layers; final_gain; head } : t)
   (ids : (Value.t[@shape [ batch; time ]]))
   : logits:(Value.t[@shape [ batch; time; vocabulary ]]) * balance:(Value.t[@shape []])
   =
@@ -498,7 +560,16 @@ let%fox forward
   let time = dims.:(1) in
   if dims.:(0) = 0 || time = 0 || time > config.context
   then invalid_arg "DeepSeekMoE: expected nonempty sequences within the context length";
-  if Iarray.length blocks <> config.layers - 1
+  let matches =
+    match Config.baseline_width config with
+    | None -> Iarray.is_empty dense_layers && Iarray.length blocks = config.layers - 1
+    | Some middle ->
+      Iarray.is_empty blocks
+      && Iarray.length dense_layers = config.layers - 1
+      && Iarray.for_all dense_layers ~f:(fun layer ->
+        (Value.dims layer.dense.down).:(0) = middle)
+  in
+  if (not matches)
      || (not
            (Iarray.equal
               Int.equal
@@ -513,10 +584,17 @@ let%fox forward
   then invalid_arg "DeepSeekMoE: configuration and parameter shapes disagree";
   let positions = Rotary.create ~time ~depth:(config.width / config.heads) () in
   let x = (Fox_nn.embedding [@fox]) ~weight:tokens ids in
-  let ~residual, ~normalized =
-    (Attention.forward ~config ~bf16 [@fox]) ~positions attention x
+  let layer = Dense_layer.forward ~config ~bf16 in
+  let first = (layer [@fox]) ~positions { attention; dense } x in
+  let layer =
+    match config.checkpoint with
+    | true -> Fox.remat layer
+    | false -> layer
   in
-  let output = Value.add residual ((Dense.forward ~bf16 [@fox]) dense normalized) in
+  let output =
+    Iarray.fold dense_layers ~init:first ~f:(fun x params ->
+      (layer [@fox]) ~positions params x)
+  in
   let block = Sparse.forward ~config ~routing ~bf16 in
   let block =
     match config.checkpoint with

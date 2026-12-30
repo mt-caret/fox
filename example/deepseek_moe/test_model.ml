@@ -74,6 +74,35 @@ let ids xs =
   Tensor.indices xs |> Tensor.reshape ~dims:[: 1; Iarray.length xs :] |> Value.of_tensor
 ;;
 
+let%expect_test "dense controls replace the routed layers at matched parameter budgets" =
+  let report budget =
+    let config =
+      { (Model.Config.tiny ~vocabulary:65) with dense_baseline = Some budget }
+    in
+    let middle = Option.value_exn (Model.Config.baseline_width config) in
+    let ~total, ~active = Model.Config.parameter_counts config in
+    let params = Model.create ~config ~seed:415 in
+    let stored =
+      Model.tree_of_t params
+      |> Value_tree.flatten
+      |> List.sum (module Int) ~f:(fun x -> Iarray.fold (Value.dims x) ~init:1 ~f:( * ))
+    in
+    let evaluate = Model.evaluate ~config ~bf16:false ~routing:(Tiled 1) in
+    let batch = ids (Iarray.init (config.context + 1) ~f:Fn.id) in
+    let ~cross_entropy:_, ~balance = Fox.jit ~result:`Host evaluate params batch in
+    let balance = Value.to_float_exn balance in
+    print_s
+      [%message
+        (middle : int) (total : int) (active : int) (stored : int) (balance : float)]
+  in
+  report `Active;
+  [%expect
+    {| ((middle 400) (total 279104) (active 279104) (stored 279104) (balance 0)) |}];
+  report `Total;
+  [%expect
+    {| ((middle 3184) (total 1348160) (active 1348160) (stored 1348160) (balance 0)) |}]
+;;
+
 let%expect_test "cached projections track the Float32 SGD update" =
   let tensors state =
     Model.Training.tree_of_t state
