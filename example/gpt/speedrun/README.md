@@ -120,3 +120,11 @@ biases and gains occupy parameter and optimizer slots.
 Compare the three architectures with a common seed, optimizer, schedule,
 tokens per update and validation prefix. Check validation loss at equal
 elapsed time as well as equal training tokens.
+
+`-architecture mixed` keeps full 128-dimensional heads in blocks 3 and 9.
+Blocks 0, 1, 2, 5 and 7 use six 64-dimensional heads, full rotary coverage
+and a score scale of 0.13. Both configurations keep the 768-wide residual
+stream. This tests a variant of ANVIL2 within the packed cuDNN interface,
+where Q, K and V share a head dimension. ANVIL2 retains 128-dimensional
+values in blocks 0, 2 and 5. Fox stores each geometry in its own bank and
+keeps the output projections in their optimizer orientation.

@@ -10,7 +10,7 @@ module Config : sig
     ; depth : int
     ; vocabulary : int
     ; layers : int
-    ; attention_layers : [ `All | `At of int iarray ]
+    ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool
@@ -28,15 +28,29 @@ module Config : sig
       [attention_layers] are zero-based, strictly increasing and nonempty. *)
   val seven : t -> t
 
+  (** Halve the head depth for five of the seven attention sublayers. *)
+  val mixed : t -> t
+
   val attention_count : t -> int
+  val narrow_count : t -> int
 end
 
 (** Stack projections with common shapes for the optimizer. The attention bank holds
     interleaved Q, K and V, followed by all the output projections. Only layers with
     attention occupy slots in this bank. *)
 module Matrices : sig
+  module Narrow : sig
+    type t =
+      { qkv : Value.t [@shape [ 3 * narrow_layers; channels; width ]]
+      ; project : Value.t [@shape [ narrow_layers; width; channels ]]
+      }
+    [@@deriving fox]
+  end
+
   type t =
     { attention : Value.t [@shape [ attention_projections; width; width ]]
+    ; narrow :
+        (Narrow.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Narrow))])
     ; up : Value.t [@shape [ layers; 4 * width; width ]]
     ; down : Value.t [@shape [ layers; width; 4 * width ]]
     }
@@ -46,8 +60,18 @@ end
 (** Biases follow the same projection order as [Matrices]. The head bias is indexed by
     vocabulary ID. *)
 module Bias : sig
+  module Narrow : sig
+    type t =
+      { qkv : Value.t [@shape [ 3 * narrow_layers; channels ]]
+      ; project : Value.t [@shape [ narrow_layers; width ]]
+      }
+    [@@deriving fox]
+  end
+
   type t =
     { attention : Value.t [@shape [ attention_projections; width ]]
+    ; narrow :
+        (Narrow.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Narrow))])
     ; up : Value.t [@shape [ layers; 4 * width ]]
     ; down : Value.t [@shape [ layers; width ]]
     ; head : Value.t [@shape [ vocabulary ]]

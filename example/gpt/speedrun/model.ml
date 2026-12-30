@@ -8,7 +8,7 @@ module Config = struct
     ; depth : int
     ; vocabulary : int
     ; layers : int
-    ; attention_layers : [ `All | `At of int iarray ]
+    ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool
@@ -41,13 +41,45 @@ module Config = struct
 
   (* ANVIL2 removes block 7 of the original twelve. Its attention blocks 0, 1, 2, 3, 5, 8
      and 10 become the following compact indices. *)
-  let seven t = { t with layers = 11; attention_layers = `At [: 0; 1; 2; 3; 5; 7; 9 :] }
+  let seven t =
+    { t with
+      layers = 11
+    ; attention_layers = `At (Iarray.map [: 0; 1; 2; 3; 5; 7; 9 :] ~f:(fun i -> i, `Wide))
+    }
+  ;;
+
+  let mixed t =
+    { t with
+      layers = 11
+    ; attention_layers =
+        `At
+          [: 0, `Narrow
+           ; 1, `Narrow
+           ; 2, `Narrow
+           ; 3, `Wide
+           ; 5, `Narrow
+           ; 7, `Narrow
+           ; 9, `Wide
+          :]
+    }
+  ;;
 
   let attention_count t =
     match t.attention_layers with
     | `All -> t.layers
     | `At indices -> Iarray.length indices
   ;;
+
+  let narrow_count t =
+    match t.attention_layers with
+    | `All -> 0
+    | `At indices ->
+      Iarray.count indices ~f:(function
+        | _, `Narrow -> true
+        | _, `Wide -> false)
+  ;;
+
+  let wide_count t = attention_count t - narrow_count t
 
   let validate
     ({ width; depth; vocabulary; layers; attention_layers; fused; bf16; online_loss } as t)
@@ -65,35 +97,46 @@ module Config = struct
     match attention_layers with
     | `All -> ()
     | `At indices ->
-      if Iarray.is_empty indices then invalid_arg "Expected at least one attention layer";
-      Iarray.iteri indices ~f:(fun i layer ->
-        if layer < 0 || layer >= layers || (i > 0 && layer <= indices.:(i - 1))
-        then
-          raise_s
-            [%message
-              "Invalid attention layer order" (indices : int iarray) (layers : int)])
+      if wide_count t = 0
+      then invalid_arg "Expected at least one full-width attention layer";
+      Iarray.iteri indices ~f:(fun i (layer, _) ->
+        if layer < 0 || layer >= layers || (i > 0 && layer <= fst indices.:(i - 1))
+        then raise_s [%message "Invalid attention layer order" (t : t)])
   ;;
 
   (* Physical attention slots are dense. A feed-forward-only block uses neither a
      projection nor a normalization gain for attention. *)
   let schedule t =
-    let slots =
-      match t.attention_layers with
-      | `All -> Iarray.init t.layers ~f:Option.some
-      | `At indices ->
-        let slots = Array.create ~len:t.layers None in
-        Iarray.iteri indices ~f:(fun slot layer -> slots.(layer) <- Some slot);
-        Iarray.of_array slots
-    in
-    List.concat_mapi (Iarray.to_list slots) ~f:(fun layer -> function
-      | Some slot -> [ `Attention slot; `Mlp layer ]
+    let slots = Array.create ~len:t.layers None in
+    (match t.attention_layers with
+     | `All -> Array.iteri slots ~f:(fun i _ -> slots.(i) <- Some (`Wide i))
+     | `At indices ->
+       let wide, narrow =
+         Iarray.partition_map indices ~f:(function
+           | layer, `Wide -> First layer
+           | layer, `Narrow -> Second layer)
+       in
+       Iarray.iteri wide ~f:(fun slot i -> slots.(i) <- Some (`Wide slot));
+       Iarray.iteri narrow ~f:(fun slot i -> slots.(i) <- Some (`Narrow slot)));
+    List.concat_mapi (Array.to_list slots) ~f:(fun layer -> function
+      | Some slot -> [ slot; `Mlp layer ]
       | None -> [ `Mlp layer ])
   ;;
 end
 
 module Matrices = struct
+  module Narrow = struct
+    type t =
+      { qkv : Value.t [@shape [ 3 * narrow_layers; channels; width ]]
+      ; project : Value.t [@shape [ narrow_layers; width; channels ]]
+      }
+    [@@deriving fox]
+  end
+
   type t =
     { attention : Value.t [@shape [ attention_projections; width; width ]]
+    ; narrow :
+        (Narrow.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Narrow))])
     ; up : Value.t [@shape [ layers; 4 * width; width ]]
     ; down : Value.t [@shape [ layers; width; 4 * width ]]
     }
@@ -101,8 +144,18 @@ module Matrices = struct
 end
 
 module Bias = struct
+  module Narrow = struct
+    type t =
+      { qkv : Value.t [@shape [ 3 * narrow_layers; channels ]]
+      ; project : Value.t [@shape [ narrow_layers; width ]]
+      }
+    [@@deriving fox]
+  end
+
   type t =
     { attention : Value.t [@shape [ attention_projections; width ]]
+    ; narrow :
+        (Narrow.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Narrow))])
     ; up : Value.t [@shape [ layers; 4 * width ]]
     ; down : Value.t [@shape [ layers; width ]]
     ; head : Value.t [@shape [ vocabulary ]]
@@ -142,7 +195,9 @@ let create ~(config : Config.t) ~seed ~bias =
     =
     config
   in
-  let attention_layers = Config.attention_count config in
+  let attention_layers = Config.wide_count config in
+  let narrow_layers = Config.narrow_count config in
+  let channels = width / 2 in
   let key = Fox_random.key seed in
   let sample ~std ~dims stream =
     Fox_random.normal ~type_:Float32 ~std ~dims (Fox_random.fold_in key stream)
@@ -153,31 +208,48 @@ let create ~(config : Config.t) ~seed ~bias =
     let out = fill [: attention_layers; width; width :] 0.s in
     eval ~f:(fun () -> Value.concat [ qkv; out ] ~dim:0)
   in
+  let narrow =
+    if narrow_layers = 0
+    then None
+    else
+      Some
+        { Matrices.Narrow.qkv =
+            sample ~std ~dims:[: 3 * narrow_layers; channels; width :] 4
+        ; project = fill [: narrow_layers; width; channels :] 0.s
+        }
+  in
   let up = sample ~std ~dims:[: layers; 4 * width; width :] 2 in
   let down = fill [: layers; width; 4 * width :] 0.s in
   let embedding = sample ~std:1. ~dims:[: vocabulary; width :] 3 in
   let head = fill [: vocabulary; width :] 0.s in
-  let gains = fill [: layers + attention_layers + 2; width :] 1.s in
+  let gains = fill [: layers + attention_layers + narrow_layers + 2; width :] 1.s in
   let bias =
     match bias with
     | false -> None
     | true ->
       Some
         { Bias.attention = fill [: 4 * attention_layers; width :] 0.s
+        ; narrow =
+            Option.map narrow ~f:(fun _ ->
+              { Bias.Narrow.qkv = fill [: 3 * narrow_layers; channels :] 0.s
+              ; project = fill [: narrow_layers; width :] 0.s
+              })
         ; up = fill [: layers; 4 * width :] 0.s
         ; down = fill [: layers; width :] 0.s
         ; head = fill [: vocabulary :] 0.s
         }
   in
-  { matrices = { attention; up; down }; auxiliary = { embedding; head; gains; bias } }
+  { matrices = { attention; narrow; up; down }
+  ; auxiliary = { embedding; head; gains; bias }
+  }
 ;;
 
 (* Frequencies are negative for clockwise rotations. The remaining pairs carry content
    without any position dependence. *)
-let positions ~time ~depth =
+let positions ~time ~depth ~narrow =
   let frequencies =
     Iarray.init (depth / 2) ~f:(fun i ->
-      let count = depth / 4 in
+      let count = if narrow then depth / 2 else depth / 4 in
       if i >= count
       then 0.s
       else Float32.of_float Float.(-1. /. (1024. ** (of_int i /. of_int Int.(count - 1)))))
@@ -207,11 +279,12 @@ let%fox linear
 ;;
 
 let%fox attention
+  ~(narrow : (bool[@static]))
   ~(config : (Config.t[@static]))
   ?(bias : (Value.t[@shape [ width ]]) option)
-  ~(project : (Value.t[@shape [ width; width ]]))
+  ~(project : (Value.t[@shape [ width; channels ]]))
   (position : Fox_nn.Rotary.t)
-  (qkv : (Value.t[@shape [ batch; time; 3 * width ]]))
+  (qkv : (Value.t[@shape [ batch; time; 3 * channels ]]))
   : (Value.t[@shape [ batch; time; width ]])
   =
   let { Config.depth
@@ -227,11 +300,14 @@ let%fox attention
     config
   in
   let heads = width / depth in
+  let channels = (Value.dims project).:(1) in
+  let depth = if narrow then depth / 2 else depth in
+  let scale = if narrow then 0.13 else 0.12 in
   let dims = Value.dims qkv in
   let batch = dims.:(0) in
   let time = dims.:(1) in
   let split i =
-    Value.slice qkv ~dim:2 ~start:(i * width) ~stop:((i + 1) * width)
+    Value.slice qkv ~dim:2 ~start:(i * channels) ~stop:((i + 1) * channels)
     |> Value.reshape ~dims:[: batch; time; heads; depth :]
     |> Value.permute ~axes:[: 0; 2; 1; 3 :]
   in
@@ -241,7 +317,8 @@ let%fox attention
     |> (Fox_nn.Rotary.apply ~layout:`Split_half [@fox]) position
   in
   let query =
-    normalize (split 0) |> fun q -> Value.scale q (0.12 *. Float.sqrt (Float.of_int depth))
+    normalize (split 0)
+    |> fun q -> Value.scale q (scale *. Float.sqrt (Float.of_int depth))
   in
   let key = normalize (split 1) in
   let value = split 2 in
@@ -264,13 +341,13 @@ let%fox attention
       |> Value.permute ~axes:[: 0; 2; 1; 3 :]
       |> round
   in
-  Value.reshape y ~dims:[: batch; time; width :]
+  Value.reshape y ~dims:[: batch; time; channels :]
   |> (linear ~bf16 [@fox]) ?bias ~weight:project
 ;;
 
 let%fox features
   ~(config : (Config.t[@static]))
-  ({ matrices = { attention = projections; up; down }
+  ({ matrices = { attention = projections; narrow; up; down }
    ; auxiliary = { embedding; head = _; gains; bias }
    } :
     t)
@@ -290,10 +367,13 @@ let%fox features
     =
     config
   in
-  let attention_layers = Config.attention_count config in
+  let attention_layers = Config.wide_count config in
   let schedule = Config.schedule config in
   let time = (Value.dims ids).:(1) in
-  let positions = positions ~time ~depth in
+  let narrow_positions =
+    Option.map narrow ~f:(fun _ -> positions ~time ~depth:(depth / 2) ~narrow:true)
+  in
+  let positions = positions ~time ~depth ~narrow:false in
   let linear = linear ~bf16 [@fox] in
   let round = round_activation ~bf16 [@fox] in
   let slice ?(length = 1) x ~start ~dims =
@@ -319,7 +399,24 @@ let%fox features
       Option.map bias ~f:(fun b -> slice b.attention ~start:output ~dims:[: width :])
     in
     linear ?bias:qkv_bias ~weight:qkv x
-    |> (attention ~config [@fox]) ?bias:project_bias ~project positions
+    |> (attention ~config ~narrow:false [@fox]) ?bias:project_bias ~project positions
+  in
+  let attend_narrow i x =
+    let { Matrices.Narrow.qkv; project } = Option.value_exn narrow in
+    let positions = Option.value_exn narrow_positions in
+    let channels = width / 2 in
+    let qkv = slice qkv ~start:(3 * i) ~length:3 ~dims:[: 3 * channels; width :] in
+    let project = slice project ~start:i ~dims:[: width; channels :] in
+    let bias = Option.map bias ~f:(fun b -> Option.value_exn b.narrow) in
+    let qkv_bias =
+      Option.map bias ~f:(fun b ->
+        slice b.qkv ~start:(3 * i) ~length:3 ~dims:[: 3 * channels :])
+    in
+    let project_bias =
+      Option.map bias ~f:(fun b -> slice b.project ~start:i ~dims:[: width :])
+    in
+    linear ?bias:qkv_bias ~weight:qkv x
+    |> (attention ~config ~narrow:true [@fox]) ?bias:project_bias ~project positions
   in
   let mlp i x =
     let expand = slice up ~start:i ~dims:[: 4 * width; width :] in
@@ -338,7 +435,8 @@ let%fox features
     let normalized = norm (i + 1) x in
     let delta =
       match stage with
-      | `Attention slot -> attend slot normalized
+      | `Wide slot -> attend slot normalized
+      | `Narrow slot -> attend_narrow slot normalized
       | `Mlp layer -> mlp layer normalized
     in
     Value.add x delta)

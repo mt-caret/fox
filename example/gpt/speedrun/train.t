@@ -47,3 +47,15 @@ Eleven feed-forward blocks share the sequence with seven attention sublayers.
   0 3.4657
   5 3.2257
   10 3.1120
+
+Narrow attention in five of the blocks, keeping the same feed-forward widths.
+
+  $ train 1 4 -architecture mixed -optimizer normuon12 -record-rates -bias
+  0 3.4657
+  5 3.2257
+  10 3.1118
+
+  $ train 1 4 -architecture mixed
+  0 3.4657
+  5 3.1605
+  10 3.0112
