@@ -28,11 +28,14 @@ val%fox objective
   -> (Value.t[@shape []])
 
 (** Evaluate without dropout. [batch] supplies one shard for each local replica, indexed
-    by its global number. The result is the mean loss across all replicas. *)
+    by its global number. The result is the mean loss across all replicas. Use
+    [~check_indices:false] only if the sampler validates every token against the
+    configured vocabulary. *)
 val make_evaluate
   :  client:Openxla.Client.t
   -> config:Network.Config.t
   -> bf16:bool
+  -> check_indices:bool
   -> State.t iarray
   -> batch:(replica:int -> Value.t)
   -> Value.t
@@ -41,9 +44,11 @@ val make_evaluate
     update consumes the old states, returning their replacements and one global mean loss.
     [batch] draws one fresh window tensor per replica per microbatch. Replica numbers are
     global and start at zero. Microbatches count from one across updates. Run all updates
-    inside [f] so the gradient buffers can be released promptly. *)
+    inside [f] so the gradient buffers can be released promptly. [check_indices] defaults
+    to true and has the same precondition as in [make_evaluate]. *)
 val with_update
   :  ?transfers:Fox_jit.Transfers.t
+  -> ?check_indices:bool
   -> preset:Preset.t
   -> client:Openxla.Client.t
   -> config:Network.Config.t

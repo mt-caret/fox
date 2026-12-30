@@ -51,6 +51,12 @@ locally across microbatches. [The update](run/nano_step.ml) averages those
 gradients across GPUs **before** clipping and AdamW. Training and validation
 report mean losses across the same replicas.
 
+The sampler constructs Shakespeare IDs from the same alphabet as the embedding.
+For GPT-2 it checks every sampled ID, including each final target, before upload.
+The distributed trainer relies on these checks to skip a second synchronization
+per microbatch. If you replace the sampler, keep index checks enabled in
+[`train.ml`](run/train.ml) unless the replacement enforces the same bounds.
+
 All processes need the same corpus and, when resuming, the same checkpoint.
 Only process zero reports progress and writes checkpoints. Sampling preserves
 the original global windows. Dropout uses separate streams per replica.

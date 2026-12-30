@@ -162,7 +162,6 @@ let train
           (eval_interval : int)
           (eval_iters : int)];
   let state = ref (Fox_jit.device_put_replicated (module State) ~client state) in
-  let evaluate = make_evaluate ~client ~config ~bf16 in
   let batch ~seed ~split ~step ~replica =
     Nano_data.batch
       ~replicas
@@ -174,6 +173,11 @@ let train
       ~split
       ~step
   in
+  (* [Nano_data] constructs the alphabet or checks every sampled GPT-2 ID, including the
+     last target. The embedding and loss index the same vocabulary. All workers can
+     therefore omit a second, blocking collective check for every microbatch. *)
+  let check_indices = not distributed in
+  let evaluate = make_evaluate ~client ~config ~bf16 ~check_indices in
   let pending = Queue.create () in
   let submit loss ~f =
     Queue.enqueue pending loss;
@@ -228,6 +232,7 @@ let train
       if start < steps
       then
         with_update
+          ~check_indices
           ~preset
           ~client
           ~config
