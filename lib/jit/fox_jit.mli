@@ -217,6 +217,10 @@ val scan
   -> (init:'a -> Value.t -> carry:'a * outputs:Value.t) Staged.t
 
 module Private : sig
+  (** Accept host values or a buffer belonging to this client and local device. This only
+      checks placement, without retaining or reading a buffer. *)
+  val check_placement : client:Openxla.Client.t -> device:int -> Value.t -> unit
+
   (** [Fox.scan] already has a dictionary for the pair of carry and input. *)
   val scan_pair
     :  (module Treeable.S with type t = 'a * Value.t)

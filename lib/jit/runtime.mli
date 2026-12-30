@@ -23,6 +23,7 @@ val device_put
   -> Value.t
 
 val is_device : Value.t -> bool
+val check_placement : client:Openxla.Client.t -> device:int -> Value.t -> unit
 
 (** True only when an upload proves [0 <= i < size] for every index. *)
 val indices_in_bounds : Value.t -> size:int -> bool

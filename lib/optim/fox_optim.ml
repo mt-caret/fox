@@ -477,6 +477,12 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
       fun (states : State.t iarray) ->
         if Iarray.length states <> Openxla.Client.local_device_count client
         then invalid_arg "Fox_optim.Sharded.gather: expected one state per local device";
+        (* Local assembly skips pmap. Reading shards in the wrong order can move padding
+           into the middle of a checkpoint. *)
+        Iarray.iteri states ~f:(fun device state ->
+          State.tree_of_t state
+          |> Value_tree.flatten
+          |> List.iter ~f:(Fox_jit.Private.check_placement ~client ~device));
         let collect get =
           Iarray.to_list states
           |> List.map ~f:(fun state ->

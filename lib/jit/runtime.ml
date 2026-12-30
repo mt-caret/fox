@@ -178,16 +178,26 @@ let retry_allocation (f : unit -> 'a @ unique) : 'a @ unique =
   | x -> x
 ;;
 
-let prepare client ~device ~transfers value : Openxla.Buffer.t @ unique =
+let local_owner ~client ~device value =
   match Device.get value with
-  | Some owner ->
+  | None -> None
+  | Some owner as found ->
     if not (phys_equal client owner.client)
     then invalid_arg "Fox: device value belongs to a different OpenXLA client";
     if device <> owner.device
     then
       invalid_arg
         [%string "Fox: expected local device %{device#Int}, got %{owner.device#Int}"];
-    Device.retain owner
+    found
+;;
+
+let check_placement ~client ~device value =
+  ignore (local_owner ~client ~device value : Device.t option)
+;;
+
+let prepare client ~device ~transfers value : Openxla.Buffer.t @ unique =
+  match local_owner ~client ~device value with
+  | Some owner -> Device.retain owner
   | None ->
     let tensor = Value.to_tensor_exn value in
     let buffer = buffer_of_tensor client ~device tensor in
