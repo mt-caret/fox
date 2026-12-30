@@ -13,11 +13,21 @@ module Config : sig
     | Round_gradients of { scale : float }
   [@@deriving sexp_of]
 
+  (** Replace the MLPs at the listed zero-based [positions] with bias-free projections
+      through [factor * width] hidden units. Positions are strictly increasing and
+      [factor] is 1, 2 or 3. *)
+  type compact =
+    { positions : int iarray
+    ; factor : int
+    }
+  [@@deriving sexp_of]
+
   type t =
     { width : int
     ; depth : int
     ; vocabulary : int
     ; layers : int
+    ; compact : compact option
     ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
     ; fused : bool
     ; bf16 : bool
@@ -45,11 +55,15 @@ module Config : sig
 
   val attention_count : t -> int
   val narrow_count : t -> int
+
+  (** Number of ordinary, fourfold MLPs. Only these use FP8 calibration. *)
+  val ordinary_count : t -> int
 end
 
 (** Stack projections with common shapes for the optimizer. The attention bank holds
     interleaved Q, K and V, followed by all the output projections. Only layers with
-    attention occupy slots in this bank. *)
+    attention occupy slots in this bank. The optional compact bank stores expansions
+    first, then output projections in the same orientation. *)
 module Matrices : sig
   module Narrow : sig
     type t =
@@ -63,14 +77,18 @@ module Matrices : sig
     { attention : Value.t [@shape [ attention_projections; width; width ]]
     ; narrow :
         (Narrow.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Narrow))])
+    ; compact :
+        (Value.t option
+        [@fox.spec
+          Fox.Spec.option
+            (Fox.Spec.tensor [ Var "compact_matrices"; Var "hidden"; Var "width" ])])
     ; up : Value.t [@shape [ layers; 4 * width; width ]]
     ; down : Value.t [@shape [ layers; width; 4 * width ]]
     }
   [@@deriving fox]
 end
 
-(** Biases follow the same projection order as [Matrices]. The head bias is indexed by
-    vocabulary ID. *)
+(** Biases cover attention and ordinary MLPs. The head bias is indexed by vocabulary ID. *)
 module Bias : sig
   module Narrow : sig
     type t =
@@ -140,7 +158,7 @@ val%fox loss
   -> (Value.t[@shape []])
 
 (** Training with per-layer dequantization steps from the preceding update. [peaks]
-    contains the largest squared ReLU value per layer. Only [loss] has derivatives.
+    contains the largest squared ReLU value per ordinary MLP. Only [loss] has derivatives.
     Omitting [post_steps] keeps the usual FP8 or Bfloat16 projections and returns zeros
     for [peaks]. *)
 val%fox loss_and_peaks

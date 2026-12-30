@@ -210,3 +210,15 @@ microbatch with a full vocabulary, then switch to Bfloat16 at count three.
   loss 3.1877
   8 704 3
   loss 3.1593
+
+Train with every MLP compact. There are no ordinary projections or
+FP8 calibration slots to update.
+
+  $ ./train.exe -tiny -compact-mlp 0 -compact-mlp 1 -compact-factor 3 \
+  >   -batch 2 -context 8 -steps 8 -gap 4 -accumulation 2 \
+  >   -optimizer normuon12 -record-rates -bias -fp8-mlp full -fp8-lagged >compact.log
+  $ awk -F'[ =]' '/^compact_mlps/ {print} /^validation/ {printf "%d %.4f\n", $3, $5}' compact.log
+  compact_mlps=0,1 hidden=48
+  0 3.4657
+  4 3.2744
+  8 3.1810

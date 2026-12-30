@@ -49,7 +49,7 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
       |> Value.to_float_exn
       |> Float.round_decimal ~decimal_digits:4
     in
-    let { Model.matrices = { attention; narrow = _; up; down }
+    let { Model.matrices = { attention; narrow = _; compact = _; up; down }
         ; auxiliary = { embedding; head; gains; bias = _ }
         }
       =
@@ -349,4 +349,72 @@ let%expect_test "prediction masks respect document starts and sequence ends" =
     |}];
   show ~inputs:[ [ 1L ] ] ~targets:[ [ 0L ] ];
   [%expect {| ((labels (((0 0 0)))) (weights (((1 0 0))))) |}]
+;;
+
+let%expect_test "compact MLPs match dense MLPs with unused output columns zeroed" =
+  let full = { config with layers = 3 } in
+  let positions = [: 0; 2 :] in
+  let small = { full with compact = Some { positions; factor = 2 } } in
+  let create config = Model.create ~config ~seed:317 ~bias:false in
+  let matrix (p : Model.t) = Option.value_exn p.matrices.compact in
+  let slice x ~start ~stop = Value.slice x ~dim:0 ~start ~stop in
+  let ~dense, ~compact =
+    let dense = create full in
+    let compact = create small in
+    let down =
+      Fox_random.normal ~type_:Float32 ~std:0.02 ~dims:[: 2; 32; 16 :] (Fox_random.key 17)
+    in
+    eval ~f:(fun () ->
+      let up = slice (matrix compact) ~start:0 ~stop:2 in
+      let bank = Value.concat [ up; down ] ~dim:0 in
+      let compact =
+        { compact with matrices = { compact.matrices with compact = Some bank } }
+      in
+      let unused =
+        Value.broadcast (Value.of_float ~type_:Float32 0.) ~dims:(Value.dims down)
+      in
+      let down =
+        Value.concat [ down; unused ] ~dim:1
+        |> Value.transpose
+        |> Value.scatter_add ~dim:0 ~indices:(Value.indices positions) ~size:3
+      in
+      let dense = { dense with matrices = { dense.matrices with down } } in
+      ~dense, ~compact)
+  in
+  let run config p =
+    let%fox objective (p : Model.t) : (Value.t[@shape []]) =
+      (Model.features ~config [@fox]) p inputs |> Value.mean
+    in
+    Fox.jit ~result:`Host (Fox.grad_and_value objective) p
+  in
+  let ~value:expected, ~gradient:reference = run full dense in
+  let ~value, ~gradient = run small compact in
+  let close ~expected x =
+    Tensor.allclose (Value.to_tensor_exn expected) (Value.to_tensor_exn x)
+  in
+  print_s
+    [%message
+      ""
+        ~compact:(Value.dims (matrix compact) : int iarray)
+        ~ordinary:(Value.dims compact.matrices.up : int iarray)
+        ~matches:(close ~expected value : bool)];
+  [%expect {| ((compact (4 32 16)) (ordinary (1 64 16)) (matches true)) |}];
+  let expected =
+    eval ~f:(fun () ->
+      let select x =
+        Value.gather x ~dim:0 ~indices:(Value.indices positions)
+        |> Value.slice ~dim:1 ~start:0 ~stop:32
+      in
+      let up = select reference.matrices.up in
+      let down = select (Value.transpose reference.matrices.down) in
+      Value.concat [ up; down ] ~dim:0)
+  in
+  print_s
+    [%message
+      ""
+        ~projected:(close ~expected (matrix gradient) : bool)
+        ~embedding:
+          (close ~expected:reference.auxiliary.embedding gradient.auxiliary.embedding
+           : bool)];
+  [%expect {| ((projected true) (embedding true)) |}]
 ;;
