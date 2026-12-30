@@ -419,6 +419,14 @@ The sampler reserves the final slot for the copy gate and draws ordinary
 tokens for the rest. With multiple prediction horizons the mixture applies
 to the next token. Auxiliary predictions still use classifier scores.
 Validation uses all classes and the same pointer and context as training.
+
+For a Bfloat16 or FP8 training step, Fox splits the observed token's
+gradient between its vocabulary row and the copy gate according to how
+much each contributed to its probability. This gives one sparse
+classifier pullback. Holding the split fixed gives the correct first
+derivative and can change the last bits through rounding. Use
+`Model.loss` with ordinary Bfloat16 gradients for higher derivatives.
+
 The pointer materializes a square attention matrix per row, which can
 be expensive at long contexts. Compare time to a common validation loss.
 

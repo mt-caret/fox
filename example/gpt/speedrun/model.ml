@@ -825,6 +825,7 @@ let%fox forward
 
 let%fox loss_and_peaks
   ~(config : (Config.t[@static]))
+  ~(first_order : (bool[@static]))
   ?(post_steps : (Value.t[@shape [ layers ]]) option)
   ?(classes : (Value.t[@shape [ selected ]]) option)
   ?(log_inverse : (Value.t[@shape [ selected ]]) option)
@@ -886,8 +887,8 @@ let%fox loss_and_peaks
       let probability =
         (Copy_head.probability ~bf16:config.bf16 [@fox]) ~inputs ~observed head hidden
       in
-      (match config.online_loss, config.fp8_head with
-       | true, Round_gradients _ ->
+      (match config.online_loss && first_order with
+       | true ->
          let ~labels, ~weights =
            match prediction with
            | Some schedule -> (Prediction.align [@fox]) ~inputs ~targets ~schedule
@@ -899,7 +900,7 @@ let%fox loss_and_peaks
          in
          let raw = Option.map log_inverse ~f:(fun _ -> raw) in
          (Copy_head.joint_loss ~online [@fox]) ?raw ~probability ~labels ~weights logits
-       | false, _ | true, (Disabled | Straight_through) ->
+       | false ->
          let bonus = (Copy_head.bonus ~online [@fox]) ~targets ~probability logits in
          let bonus =
            match prediction with
@@ -924,8 +925,19 @@ let%fox loss
   ~(targets : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape []])
   =
+  (* Only a classifier that rounds its cotangents already requires first-order AD. *)
+  let first_order =
+    match config.fp8_head with
+    | Round_gradients _ -> true
+    | Disabled | Straight_through -> false
+  in
   let ~loss, ~peaks:_ =
-    (loss_and_peaks ~config [@fox]) ?classes ?prediction params ~inputs ~targets
+    (loss_and_peaks ~config ~first_order [@fox])
+      ?classes
+      ?prediction
+      params
+      ~inputs
+      ~targets
   in
   loss
 ;;

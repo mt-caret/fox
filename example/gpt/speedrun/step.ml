@@ -492,7 +492,7 @@ let%fox accumulate
       | Some { ids; targets } -> ~classes:(Some ids), ~targets
     in
     let ~loss, ~peaks =
-      (Model.loss_and_peaks ~config [@fox])
+      (Model.loss_and_peaks ~config ~first_order:true [@fox])
         ?post_steps
         ?classes
         ?log_inverse:input.log_inverse
