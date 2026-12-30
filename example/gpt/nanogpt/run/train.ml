@@ -25,6 +25,7 @@ let train
   ~cuda
   ~devices
   ~distributed
+  ~memory_fraction
   ~shard_optimizer
   ~bf16
   ~openwebtext
@@ -80,6 +81,8 @@ let train
   if eval_only && Option.is_some checkpoint
   then invalid_arg "-eval-only cannot save a checkpoint";
   let cuda = cuda || Option.is_some devices || distributed in
+  if Option.is_some memory_fraction && not cuda
+  then invalid_arg "-memory-fraction requires a GPU";
   if fused_attention && not (cuda && bf16)
   then invalid_arg "-fused-attention requires -cuda and Bfloat16 products";
   if bf16_residual && not bf16
@@ -92,9 +95,13 @@ let train
   let client =
     let devices = Option.map devices ~f:Iarray.of_list in
     if distributed
-    then Openxla.Client.distributed_gpus_from_env ?devices ()
+    then Openxla.Client.distributed_gpus_from_env ?devices ?memory_fraction ()
     else if cuda
-    then Openxla.Client.gpus ~devices:(Option.value devices ~default:[: 0 :]) ()
+    then
+      Openxla.Client.gpus
+        ~devices:(Option.value devices ~default:[: 0 :])
+        ?memory_fraction
+        ()
     else Openxla.Client.cpu ()
   in
   let replicas = Openxla.Client.device_count client in
@@ -209,6 +216,7 @@ let train
           (parameters : int)
           (seed : int)
           ~device:(Openxla.Client.device_kind client : string)
+          (memory_fraction : (float option[@sexp.option]))
           (replicas : int)
           ~local_replicas:(Openxla.Client.local_device_count client : int)
           (distributed : bool)
@@ -416,6 +424,11 @@ let command =
          (optional (Arg_type.comma_separated int))
          ~doc:"IDS Local GPUs, e.g. 0,1 (all assigned GPUs with -distributed)"
      and distributed = Training_launch.distributed
+     and memory_fraction =
+       flag
+         "-memory-fraction"
+         (optional float)
+         ~doc:"FRACTION Limit XLA to this share of each GPU's memory (0 < f <= 1)"
      and shard_optimizer =
        flag "-shard-optimizer" no_arg ~doc:" Divide AdamW moments across replicas"
      and fused_attention =
@@ -475,6 +488,7 @@ let command =
          ~cuda
          ~devices
          ~distributed
+         ~memory_fraction
          ~shard_optimizer
          ~bf16:(not float32)
          ~openwebtext

@@ -34,6 +34,12 @@ Triton kernels directly from [source](../../../lib/jit/kernels). The formulas
 are the same, but parallel sums can round differently. Reuse the flag when
 evaluating a saved model.
 
+By default XLA's allocator can grow to 75% of each GPU's memory.
+Use `-memory-fraction 0.5` to lower that limit on a shared GPU.
+On a dedicated GPU, `-memory-fraction 0.9` can make room for a larger
+microbatch. Leave space for the CUDA context and library allocations
+outside XLA's allocator.
+
 ## Run several updates per call
 
 With one microbatch per optimizer update, try `-updates-per-call 10`.
