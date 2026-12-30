@@ -414,6 +414,22 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
                  ~ct_env
                  var
                  (Value.select ~mask ~on_true:zero ~on_false:cotangent))
+          | Fused_qkv
+              { qkv = Value qkv
+              ; cos = Value cos
+              ; sin = Value sin
+              ; eps
+              ; query_scale
+              ; pass = `Tangent (Var var)
+              } ->
+            Value.For_backend.fused_qkv
+              (materialize qkv)
+              ~cos:(materialize cos)
+              ~sin:(materialize sin)
+              ~eps
+              ~query_scale
+              ~pass:(`Backward cotangent)
+            |> accum_gradient ~ct_env var
           | Fused_attention
               { qkv = Value qkv; seed = Value seed; rate; pass = `Tangent (Var var) } ->
             Value.For_backend.fused_attention
@@ -555,6 +571,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
           | All_gather _
           | Psum_scatter _
           | Online_log_softmax _
+          | Fused_qkv _
           | Fused_attention _
           | Fused_layer_norm _
           | Random_bits _

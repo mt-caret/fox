@@ -1017,6 +1017,7 @@ let eval_unchecked (op : t Op.t) =
     let out = Op.map op ~f:shape |> Op.infer_shape_exn in
     T (Typed.reshape t ~dims:out.dims)
   | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
+  | Fused_qkv _ -> invalid_arg "Fox.fused_qkv: requires a CUDA jit"
   | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
   | Fused_layer_norm { kind; input = _; weight = _; eps = _; pass = _ } ->
     Operators_intf.Layer_norm.requires_cuda kind

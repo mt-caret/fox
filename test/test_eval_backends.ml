@@ -174,6 +174,14 @@ module Op = struct
         ; replicas : int
         } [@quickcheck.do_not_generate]
     | Online_log_softmax of 'value [@quickcheck.do_not_generate]
+    | Fused_qkv of
+        { qkv : 'value
+        ; cos : 'value
+        ; sin : 'value
+        ; eps : float
+        ; query_scale : float
+        ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
+        } [@quickcheck.do_not_generate]
     | Fused_attention of
         { qkv : 'value
         ; seed : 'value
@@ -424,6 +432,7 @@ let op_generator ~values_by_shape =
     | All_gather _
     | Psum_scatter _
     | Online_log_softmax _
+    | Fused_qkv _
     | Fused_attention _
     | Fused_layer_norm _
     | Random_bits _ -> return None

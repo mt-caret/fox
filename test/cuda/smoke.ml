@@ -252,6 +252,7 @@ let () =
   Attention.run client;
   Gelu.run client;
   Layer_norm.run client;
+  Qkv.run client;
   Online_loss.run client;
   check_collectives client;
   check_highest client;

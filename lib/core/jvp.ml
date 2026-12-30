@@ -133,6 +133,18 @@ let handle t ~f =
     Some (dual_number t ~primal ~tangent |> Dual_number.to_value)
   in
   Fox_effect.Private.handle_jvp ~f ~custom ~handle:(fun op ->
+    (* Rotary tables are fixed model constants. A zero tangent constructed by [lift_value]
+       for captured tables is safe to ignore. An active tangent is not. *)
+    (match op with
+     | Op.Fused_qkv { qkv = _; cos; sin; eps = _; query_scale = _; pass = _ } ->
+       let active value =
+         match Value.coerce value ~type_id:Dual_number.type_id with
+         | Some x -> Id.equal t.id x.id
+         | None -> false
+       in
+       if active cos || active sin
+       then invalid_arg "Fox.fused_qkv: cannot differentiate rotary tables"
+     | _ -> ());
     let op = Op.map op ~f:(lift_value t ~operand:true) in
     (* Evaluate the primal first. If the caller catches an error, [linearize] must not
        record a tangent equation that replays the failed operation. *)
@@ -166,6 +178,17 @@ let handle t ~f =
             |> Value.broadcast ~dims:(Value.dims primal)
           in
           Value.sub dx mean)
+      | Fused_qkv { qkv; cos; sin; eps; query_scale; pass = `Forward } ->
+        Option.map qkv.tangent ~f:(fun dx ->
+          Value.For_backend.fused_qkv
+            qkv.primal
+            ~cos:cos.primal
+            ~sin:sin.primal
+            ~eps
+            ~query_scale
+            ~pass:(`Tangent dx))
+      | Fused_qkv _ ->
+        invalid_arg "Fox.fused_qkv: use rms_norm and Rotary.apply for higher derivatives"
       | Fused_attention { qkv; seed; rate; pass = `Forward } ->
         (* The CUDA primitive only supplies a pullback. Preserve the linear map as an
            equation and let reverse mode transpose it before lowering. *)
