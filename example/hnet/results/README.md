@@ -71,3 +71,41 @@ run_model 1339 -bucket 128
 run_model 1339 -model flat -layers 11
 run_model 1339 -model flat-narrow
 ```
+
+## Does packing the layers change the comparison?
+
+It closes some of the gap. The fastest H-Net run to reach 2 bits per
+byte still took 26 seconds longer than the 11-layer Transformer when
+comparing medians. The packed runs accumulate metrics on the GPU and
+store the weights for corresponding layers together. This reduces the
+number of parameter arrays from 106 to 34. A second variant also uses
+Bfloat16 products within each state-space block, keeping the recurrent
+state in Float32.
+
+| 160-slot H-Net | Final bits/byte | Seconds to target | Wall seconds | Seconds on first uses | Training bytes/s after first uses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original | 1.820 | 88.6 | 125.9 | 30.1 | 529,526 |
+| Packed | 1.825 | 67.8 | 96.9 | 16.9 | 685,351 |
+| Packed with Bfloat16 block products | 1.822 | 72.5 | 100.5 | 16.9 | 718,641 |
+
+[Each run](hprobe.csv) reached the target at the same evaluation,
+after 1,600 updates. [The validation curves](hprobe-curve.csv) show
+the preceding evaluation after 1,200. At the crossing, training
+alone took 54.8, 36.1 and 35.2 seconds respectively. Setup and validation
+varied enough to change the ordering of the two packed versions.
+Only those two used the same executable. Their timings were interleaved
+after the original four models had run. These results do not isolate
+the effect of packing from changes to metric collection and gradients.
+
+Use the same data, hardware and `run_model` function as above. Rebuild with
+[the packed trainer](https://github.com/mt-caret/fox/commit/802e00a27eacfd8d75173269f33fb996d8ce55bf)
+before running the following commands.
+
+```bash
+run_model 1337 -capacity 160
+run_model 1337 -capacity 160 -bf16-ssd
+run_model 1338 -capacity 160 -bf16-ssd
+run_model 1338 -capacity 160
+run_model 1339 -capacity 160
+run_model 1339 -capacity 160 -bf16-ssd
+```
