@@ -295,11 +295,24 @@ let%fox evaluate
   : (Value.t[@shape []])
   =
   let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
-  (* Only [Model.loss] includes the probability from the pointer. *)
-  match config.online_loss, params.auxiliary.pointer with
-  | true, _ | false, Some _ -> (Model.loss ~config [@fox]) params ~inputs ~targets
-  | false, None ->
-    (Model.forward ~config [@fox]) params inputs |> (relative_loss [@fox]) ~targets
+  match config.online_loss with
+  | true -> (Model.loss ~config [@fox]) params ~inputs ~targets
+  | false ->
+    let hidden = (Model.features ~config [@fox]) params inputs in
+    let logits = (Model.classify ~config [@fox]) params hidden in
+    let loss = (relative_loss [@fox]) ~targets logits in
+    (match params.auxiliary.pointer with
+     | None -> loss
+     | Some head ->
+       let probability =
+         (Copy_head.probability ~bf16:config.bf16 [@fox])
+           ~inputs
+           ~observed:targets
+           head
+           hidden
+       in
+       let bonus = (Copy_head.bonus ~online:false [@fox]) ~targets ~probability logits in
+       Value.sub loss bonus)
 ;;
 
 let%expect_test "a capped row with either extreme as the target" =

@@ -121,6 +121,14 @@ val%fox features
   -> (Value.t[@shape [ batch; time ]])
   -> (Value.t[@shape [ batch; time; width ]])
 
+(** Apply the output projection and smooth bound to the final hidden states. This lets the
+    copy head reuse the same activations as the classifier. *)
+val%fox classify
+  :  config:(Config.t[@static])
+  -> t
+  -> (Value.t[@shape [ batch; time; width ]])
+  -> (Value.t[@shape [ batch; time; vocabulary ]])
+
 (** Bounded Float32 logits for next-token prediction. The last axis covers the entire
     vocabulary, including padding. With a copy head this includes its gate, before
     redistributing the gate's mass. *)
