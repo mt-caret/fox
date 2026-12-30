@@ -1,6 +1,6 @@
 (library
  (name deepseek_moe)
- (modules corpus model test_model)
+ (modules baseline corpus model test_model)
  (inline_tests)
  (libraries
   core

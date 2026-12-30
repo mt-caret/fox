@@ -184,6 +184,39 @@ does not measure held-out quality or reproduce DeepSeek's pretraining.
 counts are cumulative for the update function. `resident_gib` measures
 live allocations between updates and excludes temporary workspaces.
 
+## Compare with dense Transformers at the full token budget
+
+`full.exe` accepts the same `-dense` controls as the character trainer.
+At 28 layers each run uses 4,096 tokens per window, the original 102,400
+token vocabulary and the same split, seed, precision and SGD settings.
+The active and total controls preserve the 2,048-wide attention and
+the dense first layer. Each replaces all subsequent feed-forward paths
+with a single dense SwiGLU. The wide control also triples attention
+width and uses the same feed-forward width in every layer.
+
+| Control | Model width | Later feed-forward width | Parameters |
+|---|---:|---:|---:|
+| `active` | 2,048 | 11,280 | 2,827,765,760 |
+| `total` | 2,048 | 92,944 | 16,374,843,392 |
+| `wide` | 6,144 | 21,104 | 16,378,189,824 |
+
+Use these commands only on a large CUDA device. Keeping the same number
+of active parameters is an approximate arithmetic match. The dense models
+read and update every weight even when matching the total parameter budget.
+Only the MoE accepts `-cache-experts`.
+
+```sh
+set -- -tokens /tmp/deepseek.ids -layers 28 -time 4096 -epoch -keep-activations
+"$full" "$@" -cache-experts
+"$full" "$@" -dense active
+"$full" "$@" -dense total
+"$full" "$@" -dense wide
+```
+
+For a smaller rehearsal, `-layers 2` works with `active` and `total`.
+Use at least `-layers 4` with `wide`, since its vocabulary and attention
+matrices alone exceed the two- and three-layer parameter budgets.
+
 ## Measure held-out loss
 
 Use `-epoch` in place of `-steps` to train on consecutive windows and
