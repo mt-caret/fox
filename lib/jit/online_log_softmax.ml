@@ -4,6 +4,10 @@ module X = Openxla.Op
 module Shape = Openxla.Shape
 
 let lower input =
+  (* Both consumers must see the same rounded logits. Otherwise XLA can remove a Float32
+     -> Bfloat16 -> Float32 cast on the subtraction path while the row statistics kernel
+     still receives Bfloat16. A one-class loss can go negative. *)
+  let input = X.optimization_barrier input in
   let shape = X.shape input in
   let dims = Shape.dims_iarray shape in
   let width = Iarray.last_exn dims in

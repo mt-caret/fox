@@ -119,3 +119,17 @@ Narrow attention in five of the blocks, keeping the same feed-forward widths.
   0 3.4657
   5 3.1605
   10 3.0112
+
+Supervise three horizons during early training. The initial validation
+still measures ordinary next-token cross entropy. Each replica receives
+the same weights at every step.
+
+  $ train 1 4 -mtp-schedule-steps 10
+  0 3.4657
+  5 3.1845
+  10 3.0272
+
+  $ train 2 2 -mtp-schedule-steps 10
+  0 3.4657
+  5 3.1845
+  10 3.0272
