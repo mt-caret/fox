@@ -12,7 +12,32 @@ type t =
   ; update : Value.t Expr.Atom.t
   ; selected : Var.t
   ; gradient : Var.t
+  ; reuse_logits : bool
   }
+
+(* A Triton alias requires a shared buffer. XLA would have to copy a borrowed argument or
+   a live intermediate first. Restrict reuse to a private projection and the single-use
+   views and conversions between it and the normalizer. *)
+let private_projection (expr : Value.t Expr.t) ~get logits =
+  let uses = Hashtbl.create (module Var) in
+  let count (atom : Value.t Expr.Atom.t) =
+    match atom with
+    | Var input -> Hashtbl.incr uses input
+    | Value _ -> ()
+  in
+  List.iter expr.equations ~f:(fun eq -> List.iter (Op.to_list eq.op) ~f:count);
+  Nonempty_list.iter expr.return_vals ~f:count;
+  let rec projection (atom : Value.t Expr.Atom.t) =
+    match atom with
+    | Value _ -> false
+    | Var var ->
+      (match Hashtbl.find uses var, get var with
+       | Some 1, Some (Op.Matmul _) -> true
+       | Some 1, Some (Cast (x, _) | Reshape { value = x; dims = _ }) -> projection x
+       | _ -> false)
+  in
+  projection logits
+;;
 
 (* Sparse online cross entropy selects one final-axis log probability per row. Transposing
    [take_along_axis (online_log_softmax x)] gives
@@ -22,7 +47,8 @@ type t =
    [dx = cast (s + exp log_p * broadcast (sum (-s)))]
 
    Only this exact pullback can substitute [-update] for the reduction. *)
-let find (equations : Value.t Eq.t list) =
+let find (expr : Value.t Expr.t) =
+  let equations = expr.equations in
   let open Option.Let_syntax in
   let%bind ~normalizer, ~logits =
     List.find_map equations ~f:(fun { var; op } ->
@@ -81,7 +107,8 @@ let find (equations : Value.t Eq.t list) =
     match op with
     | Cast (Var value, T Bfloat16) ->
       let%map update, internal = match_add value in
-      { logits; indices; update; selected; gradient }, internal
+      let reuse_logits = private_projection expr ~get logits in
+      { logits; indices; update; selected; gradient; reuse_logits }, internal
     | _ -> None)
 ;;
 
@@ -89,8 +116,10 @@ let plan (expr : Value.t Expr.t) =
   let open Option.Let_syntax in
   (* Never move an operation across a rematerialization boundary. *)
   let%bind () = Option.some_if (Map.is_empty expr.replay_blocks) () in
-  let%bind ({ selected; gradient; logits; update; indices } as call), internal =
-    find expr.equations
+  let%bind ( ({ selected; gradient; logits; update; indices; reuse_logits = _ } as call)
+           , internal )
+    =
+    find expr
   in
   let removed, other =
     List.partition_tf expr.equations ~f:(fun { var; _ } ->
@@ -148,7 +177,7 @@ let plan (expr : Value.t Expr.t) =
   Option.some_if (not (List.exists arguments ~f:delayed)) (~before, ~call, ~after)
 ;;
 
-let lower { logits; indices; update; selected; gradient } ~read env =
+let lower { logits; indices; update; selected; gradient; reuse_logits } ~read env =
   let op atom = fst (read atom ~env) in
   let input = op logits in
   let labels = op (Expr.Atom.Var indices) in
@@ -177,6 +206,7 @@ let lower { logits; indices; update; selected; gradient } ~read env =
      first gradient stores revisit the most recently read columns. *)
   let block = Int.clamp_exn (Int.ceil_pow2 width) ~min:32 ~max:8192 in
   let last_tile = (width - 1) / block in
+  let aliases = if reuse_logits then [: { X.parameter = 0; output = 1 } :] else [::] in
   let ir =
     Online_log_softmax_source.loss
     |> String.substr_replace_all ~pattern:"$WIDTH" ~with_:(Int.to_string width)
@@ -187,6 +217,7 @@ let lower { logits; indices; update; selected; gradient } ~read env =
   in
   match
     X.unsafe_triton_call
+      ~aliases
       ~name:"sparse_loss"
       ~ir
       ~grid:(~x:rows, ~y:1, ~z:1)
@@ -213,7 +244,7 @@ let fold ~cuda (expr : Value.t Expr.t) ~init ~read ~f =
     List.fold after ~init:env ~f
 ;;
 
-let%expect_test "row pullbacks fuse only with one independent update per row" =
+let%expect_test "fusing a row pullback and reusing a private projection" =
   let show source ~classes ~labels ~f =
     let in_tree_def =
       Value_tree.Def.leaf_of_shape { dims = [: 2; classes :]; type_ = T Bfloat16 }
@@ -230,20 +261,41 @@ let%expect_test "row pullbacks fuse only with one independent update per row" =
       build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun x ->
         match source with
         | `Input -> grad_and_value' ~x ~f:loss
-        | `Checkpoint -> grad_and_value' ~x ~f:(fun x -> loss (remat ~f:Value.sin x)))
+        | `Checkpoint -> grad_and_value' ~x ~f:(fun x -> loss (remat ~f:Value.sin x))
+        | (`Projection | `Shared | `Returned) as use ->
+          let ones = Value.broadcast (Value.scalar_like x 1.) ~dims:[: 2; 2 :] in
+          let product = Value.matmul ones x in
+          let view = Value.reshape product ~dims:[: 1; 2; classes :] in
+          let logits = Value.cast (Value.cast view Float32) Bfloat16 in
+          let logits = Value.reshape logits ~dims:[: 2; classes :] in
+          let ~value, ~gradient = grad_and_value' ~x:logits ~f:loss in
+          let value =
+            match use with
+            | `Projection -> value
+            | `Shared -> Value.add value (Value.sum (Value.cast view Float32))
+            | `Returned -> product
+          in
+          ~value, ~gradient)
     in
     match plan expr with
     | None -> print_endline "separate"
-    | Some (~before:_, ~call:{ selected; gradient; _ }, ~after:_) ->
+    | Some (~before:_, ~call:{ selected; gradient; reuse_logits; _ }, ~after:_) ->
       print_s
         [%message
           "fused"
             ~selected:(Var.dims selected : int iarray)
-            ~gradient:(Var.dims gradient : int iarray)]
+            ~gradient:(Var.dims gradient : int iarray)
+            (reuse_logits : bool)]
   in
   let scaled x = Value.div x (Value.of_float ~type_:Float32 40.) in
   show `Input ~classes:50_304 ~labels:1 ~f:scaled;
-  [%expect {| (fused (selected (2 1)) (gradient (2 50304))) |}];
+  [%expect {| (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits false)) |}];
+  show `Projection ~classes:50_304 ~labels:1 ~f:scaled;
+  [%expect {| (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits true)) |}];
+  show `Shared ~classes:50_304 ~labels:1 ~f:scaled;
+  [%expect {| (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits false)) |}];
+  show `Returned ~classes:50_304 ~labels:1 ~f:scaled;
+  [%expect {| (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits false)) |}];
   show `Checkpoint ~classes:50_304 ~labels:1 ~f:scaled;
   [%expect {| separate |}];
   show `Input ~classes:50_304 ~labels:1 ~f:(fun x -> Value.mul x x);
