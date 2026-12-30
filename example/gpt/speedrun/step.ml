@@ -36,8 +36,18 @@ type optimizer =
   | Normuon of Fox_optim.Muon.orthogonalization
 
 module Variance = struct
+  module Narrow = struct
+    type t =
+      { qkv : Value.t [@shape [ 3 * narrow_layers; width ]]
+      ; project : Value.t [@shape [ narrow_layers; width ]]
+      }
+    [@@deriving fox]
+  end
+
   type t =
     { attention : Value.t [@shape [ attention_projections; width ]]
+    ; narrow :
+        (Narrow.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Narrow))])
     ; up : Value.t [@shape [ layers; 4 * width ]]
     ; down : Value.t [@shape [ layers; 4 * width ]]
     }
@@ -49,7 +59,15 @@ module Variance = struct
       let dims = Value.dims p in
       Value.broadcast zero ~dims:[: dims.:(0); Int.max dims.:(1) dims.:(2) :]
     in
-    { attention = init params.attention; up = init params.up; down = init params.down }
+    let narrow =
+      Option.map params.narrow ~f:(fun { Matrices.Narrow.qkv; project } ->
+        { Narrow.qkv = init qkv; project = init project })
+    in
+    { attention = init params.attention
+    ; narrow
+    ; up = init params.up
+    ; down = init params.down
+    }
   ;;
 end
 
@@ -148,8 +166,18 @@ let%fox matrices
   let ~weights:attention, ~velocity:attention_v = update (fun t -> t.attention) in
   let ~weights:up, ~velocity:up_v = update (fun t -> t.up) in
   let ~weights:down, ~velocity:down_v = update (fun t -> t.down) in
-  ( ~params:{ attention; up; down }
-  , ~velocity:{ attention = attention_v; up = up_v; down = down_v } )
+  let ~weights:narrow, ~velocity:narrow_v =
+    match params.narrow with
+    | None -> ~weights:None, ~velocity:None
+    | Some _ ->
+      let get t = Option.value_exn t.Matrices.narrow in
+      let ~weights:qkv, ~velocity:qkv_v = update (fun t -> (get t).qkv) in
+      let ~weights:project, ~velocity:project_v = update (fun t -> (get t).project) in
+      ( ~weights:(Some { Matrices.Narrow.qkv; project })
+      , ~velocity:(Some { Matrices.Narrow.qkv = qkv_v; project = project_v }) )
+  in
+  ( ~params:{ attention; narrow; up; down }
+  , ~velocity:{ attention = attention_v; narrow = narrow_v; up = up_v; down = down_v } )
 ;;
 
 let%fox normuon
@@ -186,9 +214,25 @@ let%fox normuon
   let ~weights:down, ~velocity:down_v, ~second_moment:down_s =
     update (fun t -> t.down) ~second_moment:variance.down
   in
-  ( ~params:{ attention; up; down }
-  , ~velocity:{ attention = attention_v; up = up_v; down = down_v }
-  , ~variance:{ attention = attention_s; up = up_s; down = down_s } )
+  let ~weights:narrow, ~velocity:narrow_v, ~second_moment:narrow_s =
+    match params.narrow with
+    | None -> ~weights:None, ~velocity:None, ~second_moment:None
+    | Some _ ->
+      let get t = Option.value_exn t.Matrices.narrow in
+      let variance = Option.value_exn variance.narrow in
+      let ~weights:qkv, ~velocity:qkv_v, ~second_moment:qkv_s =
+        update (fun t -> (get t).qkv) ~second_moment:variance.qkv
+      in
+      let ~weights:project, ~velocity:project_v, ~second_moment:project_s =
+        update (fun t -> (get t).project) ~second_moment:variance.project
+      in
+      ( ~weights:(Some { Matrices.Narrow.qkv; project })
+      , ~velocity:(Some { Matrices.Narrow.qkv = qkv_v; project = project_v })
+      , ~second_moment:(Some { Variance.Narrow.qkv = qkv_s; project = project_s }) )
+  in
+  ( ~params:{ attention; narrow; up; down }
+  , ~velocity:{ attention = attention_v; narrow = narrow_v; up = up_v; down = down_v }
+  , ~variance:{ attention = attention_s; narrow = narrow_s; up = up_s; down = down_s } )
 ;;
 
 let%fox auxiliary

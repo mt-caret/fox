@@ -60,7 +60,8 @@ let run
     | "default" -> base
     | "dense11" -> { base with layers = 11 }
     | "seven" -> Model.Config.seven base
-    | _ -> invalid_arg "Expected default, dense11 or seven"
+    | "mixed" -> Model.Config.mixed base
+    | _ -> invalid_arg "Expected default, dense11, seven or mixed"
   in
   let batch = choose batch ~small:2 ~reference:64 in
   let count =
@@ -156,10 +157,11 @@ let run
         Iarray.fold (Value.dims value) ~init:1 ~f:Int.( * ))
     in
     printf
-      "architecture=%s mlps=%d attention=%d parameters=%d\n%!"
+      "architecture=%s mlps=%d attention=%d narrowed=%d parameters=%d\n%!"
       architecture
       config.layers
       (Model.Config.attention_count config)
+      (Model.Config.narrow_count config)
       parameters;
     let init = Fox.pmap ~client (State.create ~optimizer) in
     init (Iarray.init devices ~f:(fun _ -> params))
@@ -259,7 +261,7 @@ let command =
        flag
          "-architecture"
          (optional_with_default "default" string)
-         ~doc:"NAME default, dense11 or seven"
+         ~doc:"NAME default, dense11, seven or mixed"
      and tiny = flag "-tiny" no_arg ~doc:" Run a small deterministic task"
      and bias =
        flag

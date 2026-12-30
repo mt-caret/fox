@@ -24,7 +24,7 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
       |> Value.to_float_exn
       |> Float.round_decimal ~decimal_digits:4
     in
-    let { Model.matrices = { attention; up; down }
+    let { Model.matrices = { attention; narrow = _; up; down }
         ; auxiliary = { embedding; head; gains; bias = _ }
         }
       =
@@ -89,12 +89,13 @@ let perturb params =
 
 let%expect_test "an eleven-block model with seven attention sublayers has no unused slots"
   =
-  let config = Model.Config.seven config in
-  let params = Model.create ~config ~seed:42 ~bias:true |> perturb in
-  let%fox objective (params : Model.t) : (Value.t[@shape []]) =
-    (Model.loss ~config [@fox]) params ~inputs ~targets
+  let gradient config =
+    let params = Model.create ~config ~seed:42 ~bias:true |> perturb in
+    let%fox objective (params : Model.t) : (Value.t[@shape []]) =
+      (Model.loss ~config [@fox]) params ~inputs ~targets
+    in
+    Fox.jit ~result:`Host (Fox.grad objective) params
   in
-  let gradient = Fox.jit ~result:`Host (Fox.grad objective) params in
   let summarize name leaf =
     let dims = Value.dims leaf in
     let slots = dims.:(0) in
@@ -106,11 +107,12 @@ let%expect_test "an eleven-block model with seven attention sublayers has no unu
     let receiving_gradients = Array.count active ~f:Fn.id in
     print_s [%message (name : string) (dims : int iarray) (receiving_gradients : int)]
   in
-  summarize "attention" gradient.matrices.attention;
-  summarize "attention bias" (Option.value_exn gradient.auxiliary.bias).attention;
-  summarize "feed-forward up" gradient.matrices.up;
-  summarize "feed-forward down" gradient.matrices.down;
-  summarize "gains" gradient.auxiliary.gains;
+  let full = gradient (Model.Config.seven config) in
+  summarize "attention" full.matrices.attention;
+  summarize "attention bias" (Option.value_exn full.auxiliary.bias).attention;
+  summarize "feed-forward up" full.matrices.up;
+  summarize "feed-forward down" full.matrices.down;
+  summarize "gains" full.auxiliary.gains;
   [%expect
     {|
     ((name attention) (dims (28 16 16)) (receiving_gradients 28))
@@ -118,6 +120,25 @@ let%expect_test "an eleven-block model with seven attention sublayers has no unu
     ((name "feed-forward up") (dims (11 64 16)) (receiving_gradients 11))
     ((name "feed-forward down") (dims (11 16 64)) (receiving_gradients 11))
     ((name gains) (dims (20 16)) (receiving_gradients 20))
+    |}];
+  let mixed = gradient (Model.Config.mixed config) in
+  let narrow = Option.value_exn mixed.matrices.narrow in
+  let bias = Option.value_exn mixed.auxiliary.bias in
+  let narrow_bias = Option.value_exn bias.narrow in
+  summarize "wide attention" mixed.matrices.attention;
+  summarize "wide bias" bias.attention;
+  summarize "narrow QKV" narrow.qkv;
+  summarize "narrow projection" narrow.project;
+  summarize "narrow QKV bias" narrow_bias.qkv;
+  summarize "narrow projection bias" narrow_bias.project;
+  [%expect
+    {|
+    ((name "wide attention") (dims (8 16 16)) (receiving_gradients 8))
+    ((name "wide bias") (dims (8 16)) (receiving_gradients 8))
+    ((name "narrow QKV") (dims (15 8 16)) (receiving_gradients 15))
+    ((name "narrow projection") (dims (5 16 8)) (receiving_gradients 5))
+    ((name "narrow QKV bias") (dims (15 8)) (receiving_gradients 15))
+    ((name "narrow projection bias") (dims (5 16)) (receiving_gradients 5))
     |}]
 ;;
 
@@ -143,7 +164,7 @@ let%expect_test "zero biases preserve features and all projections learn a bias"
     (Model.loss ~config [@fox]) params ~inputs ~targets
   in
   let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) params in
-  let { Model.Bias.attention; up; down; head } =
+  let { Model.Bias.attention; narrow = _; up; down; head } =
     Option.value_exn gradient.auxiliary.bias
   in
   let norm x =
