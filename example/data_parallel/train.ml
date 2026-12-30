@@ -95,14 +95,14 @@ let command =
     (let%map_open.Command cuda =
        flag "-cuda" no_arg ~doc:" Use the first two visible GPUs"
      and distributed =
-       flag "-distributed" no_arg ~doc:" Use one GPU per openxla-run worker"
+       flag "-distributed" no_arg ~doc:" Use the GPUs assigned to each openxla-run worker"
      in
      fun () ->
        let client =
          match cuda, distributed with
          | false, false -> Client.cpus ~count:2
          | true, false -> Client.gpus ~devices:[: 0; 1 :] ()
-         | false, true -> Client.distributed_gpus_from_env ~devices:[: 0 :] ()
+         | false, true -> Client.distributed_gpus_from_env ()
          | true, true -> invalid_arg "Choose either -cuda or -distributed"
        in
        train client;

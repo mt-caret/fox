@@ -4,56 +4,73 @@ open! Fox_core
 module Client = Openxla.Client
 
 let%fox gather ~(table : (Value.t[@shape [ rows ]])) ~(indices : (Value.t[@shape [ n ]]))
-  : (Value.t[@shape [ n ]])
+  : id:(Value.t[@shape []]) * total:(Value.t[@shape [ n ]])
   =
-  Value.gather table ~dim:0 ~indices |> Fox.Parallel.psum
+  let total = Value.gather table ~dim:0 ~indices |> Fox.Parallel.psum in
+  ~id:(Fox.Parallel.axis_index ()), ~total
+;;
+
+let%fox collect ~(replicas : (int[@static])) (x : (Value.t[@shape []]))
+  : (Value.t[@shape [ replicas ]])
+  =
+  let scale = Float.of_int (Fox.Parallel.axis_size ()) in
+  Fox.Parallel.all_gather (Value.mul x (Value.of_float scale))
 ;;
 
 let () =
-  let client = Client.distributed_gpus_from_env ~devices:[: 0 :] () in
+  let client = Client.distributed_gpus_from_env () in
   let rank = Client.process_index client in
+  let local = Client.local_device_count client in
+  let replicas = Client.device_count client in
+  let replica device = (rank * local) + device in
   let run =
     Fox.pmap ~client ~result:`Host ~donate:(fun (~table, ~indices:_) -> [ table ]) gather
   in
-  let table () =
-    let shards =
-      Fox_jit.device_put_sharded (module Value) ~client (fun ~replica ->
-        let x = Float.of_int replica in
-        Value.of_tensor (Tensor.of_list Float [ 10. +. x; 20. +. x ]))
-    in
-    shards.:(0)
+  let tables () =
+    Fox_jit.device_put_sharded (module Value) ~client (fun ~replica ->
+      let x = Float.of_int replica in
+      Value.of_tensor (Tensor.of_list Float [ 10. +. x; 20. +. x ]))
   in
-  let first = table () in
-  (* Only rank one has a bad index. Both workers need to observe it in the same call, then
-     enter the next collective together. *)
+  let submit tables ~index =
+    Iarray.mapi tables ~f:(fun device table ->
+      ~table, ~indices:(Value.indices [: index (replica device) :]))
+    |> run
+  in
+  let first = tables () in
+  (* Only the last global replica has a bad index. All workers need to observe it in the
+     same call, then enter the next collective together. *)
   let invalid =
     Or_error.try_with (fun () ->
-      run [: ~table:first, ~indices:(Value.indices [: 2 * rank :]) :])
+      let _ = submit first ~index:(fun r -> if r = replicas - 1 then 2 else 0) in
+      ())
   in
-  let first_owner = Or_error.try_with (fun () -> Fox_jit.block_until_ready first) in
-  let recovered = run [: ~table:(table ()), ~indices:(Value.indices [: rank :]) :] in
-  let%fox collect (x : (Value.t[@shape []])) : (Value.t[@shape [ 2 ]]) =
-    let scale = Float.of_int (Fox.Parallel.axis_size ()) in
-    Fox.Parallel.all_gather (Value.mul x (Value.of_float scale))
+  let owners =
+    Iarray.map first ~f:(fun table ->
+      Or_error.try_with (fun () -> Fox_jit.block_until_ready table))
   in
+  let recovered = submit (tables ()) ~index:(fun r -> r % 2) in
   let exchanged =
-    Fox.pmap
-      ~client
-      ~result:`Host
-      (Fox.vjp collect)
-      [: ( Value.of_float (Float.of_int (rank + 1))
-         , Value.of_tensor (Tensor.of_list Float [ Float.of_int rank; 5. ]) )
-      :]
+    Iarray.init local ~f:(fun device ->
+      let r = replica device in
+      let seed =
+        List.init replicas ~f:(fun i -> Float.of_int (if i = 0 then r else i + 4))
+      in
+      Value.of_float (Float.of_int (r + 1)), Value.of_tensor (Tensor.of_list Float seed))
+    |> Fox.pmap ~client ~result:`Host (Fox.vjp (collect ~replicas))
   in
-  let ~value, ~cotangent = exchanged.:(0) in
   Client.shutdown client;
-  [%message
-    (rank : int)
-      (invalid : Value.t iarray Or_error.t)
-      (first_owner : unit Or_error.t)
-      (recovered : Value.t iarray)
-      (value : Value.t)
-      (cotangent : Value.t)]
-  |> Sexp.to_string
-  |> print_endline
+  Iarray.iteri exchanged ~f:(fun device (~value, ~cotangent) ->
+    let ~id, ~total = recovered.:(device) in
+    let first_owner = owners.:(device) in
+    [%message
+      (rank : int)
+        (device : int)
+        (id : Value.t)
+        (invalid : unit Or_error.t)
+        (first_owner : unit Or_error.t)
+        (total : Value.t)
+        (value : Value.t)
+        (cotangent : Value.t)]
+    |> Sexp.to_string
+    |> print_endline)
 ;;

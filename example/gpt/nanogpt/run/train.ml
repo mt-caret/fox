@@ -79,15 +79,11 @@ let train
   then invalid_arg "-online-loss requires -cuda and Bfloat16 products";
   let started = now () in
   let client =
-    let devices =
-      match devices with
-      | None -> [: 0 :]
-      | Some devices -> Iarray.of_list devices
-    in
+    let devices = Option.map devices ~f:Iarray.of_list in
     if distributed
-    then Openxla.Client.distributed_gpus_from_env ~devices ()
+    then Openxla.Client.distributed_gpus_from_env ?devices ()
     else if cuda
-    then Openxla.Client.gpus ~devices ()
+    then Openxla.Client.gpus ~devices:(Option.value devices ~default:[: 0 :]) ()
     else Openxla.Client.cpu ()
   in
   let replicas = Openxla.Client.device_count client in
@@ -370,7 +366,7 @@ let command =
        flag
          "-devices"
          (optional (Arg_type.comma_separated int))
-         ~doc:"IDS Use listed GPUs, e.g. 0,1"
+         ~doc:"IDS Local GPUs, e.g. 0,1 (all assigned GPUs with -distributed)"
      and distributed =
        flag
          "-distributed"

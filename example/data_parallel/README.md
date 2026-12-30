@@ -72,10 +72,21 @@ A worker with one local device passes a one-element immutable array to
 `Fox.pmap`. Run collectives in the same order on all workers. Use the
 same shapes, types, captures and donation settings.
 
-`openxla-run` starts one worker per selected GPU. The device numbers
-are relative to the launcher's `CUDA_VISIBLE_DEVICES`. Each worker sees
-just its assigned GPU as device zero. The worker creates its client with
-`Openxla.Client.distributed_gpus_from_env ~devices:[: 0 :] ()`. Each process
+`openxla-run` defaults to one worker per selected GPU. The device numbers
+are relative to the launcher's `CUDA_VISIBLE_DEVICES`. To give two GPUs
+to each of two workers, pass `--devices-per-process 2`.
+
+```bash
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- \
+  openxla-run --devices 0,1,2,3 --devices-per-process 2 --timeout-seconds 120 -- \
+  "$sharded" -distributed -width 17
+```
+
+The worker creates its client with `Openxla.Client.distributed_gpus_from_env ()`.
+Both workers see local devices 0 and 1. The second worker supplies inputs for
+global replicas 2 and 3. All four replicas train on distinct targets and
+participate in every collective. Process zero compares the final weights and
+both moments against the replicated run. Each process
 calls `Openxla.Client.shutdown` after its final successful step. The launcher
 stops the other workers if one fails.
 
@@ -87,9 +98,10 @@ the traffic is unencrypted. The local launcher uses loopback.
 
 ## Checks for two GPUs
 
-Under the CUDA environment, the following runs both training modes and
-checks that one invalid index reaches both workers. Both can issue a new
-collective after handling the error.
+Under the CUDA environment, the following runs the training examples and
+checks one worker driving both GPUs and two workers driving one GPU each.
+An invalid index on the final replica reaches the entire group. Both GPUs
+can participate in another collective after handling the error.
 
 ```bash
 FOX_TEST_MULTI_GPU=1 "$ox/tools/with-cuda" "$cuda_work" opam exec -- \

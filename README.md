@@ -387,7 +387,7 @@ to run one copy of a function per device. Pass an immutable array with one
 packed input per local device. The result has the same outer structure.
 For equal-sized batches, average gradients across replicas before clipping
 and updating the replicated weights. [The regression example](example/data_parallel)
-runs on two CPU devices, two GPUs in one process, or one GPU per process
+runs on two CPU devices, two GPUs in one process, or several GPU workers
 with `openxla-run`. [The nanoGPT trainer](example/gpt/nanogpt/README.md#train-on-several-gpus)
 also supports both GPU modes with local accumulation, global gradient averaging
 and one checkpoint shared by all workers.
@@ -666,7 +666,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/452cc5c531784993b7dca22fe8cbb81cc2b1abbc)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/dbe515eba4bdafd6e50bfcc4b44d7c11a9c82e74)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
 the pin, reinstall the locked bindings, rebuild the runtime and check that
@@ -741,7 +741,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/452cc5c531784993b7dca22fe8cbb81cc2b1abbc/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/dbe515eba4bdafd6e50bfcc4b44d7c11a9c82e74/docs/building.md#cuda)
 at the pinned revision. The CPU helper above builds only the adapter. To use
 the adapter and plugin from a CUDA Dune build, set both paths from the Fox
 root. Here `ox` points to the separate ocaml-openxla checkout and `cuda_work`
