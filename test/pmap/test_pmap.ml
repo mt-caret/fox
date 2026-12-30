@@ -708,3 +708,54 @@ let%expect_test "a valid initial index can go out of bounds on one replica mid-l
     ((carry (Tensor 2 Int64)) (outputs (Tensor (2 7 2) (dims (3)) (type_ Float))))
     |}]
 ;;
+
+let%expect_test "step outputs can alias either argument without hiding a swapped spec" =
+  let pair = Fox.Spec.pair Fox.Spec.value Fox.Spec.value in
+  let reversed = Fox.Spec.map pair ~f:Tuple2.swap ~f_inverse:Tuple2.swap in
+  let check ~input ~output ~init ~f =
+    let input =
+      Fox.Spec.map
+        input
+        ~f:(fun (carry, input) -> ~carry, ~input)
+        ~f_inverse:(fun (~carry, ~input) -> carry, input)
+    in
+    let output =
+      Fox.Spec.map
+        output
+        ~f:(fun (carry, output) -> ~carry, ~output)
+        ~f_inverse:(fun (~carry, ~output) -> carry, output)
+    in
+    let step = Fox.Fn.create ~name:"advance" ~input ~output f in
+    let run = Fox.pmap_scan ~client ~result:`Host step in
+    let shard = ~init, ~inputs:(vector [ 1.; 2.; 3. ]) in
+    require_does_raise (fun () -> run [: shard; shard :])
+  in
+  check ~input:pair ~output:reversed ~init:(Value.of_float 5.) ~f:(fun (~carry, ~input) ->
+    ~carry:(Value.add carry input), ~output:carry);
+  [%expect
+    {| (Invalid_argument "Fox.pmap_scan: both step specs must put the carry first") |}];
+  check
+    ~input:reversed
+    ~output:reversed
+    ~init:(vector [ 5.; 6.; 7. ])
+    ~f:(fun (~carry, ~input) -> ~carry:(Value.scale carry 2.), ~output:input);
+  [%expect
+    {| (Invalid_argument "Fox.pmap_scan: both step specs must put the carry first") |}];
+  let module Extra = struct
+    include Value.Tuple2
+
+    let tree_of_t (a, b) =
+      Fox.Spec.node
+        [ "fst", Value.tree_of_t a; "snd", Value.tree_of_t b; "extra", Value.tree_of_t a ]
+    ;;
+  end
+  in
+  let extra = Fox.Spec.tree (module Extra) in
+  let f (~carry, ~input) = ~carry:(Value.add carry input), ~output:carry in
+  check ~input:extra ~output:pair ~init:(Value.of_float 5.) ~f;
+  [%expect
+    {| (Invalid_argument "Fox.pmap_scan: expected exactly two fields, fst and snd") |}];
+  check ~input:pair ~output:extra ~init:(Value.of_float 5.) ~f;
+  [%expect
+    {| (Invalid_argument "Fox.pmap_scan: expected exactly two fields, fst and snd") |}]
+;;
