@@ -1,4 +1,4 @@
-"""Collect and compare complete DeepSeekMoE 16B Tiny Shakespeare epochs."""
+"""Collect and compare complete full-vocabulary Tiny Shakespeare epochs."""
 
 import argparse
 import csv
@@ -10,12 +10,15 @@ from pathlib import Path
 
 WINDOW = 4096
 WINDOWS = 72
-CONFIG = {
-    "time": str(WINDOW),
-    "layers": "28",
-    "total": "16375728128",
-    "active": "2828650496",
-    "seed": "42",
+BUDGETS = {
+    # (layers, model) -> (all parameters, parameters active per token)
+    (2, "moe"): (1_091_315_712, 589_572_096),
+    (2, "active"): (589_539_328, 589_539_328),
+    (2, "total"): (1_091_282_944, 1_091_282_944),
+    (28, "moe"): (16_375_728_128, 2_828_650_496),
+    (28, "active"): (2_827_765_760, 2_827_765_760),
+    (28, "total"): (16_374_843_392, 16_374_843_392),
+    (28, "wide"): (16_378_189_824, 16_378_189_824),
 }
 FIELDS = (
     "experiment",
@@ -58,12 +61,14 @@ def parse(path):
     model = header.get("model", "moe")
     layers = int(header.get("layers", 0))
     if (
-        model != "moe"
-        or not CONFIG.items() <= header.items()
+        header.get("time") != str(WINDOW)
+        or header.get("seed") not in ("42", "43", "44")
+        or (int(header["total"]), int(header["active"])) != BUDGETS.get((layers, model))
+        or (model != "moe" and header.get("cache_experts") != "false")
         or split.get("training_windows") != str(WINDOWS)
         or split.get("validation_windows") != "8"
     ):
-        raise ValueError(f"Expected seed 42 and the full 16B epoch in {path}")
+        raise ValueError(f"Expected one of seeds 42–44 and a complete epoch in {path}")
     # The original checkpoint comparison predates batch and cache flags.
     batch = int(header.get("batch", "1"))
     checkpoint = {"true": "recompute", "false": "none"}.get(

@@ -186,6 +186,9 @@ live allocations between updates and excludes temporary workspaces.
 
 ## Compare with dense Transformers at the full token budget
 
+The [matched training runs](../../benchmarks/deepseek_moe/full.md) compare
+time to the same held-out loss and include the complete validation curves.
+
 `full.exe` accepts the same `-dense` controls as the character trainer.
 At 28 layers each run uses 4,096 tokens per window, the original 102,400
 token vocabulary and the same split, seed, precision and SGD settings.

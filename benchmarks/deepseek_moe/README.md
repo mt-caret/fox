@@ -1,6 +1,7 @@
 # Does sparse routing save training time?
 
-For the 28-layer network, see the [16B model on a single B300](b300.md).
+For the original tokenizer, see the [full-vocabulary dense controls](full.md)
+and the [16B model on a single B300](b300.md).
 
 On one RTX 4090, the medium mixture of experts (MoE) reached a held-out
 loss of 1.70 nats per character in **14.05 seconds**. The two dense
