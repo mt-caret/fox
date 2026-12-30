@@ -35,6 +35,7 @@ def read_fox(log):
         config.get("replicas", 1),
         config.get("local_replicas"),
         group,
+        config.get("eval_batches_per_call", 1),
         frozenset(k for k, v in flags.items() if v == "true"),
         tuple(re.findall(r"^update step=(\d+) ", text, re.M)),
     )

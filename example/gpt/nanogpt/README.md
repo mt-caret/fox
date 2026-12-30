@@ -66,6 +66,19 @@ the reporting intervals. Checkpoints use the same step numbers and file
 format. The first timing line includes compilation and the entire first
 group. For GPT-2 with gradient accumulation, leave the group size at one.
 
+## Group evaluation batches
+
+`-eval-batches-per-call 5` evaluates five consecutive batches in one
+forward pass. The default is one. Each replica draws the same windows in
+the same order either way. The trainer weights the last group by the
+number of batches it contains. Choose a divisor of `-eval-iters` to
+avoid compiling a second shape for a shorter group.
+
+This can speed up validation on small models. A larger batch needs
+more activation memory, and the reduction order can change the last
+digits of the loss. The training batch and the number of evaluations
+stay the same.
+
 ## Train on several GPUs
 
 Use the [NCCL-enabled CUDA build](../../data_parallel/README.md) and choose

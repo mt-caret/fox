@@ -39,6 +39,7 @@ let train
   ~batch_size
   ~microbatches
   ~updates_per_call
+  ~eval_batches_per_call
   ~eval_iters
   ~eval_interval
   ~seed
@@ -69,6 +70,7 @@ let train
        ; batch_size
        ; microbatches
        ; updates_per_call
+       ; eval_batches_per_call
        ; eval_iters
        ; eval_interval
        ; log_interval
@@ -202,6 +204,7 @@ let train
        ; "eval_interval", int eval_interval
        ; "eval_iters", int eval_iters
        ; "updates_per_call", int updates_per_call
+       ; "eval_batches_per_call", int eval_batches_per_call
        ; "log_interval", int log_interval
       :]);
   if primary
@@ -225,6 +228,7 @@ let train
           (batch_size : int)
           (microbatches : int)
           (updates_per_call : int)
+          (eval_batches_per_call : int)
           (tokens_per_update : int)
           (start : int)
           (steps : int)
@@ -232,8 +236,9 @@ let train
           (eval_interval : int)
           (eval_iters : int)];
   let state = ref (State.upload ~client ~shard_optimizer state) in
-  let batch ~seed ~split ~step ~replica =
+  let batch ~count ~seed ~split ~step ~replica =
     Nano_data.batch
+      ~count
       ~replicas
       ~replica
       data
@@ -249,23 +254,31 @@ let train
   let check_indices = false in
   let evaluate = make_evaluate ~client ~config ~bf16 ~check_indices in
   let pending = Queue.create () in
-  let submit loss ~f =
-    Queue.enqueue pending loss;
-    if Queue.length pending >= 2 then read_loss (Queue.dequeue_exn pending) ~f
+  let consume () =
+    let ~loss, ~f = Queue.dequeue_exn pending in
+    read_loss loss ~f
   in
-  let drain ~f =
+  let submit loss ~f =
+    Queue.enqueue pending (~loss, ~f);
+    if Queue.length pending >= 2 then consume ()
+  in
+  let drain () =
     while not (Queue.is_empty pending) do
-      read_loss (Queue.dequeue_exn pending) ~f
+      consume ()
     done
   in
   let estimate split ~round =
     let total = ref 0. in
-    let add loss = total := !total +. loss in
-    for i = 0 to eval_iters - 1 do
-      let batch = batch ~seed:(seed + 2) ~split ~step:((round * eval_iters) + i) in
-      submit (evaluate !state ~batch) ~f:add
+    let batch = batch ~seed:(seed + 2) ~split in
+    for i = 0 to (eval_iters - 1) / eval_batches_per_call do
+      let offset = i * eval_batches_per_call in
+      let first = (round * eval_iters) + offset in
+      let count = Int.min eval_batches_per_call (eval_iters - offset) in
+      let windows = batch ~step:first ~count in
+      submit (evaluate !state ~batch:windows) ~f:(fun loss ->
+        total := !total +. (loss *. Float.of_int count))
     done;
-    drain ~f:add;
+    drain ();
     !total /. Float.of_int eval_iters
   in
   let training_s = ref 0. in
@@ -333,14 +346,14 @@ let train
   in
   Exn.protect
     ~finally:(fun () ->
-      Queue.iter pending ~f:Fox_jit.release;
+      Queue.iter pending ~f:(fun (~loss, ~f:_) -> Fox_jit.release loss);
       Iarray.iter !state ~f:(fun state -> List.iter (leaves state) ~f:Fox_jit.release))
     ~f:(fun () ->
       validate ~step:start;
       let origin = ref (now ()) in
       if start < steps
       then (
-        let train_batch = batch ~seed ~split:`Train in
+        let train_batch = batch ~count:1 ~seed ~split:`Train in
         let train update =
           let previous = ref start in
           let last = ref 0. in
@@ -364,7 +377,7 @@ let train
             let report = step % eval_interval = 0 || step = steps in
             if first_step = start + 1 || step % log_interval = 0 || report
             then (
-              drain ~f:record;
+              drain ();
               let seconds = now () -. !origin in
               training_s := !training_s +. seconds;
               let tokens = (step - !previous) * tokens_per_update in
@@ -466,6 +479,11 @@ let command =
          "-updates-per-call"
          (optional_with_default 1 int)
          ~doc:"N Run up to N optimizer updates in one device loop"
+     and eval_batches_per_call =
+       flag
+         "-eval-batches-per-call"
+         (optional_with_default 1 int)
+         ~doc:"N Group up to N evaluation batches for each forward pass"
      and eval_interval =
        flag "-eval-interval" (optional int) ~doc:"N Steps between evaluations"
      and eval_iters =
@@ -502,6 +520,7 @@ let command =
          ~batch_size
          ~microbatches
          ~updates_per_call
+         ~eval_batches_per_call
          ~eval_iters
          ~eval_interval
          ~seed
