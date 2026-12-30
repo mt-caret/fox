@@ -221,7 +221,55 @@ let check_soft_cap client ~ignored =
   compare_result "bounded gradient" ~expected ~actual:gradient
 ;;
 
+let check_weighted client ~classes ~choices =
+  (* Repeat the final class, including one row where all but the first label have zero
+     weight. Uniform logits give a closed-form loss and pullback. *)
+  let targets =
+    Iarray.init (2 * choices) ~f:(fun i -> if i % choices = 0 then 0 else classes - 1)
+    |> Value.indices
+  in
+  let weights =
+    Tensor.init Float32 ~dims:[: 2; choices :] ~f:(fun i ->
+      if i.:(0) = 0 then 1.s else if i.:(1) = 0 then 0.5s else 0.s)
+    |> Value.of_tensor
+  in
+  let logits =
+    Tensor.init Bfloat16 ~dims:[: 2; classes :] ~f:(fun _ -> Bfloat16.of_float 1.)
+    |> Value.of_tensor
+  in
+  let%fox objective (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+    let targets = Value.reshape targets ~dims:[: 2; choices :] in
+    (Sparse.weighted_cross_entropy ~online:true ~soft_cap:15. () [@fox])
+      ~targets
+      ~weights
+      x
+  in
+  let ~value, ~gradient =
+    Fox.jit ~client ~result:`Host (Fox.grad_and_value objective) logits
+  in
+  let total = Float.of_int choices in
+  let n = Float.of_int classes in
+  let expected = Value.of_float ~type_:Float32 ((total +. 0.5) *. Float.log n /. 2.) in
+  compare_result "weighted loss" ~expected ~actual:value;
+  let slope = (15. /. Float.sqrt 226.) ** 3. in
+  let expected =
+    Tensor.init Bfloat16 ~dims:[: 2; classes :] ~f:(fun i ->
+      let mass, first = if i.:(0) = 0 then total, 1. else 0.5, 0.5 in
+      let selected =
+        (if i.:(1) = 0 then first else 0.)
+        +. if i.:(1) = classes - 1 then mass -. first else 0.
+      in
+      let dy = Bfloat16.of_float (((mass /. n) -. selected) /. 2.) in
+      Bfloat16.of_float (Bfloat16.to_float dy *. slope))
+    |> Value.of_tensor
+  in
+  compare_result "weighted gradient" ~expected ~actual:gradient
+;;
+
 let run client =
+  check_weighted client ~classes:1 ~choices:2;
+  check_weighted client ~classes:4099 ~choices:3;
+  check_weighted client ~classes:5 ~choices:4;
   check_soft_cap client ~ignored:false;
   check_soft_cap client ~ignored:true;
   check_projection client ~soft_cap:None;
