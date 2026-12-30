@@ -159,12 +159,15 @@ let%test_unit "the decoder and all its parameter gradients agree with dense PyTo
     if not (Tensor.allclose expected actual)
     then raise_s [%message (name : string list) (expected : Tensor.t) (actual : Tensor.t)]
   in
-  let forward = Model.forward ~config ~block_size:3 ~bf16:false in
+  let forward = Model.forward ~config ~routing:(Model.Routing.Tiled 3) ~bf16:false in
   let ~logits:actual, ~balance:aux = Fox.jit ~result:`Host forward model ids in
   check [ "logits" ] ~expected:logits ~actual;
   check [ "balance" ] ~expected:balance ~actual:aux;
   let%fox objective (weights : Model.t) : (Value.t[@shape []]) =
-    (Model.loss ~config ~block_size:3 ~bf16:false [@fox]) ~targets weights ids
+    (Model.loss ~config ~routing:(Model.Routing.Tiled 3) ~bf16:false [@fox])
+      ~targets
+      weights
+      ids
   in
   let run = Fox.jit ~result:`Host (Fox.grad_and_value objective) in
   let ~value, ~gradient = run model in

@@ -37,14 +37,14 @@ let%fox split ~(time : (int[@static])) (windows : (Value.t[@shape [ batch; time 
 let%fox update
   ~(config : (Model.Config.t[@static]))
   ~(bf16 : (bool[@static]))
-  ~(block_size : (int[@static]))
+  ~(routing : (Model.Routing.t[@static]))
   ((~params, ..) as state : (State.t[@fox.spec state_spec]))
   ({ windows; learning_rate; first_moment; second_moment } : Batch.t)
   : state:(State.t[@fox.spec state_spec]) * loss:(Value.t[@shape []])
   =
   let ~ids, ~targets = (split ~time:config.context [@fox]) windows in
   let%fox objective (model : Model.t) : (Value.t[@shape []]) =
-    (Model.loss ~config ~block_size ~bf16 [@fox]) ~targets model ids
+    (Model.loss ~config ~routing ~bf16 [@fox]) ~targets model ids
   in
   let ~gradient, ~value:loss = (Fox.grad_and_value objective [@fox]) params in
   let gradients = (Adam.clip_by_global_norm ~max_norm:1. [@fox]) gradient in
@@ -58,13 +58,13 @@ let%fox update
 let%fox evaluate
   ~(config : (Model.Config.t[@static]))
   ~(bf16 : (bool[@static]))
-  ~(block_size : (int[@static]))
+  ~(routing : (Model.Routing.t[@static]))
   (params : Model.t)
   (windows : (Value.t[@shape [ batch; columns ]]))
   : cross_entropy:(Value.t[@shape []]) * balance:(Value.t[@shape []])
   =
   let ~ids, ~targets = (split ~time:config.context [@fox]) windows in
-  let ~logits, ~balance = (Model.forward ~config ~block_size ~bf16 [@fox]) params ids in
+  let ~logits, ~balance = (Model.forward ~config ~routing ~bf16 [@fox]) params ids in
   let cross_entropy = (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits in
   ~cross_entropy, ~balance:(Value.scale balance (1. /. Float.of_int (config.layers - 1)))
 ;;
@@ -113,6 +113,7 @@ let train
   ~steps
   ~batch_size
   ~block_size
+  ~ragged
   ~peak
   ~eval_interval
   ~eval_iters
@@ -121,6 +122,8 @@ let train
   =
   if Option.is_some (Sys.getenv "OPENXLA_NUM_PROCESSES")
   then invalid_arg "This trainer uses a single device. Run directly without openxla-run";
+  let routing = Model.Routing.of_flags ~cuda ~ragged ~block_size ~default:16 in
+  let block_size = Model.Routing.block_size routing in
   if List.exists [ steps; batch_size; block_size; eval_interval; eval_iters ] ~f:(fun i ->
        i <= 0)
      || not (Float.is_finite peak && Float.(peak > 0.))
@@ -139,8 +142,8 @@ let train
   let client = if cuda then Openxla.Client.gpu () else Openxla.Client.cpu () in
   let ~total, ~active = Model.Config.parameter_counts config in
   printf
-    "DeepSeekMoE tiny  %s  %s  total=%d active=%d batch=%d context=%d block=%d seed=%d \
-     bf16=%b\n\
+    "DeepSeekMoE tiny  %s  %s  total=%d active=%d batch=%d context=%d block=%d ragged=%b \
+     seed=%d bf16=%b\n\
      %!"
     (Openxla.Client.device_kind client)
     (if shakespeare then "Shakespeare" else "patterns")
@@ -149,6 +152,7 @@ let train
     batch_size
     config.context
     block_size
+    ragged
     seed
     bf16;
   let update =
@@ -156,9 +160,9 @@ let train
       ~client
       ~pack_scalars:true
       ~donate:(fun (state, _) -> leaves state)
-      (update ~config ~bf16 ~block_size)
+      (update ~config ~bf16 ~routing)
   in
-  let evaluate = Fox.jit ~client ~result:`Host (evaluate ~config ~bf16 ~block_size) in
+  let evaluate = Fox.jit ~client ~result:`Host (evaluate ~config ~bf16 ~routing) in
   let validation =
     Iarray.init eval_iters ~f:(fun step -> windows ~split:`Validation ~step)
   in
@@ -236,8 +240,9 @@ let command =
   and steps = flag "-steps" (optional_with_default 600 int) ~doc:"N Training updates"
   and batch_size =
     flag "-batch-size" (optional_with_default 8 int) ~doc:"N Sequences per update"
+  and ragged = flag "-ragged" no_arg ~doc:" Use unpadded CUDA grouped products"
   and block_size =
-    flag "-block-size" (optional_with_default 16 int) ~doc:"N Routed rows per matrix"
+    flag "-block-size" (optional int) ~doc:"N Routed rows per matrix (default 16)"
   and eval_interval =
     flag
       "-eval-interval"
@@ -260,6 +265,7 @@ let command =
       ~steps
       ~batch_size
       ~block_size
+      ~ragged
       ~peak
       ~eval_interval
       ~eval_iters

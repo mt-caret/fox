@@ -3,6 +3,15 @@
 open! Core
 open! Fox_core
 
+module Routing : sig
+  type t =
+    | Tiled of int
+    | Ragged
+
+  val of_flags : cuda:bool -> ragged:bool -> block_size:int option -> default:int -> t
+  val block_size : t -> int
+end
+
 module Config : sig
   type t =
     { vocabulary : int
@@ -36,13 +45,13 @@ type t [@@deriving fox]
 (** Initialize Float32 weights and unit RMSNorm gains. *)
 val create : config:Config.t -> seed:int -> t
 
-(** [block_size] controls the rows per routed matrix product. [bf16] rounds projection
-    operands and products to Bfloat16. Router scores, residuals, attention, normalization
-    and outputs stay Float32. [balance] sums the per-sequence auxiliary losses across
-    sparse layers, before weighting. *)
+(** [Tiled n] packs [n] rows per routed matrix. [Ragged] uses unpadded, contiguous
+    projections on CUDA. [bf16] rounds projection operands and products to Bfloat16.
+    Router scores, residuals, attention, normalization and outputs stay Float32. [balance]
+    sums the per-sequence auxiliary losses across sparse layers, before weighting. *)
 val%fox forward
   :  config:(Config.t[@static])
-  -> block_size:(int[@static])
+  -> routing:(Routing.t[@static])
   -> bf16:(bool[@static])
   -> t
   -> (Value.t[@shape [ batch; time ]])
@@ -51,7 +60,7 @@ val%fox forward
 (** Next-token cross-entropy plus 0.001 times the summed balance loss. *)
 val%fox loss
   :  config:(Config.t[@static])
-  -> block_size:(int[@static])
+  -> routing:(Routing.t[@static])
   -> bf16:(bool[@static])
   -> targets:(Value.t[@shape [ batch; time ]])
   -> t
@@ -62,7 +71,7 @@ val%fox loss
     projections, weighted sum and auxiliary loss. *)
 val%fox routed
   :  k:(int[@static])
-  -> block_size:(int[@static])
+  -> routing:(Routing.t[@static])
   -> bf16:(bool[@static])
   -> router:(Value.t[@shape [ width; experts ]])
   -> down:(Value.t[@shape [ experts; middle; width ]])
@@ -78,7 +87,7 @@ module Sparse : sig
 
   val%fox forward
     :  config:(Config.t[@static])
-    -> block_size:(int[@static])
+    -> routing:(Routing.t[@static])
     -> bf16:(bool[@static])
     -> positions:Fox_nn.Rotary.t
     -> t
