@@ -28,7 +28,8 @@ module Config = struct
     ; fp8_head : fp8
     ; fp8_qkv : fp8
     ; fp8_project : fp8
-    ; fp8_mlp : fp8
+    ; fp8_up : fp8
+    ; fp8_down : fp8
     ; saturated_down_gradient : [ `Zero | `Straight_through ]
     }
   [@@deriving sexp_of]
@@ -46,7 +47,8 @@ module Config = struct
     ; fp8_head = Disabled
     ; fp8_qkv = Disabled
     ; fp8_project = Disabled
-    ; fp8_mlp = Disabled
+    ; fp8_up = Disabled
+    ; fp8_down = Disabled
     ; saturated_down_gradient = `Zero
     }
   ;;
@@ -64,7 +66,8 @@ module Config = struct
     ; fp8_head = Disabled
     ; fp8_qkv = Disabled
     ; fp8_project = Disabled
-    ; fp8_mlp = Disabled
+    ; fp8_up = Disabled
+    ; fp8_down = Disabled
     ; saturated_down_gradient = `Zero
     }
   ;;
@@ -134,7 +137,8 @@ module Config = struct
      ; fp8_head
      ; fp8_qkv
      ; fp8_project
-     ; fp8_mlp
+     ; fp8_up
+     ; fp8_down
      ; saturated_down_gradient = _
      } as t)
     =
@@ -148,7 +152,8 @@ module Config = struct
        || layers > Int.max_value / 4
        || ((fused
             || online_loss
-            || List.exists [ fp8_head; fp8_qkv; fp8_project; fp8_mlp ] ~f:enabled)
+            || List.exists [ fp8_head; fp8_qkv; fp8_project; fp8_up; fp8_down ] ~f:enabled
+           )
            && not bf16)
     then raise_s [%message "Invalid speedrun architecture" (t : t)];
     Option.iter compact ~f:(fun { positions; factor } ->
@@ -273,7 +278,8 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
       ; fp8_head = _
       ; fp8_qkv = _
       ; fp8_project = _
-      ; fp8_mlp = _
+      ; fp8_up = _
+      ; fp8_down = _
       ; saturated_down_gradient = _
       }
     =
@@ -430,7 +436,7 @@ let%fox contraction
   =
   (linear
      ~bf16:config.bf16
-     ~fp8:config.fp8_mlp
+     ~fp8:config.fp8_down
      ~input_scale:2.
      ~saturated_input_gradient:config.saturated_down_gradient
      () [@fox])
@@ -441,7 +447,7 @@ let%fox contraction
 
 let%expect_test "only saturated squares stop propagating into the expansion" =
   let config =
-    { Config.tiny with bf16 = true; fp8_mlp = Round_gradients { scale = 64. } }
+    { Config.tiny with bf16 = true; fp8_down = Round_gradients { scale = 64. } }
   in
   let x = Tensor.of_list Float32 [ 1.s; 10.s; 15.s; 100.s ] |> Value.of_tensor in
   let run config =
@@ -484,7 +490,8 @@ let%fox attention
       ; fp8_head = _
       ; fp8_qkv = _
       ; fp8_project
-      ; fp8_mlp = _
+      ; fp8_up = _
+      ; fp8_down = _
       ; saturated_down_gradient = _
       }
     =
@@ -603,7 +610,8 @@ let%fox features_and_peaks
       ; fp8_head = _
       ; fp8_qkv
       ; fp8_project = _
-      ; fp8_mlp
+      ; fp8_up
+      ; fp8_down
       ; saturated_down_gradient = _
       }
     =
@@ -616,7 +624,7 @@ let%fox features_and_peaks
     Option.map narrow ~f:(fun _ -> positions ~time ~depth:(depth / 2) ~narrow:true)
   in
   let positions = positions ~time ~depth ~narrow:false in
-  let expand_layer = linear ~bf16 ~fp8:fp8_mlp () in
+  let expand_layer = linear ~bf16 ~fp8:fp8_up () in
   let project_qkv = linear ~bf16 ~fp8:fp8_qkv ~input_scale:56. () [@fox] in
   let round = round_activation ~bf16 [@fox] in
   let slice ?(length = 1) x ~start ~dims =
@@ -681,7 +689,7 @@ let%fox features_and_peaks
       let input_step = slice steps ~start:i ~dims:[::] in
       let squared = Value.mul h h in
       let delta =
-        (lagged_contraction ~fp8:fp8_mlp [@fox])
+        (lagged_contraction ~fp8:fp8_down [@fox])
           ?bias:down_bias
           ~weight:contract
           ~input_step

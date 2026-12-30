@@ -35,7 +35,8 @@ module Config : sig
     ; fp8_head : fp8
     ; fp8_qkv : fp8 (** Packed projection into queries, keys and values. *)
     ; fp8_project : fp8 (** Projection from attention channels back to model width. *)
-    ; fp8_mlp : fp8
+    ; fp8_up : fp8 (** Expansion into the ordinary MLP hidden channels. *)
+    ; fp8_down : fp8 (** Contraction after the squared ReLU. *)
     ; saturated_down_gradient : [ `Zero | `Straight_through ]
     (** The FP8 contraction stops the input gradient at saturation by default. *)
     }

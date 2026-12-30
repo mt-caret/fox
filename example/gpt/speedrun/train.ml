@@ -107,6 +107,8 @@ let run
   ~fp8_qkv
   ~fp8_project
   ~fp8_mlp
+  ~fp8_up
+  ~fp8_down
   ~fp8_dscale
   ~fp8_updates
   ~unbounded_down
@@ -239,16 +241,26 @@ let run
     then invalid_arg "-tail-window must fit within the training schedule");
   let last = Iarray.last_exn plan in
   let train_tokens = product microbatch (last.first_microbatch + last.count) in
-  if lagged && Option.is_none fp8_mlp then invalid_arg "-fp8-lagged requires -fp8-mlp";
+  let ~up, ~down =
+    match fp8_mlp, fp8_up, fp8_down with
+    | None, up, down -> ~up, ~down
+    | Some _, None, None -> ~up:fp8_mlp, ~down:fp8_mlp
+    | Some _, _, _ ->
+      invalid_arg "Use -fp8-mlp or the individual -fp8-mlp-up and -fp8-mlp-down flags"
+  in
+  if lagged && Option.is_none down
+  then invalid_arg "-fp8-lagged requires an FP8 down projection";
   if lagged && unbounded_down
   then invalid_arg "Use -fp8-unbounded-down only with fixed scales";
-  if unbounded_down && Option.is_none fp8_mlp
-  then invalid_arg "-fp8-unbounded-down requires -fp8-mlp";
+  if unbounded_down && Option.is_none down
+  then invalid_arg "-fp8-unbounded-down requires an FP8 down projection";
   let gradient_scale = Option.value fp8_dscale ~default:64. in
-  if Option.is_some fp8_dscale && not ([%equal: Fp8_mode.t option] fp8_mlp (Some Full))
-  then invalid_arg "-fp8-dscale requires -fp8-mlp full";
+  if Option.is_some fp8_dscale
+     && not
+          (List.mem [ up; down ] (Some Fp8_mode.Full) ~equal:[%equal: Fp8_mode.t option])
+  then invalid_arg "-fp8-dscale requires at least one MLP projection in full FP8 mode";
   let use_fp8 =
-    List.exists [ fp8_head; fp8_qkv; fp8_project; fp8_mlp ] ~f:Option.is_some
+    List.exists [ fp8_head; fp8_qkv; fp8_project; up; down ] ~f:Option.is_some
   in
   let fp8_updates =
     match fp8_updates with
@@ -280,7 +292,8 @@ let run
       fp8_head = precision fp8_head ~scale:256.
     ; fp8_qkv = attention fp8_qkv
     ; fp8_project = attention fp8_project
-    ; fp8_mlp = precision fp8_mlp ~scale:gradient_scale
+    ; fp8_up = precision up ~scale:gradient_scale
+    ; fp8_down = precision down ~scale:gradient_scale
     ; saturated_down_gradient =
         (if unbounded_down then `Straight_through else config.saturated_down_gradient)
     }
@@ -360,7 +373,8 @@ let run
   printf
     "speedrun batch=%d accumulation=%d replicas=%d %s eval_tokens=%d steps=%d seed=%d \
      optimizer=%s record_rates=%b bias=%b fp8_head=%s fp8_qkv=%s fp8_project=%s \
-     fp8_mlp=%s dscale=%g unbounded_down=%b lagged=%b fp8_updates=%d\n\
+     fp8_mlp=%s fp8_up=%s fp8_down=%s dscale=%g unbounded_down=%b lagged=%b \
+     fp8_updates=%d\n\
      %!"
     batch
     count
@@ -375,7 +389,9 @@ let run
     (Fp8_mode.describe fp8_head)
     (Fp8_mode.describe fp8_qkv)
     (Fp8_mode.describe fp8_project)
-    (Fp8_mode.describe fp8_mlp)
+    (if Option.equal Fp8_mode.equal up down then Fp8_mode.describe up else "split")
+    (Fp8_mode.describe up)
+    (Fp8_mode.describe down)
     gradient_scale
     unbounded_down
     lagged
@@ -643,6 +659,16 @@ let command =
          (optional mode)
          ~doc:"MODE Attention output projection"
      and fp8_mlp = flag "-fp8-mlp" (optional mode) ~doc:"MODE Ordinary MLP projections"
+     and fp8_up =
+       flag
+         "-fp8-mlp-up"
+         (optional mode)
+         ~doc:"MODE MLP expansion before the squared ReLU"
+     and fp8_down =
+       flag
+         "-fp8-mlp-down"
+         (optional mode)
+         ~doc:"MODE MLP contraction after the squared ReLU"
      and fp8_updates =
        flag
          "-fp8-updates"
@@ -756,6 +782,8 @@ let command =
          ~fp8_qkv
          ~fp8_project
          ~fp8_mlp
+         ~fp8_up
+         ~fp8_down
          ~fp8_dscale
          ~fp8_updates
          ~unbounded_down
