@@ -44,7 +44,11 @@ val%fox objective
 (** Evaluate without dropout. [batch] supplies one shard for each local replica, indexed
     by its global number. The result is the mean loss across all replicas. Use
     [~check_indices:false] only if the sampler validates every token against the
-    configured vocabulary. *)
+    configured vocabulary.
+
+    Keep the host windows returned by [batch] unchanged until the evaluation call returns.
+    Fox may request several windows before copying the first one. You can reuse the
+    storage on the next call without waiting for the device. *)
 val make_evaluate
   :  client:Openxla.Client.t
   -> config:Network.Config.t
@@ -63,6 +67,9 @@ val make_evaluate
     count from one across the run. Both must fit in [int]. Invalid steps are rejected
     before sampling. Once the device loop starts, a failed update can still consume its
     input weights, including when an index check fails.
+
+    Keep every window from [batch] unchanged until [update] returns, as in
+    [make_evaluate]. This covers all replicas and microbatches of one update.
 
     Run all updates inside [f] so the gradient buffers can be released promptly.
     [shard_optimizer] defaults to false and must match [State.upload] and
@@ -85,7 +92,9 @@ val with_update
   -> 'a
 
 (** Queue [count] complete optimizer updates in one program. Each step uses one
-    microbatch. Disable index checks only when the sampler validates every token. *)
+    microbatch. Keep every window from [batch] unchanged across all [count] steps until
+    the call returns, as in [make_evaluate]. Disable index checks only when the sampler
+    validates every token. *)
 val make_updates
   :  ?transfers:Fox_jit.Transfers.t
   -> ?check_indices:bool
