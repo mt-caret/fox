@@ -334,6 +334,61 @@ let%expect_test "Fox.remat preserves labels, contracts and staged replay" =
     |}]
 ;;
 
+let%expect_test "save products retains the matrix result and replays the pointwise op" =
+  let%fox energy (x : (Value.t[@shape [ n; n ]])) : (Value.t[@shape []]) =
+    Value.sum (Value.exp (Value.matmul x x))
+  in
+  let x =
+    Tensor.of_list Float [ 0.; 2.; 0.; 0. ]
+    |> Tensor.reshape ~dims:[: 2; 2 :]
+    |> Value.of_tensor
+  in
+  let show f =
+    let grad = Fox.grad_and_value f in
+    let expr = Fox.Fn.trace grad ~in_tree_def:(Value.tree_def ~dims:(Value.dims x)) in
+    let ~products, ~exponentials =
+      List.fold
+        expr.equations
+        ~init:(~products:0, ~exponentials:0)
+        ~f:(fun (~products, ~exponentials) eq ->
+          match eq.op with
+          | Matmul _ -> ~products:(products + 1), ~exponentials
+          | Unary (Exp, _) -> ~products, ~exponentials:(exponentials + 1)
+          | _ -> ~products, ~exponentials)
+    in
+    let ~value, ~gradient = Fox.jit ~result:`Host grad x in
+    print_s
+      [%message
+        (products : int) (exponentials : int) (value : Value.t) (gradient : Value.t)]
+  in
+  show (Fox.remat energy);
+  [%expect
+    {|
+    ((products     4)
+     (exponentials 2)
+     (value (Tensor 4 Float))
+     (gradient (
+       Tensor
+       ((2 0)
+        (4 2))
+       (dims (2 2))
+       (type_ Float))))
+    |}];
+  show (Fox.remat ~policy:`Save_products (Fox.remat energy));
+  [%expect
+    {|
+    ((products     3)
+     (exponentials 2)
+     (value (Tensor 4 Float))
+     (gradient (
+       Tensor
+       ((2 0)
+        (4 2))
+       (dims (2 2))
+       (type_ Float))))
+    |}]
+;;
+
 let print_replay_inputs trace =
   Expr.replay_inputs trace
   |> Map.map ~f:(fun inputs -> Set.to_list inputs |> List.map ~f:Expr.Var.name)
