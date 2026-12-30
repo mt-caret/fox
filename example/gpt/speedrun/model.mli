@@ -10,6 +10,7 @@ module Config : sig
     ; depth : int
     ; vocabulary : int
     ; layers : int
+    ; attention_layers : [ `All | `At of int iarray ]
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool
@@ -22,13 +23,20 @@ module Config : sig
 
   (** Two 16-wide layers in Float32, suitable for CPU tests. *)
   val tiny : t
+
+  (** An eleven-block decoder with attention in seven blocks. Layer numbers in
+      [attention_layers] are zero-based, strictly increasing and nonempty. *)
+  val seven : t -> t
+
+  val attention_count : t -> int
 end
 
 (** Stack projections with common shapes for the optimizer. The attention bank holds
-    interleaved Q, K and V, followed by all the output projections. *)
+    interleaved Q, K and V, followed by all the output projections. Only layers with
+    attention occupy slots in this bank. *)
 module Matrices : sig
   type t =
-    { attention : Value.t [@shape [ 4 * layers; width; width ]]
+    { attention : Value.t [@shape [ attention_projections; width; width ]]
     ; up : Value.t [@shape [ layers; 4 * width; width ]]
     ; down : Value.t [@shape [ layers; width; 4 * width ]]
     }
@@ -39,7 +47,7 @@ end
     vocabulary ID. *)
 module Bias : sig
   type t =
-    { attention : Value.t [@shape [ 4 * layers; width ]]
+    { attention : Value.t [@shape [ attention_projections; width ]]
     ; up : Value.t [@shape [ layers; 4 * width ]]
     ; down : Value.t [@shape [ layers; width ]]
     ; head : Value.t [@shape [ vocabulary ]]

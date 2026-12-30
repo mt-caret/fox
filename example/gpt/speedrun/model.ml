@@ -8,6 +8,7 @@ module Config = struct
     ; depth : int
     ; vocabulary : int
     ; layers : int
+    ; attention_layers : [ `All | `At of int iarray ]
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool
@@ -19,6 +20,7 @@ module Config = struct
     ; depth = 128
     ; vocabulary = 50_304
     ; layers = 12
+    ; attention_layers = `All
     ; fused = true
     ; bf16 = true
     ; online_loss = true
@@ -30,13 +32,26 @@ module Config = struct
     ; depth = 8
     ; vocabulary = 32
     ; layers = 2
+    ; attention_layers = `All
     ; fused = false
     ; bf16 = false
     ; online_loss = false
     }
   ;;
 
-  let validate ({ width; depth; vocabulary; layers; fused; bf16; online_loss } as t) =
+  (* ANVIL2 removes block 7 of the original twelve. Its attention blocks 0, 1, 2, 3, 5, 8
+     and 10 become the following compact indices. *)
+  let seven t = { t with layers = 11; attention_layers = `At [: 0; 1; 2; 3; 5; 7; 9 :] }
+
+  let attention_count t =
+    match t.attention_layers with
+    | `All -> t.layers
+    | `At indices -> Iarray.length indices
+  ;;
+
+  let validate
+    ({ width; depth; vocabulary; layers; attention_layers; fused; bf16; online_loss } as t)
+    =
     if depth < 8
        || depth % 4 <> 0
        || width <= 0
@@ -46,13 +61,39 @@ module Config = struct
        || layers <= 0
        || layers > Int.max_value / 4
        || ((fused || online_loss) && not bf16)
-    then raise_s [%message "Invalid speedrun architecture" (t : t)]
+    then raise_s [%message "Invalid speedrun architecture" (t : t)];
+    match attention_layers with
+    | `All -> ()
+    | `At indices ->
+      if Iarray.is_empty indices then invalid_arg "Expected at least one attention layer";
+      Iarray.iteri indices ~f:(fun i layer ->
+        if layer < 0 || layer >= layers || (i > 0 && layer <= indices.:(i - 1))
+        then
+          raise_s
+            [%message
+              "Invalid attention layer order" (indices : int iarray) (layers : int)])
+  ;;
+
+  (* Physical attention slots are dense. A feed-forward-only block uses neither a
+     projection nor a normalization gain for attention. *)
+  let schedule t =
+    let slots =
+      match t.attention_layers with
+      | `All -> Iarray.init t.layers ~f:Option.some
+      | `At indices ->
+        let slots = Array.create ~len:t.layers None in
+        Iarray.iteri indices ~f:(fun slot layer -> slots.(layer) <- Some slot);
+        Iarray.of_array slots
+    in
+    List.concat_mapi (Iarray.to_list slots) ~f:(fun layer -> function
+      | Some slot -> [ `Attention slot; `Mlp layer ]
+      | None -> [ `Mlp layer ])
   ;;
 end
 
 module Matrices = struct
   type t =
-    { attention : Value.t [@shape [ 4 * layers; width; width ]]
+    { attention : Value.t [@shape [ attention_projections; width; width ]]
     ; up : Value.t [@shape [ layers; 4 * width; width ]]
     ; down : Value.t [@shape [ layers; width; 4 * width ]]
     }
@@ -61,7 +102,7 @@ end
 
 module Bias = struct
   type t =
-    { attention : Value.t [@shape [ 4 * layers; width ]]
+    { attention : Value.t [@shape [ attention_projections; width ]]
     ; up : Value.t [@shape [ layers; 4 * width ]]
     ; down : Value.t [@shape [ layers; width ]]
     ; head : Value.t [@shape [ vocabulary ]]
@@ -93,6 +134,7 @@ let create ~(config : Config.t) ~seed ~bias =
       ; depth = _
       ; vocabulary
       ; layers
+      ; attention_layers = _
       ; fused = _
       ; bf16 = _
       ; online_loss = _
@@ -100,27 +142,28 @@ let create ~(config : Config.t) ~seed ~bias =
     =
     config
   in
+  let attention_layers = Config.attention_count config in
   let key = Fox_random.key seed in
   let sample ~std ~dims stream =
     Fox_random.normal ~type_:Float32 ~std ~dims (Fox_random.fold_in key stream)
   in
   let std = Float.sqrt (0.33 /. Float.of_int width) in
   let attention =
-    let qkv = sample ~std ~dims:[: 3 * layers; width; width :] 1 in
-    let out = fill [: layers; width; width :] 0.s in
+    let qkv = sample ~std ~dims:[: 3 * attention_layers; width; width :] 1 in
+    let out = fill [: attention_layers; width; width :] 0.s in
     eval ~f:(fun () -> Value.concat [ qkv; out ] ~dim:0)
   in
   let up = sample ~std ~dims:[: layers; 4 * width; width :] 2 in
   let down = fill [: layers; width; 4 * width :] 0.s in
   let embedding = sample ~std:1. ~dims:[: vocabulary; width :] 3 in
   let head = fill [: vocabulary; width :] 0.s in
-  let gains = fill [: (2 * layers) + 2; width :] 1.s in
+  let gains = fill [: layers + attention_layers + 2; width :] 1.s in
   let bias =
     match bias with
     | false -> None
     | true ->
       Some
-        { Bias.attention = fill [: 4 * layers; width :] 0.s
+        { Bias.attention = fill [: 4 * attention_layers; width :] 0.s
         ; up = fill [: layers; 4 * width :] 0.s
         ; down = fill [: layers; width :] 0.s
         ; head = fill [: vocabulary :] 0.s
@@ -171,7 +214,16 @@ let%fox attention
   (qkv : (Value.t[@shape [ batch; time; 3 * width ]]))
   : (Value.t[@shape [ batch; time; width ]])
   =
-  let { Config.depth; width; layers = _; vocabulary = _; fused; bf16; online_loss = _ } =
+  let { Config.depth
+      ; width
+      ; layers = _
+      ; attention_layers = _
+      ; vocabulary = _
+      ; fused
+      ; bf16
+      ; online_loss = _
+      }
+    =
     config
   in
   let heads = width / depth in
@@ -226,9 +278,20 @@ let%fox features
   : (Value.t[@shape [ batch; time; width ]])
   =
   Config.validate config;
-  let { Config.width; depth; vocabulary = _; layers; fused = _; bf16; online_loss = _ } =
+  let { Config.width
+      ; depth
+      ; vocabulary = _
+      ; layers = _
+      ; attention_layers = _
+      ; fused = _
+      ; bf16
+      ; online_loss = _
+      }
+    =
     config
   in
+  let attention_layers = Config.attention_count config in
+  let schedule = Config.schedule config in
   let time = (Value.dims ids).:(1) in
   let positions = positions ~time ~depth in
   let linear = linear ~bf16 [@fox] in
@@ -244,39 +307,42 @@ let%fox features
       (Fox_nn.rms_norm ~eps:0x1p-23 () [@fox]) ~weight:gain (Value.cast x Float32)
       |> round
   in
-  let block i x =
+  let attend i x =
     let qkv = slice projections ~start:(3 * i) ~length:3 ~dims:[: 3 * width; width :] in
-    let project = slice projections ~start:((3 * layers) + i) ~dims:[: width; width :] in
-    let expand = slice up ~start:i ~dims:[: 4 * width; width :] in
-    let contract = slice down ~start:i ~dims:[: width; 4 * width :] in
+    let output = (3 * attention_layers) + i in
+    let project = slice projections ~start:output ~dims:[: width; width :] in
     let qkv_bias =
       Option.map bias ~f:(fun b ->
         slice b.attention ~start:(3 * i) ~length:3 ~dims:[: 3 * width :])
     in
     let project_bias =
-      Option.map bias ~f:(fun b ->
-        slice b.attention ~start:((3 * layers) + i) ~dims:[: width :])
+      Option.map bias ~f:(fun b -> slice b.attention ~start:output ~dims:[: width :])
     in
+    linear ?bias:qkv_bias ~weight:qkv x
+    |> (attention ~config [@fox]) ?bias:project_bias ~project positions
+  in
+  let mlp i x =
+    let expand = slice up ~start:i ~dims:[: 4 * width; width :] in
+    let contract = slice down ~start:i ~dims:[: width; 4 * width :] in
     let up_bias =
       Option.map bias ~f:(fun b -> slice b.up ~start:i ~dims:[: 4 * width :])
     in
     let down_bias =
       Option.map bias ~f:(fun b -> slice b.down ~start:i ~dims:[: width :])
     in
-    let attended =
-      norm ((2 * i) + 1) x
-      |> linear ?bias:qkv_bias ~weight:qkv
-      |> (attention ~config [@fox]) ?bias:project_bias ~project positions
-    in
-    let x = Value.add x attended in
-    let h =
-      norm ((2 * i) + 2) x |> linear ?bias:up_bias ~weight:expand |> (Fox_nn.relu [@fox])
-    in
-    Value.add x (linear ?bias:down_bias ~weight:contract (Value.mul h h))
+    let h = linear ?bias:up_bias ~weight:expand x |> (Fox_nn.relu [@fox]) in
+    linear ?bias:down_bias ~weight:contract (Value.mul h h)
   in
   let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> norm 0 in
-  List.fold (List.range 0 layers) ~init:initial ~f:(fun x i -> block i x)
-  |> norm ((2 * layers) + 1)
+  List.foldi schedule ~init:initial ~f:(fun i x stage ->
+    let normalized = norm (i + 1) x in
+    let delta =
+      match stage with
+      | `Attention slot -> attend slot normalized
+      | `Mlp layer -> mlp layer normalized
+    in
+    Value.add x delta)
+  |> norm (List.length schedule + 1)
 ;;
 
 let%fox cap (logits : (Value.t[@shape [ batch; time; classes ]]))

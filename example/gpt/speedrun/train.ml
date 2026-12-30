@@ -18,6 +18,7 @@ let mean_and_release values =
 ;;
 
 let run
+  ~architecture
   ~tiny
   ~bias
   ~optimizer:optimizer_name
@@ -53,7 +54,14 @@ let run
     | "normuon12" -> Normuon Newton_schulz
     | _ -> invalid_arg "Expected muon, normuon or normuon12"
   in
-  let config = if tiny then Model.Config.tiny else Model.Config.reference in
+  let base = if tiny then Model.Config.tiny else Model.Config.reference in
+  let config =
+    match architecture with
+    | "default" -> base
+    | "dense11" -> { base with layers = 11 }
+    | "seven" -> Model.Config.seven base
+    | _ -> invalid_arg "Expected default, dense11 or seven"
+  in
   let batch = choose batch ~small:2 ~reference:64 in
   let count =
     Option.value_or_thunk accumulation ~default:(fun () ->
@@ -141,6 +149,18 @@ let run
     bias;
   let state =
     let params = Model.create ~config ~seed ~bias in
+    let parameters =
+      Model.tree_of_t params
+      |> Value_tree.flatten
+      |> List.sum (module Int) ~f:(fun value ->
+        Iarray.fold (Value.dims value) ~init:1 ~f:Int.( * ))
+    in
+    printf
+      "architecture=%s mlps=%d attention=%d parameters=%d\n%!"
+      architecture
+      config.layers
+      (Model.Config.attention_count config)
+      parameters;
     let init = Fox.pmap ~client (State.create ~optimizer) in
     init (Iarray.init devices ~f:(fun _ -> params))
   in
@@ -234,8 +254,12 @@ let run
 let command =
   Command.basic
     ~summary:"Measure a modern decoder on consecutive FineWeb tokens"
-    (let%map_open.Command tiny =
-       flag "-tiny" no_arg ~doc:" Run a small deterministic task"
+    (let%map_open.Command architecture =
+       flag
+         "-architecture"
+         (optional_with_default "default" string)
+         ~doc:"NAME default, dense11 or seven"
+     and tiny = flag "-tiny" no_arg ~doc:" Run a small deterministic task"
      and bias =
        flag
          "-bias"
@@ -270,6 +294,7 @@ let command =
      in
      fun () ->
        run
+         ~architecture
          ~tiny
          ~bias
          ~optimizer
