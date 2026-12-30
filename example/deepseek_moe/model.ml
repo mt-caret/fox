@@ -36,6 +36,7 @@ module Config = struct
     ; experts_per_token : int
     ; init_std : float
     ; fused_attention : bool
+    ; checkpoint : bool
     }
   [@@deriving sexp_of]
 
@@ -52,6 +53,7 @@ module Config = struct
     ; experts_per_token = 6
     ; init_std = 0.006
     ; fused_attention = false
+    ; checkpoint = false
     }
   ;;
 
@@ -412,6 +414,14 @@ let create_on_device ~client ~(config : Config.t) ~seed =
     raise exn
 ;;
 
+let%fox split ~(time : (int[@static])) (windows : (Value.t[@shape [ batch; time + 1 ]]))
+  : ids:(Value.t[@shape [ batch; time ]]) * targets:(Value.t[@shape [ batch; time ]])
+  =
+  let ids = Value.slice windows ~dim:1 ~start:0 ~stop:time in
+  let targets = Value.slice windows ~dim:1 ~start:1 ~stop:(time + 1) in
+  ~ids, ~targets
+;;
+
 let%fox forward
   ~(config : (Config.t[@static]))
   ~(routing : (Routing.t[@static]))
@@ -444,7 +454,13 @@ let%fox forward
     (Attention.forward ~config ~bf16 [@fox]) ~positions attention x
   in
   let output = Value.add residual ((Dense.forward ~bf16 [@fox]) dense normalized) in
-  let block = (Sparse.forward ~config ~routing ~bf16 [@fox]) ~positions in
+  let block = Sparse.forward ~config ~routing ~bf16 in
+  let block =
+    match config.checkpoint with
+    | true -> Fox.remat block
+    | false -> block
+  in
+  let block = (block [@fox]) ~positions in
   let ~output, ~balance =
     Iarray.fold
       blocks
@@ -472,4 +488,35 @@ let%fox loss
   let ~logits, ~balance = (forward ~config ~routing ~bf16 [@fox]) model ids in
   let language = (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits in
   Value.add language (Value.scale balance 0.001)
+;;
+
+let%expect_test "trace gradients at all 28 layers without allocating the matrices" =
+  let config =
+    { Config.deepseek_moe_16b with fused_attention = true; checkpoint = true }
+  in
+  let type_id = Type_equal.Id.create ~name:"weight shape" [%sexp_of: unit] in
+  let normal ~dims _ =
+    Value.create ~type_id ~value:() ~shape:{ Shape.dims; type_ = T Float32 }
+  in
+  let in_tree_def =
+    create_with ~init:{ normal; gain } ~config ~seed:0 |> tree_of_t |> Value_tree.to_def
+  in
+  let tokens =
+    Tensor.Typed.create Int64 ~dims:[: 1; config.context + 1 :] 0L
+    |> Value.of_typed_tensor
+  in
+  let%fox objective (params : t) : (Value.t[@shape []]) =
+    let ~ids, ~targets = (split ~time:config.context [@fox]) tokens in
+    (loss ~config ~routing:Ragged ~bf16:true [@fox]) ~targets params ids
+  in
+  let expr = Fox.Fn.trace ~in_tree_def (Fox.grad objective) in
+  let gradients = Value_tree.Def.flatten expr.out_tree_def in
+  let elements =
+    List.sum (module Int) gradients ~f:(fun shape ->
+      Iarray.fold shape.Shape.dims ~init:1 ~f:( * ))
+  in
+  let checkpoints = Map.length (Expr.replay_inputs expr) in
+  let gradients = List.length gradients in
+  print_s [%message (gradients : int) (elements : int) (checkpoints : int)];
+  [%expect {| ((gradients 252) (elements 16375728128) (checkpoints 27)) |}]
 ;;

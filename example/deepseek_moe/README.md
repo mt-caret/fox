@@ -42,8 +42,7 @@ Each step computes the loss, gradients, global norm clipping at one and
 AdamW update in one JIT call. Float32 parameters and moments stay on the
 device and are donated to the next step. `-bf16` uses Bfloat16 projections
 with Float32 routing scores, residuals and, by default, attention. The
-tiny run uses
-a 0.003 peak learning rate with 2% linear warmup and drops at 80% and 90%
+tiny run uses a 0.003 peak learning rate with 2% linear warmup and drops at 80% and 90%
 of the run. `-check` requires validation cross-entropy to improve.
 
 `training_objective` includes the auxiliary term. `validation_ce` measures
@@ -68,9 +67,49 @@ excludes evaluation and the first update, which compiles the training step.
 | Active parameters per token | 281,152 | 2,828,650,496 |
 
 The counts include the separate input embeddings and output projection.
-`Model.Config.deepseek_moe_16b` describes the full dimensions for inspection.
-Its Float32 parameters alone need 61 GiB. The example does not load the
-published weights, tokenizer or training corpus.
+`Model.Config.deepseek_moe_16b` gives the full dimensions. The Float32
+parameters alone need 61 GiB.
+
+## Exercise all 28 layers
+
+`full.exe` runs a short descent check at the original widths with a fixed
+batch of real text. The optional preparation script fetches and verifies
+Tiny Shakespeare and the [original tokenizer](https://huggingface.co/deepseek-ai/deepseek-moe-16b-base/blob/521d2bc4fb69a3f3ae565310fcc3b65f97af2580/tokenizer.json).
+It writes 332,030 decimal token IDs, including the leading BOS token.
+The training binary runs offline. Weights start from scratch.
+
+```sh
+uv run example/deepseek_moe/data/prepare.py /tmp/deepseek.ids
+opam exec -- dune build example/deepseek_moe/full.exe
+export XLA_FLAGS="--xla_gpu_enable_triton_gemm=false"
+full=_build/default/example/deepseek_moe/full.exe
+"$full" -tokens /tmp/deepseek.ids -layers 2 -time 128
+```
+
+The two-layer rehearsal keeps the full vocabulary, dense first layer
+and one sparse layer. The following command uses 28 layers and a single
+4,096-token sequence. Use a large CUDA device such as a B300. Allow
+space for the 61 GiB weights, their gradients and compiler temporaries.
+`-memory-fraction` controls the preallocated pool and defaults to 0.8.
+
+```sh
+"$full" -tokens /tmp/deepseek.ids -layers 28 -time 4096 -steps 3
+```
+
+The initializer compiles one Gaussian sampler for each matrix shape,
+then supplies a fresh scalar key for every parameter. Projections use
+Bfloat16, with fused attention and unpadded expert kernels. Each sparse
+layer is recomputed during backpropagation. The step clips the global
+gradient norm to one and donates the Float32 weights to a plain SGD
+update to avoid storing Adam moments.
+
+Each objective is measured **before** the corresponding update, on
+the same sequence each time. The last objective must beat the first.
+This checks whether the full architecture trains on one batch. It
+does not measure held-out quality or reproduce DeepSeek's pretraining.
+`update_s` includes compilation on the first step. Transfer and donation
+counts are cumulative for the update function. `resident_gib` measures
+live allocations between updates, which excludes temporary workspaces.
 
 ## Architecture
 
@@ -100,6 +139,8 @@ Run `dune build @example/deepseek_moe/runtest`. With the optional Torch
 bindings installed, the tests compare a small three-layer decoder against
 a separate libtorch implementation that evaluates all experts. They check
 logits, the balance term, the training loss and every parameter gradient.
+The CPU suite also traces gradients of all 16,375,728,128 parameters using
+shape descriptors, with one checkpoint per sparse layer.
 
 ## Measure one layer
 
