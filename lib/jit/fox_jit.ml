@@ -80,6 +80,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     | All_gather _
     | Psum_scatter _
     | Online_log_softmax _
+    | Fused_qkv _
     | Fused_attention _
     | Fused_layer_norm _
     | Random_bits _
@@ -496,6 +497,16 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
         | Online_log_softmax (input, _) ->
           if not cuda then invalid_arg "Fox.online_log_softmax: requires a CUDA jit";
           Online_log_softmax.lower input
+        | Fused_qkv { qkv = qkv, _; cos = cos, _; sin = sin, _; eps; query_scale; pass }
+          ->
+          if not cuda then invalid_arg "Fox.fused_qkv: requires a CUDA jit";
+          let pass =
+            match pass with
+            | `Forward -> `Forward
+            | `Tangent (dx, _) -> `Tangent dx
+            | `Backward (dy, _) -> `Backward dy
+          in
+          Qkv_kernel.lower qkv ~cos ~sin ~eps ~query_scale ~pass
         | Fused_attention { qkv = qkv, _; seed = seed, _; rate; pass } ->
           if not cuda then invalid_arg "Fox.fused_attention: requires a CUDA jit";
           fused_attention qkv ~seed ~rate ~pass

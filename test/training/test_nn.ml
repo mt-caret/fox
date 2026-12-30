@@ -418,6 +418,41 @@ let%expect_test "fused attention requires explicit CUDA compilation" =
   [%expect {| (Invalid_argument "Fox.fused_attention: requires a CUDA jit") |}]
 ;;
 
+let%expect_test "packed rotary QKV requires CUDA and matching frequency tables" =
+  let qkv =
+    Tensor.Typed.create Bfloat16 ~dims:[: 1; 3; 3; 2; 8 :] (Bfloat16.of_float 0.)
+    |> Value.of_typed_tensor
+  in
+  let layer ~time =
+    let table = Fox_nn.Rotary.create ~time ~depth:8 () in
+    Fox_nn.Rotary.fused_qkv ~eps:1e-6 ~query_scale:0.5 table
+  in
+  require_does_raise (fun () -> eval ~f:(fun () -> (layer ~time:3 [@fox]) qkv));
+  [%expect {| (Invalid_argument "Fox.fused_qkv: requires a CUDA jit") |}];
+  require_does_raise (fun () -> Fox.jit (layer ~time:3) qkv);
+  [%expect {| (Invalid_argument "Fox.fused_qkv: requires a CUDA jit") |}];
+  require_does_raise (fun () -> Fox.jit (layer ~time:2) qkv);
+  [%expect
+    {|
+    ("fused_qkv: expected Float32 sine and cosine tables of shape [time, depth / 2]"
+     (op (
+       Fused_qkv
+       (qkv ((dims (1 3 3 2 8)) (type_ Bfloat16)))
+       (cos ((dims (2 4)) (type_ Float32)))
+       (sin ((dims (2 4)) (type_ Float32)))
+       (eps         1E-06)
+       (query_scale 0.5)
+       (pass        Forward))))
+    |}];
+  let%fox from_table (table : Fox_nn.Rotary.t) : (Value.t[@shape [ 1; 3; 3; 2; 8 ]]) =
+    (Fox_nn.Rotary.fused_qkv ~eps:1e-6 ~query_scale:0.5 table [@fox]) qkv
+  in
+  let table = Fox_nn.Rotary.create ~time:3 ~depth:8 () in
+  require_does_raise (fun () ->
+    eval ~f:(fun () -> (Fox.jvp from_table [@fox]) table ~tangents:table));
+  [%expect {| (Invalid_argument "Fox.fused_qkv: cannot differentiate rotary tables") |}]
+;;
+
 let%expect_test "fused layer normalization rejects unsupported backends and types" =
   let layer = Fox_nn.fused_layer_norm () in
   let x = Tensor.Typed.create Float32 ~dims:[: 8 :] 1.s |> Value.of_typed_tensor in

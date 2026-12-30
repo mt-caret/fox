@@ -63,3 +63,13 @@ let%fox apply
   let right = Value.add (Value.mul re sin) (Value.mul im cos) in
   Value.concat [ left; right ] ~dim:(-1) |> Value.reshape ~dims
 ;;
+
+let%fox fused_qkv
+  ~(eps : (float[@static]))
+  ~(query_scale : (float[@static]))
+  ({ cos; sin } : (t[@static]))
+  (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
+  : (Value.t[@shape [ batch; time; 3; heads; depth ]])
+  =
+  Value.For_backend.fused_qkv qkv ~cos ~sin ~eps ~query_scale ~pass:`Forward
+;;

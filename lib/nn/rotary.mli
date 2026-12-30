@@ -23,3 +23,17 @@ val%fox apply
   -> t
   -> (Value.t[@shape prefix @ [ time; 2 * pairs ]])
   -> (Value.t[@shape prefix @ [ time; 2 * pairs ]])
+
+(** CUDA jit only. Apply unit-gain RMS normalization and split-half rotary embeddings to
+    packed Bfloat16 queries and keys. Multiply just the queries by [query_scale] after
+    rotation. Compute in Float32 and round once back to Bfloat16. Values pass through
+    unchanged. The fixed tables must have shape [[time, depth / 2]]. Depth must be a power
+    of two from 8 through 256. [eps] and [query_scale] must be finite in Float32, with
+    positive [eps]. First derivatives are supported with respect to the packed projection
+    only. *)
+val%fox fused_qkv
+  :  eps:(float[@static])
+  -> query_scale:(float[@static])
+  -> (t[@static])
+  -> (Value.t[@shape [ batch; time; 3; heads; depth ]])
+  -> (Value.t[@shape [ batch; time; 3; heads; depth ]])

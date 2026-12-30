@@ -47,6 +47,14 @@ type 'value t =
       ; replicas : int
       }
   | Online_log_softmax of 'value
+  | Fused_qkv of
+      { qkv : 'value
+      ; cos : 'value
+      ; sin : 'value
+      ; eps : float
+      ; query_scale : float
+      ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
+      }
   | Fused_attention of
       { qkv : 'value
       ; seed : 'value
