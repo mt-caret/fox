@@ -116,6 +116,77 @@ let%expect_test "sparse cross-entropy and its gradient match dense masked target
   [%expect {| (Invalid_argument "Fox: index out of bounds") |}]
 ;;
 
+let%expect_test "ignored rows contribute zero even when their logits are nonfinite" =
+  let%fox step
+    ~(targets : (Value.t[@shape [ rows ]]))
+    (logits : (Value.t[@shape [ rows; classes ]]))
+    : value:(Value.t[@shape []]) * gradient:(Value.t[@shape [ rows; classes ]])
+    =
+    let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+      (Sparse.cross_entropy ~ignore_index:99 () [@fox]) ~targets x
+    in
+    (Fox.grad_and_value loss [@fox]) logits
+  in
+  let run = Fox.jit ~result:`Host step in
+  let batch =
+    Tensor.of_list2_exn
+      Float
+      [ [ Float.nan; 0. ]
+      ; [ 0.; Float.infinity ]
+      ; [ Float.neg_infinity; Float.neg_infinity ]
+      ; [ 0.; 0. ]
+      ]
+    |> Value.of_tensor
+  in
+  let mixed = Value.indices [: 99; 99; 99; 1 :] in
+  let all = Value.indices [: 99; 99; 99; 99 :] in
+  let show (~value, ~gradient) =
+    print_s [%message (value : Value.t) (gradient : Value.t)]
+  in
+  show (eval ~f:(fun () -> (step [@fox]) ~targets:mixed batch));
+  [%expect
+    {|
+    ((value (Tensor 0.69314718055994529 Float))
+     (gradient (
+       Tensor
+       ((0   0)
+        (0   0)
+        (0   0)
+        (0.5 -0.5))
+       (dims (4 2))
+       (type_ Float))))
+    |}];
+  let batch = eval ~f:(fun () -> Value.cast batch Float32) in
+  show (run ~targets:mixed batch);
+  [%expect
+    {|
+    ((value (Tensor 0.693147182 Float32))
+     (gradient (
+       Tensor
+       ((0   0)
+        (0   0)
+        (0   0)
+        (0.5 -0.5))
+       (dims (4 2))
+       (type_ Float32))))
+    |}];
+  show (run ~targets:all batch);
+  [%expect
+    {|
+    ((value (Tensor 0 Float32))
+     (gradient (
+       Tensor
+       ((0 0)
+        (0 0)
+        (0 0)
+        (0 0))
+       (dims (4 2))
+       (type_ Float32))))
+    |}];
+  require_does_raise (fun () -> run ~targets:(Value.indices [: 99; 99; 99; 2 :]) batch);
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}]
+;;
+
 let%expect_test "tied logits and an ignored row in the sparse loss Hessian" =
   let targets = Value.indices [: 0; -1 :] in
   let%fox loss (logits : (Value.t[@shape [ 2; 2 ]])) : (Value.t[@shape []]) =

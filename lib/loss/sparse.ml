@@ -15,7 +15,14 @@ let prepare ?ignore_index ~targets logits =
       | T Bool -> Value.cast x type_
       | _ -> x
     in
-    match Type.Packed.float_exn (Value.type_ logits) with
+    (* The online loss widens to Float32. Accuracy casts its boolean indicators to the
+       precision of the original logits. *)
+    let type_ =
+      match Value.type_ x with
+      | T Bool -> Value.type_ logits
+      | type_ -> type_
+    in
+    match Type.Packed.float_exn type_ with
     | Float -> f (cast_bool Float)
     | Float32 -> f (cast_bool Float32)
     | Bfloat16 -> Value.cast (f (Value.cast x Float32)) Bfloat16
@@ -24,6 +31,7 @@ let prepare ?ignore_index ~targets logits =
   | None ->
     let n = Iarray.fold dims ~init:1 ~f:( * ) in
     ( ~targets
+    , ~mask:None
     , ~mean:(mean ~f:(fun x ->
                Value.scale (Value.sum x) (1. /. Float.of_int (Int.max n 1)))) )
   | Some i ->
@@ -31,6 +39,7 @@ let prepare ?ignore_index ~targets logits =
     let mask = Value.eq targets (label i) in
     let clean = Value.select ~mask ~on_true:(label 0) ~on_false:targets in
     ( ~targets:clean
+    , ~mask:(Some mask)
     , ~mean:(mean ~f:(fun x ->
                let zero = Value.scalar_like x 0. |> Value.broadcast ~dims in
                let one = Value.scalar_like x 1. in
@@ -40,14 +49,36 @@ let prepare ?ignore_index ~targets logits =
 ;;
 
 let%fox negative_log_likelihood
+  ~(online : (bool[@static]))
   ?(ignore_index : (int option[@static]))
   (() : (unit[@static]))
   ~(targets : (Value.t[@shape rows]))
-  (log_probabilities : (Value.t[@shape rows @ [ classes ]]))
+  (logits : (Value.t[@shape rows @ [ classes ]]))
   : (Value.t[@shape []])
   =
-  let ~targets, ~mean = prepare ?ignore_index ~targets log_probabilities in
+  let ~targets, ~mask, ~mean = prepare ?ignore_index ~targets logits in
   let dims = Value.dims targets in
+  (* A zero cotangent cannot suppress NaNs in the log-softmax pullback. Replace ignored
+     rows before normalizing, using the same mask as the reduction. *)
+  let logits =
+    match mask with
+    | None -> logits
+    | Some mask ->
+      let mask = Value.reshape mask ~dims:(Iarray.append dims [: 1 :]) in
+      let dims = Value.dims logits in
+      Value.select
+        ~mask:(Value.broadcast mask ~dims)
+        ~on_true:(Value.broadcast (Value.scalar_like logits 0.) ~dims)
+        ~on_false:logits
+  in
+  let log_probabilities =
+    match online with
+    | false -> Value.log_softmax logits ~dim:(-1)
+    | true ->
+      if Iarray.mem (Value.dims logits) 0 ~equal:Int.equal
+      then Value.cast logits Float32
+      else Value.For_backend.online_log_softmax logits
+  in
   let indices = Value.reshape targets ~dims:(Iarray.append dims [: 1 :]) in
   log_probabilities
   |> Value.take_along_axis ~dim:(-1) ~indices
@@ -63,9 +94,7 @@ let%fox cross_entropy
   (logits : (Value.t[@shape rows @ [ classes ]]))
   : (Value.t[@shape []])
   =
-  (negative_log_likelihood ?ignore_index () [@fox])
-    ~targets
-    (Value.log_softmax logits ~dim:(-1))
+  (negative_log_likelihood ~online:false ?ignore_index () [@fox]) ~targets logits
 ;;
 
 let%fox online_cross_entropy
@@ -77,12 +106,7 @@ let%fox online_cross_entropy
   =
   if not (Type.Packed.equal (Value.type_ logits) (T Bfloat16))
   then invalid_arg "Fox_loss.Sparse.online_cross_entropy: expected Bfloat16 logits";
-  let log_probabilities =
-    if Iarray.mem (Value.dims logits) 0 ~equal:Int.equal
-    then Value.cast logits Float32
-    else Value.For_backend.online_log_softmax logits
-  in
-  (negative_log_likelihood ?ignore_index () [@fox]) ~targets log_probabilities
+  (negative_log_likelihood ~online:true ?ignore_index () [@fox]) ~targets logits
 ;;
 
 let%fox accuracy
@@ -92,6 +116,6 @@ let%fox accuracy
   (logits : (Value.t[@shape rows @ [ classes ]]))
   : (Value.t[@shape []])
   =
-  let ~targets, ~mean = prepare ?ignore_index ~targets logits in
+  let ~targets, ~mask:_, ~mean = prepare ?ignore_index ~targets logits in
   Value.eq (Value.argmax logits ~dim:(-1)) targets |> mean
 ;;
