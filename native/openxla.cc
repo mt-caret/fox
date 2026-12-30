@@ -700,8 +700,7 @@ int ReduceScatterSum(void* operand, int axis, int replicas, void** out) {
 }
 // Narrow values stay inside the graph. Host buffers use the regular F32 API.
 xla::XlaOp Narrow(xla::XlaOp x, xla::PrimitiveType type) {
-  float limit = type == xla::F4E2M1FN ? 6.0f : 448.0f;
-  auto bound = xla::ConstantR0<float>(x.builder(), limit);
+  auto bound = xla::ConvertElementType(xla::MaxFiniteValue(x.builder(), type), xla::F32);
   return xla::ConvertElementType(xla::Clamp(xla::Neg(bound), x, bound), type);
 }
 
@@ -802,10 +801,13 @@ int Unary(int operation, void* operand, void** out) {
       case OX_OPTIMIZATION_BARRIER: value = xla::OptimizationBarrier(a.value); break;
       case OX_ONES_LIKE: value = xla::FullLike(a.value, 1); break;
       case OX_ROUND_F4E2M1FN:
-      case OX_ROUND_F8E4M3FN: {
+      case OX_ROUND_F8E4M3FN:
+      case OX_ROUND_F8E5M2: {
         TRY(shape, a.builder->value.GetShape(a.value));
         if (shape.element_type() != xla::F32) return Invalid("Rounding expects F32");
-        auto type = operation == OX_ROUND_F4E2M1FN ? xla::F4E2M1FN : xla::F8E4M3FN;
+        auto type = xla::F8E4M3FN;
+        if (operation == OX_ROUND_F4E2M1FN) type = xla::F4E2M1FN;
+        if (operation == OX_ROUND_F8E5M2) type = xla::F8E5M2;
         value = xla::ConvertElementType(Narrow(a.value, type), xla::F32);
         break;
       }

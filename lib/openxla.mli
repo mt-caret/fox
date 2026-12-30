@@ -393,6 +393,9 @@ module Op : sig
   (** Like [round_f4e2m1fn], using E4M3 block scales with range +/-448. *)
   val round_f8e4m3fn : t -> t
 
+  (** Round F32 through E5M2, saturating at +/-57344. Ties round to even. Return F32. *)
+  val round_f8e5m2 : t -> t
+
   (** CUDA block-scaled matrix product. For [lhs] of shape [m,k] and [rhs] of shape [n,k],
       the result has shape [m,n]. Each input row has one scale per 16 consecutive values.
       All arguments and the result use F32. The inputs round to E2M1, the block scales to
