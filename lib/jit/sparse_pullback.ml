@@ -28,12 +28,26 @@ let private_projection (expr : Value.t Expr.t) ~get ~capped logits =
   in
   List.iter expr.equations ~f:(fun eq -> List.iter (Op.to_list eq.op) ~f:count);
   Nonempty_list.iter expr.return_vals ~f:count;
+  (* The classifier can add a channel bias after its product. Only the logits become
+     writable. Check the complete projection path even for a zero bias that XLA may fold
+     away. *)
+  let class_bias (atom : Value.t Expr.Atom.t) =
+    match atom with
+    | Value _ -> false
+    | Var var ->
+      (match get var with
+       | Some (Op.Broadcast { value; dims }) when Iarray.length dims >= 2 ->
+         Iarray.equal Int.equal (Expr.Atom.shape value).dims [: Iarray.last_exn dims :]
+       | _ -> false)
+  in
   let rec projection expected (atom : Value.t Expr.Atom.t) =
     match atom with
     | Value _ -> false
     | Var var ->
       (match Hashtbl.find uses var, get var with
        | Some n, Some (Op.Matmul _) when n = expected -> true
+       | Some n, Some (Binary (Add, lhs, rhs)) when n = expected ->
+         (class_bias rhs && projection 1 lhs) || (class_bias lhs && projection 1 rhs)
        | Some n, Some (Cast (x, _) | Reshape { value = x; dims = _ }) when n = expected ->
          projection 1 x
        | _ -> false)
@@ -325,7 +339,7 @@ let fold ~cuda (expr : Value.t Expr.t) ~init ~read ~f =
 ;;
 
 let%expect_test "fusing a row pullback and reusing a private projection" =
-  let show ?limit source ~classes ~labels ~f =
+  let show ?limit ?(bias = false) source ~classes ~labels ~f =
     let in_tree_def =
       Value_tree.Def.leaf_of_shape { dims = [: 2; classes :]; type_ = T Bfloat16 }
     in
@@ -344,22 +358,32 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
     in
     let expr =
       build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun x ->
+        let with_bias y =
+          if bias
+          then (
+            let bias = Value.broadcast (Value.scalar_like y 0.25) ~dims:[: classes :] in
+            Value.add y (Value.broadcast bias ~dims:(Value.dims y)))
+          else y
+        in
         match source with
-        | `Input -> grad_and_value' ~x ~f:loss
+        | `Input -> grad_and_value' ~x:(with_bias x) ~f:loss
         | `Checkpoint -> grad_and_value' ~x ~f:(fun x -> loss (remat ~f:Value.sin x))
         | `Checkpoint_loss -> grad_and_value' ~x ~f:(remat ~f:loss)
-        | (`Projection | `Shared | `Returned) as use ->
+        | (`Projection | `Shared | `Returned | `Keep_logits | `Reuse_logits) as use ->
           let ones = Value.broadcast (Value.scalar_like x 1.) ~dims:[: 2; 2 :] in
           let product = Value.matmul ones x in
           let view = Value.reshape product ~dims:[: 1; 2; classes :] in
           let logits = Value.cast (Value.cast view Float32) Bfloat16 in
-          let logits = Value.reshape logits ~dims:[: 2; classes :] in
-          let ~value, ~gradient = grad_and_value' ~x:logits ~f:loss in
+          let logits = Value.reshape logits ~dims:[: 2; classes :] |> with_bias in
+          let value, pullback = vjp' ~primal:logits ~f:loss in
+          let gradient = pullback (Value.of_float ~type_:Float32 1.) in
           let value =
             match use with
             | `Projection -> value
             | `Shared -> Value.add value (Value.sum (Value.cast view Float32))
             | `Returned -> product
+            | `Keep_logits -> logits
+            | `Reuse_logits -> Value.add logits gradient
           in
           ~value, ~gradient)
     in
@@ -391,6 +415,22 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
     (cap (15))
     (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits true))
     |}];
+  show ~limit:15. ~bias:true `Projection ~classes:8 ~labels:1 ~f:scaled;
+  [%expect
+    {|
+    (cap (15))
+    (fused (selected (2 1)) (gradient (2 8)) (reuse_logits true))
+    |}];
+  show ~bias:true `Input ~classes:8 ~labels:1 ~f:scaled;
+  [%expect {| (fused (selected (2 1)) (gradient (2 8)) (reuse_logits false)) |}];
+  show ~bias:true `Shared ~classes:8 ~labels:1 ~f:scaled;
+  [%expect {| (fused (selected (2 1)) (gradient (2 8)) (reuse_logits false)) |}];
+  show ~bias:true `Returned ~classes:8 ~labels:1 ~f:scaled;
+  [%expect {| (fused (selected (2 1)) (gradient (2 8)) (reuse_logits false)) |}];
+  show ~bias:true `Keep_logits ~classes:8 ~labels:1 ~f:scaled;
+  [%expect {| (fused (selected (2 1)) (gradient (2 8)) (reuse_logits false)) |}];
+  show ~bias:true `Reuse_logits ~classes:8 ~labels:1 ~f:scaled;
+  [%expect {| (fused (selected (2 1)) (gradient (2 8)) (reuse_logits false)) |}];
   show ~limit:20. `Shared ~classes:8 ~labels:1 ~f:scaled;
   [%expect
     {|
