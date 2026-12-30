@@ -18,7 +18,8 @@ module Private : sig
   (** Attach a linearization to a composite unary function. Ordinary handlers evaluate
       [primal] with their usual primitive operations. [tangent] receives both the original
       input and the computed primal. It must be linear in the input tangent so the
-      existing transpose rules can compute the pullback. *)
+      existing transpose rules can compute the pullback. To support checkpoint replay,
+      keep tensor inputs explicit and avoid collectives in these private rules. *)
   val custom_jvp
     :  primal:(Value0.t -> Value0.t)
     -> tangent:(input:Value0.t -> primal:Value0.t -> Value0.t -> Value0.t)

@@ -22,9 +22,13 @@ module Checkpoint = struct
     }
 
   module Recipe = struct
+    type source =
+      | Primitive of Value.t Op.t
+      | Custom of Fox_effect.Private.Unary_rule.t * Value.t
+
     type t =
       { block : Id.t
-      ; op : Value.t Op.t
+      ; source : source
       }
 
     let type_id : t Type_equal.Id.t =
@@ -36,18 +40,25 @@ module Checkpoint = struct
   let key (Value.T { id; value = _; type_id = _; shape = _ }) = (id :> int)
   let residual t value = Hashtbl.find t.recipes (key value) |> Option.value ~default:value
 
+  let save t result source =
+    let value = { Recipe.block = t.id; source } in
+    let recipe =
+      Value.create ~type_id:Recipe.type_id ~value ~shape:(Value.shape result)
+    in
+    Hashtbl.set t.recipes ~key:(key result) ~data:recipe
+  ;;
+
   let record t op result =
     match op with
     | Op.Psum _ | Pmean _ | All_gather _ | Psum_scatter _ ->
       (* Retain a needed collective result. Replaying it on demand during a pullback would
          introduce an extra rendezvous between replicas. *)
       ()
-    | _ ->
-      let value = { Recipe.block = t.id; op = Op.map op ~f:(residual t) } in
-      let recipe =
-        Value.create ~type_id:Recipe.type_id ~value ~shape:(Value.shape result)
-      in
-      Hashtbl.set t.recipes ~key:(key result) ~data:recipe
+    | _ -> save t result (Primitive (Op.map op ~f:(residual t)))
+  ;;
+
+  let record_custom t rule ~input ~result =
+    save t result (Custom (rule, residual t input))
   ;;
 
   (* Each pullback invocation gets a fresh cache. Drop the previous block on the first
@@ -58,7 +69,7 @@ module Checkpoint = struct
     let rec materialize value =
       match Value.coerce value ~type_id:Recipe.type_id with
       | None -> value
-      | Some { block; op } ->
+      | Some { block; source } ->
         (match !current with
          | Some id when Id.equal id block -> ()
          | None | Some _ ->
@@ -68,7 +79,11 @@ module Checkpoint = struct
         (match Hashtbl.find cache key with
          | Some result -> result
          | None ->
-           let result = Op.eval (module Value) (Op.map op ~f:materialize) in
+           let result =
+             match source with
+             | Primitive op -> Op.eval (module Value) (Op.map op ~f:materialize)
+             | Custom (rule, input) -> rule.primal (materialize input)
+           in
            Hashtbl.set cache ~key ~data:result;
            result)
     in
@@ -147,14 +162,16 @@ module Tracer = struct
   ;;
 
   let custom t rule value =
-    (* A checkpoint must see the primal operations to record their replay recipes.
-       Forwarding directly to the outer JVP would retain its result instead. *)
-    match !(t.checkpoint), lift t value with
-    | Some _, _ | None, Unknown _ -> None
-    | None, Known x ->
-      (* The enclosing JVP needs its own dual number without our [Known] wrapper. *)
-      Option.map (Fox_effect.Private.forward_jvp rule x) ~f:(fun y ->
-        to_value t (Known y))
+    match lift t value with
+    | Unknown _ -> None
+    | Known input ->
+      (* The enclosing JVP needs its dual number without our [Known] wrapper. Keep a
+         replay recipe for this call too. Expanding just the primal operations inside a
+         checkpoint would lose the custom rule in higher derivatives. *)
+      Option.map (Fox_effect.Private.forward_jvp rule input) ~f:(fun result ->
+        Option.iter !(t.checkpoint) ~f:(fun checkpoint ->
+          Checkpoint.record_custom checkpoint rule ~input ~result);
+        to_value t (Known result))
   ;;
 
   let handle (t : t) ~f =
