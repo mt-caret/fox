@@ -19,6 +19,26 @@ val%fox linear
   -> (Value.t[@shape prefix @ [ inputs ]])
   -> (Value.t[@shape prefix @ [ outputs ]])
 
+(** A Bfloat16 [linear] layer with E4M3FN-rounded operands. Each operand [x] is replaced
+    by [round_e4m3fn (x * scale) / scale], using Float32 for scaling and rounding. Values
+    beyond [448 / scale] in magnitude saturate. The bias is added in Bfloat16. [precision]
+    defaults to [`Highest].
+
+    Training uses a straight-through estimator. The derivative of each quantizer is the
+    identity, even at saturation. The input gradient uses the rounded weight and the
+    weight gradient uses the rounded input. This differs from the zero derivative of
+    [Value.round_e4m3fn] itself. Native FP8 acceleration depends on XLA, matrix dimensions
+    and hardware. *)
+val%fox fp8_linear
+  :  input_scale:(float[@static])
+  -> weight_scale:(float[@static])
+  -> ?precision:(Matmul_precision.t[@static])
+  -> (unit[@static])
+  -> ?bias:(Value.t[@shape [ outputs ]])
+  -> weight:(Value.t[@shape [ inputs; outputs ]])
+  -> (Value.t[@shape prefix @ [ inputs ]])
+  -> (Value.t[@shape prefix @ [ outputs ]])
+
 (** Look up rows of a [vocabulary, width] matrix with an Int64 tensor of any rank.
     Repeated rows accumulate their gradients. *)
 val%fox embedding

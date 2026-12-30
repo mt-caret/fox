@@ -35,6 +35,52 @@ let%fox linear
   affine y bias ~f:Value.add
 ;;
 
+let check_fp8_scale ~name scale =
+  let valid x =
+    let x = Float32.of_float x in
+    Float32.is_finite x && Float32.(x > 0.s)
+  in
+  if not (valid scale && valid (1. /. scale))
+  then
+    invalid_arg
+      (sprintf
+         "Fox_nn.fp8_linear: %s and its reciprocal must be positive finite Float32 values"
+         name)
+;;
+
+let%fox fp8_operand ~(scale : (float[@static])) (x : (Value.t[@shape dims]))
+  : (Value.t[@shape dims])
+  =
+  (match Value.type_ x with
+   | T Bfloat16 -> ()
+   | _ -> invalid_arg "Fox_nn.fp8_linear: expected Bfloat16 input and weight");
+  Fox_effect.Private.custom_jvp
+    x
+    ~primal:(fun x ->
+      (* XLA recognizes the Float32 inverse scale followed by a Bfloat16 cast as
+         dequantization. A cast between the rounding and the scale prevents fusion. *)
+      let rounded = Value.round_e4m3fn (Value.scale (Value.cast x Float32) scale) in
+      Value.cast (Value.scale rounded (1. /. scale)) Bfloat16)
+    ~tangent:(fun ~input:_ ~primal:_ dx -> dx)
+;;
+
+let%fox fp8_linear
+  ~(input_scale : (float[@static]))
+  ~(weight_scale : (float[@static]))
+  ?(precision : (Matmul_precision.t[@static]) = `Highest)
+  (() : (unit[@static]))
+  ?(bias : (Value.t[@shape [ outputs ]]) option)
+  ~(weight : (Value.t[@shape [ inputs; outputs ]]))
+  (x : (Value.t[@shape prefix @ [ inputs ]]))
+  : (Value.t[@shape prefix @ [ outputs ]])
+  =
+  check_fp8_scale ~name:"input_scale" input_scale;
+  check_fp8_scale ~name:"weight_scale" weight_scale;
+  let x = (fp8_operand ~scale:input_scale [@fox]) x in
+  let weight = (fp8_operand ~scale:weight_scale [@fox]) weight in
+  (linear ~precision () [@fox]) ?bias ~weight x
+;;
+
 let%fox embedding
   ~(weight : (Value.t[@shape [ vocabulary; width ]]))
   (ids : (Value.t[@shape prefix]))
