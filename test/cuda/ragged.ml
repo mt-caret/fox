@@ -89,5 +89,6 @@ let run client =
   check client ~bf16:true ~experts:4 ~inputs:32 ~outputs:48;
   check client ~bf16:true ~experts:4 ~inputs:128 ~outputs:64;
   (* Multiple tiles along both axes of each Bfloat16 weight gradient. *)
+  check client ~bf16:true ~experts:8 ~inputs:256 ~outputs:128;
   check client ~bf16:true ~experts:64 ~inputs:256 ~outputs:128
 ;;
