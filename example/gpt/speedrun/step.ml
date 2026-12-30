@@ -53,6 +53,86 @@ module Variance = struct
   ;;
 end
 
+module Calibration = struct
+  type t =
+    { steps : Value.t [@shape [ layers ]]
+    ; peaks : Value.t [@shape [ layers ]]
+    }
+  [@@deriving fox]
+
+  let%fox create (weights : (Value.t[@shape [ layers; outputs; inputs ]])) : t =
+    let layers = (Value.dims weights).:(0) in
+    let fill x = Value.broadcast (Value.of_float ~type_:Float32 x) ~dims:[: layers :] in
+    { steps = fill 1.; peaks = fill 0. }
+  ;;
+
+  let%fox observe (t : t) ~(peaks : (Value.t[@shape [ layers ]])) : t =
+    { t with peaks = Value.maximum t.peaks peaks }
+  ;;
+
+  (* Use one independent calibration per MLP per replica. All microbatches in one
+     optimizer update use the same steps and contribute to the next update's range. *)
+  let%fox refresh ({ steps; peaks } : t) : t =
+    let fill x = Value.broadcast (Value.scalar_like peaks x) ~dims:(Value.dims peaks) in
+    let zero = fill 0. in
+    let finite = Value.lt peaks (fill Float.infinity) in
+    let nonnegative = Value.select ~mask:finite ~on_true:peaks ~on_false:zero in
+    (* Leave 3% headroom over the preceding maximum. Keep a bounded range after extreme
+       outliers and preserve the previous scale for an inactive layer. *)
+    let capped = Value.minimum nonnegative (fill 1e12) in
+    let proposed = Value.maximum (Value.scale capped (1.03 /. 448.)) (fill 1e-6) in
+    let steps =
+      Value.select ~mask:(Value.gt nonnegative zero) ~on_true:proposed ~on_false:steps
+    in
+    { steps; peaks = zero }
+  ;;
+
+  let%expect_test "update the step from the largest activation across microbatches" =
+    let%fox record
+      (t : t)
+      ~(first : (Value.t[@shape [ 2 ]]))
+      ~(last : (Value.t[@shape [ 2 ]]))
+      : t
+      =
+      let t = (observe [@fox]) t ~peaks:first in
+      (observe [@fox]) t ~peaks:last
+    in
+    let data xs = Tensor.of_list Float32 xs |> Value.of_tensor in
+    let print { steps; peaks } =
+      let numbers x =
+        let t = Value.to_tensor_exn x in
+        List.init
+          (Value.dims x).:(0)
+          ~f:(fun i ->
+            let n = Tensor.get_exn Float32 t [: i :] in
+            Float.round_significant (Float32.to_float n) ~significant_digits:5)
+      in
+      print_s
+        [%message
+          "" ~steps:(numbers steps : float list) ~peaks:(numbers peaks : float list)]
+    in
+    let t = { steps = data [ 1.s; 2.s ]; peaks = data [ 0.s; 0.s ] } in
+    let t =
+      Fox.jit
+        ~result:`Host
+        record
+        t
+        ~first:(data [ 448.s; 1.s ])
+        ~last:(data [ 2.s; 224.s ])
+    in
+    print t;
+    [%expect {| ((steps (1 2)) (peaks (448 224))) |}];
+    let refresh = Fox.jit ~result:`Host refresh in
+    print (refresh t);
+    [%expect {| ((steps (1.03 0.515)) (peaks (0 0))) |}];
+    (* Inactive and nonfinite layers retain their previous step. *)
+    let steps = data [ 1.s; 2.s; 3.s; 4.s; 5.s ] in
+    let peaks = data [ 448.s; 0.s; Float32.nan; Float32.infinity; 1e-8s ] in
+    print (refresh { steps; peaks });
+    [%expect {| ((steps (1.03 2 3 4 1E-06)) (peaks (0 0 0 0 0))) |}]
+  ;;
+end
+
 module State = struct
   type t =
     { params : Model.t
@@ -62,6 +142,9 @@ module State = struct
     ; first : Auxiliary.t
     ; second : Auxiliary.t
     ; gradients : Model.t
+    ; calibration :
+        (Calibration.t option
+        [@fox.spec Fox.Spec.option (Fox.Spec.tree (module Calibration))])
     ; loss : Value.t [@shape []]
     }
   [@@deriving fox]
@@ -76,7 +159,17 @@ module State = struct
     |> Model.t_of_tree
   ;;
 
-  let%fox create ~(optimizer : (optimizer[@static])) (params : Model.t) : t =
+  let%fox create
+    ~(optimizer : (optimizer[@static]))
+    ~(lagged : (bool[@static]))
+    (params : Model.t)
+    : t
+    =
+    let calibration =
+      match lagged with
+      | false -> None
+      | true -> Some ((Calibration.create [@fox]) params.matrices.up)
+    in
     let variance =
       match optimizer with
       | Muon -> None
@@ -90,6 +183,7 @@ module State = struct
     ; first = zeros.auxiliary
     ; second = zeros.auxiliary
     ; gradients = zeros
+    ; calibration
     ; loss
     }
   ;;
@@ -112,11 +206,31 @@ let%fox accumulate
   ~(input : (Value.t[@shape [ batch; window ]]))
   : carry:State.t * output:unit
   =
-  let%fox objective (params : Model.t) : (Value.t[@shape []]) =
-    (evaluate ~config [@fox]) params input
-    |> fun x -> Value.scale x (1. /. Float.of_int count)
+  let post_steps =
+    match config.fp8_mlp with
+    | Disabled -> None
+    | Straight_through | Round_gradients _ ->
+      Option.map carry.calibration ~f:(fun t -> t.steps)
   in
-  let ~value, ~gradient = (Fox.grad_and_value objective [@fox]) carry.params in
+  let%fox objective (params : Model.t)
+    : loss:(Value.t[@shape []]) * peaks:(Value.t[@shape [ layers ]])
+    =
+    let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) input in
+    let ~loss, ~peaks =
+      (Model.loss_and_peaks ~config [@fox]) ?post_steps params ~inputs ~targets
+    in
+    ~loss:(Value.scale loss (1. /. Float.of_int count)), ~peaks
+  in
+  let one = Value.of_float ~type_:Float32 1. in
+  let zero =
+    Value.broadcast (Value.of_float ~type_:Float32 0.) ~dims:[: config.layers :]
+  in
+  let ~value:(~loss:value, ~peaks), ~cotangent:gradient =
+    (Fox.vjp objective [@fox]) carry.params ~cotangents:(~loss:one, ~peaks:zero)
+  in
+  let calibration =
+    Option.map carry.calibration ~f:(fun t -> (Calibration.observe [@fox]) t ~peaks)
+  in
   let tree = Model.tree_of_t gradient in
   let gradients =
     List.map2_exn
@@ -126,7 +240,8 @@ let%fox accumulate
     |> Value_tree.unflatten ~def:(Value_tree.to_def tree)
     |> Model.t_of_tree
   in
-  ~carry:{ carry with gradients; loss = Value.add carry.loss value }, ~output:()
+  ( ~carry:{ carry with gradients; calibration; loss = Value.add carry.loss value }
+  , ~output:() )
 ;;
 
 let%fox matrices
@@ -250,7 +365,7 @@ let%fox auxiliary
 let%fox finish
   ~(optimizer : (optimizer[@static]))
   ~(record_rates : (bool[@static]))
-  ({ params; velocity; variance; first; second; gradients; loss } : State.t)
+  ({ params; velocity; variance; first; second; gradients; calibration; loss } : State.t)
   (schedule : Schedule.t)
   : state:State.t * loss:(Value.t[@shape []])
   =
@@ -298,6 +413,7 @@ let%fox finish
     ; first
     ; second
     ; gradients
+    ; calibration = Option.map calibration ~f:(Calibration.refresh [@fox])
     ; loss = Value.of_float ~type_:Float32 0.
     }
   in

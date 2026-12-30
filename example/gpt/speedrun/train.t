@@ -68,3 +68,16 @@ prefix length to zero also runs the first five updates in Bfloat16.
   0 3.4657
   5 3.2230
   10 3.1097
+
+Use the preceding update's MLP ranges on each replica. Both runs see the
+same prefix. The second changes to Bfloat16 after five FP8 updates.
+
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-lagged
+  0 3.4657
+  5 3.2233
+  10 3.1097
+
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-lagged -fp8-updates 5
+  0 3.4657
+  5 3.2233
+  10 3.1096

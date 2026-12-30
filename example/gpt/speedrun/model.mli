@@ -102,3 +102,15 @@ val%fox loss
   -> inputs:(Value.t[@shape [ batch; time ]])
   -> targets:(Value.t[@shape [ batch; time ]])
   -> (Value.t[@shape []])
+
+(** Training with per-layer dequantization steps from the preceding update. [peaks]
+    contains the largest squared ReLU value per layer. Only [loss] has derivatives.
+    Omitting [post_steps] keeps the usual FP8 or Bfloat16 projections and returns zeros
+    for [peaks]. *)
+val%fox loss_and_peaks
+  :  config:(Config.t[@static])
+  -> ?post_steps:(Value.t[@shape [ layers ]])
+  -> t
+  -> inputs:(Value.t[@shape [ batch; time ]])
+  -> targets:(Value.t[@shape [ batch; time ]])
+  -> loss:(Value.t[@shape []]) * peaks:(Value.t[@shape [ layers ]])

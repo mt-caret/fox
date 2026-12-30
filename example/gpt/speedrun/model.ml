@@ -325,14 +325,49 @@ let%fox attention
   |> (linear ~bf16 () [@fox]) ?bias ~weight:project
 ;;
 
-let%fox features
+(* Only the training loop sees these statistics. They are auxiliary outputs of
+   differentiation and never contribute to the parameter gradients. *)
+let%fox post_peak (x : (Value.t[@shape [ batch; time; expansion ]]))
+  : (Value.t[@shape []])
+  =
+  Fox_effect.Private.custom_jvp
+    ~primal:(fun x -> Value.cast (Value.max x) Float32)
+    ~tangent:(fun ~input:_ ~primal _ -> Value.scalar_like primal 0.)
+    x
+;;
+
+let%fox lagged_contraction
+  ~(fp8 : (Config.fp8[@static]))
+  ?(bias : (Value.t[@shape [ width ]]) option)
+  ~(weight : (Value.t[@shape [ width; expansion ]]))
+  ~(input_step : (Value.t[@shape []]))
+  (x : (Value.t[@shape [ batch; time; expansion ]]))
+  : (Value.t[@shape [ batch; time; width ]])
+  =
+  let gradient_scale =
+    match fp8 with
+    | Disabled -> invalid_arg "Lagged scaling requires FP8 contractions"
+    | Straight_through -> None
+    | Round_gradients { scale } -> Some scale
+  in
+  let weight = Value.transpose (Value.cast weight Bfloat16) in
+  let bias = Option.map bias ~f:(fun b -> Value.cast b Bfloat16) in
+  (Fox_nn.fp8_linear_step ~weight_scale:512. ?gradient_scale () [@fox])
+    ~input_step
+    ?bias
+    ~weight
+    x
+;;
+
+let%fox features_and_peaks
   ~(config : (Config.t[@static]))
+  ?(post_steps : (Value.t[@shape [ layers ]]) option)
   ({ matrices = { attention = projections; up; down }
    ; auxiliary = { embedding; head = _; gains; bias }
    } :
     t)
   (ids : (Value.t[@shape [ batch; time ]]))
-  : (Value.t[@shape [ batch; time; width ]])
+  : hidden:(Value.t[@shape [ batch; time; width ]]) * peaks:(Value.t[@shape [ layers ]])
   =
   Config.validate config;
   let { Config.width
@@ -395,11 +430,45 @@ let%fox features
       |> (expand_layer [@fox]) ?bias:up_bias ~weight:expand
       |> (Fox_nn.relu [@fox])
     in
-    Value.add x ((contraction ~config [@fox]) ?bias:down_bias ~weight:contract h)
+    match post_steps with
+    | None ->
+      let delta = (contraction ~config [@fox]) ?bias:down_bias ~weight:contract h in
+      ~hidden:(Value.add x delta), ~peak:None
+    | Some steps ->
+      let input_step = slice steps ~start:i ~dims:[::] in
+      let squared = Value.mul h h in
+      let delta =
+        (lagged_contraction ~fp8:fp8_mlp [@fox])
+          ?bias:down_bias
+          ~weight:contract
+          ~input_step
+          squared
+      in
+      let peak = (post_peak [@fox]) squared |> Value.reshape ~dims:[: 1 :] in
+      ~hidden:(Value.add x delta), ~peak:(Some peak)
   in
   let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> norm 0 in
-  List.fold (List.range 0 layers) ~init:initial ~f:(fun x i -> block i x)
-  |> norm ((2 * layers) + 1)
+  let hidden, peaks =
+    List.fold (List.range 0 layers) ~init:(initial, []) ~f:(fun (x, peaks) i ->
+      let ~hidden, ~peak = block i x in
+      hidden, Option.fold peak ~init:peaks ~f:(fun peaks peak -> peak :: peaks))
+  in
+  let peaks =
+    match List.rev peaks with
+    | [] -> fill [: layers :] 0.s
+    | p :: ps -> Value.concat (p :: ps) ~dim:0
+  in
+  ~hidden:(norm ((2 * layers) + 1) hidden), ~peaks
+;;
+
+let%fox features
+  ~(config : (Config.t[@static]))
+  (params : t)
+  (ids : (Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape [ batch; time; width ]])
+  =
+  let ~hidden, ~peaks:_ = (features_and_peaks ~config [@fox]) params ids in
+  hidden
 ;;
 
 let%fox cap (logits : (Value.t[@shape [ batch; time; classes ]]))
@@ -449,6 +518,20 @@ let%expect_test "the slope of the smooth bound falls symmetrically away from zer
   [%expect {| (0.216 1 0.216) |}]
 ;;
 
+let%fox project
+  ~(config : (Config.t[@static]))
+  (params : t)
+  (x : (Value.t[@shape [ batch; time; width ]]))
+  : (Value.t[@shape [ batch; time; vocabulary ]])
+  =
+  let bias = Option.map params.auxiliary.bias ~f:(fun b -> b.head) in
+  (linear ~bf16:config.bf16 ~fp8:config.fp8_head () [@fox])
+    ?bias
+    ~weight:params.auxiliary.head
+    x
+  |> (cap [@fox])
+;;
+
 let%fox forward
   ~(config : (Config.t[@static]))
   (params : t)
@@ -456,12 +539,28 @@ let%fox forward
   : (Value.t[@shape [ batch; time; vocabulary ]])
   =
   let x = (features ~config [@fox]) params inputs in
-  let bias = Option.map params.auxiliary.bias ~f:(fun b -> b.head) in
-  (linear ~bf16:config.bf16 ~fp8:config.fp8_head () [@fox])
-    ?bias
-    ~weight:params.auxiliary.head
-    x
-  |> (cap [@fox])
+  (project ~config [@fox]) params x
+;;
+
+let%fox loss_and_peaks
+  ~(config : (Config.t[@static]))
+  ?(post_steps : (Value.t[@shape [ layers ]]) option)
+  (params : t)
+  ~(inputs : (Value.t[@shape [ batch; time ]]))
+  ~(targets : (Value.t[@shape [ batch; time ]]))
+  : loss:(Value.t[@shape []]) * peaks:(Value.t[@shape [ layers ]])
+  =
+  let ~hidden, ~peaks = (features_and_peaks ~config [@fox]) ?post_steps params inputs in
+  let logits = (project ~config [@fox]) params hidden in
+  let loss =
+    match config.online_loss with
+    | true ->
+      (Fox_loss.Sparse.online_cross_entropy () [@fox])
+        ~targets
+        (Value.cast logits Bfloat16)
+    | false -> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits
+  in
+  ~loss, ~peaks
 ;;
 
 let%fox loss
@@ -471,9 +570,6 @@ let%fox loss
   ~(targets : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape []])
   =
-  let logits = (forward ~config [@fox]) params inputs in
-  match config.online_loss with
-  | true ->
-    (Fox_loss.Sparse.online_cross_entropy () [@fox]) ~targets (Value.cast logits Bfloat16)
-  | false -> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits
+  let ~loss, ~peaks:_ = (loss_and_peaks ~config [@fox]) params ~inputs ~targets in
+  loss
 ;;

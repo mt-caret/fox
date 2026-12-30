@@ -24,7 +24,12 @@ module State : sig
   val leaves : t -> Value.t list
   val params : t -> Model.t
 
-  val%fox create : optimizer:(optimizer[@static]) -> Model.t -> t
+  (** With [lagged], calibrate each squared ReLU separately on each replica. *)
+  val%fox create
+    :  optimizer:(optimizer[@static])
+    -> lagged:(bool[@static])
+    -> Model.t
+    -> t
 end
 
 val%fox evaluate
