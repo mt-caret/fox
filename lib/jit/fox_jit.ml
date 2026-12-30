@@ -499,11 +499,12 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
         | Fused_attention { qkv = qkv, _; seed = seed, _; rate; pass } ->
           if not cuda then invalid_arg "Fox.fused_attention: requires a CUDA jit";
           fused_attention qkv ~seed ~rate ~pass
-        | Fused_layer_norm { input = input, _; weight = weight, _; eps; pass } ->
-          if not cuda then invalid_arg "Fox.fused_layer_norm: requires a CUDA jit";
+        | Fused_layer_norm { input = input, _; weight = weight, _; eps; kind; pass } ->
+          if not cuda then Operators_intf.Layer_norm.requires_cuda kind;
           Layer_norm_kernel.lower
             builder
             input
+            ~kind
             ~weight
             ~eps
             ~pass:(Operators_intf.Layer_norm.map pass ~f:fst)

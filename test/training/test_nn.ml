@@ -435,8 +435,18 @@ let%expect_test "fused layer normalization rejects unsupported backends and type
        (input ((dims (8)) (type_ Float)))
        (weight ((dims (8)) (type_ Float)))
        (eps  1E-05)
+       (kind Layer)
        (pass Forward))))
     |}]
+;;
+
+let%expect_test "fused RMSNorm requires a CUDA jit" =
+  let layer = Fox_nn.fused_rms_norm () in
+  let x = Tensor.Typed.create Float32 ~dims:[: 8 :] 1.s |> Value.of_typed_tensor in
+  require_does_raise (fun () -> eval ~f:(fun () -> (layer [@fox]) ~weight:x x));
+  [%expect {| (Invalid_argument "Fox.fused_rms_norm: requires a CUDA jit") |}];
+  require_does_raise (fun () -> Fox.jit layer ~weight:x x);
+  [%expect {| (Invalid_argument "Fox.fused_rms_norm: requires a CUDA jit") |}]
 ;;
 
 let%expect_test "a checkpoint preserves the custom GELU derivative in a nonlinear loss" =
