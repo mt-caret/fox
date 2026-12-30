@@ -158,6 +158,12 @@ Older plugins can also report `No serialized cuDNN graph` when several
 layers share an attention shape under `--xla_gpu_deterministic_ops=true`.
 Rebuild the CUDA plugin to update its graph cache handling.
 
+The pinned cuDNN frontend rejects deterministic backward attention with
+dropout on SM10 GPUs such as the B300. The GPU test suite checks dropout
+under the default settings and repeats the dense tests with determinism
+enabled. On GPUs that support deterministic dropout, run both with
+`XLA_FLAGS=--xla_gpu_deterministic_ops=true` in the environment.
+
 For dense packed causal attention without dropout, the CUDA plugin skips
 XLA's preliminary output clears on cuDNN 9.29 and later 9.x releases. Every
 query has a key, and the graph writes all output rows. NVIDIA's

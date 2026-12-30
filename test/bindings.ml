@@ -637,7 +637,7 @@ let () =
     expect_error (fun () -> Backend.load "/different/backend.so");
     Stdlib.print_endline "Loader errors: passed"
   | "--gpu-deterministic-attention" ->
-    Attention.run (Client.gpu ~memory_fraction:0.1 ());
+    Attention.run (Client.gpu ~memory_fraction:0.1 ()) ~dropout:false;
     Stdlib.print_endline "Deterministic cuDNN causal attention: passed"
   | "--bytecode-smoke" ->
     let client = Client.cpu () in
@@ -702,7 +702,7 @@ let () =
         ("Triton graph validation", fun () -> ignore (triton_program ())) :: tests
       | true ->
         ("device memory release", fun () -> Ownership.device_memory client)
-        :: ("cuDNN causal attention", fun () -> Attention.run client)
+        :: ("cuDNN causal attention", fun () -> Attention.run client ~dropout:true)
         :: ("Triton kernel execution", fun () -> triton_run client)
         :: ( "cross-backend compilation and GPU concurrency"
            , fun () -> cross_backend client )
