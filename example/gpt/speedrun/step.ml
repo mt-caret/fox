@@ -81,10 +81,10 @@ module Schedule = struct
     }
   [@@deriving fox]
 
-  let create ~step ~steps =
+  let create ~step ~steps ~rate_scale =
     let progress = Float.of_int (step - 1) /. Float.of_int steps in
     let eta = Float.min 1. ((1. -. progress) /. 0.7) in
-    let rate = Value.of_float ~type_:Float32 eta in
+    let rate = Value.of_float ~type_:Float32 (eta *. rate_scale) in
     let ~first_moment:correction1, ~second_moment:correction2 =
       Adam.corrections ~type_:Float32 ~step ()
     in

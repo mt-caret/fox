@@ -29,8 +29,9 @@ end
 module Schedule : sig
   type t [@@deriving fox]
 
-  (** Keep the full rate for 30% of the run, then decay linearly. [step] starts at 1. *)
-  val create : step:int -> steps:int -> t
+  (** Keep the full rate for 30% of the run, then decay linearly. [step] starts at 1.
+      Multiply the resulting rate by [rate_scale]. *)
+  val create : step:int -> steps:int -> rate_scale:float -> t
 end
 
 (** Both NorMuon variants use the same rates. Choose the matrix orthogonalization
