@@ -303,6 +303,83 @@ let compile ?transfers ?donate ?check_indices ~client fn =
   else Fox.pmap ?transfers ?donate ?check_indices ~client ~dispatch:`Async fn
 ;;
 
+module Tail = struct
+  (* The sparse tail rule in modded-nanogpt averages selected projections. Here all
+     Float32 master weights get the same cadence and interpolation. *)
+  let period = 4
+
+  let%fox interpolate
+    ~(previous : (Value.t[@shape dims]))
+    ~(current : (Value.t[@shape dims]))
+    : (Value.t[@shape dims])
+    =
+    Value.add previous (Value.scale (Value.sub current previous) (4. /. 53.))
+  ;;
+
+  let%fox blend ~(previous : Network.t) ~(current : Network.t) : Network.t =
+    let tree = Network.tree_of_t previous in
+    List.map2_exn
+      (Value_tree.flatten tree)
+      (Value_tree.flatten (Network.tree_of_t current))
+      ~f:(fun previous current -> (interpolate [@fox]) ~previous ~current)
+    |> Value_tree.unflatten ~def:(Value_tree.to_def tree)
+    |> Network.t_of_tree
+  ;;
+
+  let%fox snapshot (weights : Network.t) : Network.t = weights
+
+  type t =
+    { first_update : int
+    ; mutable weights : Network.t iarray option
+    ; sample :
+        previous:Network.t iarray option -> current:Network.t iarray -> Network.t iarray
+    }
+
+  let weights t = t.weights
+  let leaves weights = Network.tree_of_t weights |> Value_tree.flatten
+
+  let create ~client ~first_update ~initial =
+    let seed = compile ~client snapshot in
+    let donate (~previous, ~current:_) = leaves previous in
+    let update = compile ~client ~donate blend in
+    let sample ~previous ~current =
+      match previous with
+      | None -> seed current
+      | Some previous ->
+        Iarray.map2_exn previous current ~f:(fun previous current -> ~previous, ~current)
+        |> update
+    in
+    let weights =
+      Option.map initial ~f:(Fox_jit.device_put_replicated (module Network) ~client)
+    in
+    { first_update; weights; sample }
+  ;;
+
+  let limit t ~completed ~count =
+    let remaining =
+      if completed < t.first_update
+      then t.first_update - completed
+      else period - ((completed - t.first_update) % period)
+    in
+    Int.min count remaining
+  ;;
+
+  let observe t states ~step =
+    if step >= t.first_update && (step - t.first_update) % period = 0
+    then (
+      let current = Iarray.map states ~f:State.params in
+      t.weights <- Some (t.sample ~previous:t.weights ~current))
+  ;;
+
+  let iter t ~f =
+    Option.iter t.weights ~f:(fun weights ->
+      Iarray.iter weights ~f:(fun params -> List.iter (leaves params) ~f))
+  ;;
+
+  let await t = iter t ~f:Fox_jit.block_until_ready
+  let release t = iter t ~f:Fox_jit.release
+end
+
 let check_local_count ~expected states =
   let received = Iarray.length states in
   if received <> expected
@@ -390,9 +467,9 @@ let%fox evaluate
 
 let make_evaluate ~client ~config ~bf16 ~check_indices =
   let run = compile ~client ~check_indices (evaluate ~config ~bf16) in
-  fun states ~batch ->
-    map_replicas ~client states ~f:(fun state ~device:_ ~replica ->
-      State.params state, batch ~replica)
+  fun weights ~batch ->
+    map_replicas ~client weights ~f:(fun params ~device:_ ~replica ->
+      params, batch ~replica)
     |> run
     |> one_loss
 ;;
@@ -668,6 +745,46 @@ module%test _ = struct
     ~config, ~seed, ~state, ~windows
   ;;
 
+  let%expect_test "grouped updates sample only at the requested steps on both replicas" =
+    let ~config:_, ~seed:_, ~state, ~windows:_ = fixed_window () in
+    let client = Openxla.Client.cpus ~count:2 in
+    let tail = Tail.create ~client ~first_update:3 ~initial:None in
+    let params x =
+      State.params state
+      |> Network.tree_of_t
+      |> Value_tree.map ~f:(fun w ->
+        Tensor.init Float32 ~dims:(Value.dims w) ~f:(fun _ -> Float32.of_float x)
+        |> Value.of_tensor)
+      |> Network.t_of_tree
+    in
+    let show ~completed ~count ~live =
+      let step = completed + Tail.limit tail ~completed ~count in
+      let states = State.upload ~client ~shard_optimizer:false (init (params live)) in
+      Tail.observe tail states ~step;
+      Iarray.iter states ~f:(fun state -> List.iter (leaves state) ~f:Fox_jit.release);
+      let averages =
+        Option.map (Tail.weights tail) ~f:(fun replicas ->
+          Iarray.map replicas ~f:(fun model ->
+            Tail.leaves model
+            |> List.map ~f:(fun value ->
+              let origin = Iarray.map (Value.dims value) ~f:(fun _ -> 0) in
+              Tensor.get_exn Float32 (Value.to_tensor_exn value) origin
+              |> Float32.to_float)
+            |> List.dedup_and_sort ~compare:Float.compare))
+      in
+      print_s [%message (step : int) (live : float) (averages : float list iarray option)]
+    in
+    show ~completed:0 ~count:1 ~live:1.;
+    [%expect {| ((step 1) (live 1) (averages ())) |}];
+    show ~completed:1 ~count:8 ~live:3.;
+    [%expect {| ((step 3) (live 3) (averages (((3) (3))))) |}];
+    show ~completed:3 ~count:2 ~live:19.;
+    [%expect {| ((step 5) (live 19) (averages (((3) (3))))) |}];
+    show ~completed:5 ~count:8 ~live:56.;
+    [%expect {| ((step 7) (live 56) (averages (((7) (7))))) |}];
+    Tail.release tail
+  ;;
+
   let%expect_test "one compiled AdamW update on a fixed window" =
     let ~config, ~seed, ~state, ~windows = fixed_window () in
     let run =
@@ -706,7 +823,8 @@ module%test _ = struct
         (expected 1)
         (received 0))
       |}];
-    require_does_raise (fun () -> evaluate [: state; state :] ~batch);
+    require_does_raise (fun () ->
+      evaluate [: State.params state; State.params state :] ~batch);
     [%expect
       {|
       ("Expected one state per local device"
@@ -839,7 +957,11 @@ let%expect_test "accumulated updates agree with full batches including both Adam
     let uploads = Fox_jit.Transfers.uploaded_elements transfers in
     let downloads = Fox_jit.Transfers.downloaded_elements transfers in
     let evaluate = make_evaluate ~client ~config ~bf16:false ~check_indices:true in
-    let loss = evaluate final ~batch:(batch ~batch_size:(4 / replicas) ~step:1) in
+    let loss =
+      evaluate
+        (Iarray.map final ~f:State.params)
+        ~batch:(batch ~batch_size:(4 / replicas) ~step:1)
+    in
     let evaluation = Float.round_decimal ~decimal_digits:5 (Value.to_float_exn loss) in
     Fox_jit.release loss;
     print_s

@@ -35,6 +35,30 @@ module State : sig
     -> t option
 end
 
+(** A sparse Float32 moving average for validation. The training step never receives these
+    weights. The first sample copies live parameters, then every fourth update moves the
+    average 4/53 of the way toward the latest parameters. *)
+module Tail : sig
+  type t
+
+  val create
+    :  client:Openxla.Client.t
+    -> first_update:int
+    -> initial:Network.t option
+    -> t
+
+  (** Stop a grouped update at the next sample. Call [observe] after each group. *)
+  val limit : t -> completed:int -> count:int -> int
+
+  val observe : t -> State.t iarray -> step:int -> unit
+
+  (** Borrow the average until the next sample. [None] before [first_update]. *)
+  val weights : t -> Network.t iarray option
+
+  val await : t -> unit
+  val release : t -> unit
+end
+
 val init : Network.t -> State.t
 
 (** Check the same fixed list of settings on every worker before any model collective.
@@ -62,7 +86,7 @@ val make_evaluate
   -> config:Network.Config.t
   -> bf16:bool
   -> check_indices:bool
-  -> State.t iarray
+  -> Network.t iarray
   -> batch:(replica:int -> Value.t)
   -> Value.t
 

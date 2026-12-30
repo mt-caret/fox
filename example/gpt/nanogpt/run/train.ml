@@ -21,6 +21,48 @@ let read_loss loss ~f =
         f value))
 ;;
 
+module Tail_snapshot = struct
+  type t =
+    { first_update : Value.t [@shape []]
+    ; weights : Network.t
+    }
+  [@@deriving fox]
+
+  let create ~first_update weights =
+    let first_update =
+      Tensor.of_lit Int64 (Int64.of_int first_update) |> Value.of_tensor
+    in
+    { first_update; weights }
+  ;;
+end
+
+module With_tail = Treeable.Tuple2 (State) (Tail_snapshot)
+
+let load ~path ~like ~tail_start =
+  match Fox_checkpoint.load (module State) ~path ~like with
+  | Ok (~step, ~seed, ~state) ->
+    Option.iter tail_start ~f:(fun first_update ->
+      if step >= first_update
+      then invalid_arg "-tail-start must follow the saved step of a plain checkpoint");
+    ~step, ~seed, ~state, ~average:None
+  | Error error ->
+    let first_update =
+      match tail_start with
+      | None -> Error.raise error
+      | Some first_update -> first_update
+    in
+    let like = like, Tail_snapshot.create ~first_update (State.params like) in
+    let ~step, ~seed, ~state:(state, saved) =
+      Fox_checkpoint.load_exn (module With_tail) ~path ~like
+    in
+    let saved_start =
+      Tensor.get_exn Int64 (Value.to_tensor_exn saved.first_update) [::]
+    in
+    if not (Int64.equal saved_start (Int64.of_int first_update))
+    then invalid_arg "-tail-start differs from the saved schedule";
+    ~step, ~seed, ~state, ~average:(Some saved.weights)
+;;
+
 let train
   ~cuda
   ~devices
@@ -40,6 +82,7 @@ let train
   ~tanh_gelu
   ~online_loss
   ~steps
+  ~tail_start
   ~log_interval
   ~batch_size
   ~microbatches
@@ -81,6 +124,8 @@ let train
     in
     Option.value override ~default
   in
+  Option.iter tail_start ~f:(fun first_update ->
+    if first_update < 1 then invalid_arg "-tail-start must be a positive update number");
   let steps = Option.value steps ~default:(Preset.steps preset) in
   let batch_size = choose batch_size ~shakespeare:64 ~gpt2:12 in
   let microbatches = choose microbatches ~shakespeare:1 ~gpt2:40 in
@@ -194,10 +239,10 @@ let train
     |> List.sum (module Int) ~f:(fun x -> Tensor.length (Value.to_tensor_exn x))
   in
   let initial = init params in
-  let ~step:start, ~seed, ~state =
+  let ~step:start, ~seed, ~state, ~average =
     match resume with
-    | None -> ~step:0, ~seed, ~state:initial
-    | Some path -> Fox_checkpoint.load_exn (module State) ~path ~like:initial
+    | None -> ~step:0, ~seed, ~state:initial, ~average:None
+    | Some path -> load ~path ~like:initial ~tail_start
   in
   let steps = if eval_only then start else steps in
   if start > steps then invalid_arg "-steps is earlier than the saved update";
@@ -207,7 +252,8 @@ let train
     let flag b = int (Bool.to_int b) in
     check_worker_settings
       ~client
-      [: "version", 2L
+      [: "version", 4L
+       ; "tail_start", int (Option.value tail_start ~default:0)
        ; ( "preset"
          , match preset with
            | Shakespeare -> 0L
@@ -253,6 +299,7 @@ let train
       [%message
         "nanoGPT"
           (preset : Preset.t)
+          (tail_start : (int option[@sexp.option]))
           (config : Network.Config.t)
           (sequential : bool)
           (fineweb_shards : (int option[@sexp.option]))
@@ -278,6 +325,11 @@ let train
           (eval_interval : int)
           (eval_iters : int)];
   let state = ref (State.upload ~client ~shard_optimizer state) in
+  let tail =
+    Option.map tail_start ~f:(fun first_update ->
+      Tail.create ~client ~first_update ~initial:average)
+  in
+  let tail_weights () = Option.bind tail ~f:Tail.weights in
   let batch ~count ~seed ~split ~step ~replica =
     Nano_data.batch
       ~sequential
@@ -310,7 +362,7 @@ let train
       consume ()
     done
   in
-  let estimate split ~round =
+  let estimate weights split ~round =
     let total = ref 0. in
     let batch = batch ~seed:(seed + 2) ~split in
     for i = 0 to (eval_iters - 1) / eval_batches_per_call do
@@ -318,7 +370,7 @@ let train
       let first = if sequential then offset else (round * eval_iters) + offset in
       let count = Int.min eval_batches_per_call (eval_iters - offset) in
       let windows = batch ~step:first ~count in
-      submit (evaluate !state ~batch:windows) ~f:(fun loss ->
+      submit (evaluate weights ~batch:windows) ~f:(fun loss ->
         total := !total +. (loss *. Float.of_int count))
     done;
     drain ();
@@ -348,7 +400,12 @@ let train
     let snapshot = for_checkpoint !state in
     let result =
       Or_error.try_with (fun () ->
-        Option.iter snapshot ~f:(Fox_checkpoint.save (module State) ~path ~step ~seed))
+        Option.iter snapshot ~f:(fun state ->
+          match tail_start, tail_weights () with
+          | Some first_update, Some weights ->
+            let average = Tail_snapshot.create ~first_update weights.:(0) in
+            Fox_checkpoint.save (module With_tail) ~path ~step ~seed (state, average)
+          | _ -> Fox_checkpoint.save (module State) ~path ~step ~seed state))
     in
     let failed =
       if not distributed
@@ -365,8 +422,13 @@ let train
   in
   let validate ~step =
     let round = Int.round_up step ~to_multiple_of:eval_interval / eval_interval in
-    let train = estimate `Train ~round in
-    let validation = estimate `Validation ~round in
+    let weights =
+      match tail_weights () with
+      | Some weights -> weights
+      | None -> Iarray.map !state ~f:State.params
+    in
+    let train = estimate weights `Train ~round in
+    let validation = estimate weights `Validation ~round in
     let validation =
       if distributed
       then Tensor.get_exn Float (exchange (Value.of_float validation)) [: 0 :]
@@ -389,6 +451,7 @@ let train
   in
   Exn.protect
     ~finally:(fun () ->
+      Option.iter tail ~f:Tail.release;
       Queue.iter pending ~f:(fun (~loss, ~f:_) -> Fox_jit.release loss);
       Iarray.iter !state ~f:(fun state -> List.iter (leaves state) ~f:Fox_jit.release))
     ~f:(fun () ->
@@ -415,16 +478,23 @@ let train
                    updates_per_call
                    (Int.min (before log_interval) (before eval_interval)))
             in
+            let count =
+              match tail with
+              | None -> count
+              | Some tail -> Tail.limit tail ~completed:!completed ~count
+            in
             let first_step = !completed + 1 in
             let step = !completed + count in
             let ~state:next, ~loss = update !state ~first_step ~count in
             completed := step;
             state := next;
             submit loss ~f:record;
+            Option.iter tail ~f:(fun tail -> Tail.observe tail next ~step);
             let report = step % eval_interval = 0 || step = steps in
             if first_step = start + 1 || step % log_interval = 0 || report
             then (
               drain ();
+              Option.iter tail ~f:Tail.await;
               let seconds = now () -. !origin in
               training_s := !training_s +. seconds;
               let tokens = (step - !previous) * tokens_per_update in
@@ -542,6 +612,11 @@ let command =
          "-steps"
          (optional int)
          ~doc:"N Stop after N updates without changing the schedule"
+     and tail_start =
+       flag
+         "-tail-start"
+         (optional int)
+         ~doc:"N Start validation weight averaging after update N"
      and batch_size =
        flag "-batch-size" (optional int) ~doc:"N Global windows per microbatch"
      and microbatches =
@@ -597,6 +672,7 @@ let command =
          ~tanh_gelu
          ~online_loss
          ~steps
+         ~tail_start
          ~batch_size
          ~microbatches
          ~updates_per_call

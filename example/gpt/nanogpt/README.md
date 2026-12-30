@@ -210,6 +210,21 @@ read every loss and wait for completion at the end of each interval.
   PyTorch use different random streams and floating-point kernels. Their
   curves will differ even with the same seed.
 
+### Optional weight averaging
+
+To test averaging on Shakespeare, add `-tail-start 1000`. The first snapshot
+copies the Float32 weights after update 1,000. Every fourth update after
+that, move the average 4/53 of the way toward the new weights. This applies
+one [modded-nanogpt averaging rule](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/tail_average.py#L30-L103)
+to all parameters. The original uses several rules for different groups.
+
+The optimizer keeps training the live weights. Validation, including the
+reported training-split estimate and best-checkpoint selection, uses the
+latest average once available. At step 1,250 the last sample is 1,248.
+Averaging costs one extra copy of the parameters per replica. Grouped
+updates stop at sample boundaries. To compare runs, use the same seed and
+`-updates-per-call 4` throughout.
+
 ### Check the saved model
 
 ```sh
@@ -217,6 +232,10 @@ read every loss and wait for completion at the end of each interval.
   _build/default/example/gpt/nanogpt/run/train.exe \
   -cuda -resume best.fox -eval-only
 ```
+
+After the first sample, checkpoints also contain the moving average.
+Repeat `-tail-start N` when loading them. Earlier checkpoints keep the
+ordinary format and can begin averaging at any future update.
 
 The checkpoint contains weights, AdamW moments, the completed update number
 and the seed. Reuse the original batch size, evaluation interval, number of
