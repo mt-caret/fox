@@ -68,6 +68,7 @@ module type S = sig
 
   (** Backend-specific primitives used by higher-level layers and transformations. *)
   module For_backend : sig
+    val soft_cap : t -> limit:float -> part:[ `Value | `Slope ] -> t
     val online_log_softmax : t -> t
 
     val fused_attention

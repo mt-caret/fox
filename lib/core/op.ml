@@ -47,6 +47,11 @@ type 'value t =
       { value : 'value
       ; replicas : int
       }
+  | Soft_cap of
+      { input : 'value
+      ; limit : float
+      ; part : [ `Value | `Slope ]
+      }
   | Online_log_softmax of 'value
   | Fused_attention of
       { qkv : 'value
@@ -154,6 +159,7 @@ let map t ~f =
   | Pmean x -> Pmean (f x)
   | All_gather { value; replicas } -> All_gather { value = f value; replicas }
   | Psum_scatter { value; replicas } -> Psum_scatter { value = f value; replicas }
+  | Soft_cap { input; limit; part } -> Soft_cap { input = f input; limit; part }
   | Online_log_softmax x -> Online_log_softmax (f x)
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
@@ -218,6 +224,7 @@ let to_list = function
     input :: weight :: rest
   | Argsort { value = a; dim = _; descending = _ }
   | Random_bits { key = a; dims = _ }
+  | Soft_cap { input = a; limit = _; part = _ }
   | Online_log_softmax a
   | Cast (a, _)
   | Argmax { value = a; dim = _; keep_dims = _ }
@@ -295,6 +302,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     M.For_backend.fused_attention qkv ~seed ~rate ~pass
   | Fused_layer_norm { input; weight; eps; pass } ->
     M.For_backend.fused_layer_norm input ~weight ~eps ~pass
+  | Soft_cap { input; limit; part } -> M.For_backend.soft_cap input ~limit ~part
   | Online_log_softmax x -> M.For_backend.online_log_softmax x
   | Random_bits { key; dims } -> M.random_bits ~dims key
   | Argsort { value; dim; descending } -> M.argsort value ~dim ~descending
@@ -355,6 +363,14 @@ let to_string t ~f =
     [%string "all_gather %{f value} replicas=%{replicas#Int}"]
   | Psum_scatter { value; replicas } ->
     [%string "psum_scatter %{f value} replicas=%{replicas#Int}"]
+  | Soft_cap { input; limit; part } ->
+    sprintf
+      "soft_cap%s %g %s"
+      (match part with
+       | `Value -> ""
+       | `Slope -> "_slope")
+      limit
+      (f input)
   | Online_log_softmax x -> [%string "online_log_softmax %{f x}"]
   | Random_bits { key; dims } -> [%string "random_bits %{f key} dims=[%{ints dims}]"]
   | Argsort { value; dim; descending } ->
@@ -443,6 +459,7 @@ let index_bound t ~dims =
   | Pmean _
   | All_gather _
   | Psum_scatter _
+  | Soft_cap _
   | Online_log_softmax _
   | Fused_attention _
   | Fused_layer_norm _
@@ -551,6 +568,21 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     else
       Or_error.map (require_numeric value.type_) ~f:(fun () ->
         { value with dims = Iarray.subo value.dims ~pos:1 })
+  | Soft_cap { input; limit; part } ->
+    if (not (Type.Packed.equal input.type_ (T Bfloat16)))
+       || not (Float.between limit ~low:0x1p-126 ~high:0x1.fep127)
+    then
+      Or_error.error_string
+        "Fox.soft_cap: expected Bfloat16 logits and a limit in the positive normal \
+         Bfloat16 range"
+    else
+      Ok
+        { input with
+          type_ =
+            (match part with
+             | `Value -> T Bfloat16
+             | `Slope -> T Float32)
+        }
   | Online_log_softmax input ->
     (* The CUDA grid has one program per row. Its base pointer uses a 64-bit offset. The
        signed 32-bit column loop increments by 4096 on the final iteration, even for a
@@ -970,6 +1002,7 @@ module Make_operators (M : sig
   end
 
   module For_backend = struct
+    let soft_cap input ~limit ~part = eval (Soft_cap { input; limit; part })
     let online_log_softmax x = eval (Online_log_softmax x)
 
     let fused_attention qkv ~seed ~rate ~pass =

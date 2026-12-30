@@ -516,6 +516,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
           | Pmean _
           | All_gather _
           | Psum_scatter _
+          | Soft_cap _
           | Online_log_softmax _
           | Fused_attention _
           | Fused_layer_norm _

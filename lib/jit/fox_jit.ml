@@ -79,6 +79,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     | Pmean _
     | All_gather _
     | Psum_scatter _
+    | Soft_cap _
     | Online_log_softmax _
     | Fused_attention _
     | Fused_layer_norm _
@@ -267,6 +268,34 @@ let scatter_add_along_axis builder ~dims ~dim ~indices ~size ~zero value =
     let length = Iarray.fold dims ~init:1 ~f:( * ) in
     let zeros = X.broadcast_in_dim_iarray zero ~dims:[: length :] ~axes:[::] in
     X.reshape_iarray (X.index_add zeros ~axis:0 ~indices:offsets ~updates) dims)
+;;
+
+(* x c / hypot(x,c). A single ratio in [0,1] suffices for both the output and its slope.
+   In particular, squaring a large finite Bfloat16 input before dividing would spuriously
+   turn the result into zero or NaN. *)
+let soft_cap builder ~dims ~limit ~part value =
+  let module X = Openxla.Op in
+  let constant x =
+    X.scalar_f32 builder (F32.of_f64 (F64.unbox x))
+    |> X.broadcast_in_dim_iarray ~dims ~axes:[::]
+  in
+  let x = X.convert value F32 in
+  let magnitude = X.abs x in
+  let limit = constant limit in
+  let larger = X.gt magnitude limit in
+  let select on_true on_false = X.select ~mask:larger ~on_true ~on_false in
+  let ratio = X.div (select limit magnitude) (select magnitude limit) in
+  let one = constant 1. in
+  let denominator = X.sqrt (X.add one (X.mul ratio ratio)) in
+  match part with
+  | `Value ->
+    let signed =
+      X.select ~mask:(X.lt x (constant 0.)) ~on_true:(X.neg limit) ~on_false:limit
+    in
+    X.convert (X.div (select signed x) denominator) BF16
+  | `Slope ->
+    let scale = X.div (select ratio one) denominator in
+    X.mul (X.mul scale scale) scale
 ;;
 
 (* Avoid feeding NaNs or out-of-range values into a backend float-to-int conversion. The
@@ -493,6 +522,8 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
           (match Shape.type_ shape with
            | T Bool | T Int64 -> Openxla.Op.convert value S64
            | _ -> saturated_int64 builder value shape)
+        | Soft_cap { input = value, _; limit; part } ->
+          soft_cap builder ~dims:(Expr.Var.dims var) ~limit ~part value
         | Online_log_softmax (input, _) ->
           if not cuda then invalid_arg "Fox.online_log_softmax: requires a CUDA jit";
           Online_log_softmax.lower input

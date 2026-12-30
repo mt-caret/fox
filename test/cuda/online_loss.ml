@@ -1,4 +1,5 @@
 open! Core
+open! Ox
 open! Fox_core
 module Sparse = Fox_loss.Sparse
 
@@ -178,7 +179,51 @@ let check_projection client =
   Fox_jit.release input
 ;;
 
+(* At x = ±20 the cap is exactly ±12 and its slope is 0.216. Check the intermediate
+   Bfloat16 rounding of the upstream gradient as well. *)
+let check_soft_cap client ~ignored =
+  let ignore_index = Option.some_if ignored (-1) in
+  let logits = [ [ 20.; 0.; -20. ]; [ 1e30; 0.; -1e30 ]; [ Float.nan; 1.; 2. ] ] in
+  let inputs =
+    (if ignored then logits else List.take logits 2)
+    |> List.map ~f:(List.map ~f:Bfloat16.of_float)
+    |> Tensor.of_list2_exn Bfloat16
+    |> Value.of_tensor
+  in
+  let targets =
+    if ignored then Value.indices [: 1; 1; -1 :] else Value.indices [: 1; 1 :]
+  in
+  let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+    (Sparse.online_cross_entropy ~soft_cap:15. ?ignore_index () [@fox]) ~targets x
+  in
+  let ~value, ~gradient =
+    Fox.jit ~client ~result:`Host (Fox.grad_and_value loss) inputs
+  in
+  let partition bound = Float.exp bound +. 1. +. Float.exp (-.bound) in
+  let expected = (Float.log (partition 12.) +. Float.log (partition 15.)) /. 2. in
+  compare_result
+    "bounded loss"
+    ~expected:(Value.of_float ~type_:Float32 expected)
+    ~actual:value;
+  let row ~bound ~slope =
+    let entry x target slope =
+      let dy = ((Float.exp x /. partition bound) -. target) /. 2. in
+      let rounded = Bfloat16.to_float (Bfloat16.of_float dy) in
+      Bfloat16.of_float (slope *. rounded)
+    in
+    [ entry bound 0. slope; entry 0. 1. 1.; entry (-.bound) 0. slope ]
+  in
+  let rows = [ row ~bound:12. ~slope:0.216; row ~bound:15. ~slope:0. ] in
+  let rows =
+    if ignored then rows @ [ List.init 3 ~f:(fun _ -> Bfloat16.of_float 0.) ] else rows
+  in
+  let expected = Tensor.of_list2_exn Bfloat16 rows |> Value.of_tensor in
+  compare_result "bounded gradient" ~expected ~actual:gradient
+;;
+
 let run client =
+  check_soft_cap client ~ignored:false;
+  check_soft_cap client ~ignored:true;
   check_projection client;
   check_indices client;
   check_rounded_logits client ~classes:1;
