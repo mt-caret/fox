@@ -4,8 +4,8 @@ The [B300 comparison](throughput.md) covers both training presets,
 the individual optimizations and the original compiled PyTorch model.
 The [llm.c comparison](llmc.md) times 124M GPT-2 training against
 the CUDA implementation at four microbatch sizes.
-The [GPU scaling results](scaling.md) compare both trainers at a fixed
-number of tokens per update, including one Fox process per device.
+The [GPU scaling results](scaling.md) compare both trainers on one, two
+and four devices, holding the number of tokens per update fixed.
 
 The [nanoGPT Shakespeare example](https://github.com/karpathy/nanoGPT/tree/3adf61e154c3fe3fca428ad6bc3818b27a3b8291#quick-start)
 reports a best validation loss of 1.4697 in about three minutes on one A100.
