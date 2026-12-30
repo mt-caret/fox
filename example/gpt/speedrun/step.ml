@@ -105,15 +105,59 @@ let%fox evaluate
   (Model.loss ~config [@fox]) params ~inputs ~targets
 ;;
 
+module Batch = struct
+  module Candidate_set = Gpt.Candidate_set
+
+  type t =
+    { windows : Value.t [@shape [ batch; window ]]
+    ; candidates :
+        (Candidate_set.t option
+        [@fox.spec Fox.Spec.option (Fox.Spec.tree (module Candidate_set))])
+    }
+  [@@deriving fox]
+
+  let stack ~vocabulary ~classes ~replica ~replicas ~first_microbatch windows =
+    let candidates =
+      Option.map classes ~f:(fun classes ->
+        let slices =
+          Iarray.init
+            (Tensor.dims windows).:(0)
+            ~f:(fun i ->
+              let rows = Tensor.left_slice windows ~indices:[: i :] |> Value.of_tensor in
+              Candidate_set.create
+                ~vocabulary
+                ~classes
+                ~replica
+                ~replicas
+                ~step:(first_microbatch + i)
+                rows)
+        in
+        let stack f =
+          Iarray.map slices ~f:(fun s -> Value.to_tensor_exn (f s))
+          |> Tensor.stack
+          |> Value.of_tensor
+        in
+        { Candidate_set.ids = stack (fun s -> s.ids)
+        ; targets = stack (fun s -> s.targets)
+        })
+    in
+    { windows = Value.of_tensor windows; candidates }
+  ;;
+end
+
 let%fox accumulate
   ~(config : (Model.Config.t[@static]))
   ~(count : (int[@static]))
   ~(carry : State.t)
-  ~(input : (Value.t[@shape [ batch; window ]]))
+  ~(input : Batch.t)
   : carry:State.t * output:unit
   =
   let%fox objective (params : Model.t) : (Value.t[@shape []]) =
-    (evaluate ~config [@fox]) params input
+    (match input.candidates with
+     | None -> (evaluate ~config [@fox]) params input.windows
+     | Some { ids = classes; targets } ->
+       let ~ids:inputs, ~targets:_ = (Gpt.Gpt_inputs.tokens [@fox]) input.windows in
+       (Model.loss ~config [@fox]) ~classes params ~inputs ~targets)
     |> fun x -> Value.scale x (1. /. Float.of_int count)
   in
   let ~value, ~gradient = (Fox.grad_and_value objective [@fox]) carry.params in

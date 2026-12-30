@@ -15,6 +15,31 @@ let%fox loss (params : Model.t) : (Value.t[@shape []]) =
   (Model.loss ~config [@fox]) params ~inputs ~targets
 ;;
 
+let%expect_test "the sampled bias gradient goes back to the original token IDs" =
+  let params = Model.create ~config ~seed:42 ~bias:true in
+  let classes = Tensor.indices [: 5; 0; 3; 2 :] |> Value.of_tensor in
+  let targets = tokens [: 0; 0; 2; 1; 0; 0; 1; 0; 2; 2; 0; 1 :] in
+  let%fox objective (params : Model.t) : (Value.t[@shape []]) =
+    (Model.loss ~config [@fox]) ~classes params ~inputs ~targets
+  in
+  let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) params in
+  let loss = Value.to_float_exn value |> Float.round_decimal ~decimal_digits:5 in
+  print_s [%message (loss : float)];
+  [%expect {| (loss 1.38629) |}];
+  let { Model.Bias.head; attention = _; up = _; down = _ } =
+    Option.value_exn gradient.auxiliary.bias
+  in
+  let bias = Value.to_tensor_exn head in
+  let nonzero =
+    List.filter_map (List.range 0 config.vocabulary) ~f:(fun token ->
+      let g = Tensor.get_exn Float32 bias [: token :] |> Float32.to_float in
+      let g = Float.round_decimal g ~decimal_digits:5 in
+      if Float.equal g 0. then None else Some (token, g))
+  in
+  print_s [%sexp (nonzero : (int * float) list)];
+  [%expect {| ((2 0.25) (5 -0.25)) |}]
+;;
+
 let%expect_test "the zero classifier starts uniform, then gradients reach all six banks" =
   let run = Fox.jit ~result:`Host (Fox.grad_and_value loss) in
   let show p =

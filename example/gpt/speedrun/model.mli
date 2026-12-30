@@ -83,9 +83,11 @@ val%fox forward
   -> (Value.t[@shape [ batch; time; vocabulary ]])
 
 (** Mean cross entropy in nats across all positions. The targets are already shifted by
-    one token. Bound the logits smoothly before normalization. *)
+    one token. With [classes], project only these rows of the classifier and its bias.
+    [targets] then indexes [classes] instead of the whole vocabulary. *)
 val%fox loss
   :  config:(Config.t[@static])
+  -> ?classes:(Value.t[@shape [ selected ]])
   -> t
   -> inputs:(Value.t[@shape [ batch; time ]])
   -> targets:(Value.t[@shape [ batch; time ]])

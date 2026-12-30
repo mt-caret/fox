@@ -113,3 +113,30 @@ projections of attention, both feed-forward projections and the classifier.
 All start at zero and follow the AdamW schedule of the normalization gains.
 This adds 133,248 parameters at the full width. Compare with and without the
 flag at fixed `-optimizer` and `-record-rates` settings.
+
+## Sampling the classifier during training
+
+At the start of a run, the vocabulary projection and the loss can take
+longer than all the attention blocks together. To spend less time on them,
+try a smaller classifier early and finish training with all the classes.
+
+```sh
+XLA_FLAGS=--xla_gpu_enable_triton_gemm=false \
+  dune exec --profile release example/gpt/speedrun/train.exe -- \
+    -cuda -batch 64 -accumulation 8 -validation 160 -gap 125 \
+    -steps 3300 -optimizer normuon12 -record-rates -bias \
+    -shard-local -validation-f32 -sampled-classes 16384 -sampled-updates 1980
+```
+
+The host includes every distinct target in each local microbatch, then
+fills the remaining slots with other token IDs. A microbatch with too many
+distinct targets raises before dispatch. The run above has at most 14,015 distinct
+targets per microbatch in all 3,300 updates above. With 128 sequences the
+maximum rises to 19,544. Changing the data order can change both numbers.
+
+This changes the training objective. The selected logits use ordinary
+cross entropy without a sampling correction. A smaller loss during this
+phase is expected. Compare **full-vocabulary validation loss** at the
+same elapsed time. Validation always scores every class. The training
+timer includes sampling and the second compilation when the full
+classifier returns.

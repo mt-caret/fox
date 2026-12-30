@@ -326,6 +326,20 @@ let%expect_test "the slope of the smooth bound falls symmetrically away from zer
   [%expect {| (0.216 1 0.216) |}]
 ;;
 
+let%fox sampled_logits
+  ~(config : (Config.t[@static]))
+  ~(classes : (Value.t[@shape [ selected ]]))
+  (params : t)
+  (inputs : (Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape [ batch; time; selected ]])
+  =
+  let x = (features ~config [@fox]) params inputs in
+  let select rows = Value.gather rows ~dim:0 ~indices:classes in
+  let bias = Option.map params.auxiliary.bias ~f:(fun b -> select b.head) in
+  let weight = select params.auxiliary.head in
+  (linear ~bf16:config.bf16 [@fox]) ?bias ~weight x |> (cap [@fox])
+;;
+
 let%fox forward
   ~(config : (Config.t[@static]))
   (params : t)
@@ -339,12 +353,17 @@ let%fox forward
 
 let%fox loss
   ~(config : (Config.t[@static]))
+  ?(classes : (Value.t[@shape [ selected ]]) option)
   (params : t)
   ~(inputs : (Value.t[@shape [ batch; time ]]))
   ~(targets : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape []])
   =
-  let logits = (forward ~config [@fox]) params inputs in
+  let logits =
+    match classes with
+    | None -> (forward ~config [@fox]) params inputs
+    | Some classes -> (sampled_logits ~config [@fox]) ~classes params inputs
+  in
   match config.online_loss with
   | true ->
     (Fox_loss.Sparse.online_cross_entropy () [@fox]) ~targets (Value.cast logits Bfloat16)
