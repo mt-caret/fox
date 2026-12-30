@@ -153,6 +153,10 @@ let handle t ~f =
       | Axis_index -> None
       | Psum x -> Option.map x.tangent ~f:Value.Parallel.psum
       | Pmean x -> Option.map x.tangent ~f:Value.Parallel.pmean
+      | All_gather { value; replicas = _ } ->
+        Option.map value.tangent ~f:Value.Parallel.all_gather
+      | Psum_scatter { value; replicas = _ } ->
+        Option.map value.tangent ~f:Value.Parallel.psum_scatter
       | Online_log_softmax input ->
         Option.map input.tangent ~f:(fun dx ->
           let dx = Value.cast dx Float32 in

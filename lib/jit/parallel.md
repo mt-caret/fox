@@ -73,8 +73,25 @@ and the choice of reduction to the caller.
   divide by the global valid count. Handle a zero count explicitly.
 - All replicas participate in every collective in the same order. A
   replica can read its global number with `Fox.Parallel.axis_index ()`.
-  Both reductions have linear derivatives. Their transposes apply the
-  same collective to incoming cotangents.
+  `Fox.Parallel.axis_size ()` gives the global replica count as an OCaml
+  integer at trace time, including replicas on other processes.
+
+## Gathering and scattering rows
+
+`Fox.Parallel.all_gather` stacks replica inputs along a new leading
+axis. If replica 0 holds `[1; 2]` and replica 1 holds `[3; 4]`, each
+receives `[[1; 2]; [3; 4]]`. A scalar input gives a vector.
+
+`Fox.Parallel.psum_scatter` sums inputs with one row per replica, then
+returns just the row for the current replica, removing the leading axis.
+If the two inputs are `[2; 7]` and `[4; 9]`, the sum is `[6; 16]`.
+Replica 0 receives 6 and replica 1 receives 16.
+
+These operations are transposes of one another. The gradient of a
+gather sums contributions from all replicas to each original row.
+Both `psum` and `pmean` apply the same collective to incoming cotangents.
+Outside `pmap`, the global size is one, so gathering inserts a singleton
+axis and scattering removes it.
 
 ## Placement and ownership
 

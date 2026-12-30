@@ -5,6 +5,25 @@ open! Effect.Deep
 type _ Effect.t += Op : Value0.t Op.t -> Value0.t t
 
 module Private = struct
+  (* The extent is static during tracing, even under nested AD handlers. *)
+  type _ Effect.t += Axis_size : int t
+
+  let axis_size () =
+    match perform Axis_size with
+    | exception Effect.Unhandled Axis_size -> 1
+    | n -> n
+  ;;
+
+  let with_axis_size ~(replicas : int) ~f =
+    let effc : type a. a Effect.t -> ((a, _) continuation -> _) option =
+      fun eff ->
+      match eff with
+      | Axis_size -> Some (fun k -> continue k replicas)
+      | _ -> None
+    in
+    Effect.Deep.try_with f () { effc }
+  ;;
+
   module Unary_rule = struct
     type t =
       { primal : Value0.t -> Value0.t

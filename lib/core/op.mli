@@ -38,6 +38,14 @@ type 'value t =
   | Axis_index
   | Psum of 'value
   | Pmean of 'value
+  | All_gather of
+      { value : 'value
+      ; replicas : int
+      }
+  | Psum_scatter of
+      { value : 'value
+      ; replicas : int
+      }
   | Online_log_softmax of 'value
   | Fused_attention of
       { qkv : 'value
@@ -164,6 +172,7 @@ module Make_operators (M : sig
     type t [@@deriving sexp_of]
 
     val of_float : type_:Type.Precision.t -> float -> t
+    val axis_size : unit -> int
     val indices : int iarray -> t
     val eval : t op -> t
     val shape : t -> Shape.t

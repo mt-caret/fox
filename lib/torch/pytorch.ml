@@ -68,6 +68,7 @@ let to_tensor (t : Torch.Tensor.t) : Tensor.t =
 module Eval = struct
   type t = Torch.Tensor.t
 
+  let axis_size () = 1
   let sexp_of_t t = [%sexp_of: int list] (Torch.Tensor.shape t)
 
   let of_float ~(type_ : Type.Precision.t) f =
@@ -124,6 +125,9 @@ module Eval = struct
     match op with
     | Axis_index -> of_tensor (Tensor.of_lit Int64 0L)
     | Psum x | Pmean x -> x
+    | All_gather { value; replicas = _ } | Psum_scatter { value; replicas = _ } ->
+      let out = Op.map op ~f:shape |> Op.infer_shape_exn in
+      Tt.reshape value ~shape:(Iarray.to_list out.dims)
     | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
     | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
     | Fused_layer_norm _ -> invalid_arg "Fox.fused_layer_norm: requires a CUDA jit"

@@ -411,3 +411,106 @@ let%expect_test "donation selects each input handle once and leaves retained own
   Iarray.iter retained ~f:check_donated;
   Iarray.iter result ~f:Fox_jit.release
 ;;
+
+let%fox gather (x : (Value.t[@shape []])) : (Value.t[@shape [ 2 ]]) =
+  Fox.Parallel.all_gather x
+;;
+
+let%fox scatter (x : (Value.t[@shape [ replicas ]])) : (Value.t[@shape []]) =
+  Fox.Parallel.psum_scatter x
+;;
+
+let%expect_test "gather stacks in global order and scatter returns each replica's row" =
+  let%fox inspect (x : (Value.t[@shape [ n ]]))
+    : rows:(Value.t[@shape [ 2; n ]]) * count:(Value.t[@shape []])
+    =
+    let count = Fox.Parallel.axis_size () in
+    ~rows:(Fox.Parallel.all_gather x), ~count:(Value.of_float (Float.of_int count))
+  in
+  let run = Fox.pmap ~client ~result:`Host inspect in
+  Iarray.iter
+    (run [: Value.indices [: 5; 6 :]; Value.indices [: 3; 2 :] :])
+    ~f:(fun (~rows, ~count) -> print_s [%message (rows : Value.t) (count : Value.t)]);
+  [%expect
+    {|
+    ((rows (
+       Tensor
+       ((5 6)
+        (3 2))
+       (dims (2 2))
+       (type_ Int64)))
+     (count (Tensor 2 Float)))
+    ((rows (
+       Tensor
+       ((5 6)
+        (3 2))
+       (dims (2 2))
+       (type_ Int64)))
+     (count (Tensor 2 Float)))
+    |}];
+  print_s [%sexp (Fox.Parallel.axis_size () : int)];
+  [%expect {| 1 |}];
+  show (Fox.pmap ~client ~result:`Host scatter [: vector [ 2.; 7. ]; vector [ 4.; 9. ] :]);
+  [%expect {|
+    ((Tensor 6  Float)
+     (Tensor 16 Float))
+    |}];
+  let mask x = Value.of_tensor (Tensor.of_lit Bool x) in
+  show (Fox.pmap ~client ~result:`Host gather [: mask true; mask false :]);
+  [%expect
+    {|
+    ((Tensor (true false) (dims (2)) (type_ Bool))
+     (Tensor (true false) (dims (2)) (type_ Bool)))
+    |}];
+  require_does_raise (fun () ->
+    Fox.pmap ~client scatter [: vector [ 1. ]; vector [ 2. ] :]);
+  [%expect
+    {| ("psum_scatter: expected one leading row per replica" (replicas 2) (dims (1))) |}]
+;;
+
+let%expect_test "all_gather and psum_scatter transpose one another under remat" =
+  let x = Value.of_float 1.
+  and y = Value.of_float 3. in
+  let a = vector [ 2.; 7. ]
+  and b = vector [ 4.; 9. ] in
+  let run = Fox.pmap ~client ~result:`Host (Fox.vjp (Fox.remat gather)) in
+  let print (~value, ~cotangent) =
+    print_s [%message (value : Value.t) (cotangent : Value.t)]
+  in
+  Iarray.iter (run [: x, a; y, b :]) ~f:print;
+  [%expect
+    {|
+    ((value (Tensor (1 3) (dims (2)) (type_ Float))) (cotangent (Tensor 6 Float)))
+    ((value (Tensor (1 3) (dims (2)) (type_ Float)))
+     (cotangent (Tensor 16 Float)))
+    |}];
+  let run = Fox.pmap ~client ~result:`Host (Fox.vjp (Fox.remat scatter)) in
+  Iarray.iter (run [: a, x; b, y :]) ~f:print;
+  [%expect
+    {|
+    ((value (Tensor 6 Float)) (cotangent (Tensor (1 3) (dims (2)) (type_ Float))))
+    ((value (Tensor 16 Float))
+     (cotangent (Tensor (1 3) (dims (2)) (type_ Float))))
+    |}];
+  let print (~value, ~tangent) =
+    print_s [%message (value : Value.t) (tangent : Value.t)]
+  in
+  let run = Fox.pmap ~client ~result:`Host (Fox.jvp gather) in
+  Iarray.iter (run [: x, y; y, x :]) ~f:print;
+  [%expect
+    {|
+    ((value (Tensor (1 3) (dims (2)) (type_ Float)))
+     (tangent (Tensor (3 1) (dims (2)) (type_ Float))))
+    ((value (Tensor (1 3) (dims (2)) (type_ Float)))
+     (tangent (Tensor (3 1) (dims (2)) (type_ Float))))
+    |}];
+  let run = Fox.pmap ~client ~result:`Host (Fox.jvp scatter) in
+  Iarray.iter (run [: a, b; b, b :]) ~f:print;
+  [%expect
+    {|
+    ((value   (Tensor 6 Float))
+     (tangent (Tensor 8 Float)))
+    ((value   (Tensor 16 Float))
+     (tangent (Tensor 18 Float)))
+    |}]
+;;

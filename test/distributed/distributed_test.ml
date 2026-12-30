@@ -25,10 +25,14 @@ let%expect_test "a bad index on one worker reaches both, including after donatio
     ((rank 0) (invalid (Error (Invalid_argument "Fox: index out of bounds")))
      (first_owner
       (Error (Invalid_argument "Fox: device value has been donated")))
-     (recovered ((Tensor (31) (dims (1)) (type_ Float)))))
+     (recovered ((Tensor (31) (dims (1)) (type_ Float))))
+     (value (Tensor (2 4) (dims (2)) (type_ Float)))
+     (cotangent (Tensor 2 Float)))
     ((rank 1) (invalid (Error (Invalid_argument "Fox: index out of bounds")))
      (first_owner
       (Error (Invalid_argument "Fox: device value has been donated")))
-     (recovered ((Tensor (31) (dims (1)) (type_ Float)))))
+     (recovered ((Tensor (31) (dims (1)) (type_ Float))))
+     (value (Tensor (2 4) (dims (2)) (type_ Float)))
+     (cotangent (Tensor 20 Float)))
     |}]
 ;;

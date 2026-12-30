@@ -37,8 +37,11 @@ module type S = sig
 
   (** Operations on the single replica axis. Every replica must execute the same
       collectives in the same order. Eager execution and ordinary [jit] have one replica,
-      so both reductions are identities and [axis_index ()] is zero. *)
+      so [psum] and [pmean] are identities and [axis_index ()] is zero. *)
   module Parallel : sig
+    (** The global number of replicas, known while tracing. *)
+    val axis_size : unit -> int
+
     (** The zero-based global replica number as a scalar Int64. *)
     val axis_index : unit -> t
 
@@ -51,6 +54,16 @@ module type S = sig
         input shape and type. Bfloat16 sums and division use Float32. The transpose is
         another [pmean]. *)
     val pmean : t -> t
+
+    (** Stack the values from every replica, in global replica order. Every replica
+        receives a tensor with a new leading dimension of length [axis_size ()]. Its
+        transpose is [psum_scatter]. *)
+    val all_gather : t -> t
+
+    (** Sum a numeric tensor across replicas and return row [axis_index ()] of the sum,
+        removing the leading dimension. Its length must equal [axis_size ()]. Bfloat16
+        sums accumulate in Float32. Its transpose is [all_gather]. *)
+    val psum_scatter : t -> t
   end
 
   (** Backend-specific primitives used by higher-level layers and transformations. *)

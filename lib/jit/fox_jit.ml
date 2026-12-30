@@ -77,6 +77,8 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     | Axis_index
     | Psum _
     | Pmean _
+    | All_gather _
+    | Psum_scatter _
     | Online_log_softmax _
     | Fused_attention _
     | Fused_layer_norm _
@@ -440,7 +442,7 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
     List.fold equations ~init:env ~f:(fun env { var; op } ->
       let constant =
         match op with
-        | Axis_index | Psum _ | Pmean _ -> false
+        | Axis_index | Psum _ | Pmean _ | All_gather _ | Psum_scatter _ -> false
         | _ -> List.for_all (Op.to_list op) ~f:is_constant
       in
       (* A barrier after a broadcast forces XLA to materialize the expanded tensor.
@@ -472,6 +474,20 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
             scalar var (F64.of_int replicas) |> Openxla.Op.optimization_barrier
           in
           Openxla.Op.div (Openxla.Op.all_reduce_sum x) count
+        | (All_gather { replicas = expected; _ } | Psum_scatter { replicas = expected; _ })
+          when expected <> replicas ->
+          raise_s
+            [%message
+              "Unexpected replica count" (expected : int) ~actual:(replicas : int)]
+        | All_gather { value = x, shape; replicas } ->
+          let dims = Iarray.append [: 1 :] (Shape.dims shape) in
+          let row = Openxla.Op.reshape_iarray x dims in
+          if replicas = 1 then row else Openxla.Op.all_gather row ~axis:0 ~replicas
+        | Psum_scatter { value = x, _; replicas } ->
+          let row =
+            if replicas = 1 then x else Openxla.Op.reduce_scatter_sum x ~axis:0 ~replicas
+          in
+          Openxla.Op.reshape_iarray row (Expr.Var.dims var)
         | Cast ((value, shape), T Int64) ->
           (match Shape.type_ shape with
            | T Bool | T Int64 -> Openxla.Op.convert value S64
@@ -1111,7 +1127,8 @@ let pmap
   let traces = Hashtbl.create (module Value_tree.Def) in
   let specialize in_tree_def =
     let expr, bounds =
-      build_expr (module In) (module Out) ~f ~in_tree_def
+      Fox_effect.Private.with_axis_size ~replicas ~f:(fun () ->
+        build_expr (module In) (module Out) ~f ~in_tree_def)
       |> prepare_checked ~check_indices
     in
     (* A device capture names just one buffer. Keep placement explicit and only replicate
