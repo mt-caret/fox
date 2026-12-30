@@ -50,6 +50,7 @@ type 'value t =
       }
   | Fp8_pullback of
       { value : 'value
+      ; format : Operators_intf.Fp8.format
       ; scale : float
       }
   | Online_log_softmax of 'value

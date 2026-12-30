@@ -51,6 +51,7 @@ type 'value t =
       }
   | Fp8_pullback of
       { value : 'value
+      ; format : Operators_intf.Fp8.format
       ; scale : float
       }
   | Online_log_softmax of 'value
@@ -161,7 +162,8 @@ let map t ~f =
   | Pmean x -> Pmean (f x)
   | All_gather { value; replicas } -> All_gather { value = f value; replicas }
   | Psum_scatter { value; replicas } -> Psum_scatter { value = f value; replicas }
-  | Fp8_pullback { value; scale } -> Fp8_pullback { value = f value; scale }
+  | Fp8_pullback { value; format; scale } ->
+    Fp8_pullback { value = f value; format; scale }
   | Online_log_softmax x -> Online_log_softmax (f x)
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
@@ -227,7 +229,7 @@ let to_list = function
     input :: weight :: rest
   | Argsort { value = a; dim = _; descending = _ }
   | Random_bits { key = a; dims = _ }
-  | Fp8_pullback { value = a; scale = _ }
+  | Fp8_pullback { value = a; format = _; scale = _ }
   | Online_log_softmax a
   | Cast (a, _)
   | Argmax { value = a; dim = _; keep_dims = _ }
@@ -307,7 +309,8 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     M.For_backend.fused_attention qkv ~seed ~rate ~pass
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     M.For_backend.fused_layer_norm input ~kind ~weight ~eps ~pass
-  | Fp8_pullback { value; scale } -> M.For_backend.fp8_pullback value ~scale
+  | Fp8_pullback { value; format; scale } ->
+    M.For_backend.fp8_pullback value ~format ~scale
   | Online_log_softmax x -> M.For_backend.online_log_softmax x
   | Random_bits { key; dims } -> M.random_bits ~dims key
   | Argsort { value; dim; descending } -> M.argsort value ~dim ~descending
@@ -370,7 +373,9 @@ let to_string t ~f =
     [%string "all_gather %{f value} replicas=%{replicas#Int}"]
   | Psum_scatter { value; replicas } ->
     [%string "psum_scatter %{f value} replicas=%{replicas#Int}"]
-  | Fp8_pullback { value; scale } -> sprintf "fp8_pullback %g %s" scale (f value)
+  | Fp8_pullback { value; format; scale } ->
+    let format = Operators_intf.Fp8.sexp_of_format format |> Sexp.to_string in
+    sprintf "fp8_pullback %s %g %s" format scale (f value)
   | Online_log_softmax x -> [%string "online_log_softmax %{f x}"]
   | Random_bits { key; dims } -> [%string "random_bits %{f key} dims=[%{ints dims}]"]
   | Argsort { value; dim; descending } ->
@@ -568,7 +573,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     else
       Or_error.map (require_numeric value.type_) ~f:(fun () ->
         { value with dims = Iarray.subo value.dims ~pos:1 })
-  | Fp8_pullback { value; scale } ->
+  | Fp8_pullback { value; format = _; scale } ->
     if Type.Packed.equal value.type_ (T Bfloat16) && Operators_intf.Fp8.valid_scale scale
     then Ok value
     else
@@ -1082,14 +1087,16 @@ module Make_operators (M : sig
   ;;
 
   module For_backend = struct
-    let scaled_e4m3fn x ~factor =
+    let scaled_fp8 ~round x ~factor =
       (* XLA recognizes the Float32 inverse scale followed by a Bfloat16 cast as
          dequantization. A cast between rounding and scaling prevents fusion. *)
-      let rounded = round_e4m3fn (scale (cast x Float32) factor) in
+      let rounded = round (scale (cast x Float32) factor) in
       cast (scale rounded (1. /. factor)) Bfloat16
     ;;
 
-    let fp8_pullback value ~scale = eval (Fp8_pullback { value; scale })
+    let scaled_e4m3fn = scaled_fp8 ~round:round_e4m3fn
+    let scaled_e5m2 = scaled_fp8 ~round:round_e5m2
+    let fp8_pullback value ~format ~scale = eval (Fp8_pullback { value; format; scale })
     let online_log_softmax x = eval (Online_log_softmax x)
 
     let fused_attention qkv ~seed ~rate ~pass =

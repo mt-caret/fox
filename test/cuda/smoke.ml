@@ -43,6 +43,41 @@ let check_fp8 client ~name ~round:quantize ~midpoint =
   |> run
 ;;
 
+let check_fp8_projection client =
+  let layer =
+    Fox_nn.fp8_linear
+      ~input_scale:8.
+      ~weight_scale:16.
+      ~gradient_scale:8.
+      ~gradient_format:`E5m2
+      ()
+  in
+  let%fox project
+    ~(weight : (Value.t[@shape [ width; outputs ]]))
+    (x : (Value.t[@shape [ rows; width ]]))
+    : (Value.t[@shape [ rows; outputs ]])
+    =
+    (layer [@fox]) ~weight ?bias:None x
+  in
+  let matrix f =
+    Tensor.init Bfloat16 ~dims:[: 16; 16 :] ~f:(fun i -> Bfloat16.of_float (f i))
+  in
+  let identity = matrix (fun i -> if i.:(0) = i.:(1) then 1. else 0.) in
+  let rows xs =
+    matrix (fun i -> Iarray.get xs (((2 * i.:(0)) + i.:(1)) % Iarray.length xs))
+  in
+  let x = Value.of_tensor identity in
+  let cotangents = Value.of_tensor (rows [: 1.125; 512.; 8192.; 0x1p-20 :]) in
+  let ~value, ~cotangent:(~weight:dw, dx) =
+    Fox.jit ~client ~result:`Host (Fox.vjp project) ~weight:x x ~cotangents
+  in
+  check value ~expected:identity;
+  (* Both products multiply the rounded cotangent by an identity matrix. *)
+  let expected = rows [: 1.; 512.; 7168.; 0. :] in
+  check dw ~expected;
+  check dx ~expected
+;;
+
 let check_collectives client =
   let%fox loss (x : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
     let index = Value.cast (Fox.Parallel.axis_index ()) Bfloat16 in
@@ -291,6 +326,7 @@ let () =
   Online_loss.run client;
   check_fp8 client ~name:"E4M3FN" ~round:Value.round_e4m3fn ~midpoint:1.0625;
   check_fp8 client ~name:"E5M2" ~round:Value.round_e5m2 ~midpoint:1.125;
+  check_fp8_projection client;
   check_collectives client;
   check_highest client;
   check_bfloat16 client;

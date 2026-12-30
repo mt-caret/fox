@@ -60,6 +60,7 @@ let%fox fp8_linear
   ~(input_scale : (float[@static]))
   ~(weight_scale : (float[@static]))
   ?(gradient_scale : (float option[@static]))
+  ?(gradient_format : (Operators_intf.Fp8.format option[@static]))
   ?(precision : (Matmul_precision.t[@static]) = `Highest)
   (() : (unit[@static]))
   ?(bias : (Value.t[@shape [ outputs ]]) option)
@@ -73,15 +74,20 @@ let%fox fp8_linear
   let weight = (fp8_operand ~scale:weight_scale [@fox]) weight in
   let y = (linear ~precision () [@fox]) ?bias:None ~weight x in
   let y =
-    match gradient_scale with
-    | None -> y
-    | Some scale ->
+    match gradient_scale, gradient_format with
+    | None, None -> y
+    | None, Some _ ->
+      invalid_arg "Fox_nn.fp8_linear: gradient_format requires gradient_scale"
+    | Some scale, format ->
+      let format = Option.value format ~default:`E4m3fn in
       check_fp8_scale ~name:"gradient_scale" scale;
       (* Use the identity in an ordinary evaluation. Inside a derivative, its own
          derivative must reject nesting before we record any pullback equations. *)
       let reject ~input:_ ~primal:_ _ = Operators_intf.Fp8.unsupported () in
       let primal = Fox_effect.Private.custom_jvp ~primal:Fn.id ~tangent:reject in
-      let tangent ~input:_ ~primal:_ dy = Value.For_backend.fp8_pullback dy ~scale in
+      let tangent ~input:_ ~primal:_ dy =
+        Value.For_backend.fp8_pullback dy ~format ~scale
+      in
       Fox_effect.Private.forward_jvp { primal; tangent } y |> Option.value ~default:y
   in
   (* Keep the bias outside the rounded pullback. *)

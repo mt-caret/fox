@@ -38,6 +38,12 @@ module Layer_norm = struct
 end
 
 module Fp8 = struct
+  type format =
+    [ `E4m3fn
+    | `E5m2
+    ]
+  [@@deriving sexp_of, compare, hash]
+
   let valid_scale scale =
     let valid x =
       let x = Float32.of_float x in
@@ -99,9 +105,10 @@ module type S = sig
   (** Backend-specific primitives used by higher-level layers and transformations. *)
   module For_backend : sig
     val scaled_e4m3fn : t -> factor:float -> t
+    val scaled_e5m2 : t -> factor:float -> t
 
     (** A marker in a linearized program. Only the transpose interprets this request. *)
-    val fp8_pullback : t -> scale:float -> t
+    val fp8_pullback : t -> format:Fp8.format -> scale:float -> t
 
     val online_log_softmax : t -> t
 

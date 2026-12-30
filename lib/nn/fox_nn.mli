@@ -31,14 +31,19 @@ val%fox linear
     and hardware.
 
     By default cotangents remain Bfloat16. Setting [gradient_scale] rounds the incoming
-    cotangent with the same E4M3FN quantizer before computing the input and weight
-    gradients. The bias gradient remains unrounded. Rounding is nonlinear, so this
-    approximation supports first-order reverse mode only. Omit [gradient_scale] to use
-    forward mode or higher derivatives. *)
+    cotangent before computing the input and weight gradients. Pass [gradient_format] only
+    with [gradient_scale], the multiplier applied before rounding. The default gradient
+    format is [`E4m3fn]. With [~gradient_format:`E5m2] it uses two fraction bits and
+    saturates at [57344 / gradient_scale]. Each backward product then pairs an E5M2
+    gradient with an E4M3FN operand. Both forward operands keep their original format. The
+    bias gradient remains unrounded. Rounding is nonlinear, so this approximation supports
+    first-order reverse mode only. Omit [gradient_scale] to use forward mode or higher
+    derivatives. *)
 val%fox fp8_linear
   :  input_scale:(float[@static])
   -> weight_scale:(float[@static])
   -> ?gradient_scale:(float[@static])
+  -> ?gradient_format:([ `E4m3fn | `E5m2 ][@static])
   -> ?precision:(Matmul_precision.t[@static])
   -> (unit[@static])
   -> ?bias:(Value.t[@shape [ outputs ]])

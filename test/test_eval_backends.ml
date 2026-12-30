@@ -177,6 +177,7 @@ module Op = struct
         } [@quickcheck.do_not_generate]
     | Fp8_pullback of
         { value : 'value
+        ; format : [ `E4m3fn | `E5m2 ]
         ; scale : float
         } [@quickcheck.do_not_generate]
     | Online_log_softmax of 'value [@quickcheck.do_not_generate]

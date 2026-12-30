@@ -30,6 +30,58 @@ let%expect_test "E5M2 rounding alone has a zero derivative" =
   [%expect {| (Tensor (0 0 0) (dims (3)) (type_ Float32)) |}]
 ;;
 
+let%expect_test "E5M2 trades one cotangent fraction bit for a wider range" =
+  let x = bf16 ~dims:[: 1; 1 :] [ 1. ] in
+  let weight = bf16 ~dims:[: 1; 3 :] [ 1.; 0.; 0. ] in
+  let bias = bf16 ~dims:[: 3 :] [ 0.; 0.; 0. ] in
+  let upstream = bf16 ~dims:[: 1; 3 :] [ 1.125; 512.; 8192. ] in
+  let objective gradient_format =
+    let layer =
+      Fox_nn.fp8_linear
+        ~input_scale:8.
+        ~weight_scale:16.
+        ~gradient_scale:8.
+        ~gradient_format
+        ()
+    in
+    let%fox objective
+      ~(weight : (Value.t[@shape [ 1; 3 ]]))
+      ~(bias : (Value.t[@shape [ 3 ]]))
+      (x : (Value.t[@shape [ 1; 1 ]]))
+      : (Value.t[@shape []])
+      =
+      let y = (layer [@fox]) ~weight ~bias x in
+      Value.sum (Value.mul upstream y)
+    in
+    objective
+  in
+  let show (~weight:dw, ~bias:db, dx) =
+    let tensor = Value.to_tensor_exn in
+    print_s
+      [%message
+        ""
+          ~dw:(tensor dw : Tensor.t)
+          ~db:(tensor db : Tensor.t)
+          ~dx:(tensor dx : Tensor.t)]
+  in
+  show (Fox.jit ~result:`Host (Fox.grad (objective `E4m3fn)) ~weight ~bias x);
+  [%expect {| ((dw ((1.125 56 56))) (db (1.125 512 8192)) (dx ((1.125)))) |}];
+  let mixed = objective `E5m2 in
+  show (eval ~f:(fun () -> (Fox.grad mixed [@fox]) ~weight ~bias x));
+  [%expect {| ((dw ((1 512 7168))) (db (1.125 512 8192)) (dx ((1)))) |}];
+  show (Fox.jit ~result:`Host (Fox.grad (Fox.remat mixed)) ~weight ~bias x);
+  [%expect {| ((dw ((1 512 7168))) (db (1.125 512 8192)) (dx ((1)))) |}];
+  let layer =
+    Fox_nn.fp8_linear ~input_scale:8. ~weight_scale:16. ~gradient_format:`E5m2 ()
+  in
+  require_does_raise (fun () -> eval ~f:(fun () -> (layer [@fox]) ~weight ~bias x));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox_nn.fp8_linear: gradient_format requires gradient_scale")
+    |}]
+;;
+
 let%expect_test "scaled FP8 projections use the rounded opposite operand in each \
                  derivative"
   =
