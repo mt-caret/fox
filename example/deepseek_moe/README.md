@@ -105,6 +105,15 @@ and skip the extra expert projections. The step clips the global
 gradient norm to one and donates the Float32 weights to a plain SGD
 update to avoid storing Adam moments.
 
+`-cache-experts` keeps a Bfloat16 working copy of each sparse layer's
+two routed weight tensors. The optimizer updates the Float32 weights
+and refreshes the copies in the same compiled step. This lets XLA
+combine the conversion with the parameter write and saves reading
+those weights again on the next forward pass. Budget an extra 1.03 GiB
+between steps per sparse layer (27.84 GiB for the full model). Peak
+memory also depends on how many temporary casts and activations XLA
+would otherwise keep. The flag works with either checkpoint policy.
+
 Each objective is measured **before** the corresponding update, on
 the same sequence each time. The last objective must beat the first.
 This checks whether the full architecture trains on one batch. It
@@ -125,9 +134,10 @@ training windows and 8 validation windows on Tiny Shakespeare.
 ```sh
 "$full" -tokens /tmp/deepseek.ids -layers 2 -time 4096 -epoch
 "$full" -tokens /tmp/deepseek.ids -layers 2 -time 4096 -epoch -keep-activations
+"$full" -tokens /tmp/deepseek.ids -layers 2 -time 4096 -epoch -keep-activations -cache-experts
 ```
 
-Use `-layers 28` on a large GPU for the full network. Both runs evaluate
+Use `-layers 28` on a large GPU for the full network. Each run evaluates
 every validation window before training, every `-eval-interval` updates
 (default 12) and at the end. `validation_ce` excludes the router loss and
 is measured in nats per DeepSeek token. It uses a different tokenization

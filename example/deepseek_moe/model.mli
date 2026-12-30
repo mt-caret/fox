@@ -44,6 +44,19 @@ end
 
 type t [@@deriving fox]
 
+(** [prepare] takes a Float32 model. [working] provides the weights for forward and
+    backward with [bf16:true]. [masters] returns the original Float32 model for the
+    optimizer. With [cache_experts], also retain Bfloat16 copies of the two routed
+    projections in every sparse layer. Call [prepare] after each update so the compiler
+    can fuse the casts with the parameter writes. *)
+module Training : sig
+  type t [@@deriving fox]
+end
+
+val%fox prepare : cache_experts:(bool[@static]) -> t -> Training.t
+val%fox working : Training.t -> t
+val%fox masters : Training.t -> t
+
 (** Initialize Float32 weights and unit RMSNorm gains. *)
 val create : config:Config.t -> seed:int -> t
 
@@ -90,6 +103,16 @@ val%fox loss
   -> t
   -> (Value.t[@shape [ batch; time ]])
   -> (Value.t[@shape []])
+
+(** A Bfloat16 training step with Float32 SGD and gradient clipping at norm 1. Keep the
+    same cache policy as the input state. *)
+val%fox train_step
+  :  config:(Config.t[@static])
+  -> learning_rate:(float[@static])
+  -> routing:(Routing.t[@static])
+  -> Training.t
+  -> (Value.t[@shape [ batch; columns ]])
+  -> state:Training.t * loss:(Value.t[@shape []])
 
 (** One routed feed-forward path, including the router projection, selection, expert
     projections, weighted sum and auxiliary loss. *)

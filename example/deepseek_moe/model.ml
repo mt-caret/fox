@@ -339,11 +339,11 @@ module Sparse = struct
   ;;
 end
 
-module Blocks = struct
-  type t = Sparse.t iarray
+module By_layer (Layer : Treeable.S) = struct
+  type t = Layer.t iarray
 
   let tree_of_t blocks =
-    Iarray.mapi blocks ~f:(fun i b -> Int.to_string i, Sparse.tree_of_t b)
+    Iarray.mapi blocks ~f:(fun i b -> Int.to_string i, Layer.tree_of_t b)
     |> Iarray.to_list
     |> String.Map.of_alist_exn
     |> Value_tree.node
@@ -351,9 +351,11 @@ module Blocks = struct
 
   let t_of_tree tree =
     Iarray.init (Value_tree.num_children_exn tree) ~f:(fun i ->
-      Value_tree.get_exn tree (Int.to_string i) |> Sparse.t_of_tree)
+      Value_tree.get_exn tree (Int.to_string i) |> Layer.t_of_tree)
   ;;
 end
+
+module Blocks = By_layer (Sparse)
 
 let blocks_spec = Fox.Spec.tree (module Blocks)
 
@@ -366,6 +368,67 @@ type t =
   ; head : Value.t [@shape [ width; vocabulary ]]
   }
 [@@deriving fox]
+
+module Training = struct
+  module Expert = struct
+    type t =
+      { down : Value.t [@shape [ experts; depth; width ]]
+      ; gate_up : Value.t [@shape [ experts; width; 2 * depth ]]
+      }
+    [@@deriving fox]
+  end
+
+  module Masters = By_layer (Expert)
+
+  type model = t
+
+  let model_spec = fox_spec
+  let masters_spec = Fox.Spec.tree (module Masters)
+
+  type t =
+    { working : (model[@fox.spec model_spec])
+    ; masters : (Masters.t[@fox.spec masters_spec])
+    }
+  [@@deriving fox]
+end
+
+let%fox cast_experts ~(to_ : (Type.Packed.t[@static])) (model : t) : t =
+  let (T type_) = to_ in
+  let blocks =
+    Iarray.map model.blocks ~f:(fun block ->
+      { block with
+        down = Value.cast block.down type_
+      ; gate_up = Value.cast block.gate_up type_
+      })
+  in
+  { model with blocks }
+;;
+
+let%fox prepare ~(cache_experts : (bool[@static])) (model : t) : Training.t =
+  match cache_experts with
+  | false -> { working = model; masters = [::] }
+  | true ->
+    (* Keep exactly one copy of every Float32 leaf in the state. Only the two routed
+       projections also need a reduced precision working copy. *)
+    let masters =
+      Iarray.map model.blocks ~f:(fun block ->
+        Training.Expert.{ down = block.down; gate_up = block.gate_up })
+    in
+    { working = (cast_experts ~to_:(T Bfloat16) [@fox]) model; masters }
+;;
+
+let%fox working (state : Training.t) : t = state.working
+
+let%fox masters ({ working; masters } : Training.t) : t =
+  match Iarray.length masters with
+  | 0 -> working
+  | _ ->
+    let blocks =
+      Iarray.map2_exn working.blocks masters ~f:(fun block { down; gate_up } ->
+        { block with down; gate_up })
+    in
+    { working with blocks }
+;;
 
 let create_with ~init ~config ~seed =
   Config.validate config;
@@ -502,6 +565,40 @@ let%fox loss
   let ~logits, ~balance = (forward ~config ~routing ~bf16 [@fox]) model ids in
   let language = (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits in
   Value.add language (Value.scale balance 0.001)
+;;
+
+module Optim = Fox_optim.Make (struct
+    type nonrec t = t
+
+    let tree_of_t = tree_of_t
+    let t_of_tree = t_of_tree
+  end)
+
+let%fox train_step
+  ~(config : (Config.t[@static]))
+  ~(learning_rate : (float[@static]))
+  ~(routing : (Routing.t[@static]))
+  (state : Training.t)
+  (windows : (Value.t[@shape [ batch; columns ]]))
+  : state:Training.t * loss:(Value.t[@shape []])
+  =
+  let cache_experts = not (Iarray.is_empty state.masters) in
+  let ~ids, ~targets = (split ~time:config.context [@fox]) windows in
+  let%fox objective (model : t) : (Value.t[@shape []]) =
+    (loss ~config ~routing ~bf16:true [@fox]) ~targets model ids
+  in
+  let working = state.working in
+  let ~gradient, ~value:loss = (Fox.grad_and_value objective [@fox]) working in
+  let gradient =
+    match cache_experts with
+    | false -> gradient
+    | true -> (cast_experts ~to_:(T Float32) [@fox]) gradient
+  in
+  let gradients = (Optim.clip_by_global_norm ~max_norm:1. [@fox]) gradient in
+  let learning_rate = Value.of_float ~type_:Float32 learning_rate in
+  let params = (Optim.sgd [@fox]) ~learning_rate ~gradients ((masters [@fox]) state) in
+  let state = (prepare ~cache_experts [@fox]) params in
+  ~state, ~loss
 ;;
 
 let%expect_test "trace gradients at all 28 layers without allocating the matrices" =

@@ -2,7 +2,17 @@
  (name deepseek_moe)
  (modules corpus model test_model)
  (inline_tests)
- (libraries core fox fox_core fox_jit fox_nn fox_random fox_loss openxla ox)
+ (libraries
+  core
+  fox
+  fox_core
+  fox_jit
+  fox_nn
+  fox_random
+  fox_loss
+  fox_optim
+  openxla
+  ox)
  (preprocess
   (pps ppx_jane ppx_fox)))
 
@@ -50,7 +60,6 @@
   fox
   fox_core
   fox_jit
-  fox_optim
   openxla
   ox)
  (preprocess
