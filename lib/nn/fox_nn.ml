@@ -92,12 +92,9 @@ let%fox fp8_operand
     ~tangent
 ;;
 
-let%fox fp8_linear
-  ?(input_scale : (float option[@static]))
+let%fox project_fp8
   ?(weight_scale : (float option[@static]))
   ?(gradient_scale : (float option[@static]))
-  ?(saturated_input_gradient : ([ `Straight_through | `Zero ][@static]) =
-    `Straight_through)
   ?(precision : (Matmul_precision.t[@static]) = `Highest)
   (() : (unit[@static]))
   ?(bias : (Value.t[@shape [ outputs ]]) option)
@@ -105,11 +102,7 @@ let%fox fp8_linear
   (x : (Value.t[@shape prefix @ [ inputs ]]))
   : (Value.t[@shape prefix @ [ outputs ]])
   =
-  Option.iter input_scale ~f:(check_fp8_scale ~name:"input_scale");
   Option.iter weight_scale ~f:(check_fp8_scale ~name:"weight_scale");
-  let x =
-    (fp8_operand ~scale:input_scale ~saturated_gradient:saturated_input_gradient [@fox]) x
-  in
   let weight =
     (fp8_operand ~scale:weight_scale ~saturated_gradient:`Straight_through [@fox]) weight
   in
@@ -128,6 +121,75 @@ let%fox fp8_linear
   in
   (* Keep the bias outside the rounded pullback. *)
   affine y bias ~f:Value.add
+;;
+
+let%fox fp8_linear
+  ?(input_scale : (float option[@static]))
+  ?(weight_scale : (float option[@static]))
+  ?(gradient_scale : (float option[@static]))
+  ?(saturated_input_gradient : ([ `Straight_through | `Zero ][@static]) =
+    `Straight_through)
+  ?(precision : (Matmul_precision.t[@static]) = `Highest)
+  (() : (unit[@static]))
+  ?(bias : (Value.t[@shape [ outputs ]]) option)
+  ~(weight : (Value.t[@shape [ inputs; outputs ]]))
+  (x : (Value.t[@shape prefix @ [ inputs ]]))
+  : (Value.t[@shape prefix @ [ outputs ]])
+  =
+  Option.iter input_scale ~f:(check_fp8_scale ~name:"input_scale");
+  let x =
+    (fp8_operand ~scale:input_scale ~saturated_gradient:saturated_input_gradient [@fox]) x
+  in
+  (project_fp8 ?weight_scale ?gradient_scale ~precision () [@fox]) ?bias ~weight x
+;;
+
+(* The training state can supply a different step at each update. Keep the step outside
+   the differentiated variables and avoid a host check on every call. *)
+let%fox safe_step (step : (Value.t[@shape []])) : (Value.t[@shape []]) =
+  let primal step =
+    let scalar = Value.scalar_like step in
+    let positive =
+      Value.select ~mask:(Value.gt step (scalar 0.)) ~on_true:step ~on_false:(scalar 1.)
+    in
+    let finite =
+      Value.select
+        ~mask:(Value.lt positive (scalar Float.infinity))
+        ~on_true:positive
+        ~on_false:(scalar 1.)
+    in
+    (* Both the reciprocal and 448 * step must fit in Float32. *)
+    Value.minimum (Value.maximum finite (scalar 0x1p-120)) (scalar 0x1p119)
+  in
+  let tangent ~input:_ ~primal _ = Value.scalar_like primal 0. in
+  Fox_effect.Private.custom_jvp ~primal ~tangent step
+;;
+
+let%fox fp8_linear_step
+  ?(weight_scale : (float option[@static]))
+  ?(gradient_scale : (float option[@static]))
+  ?(precision : (Matmul_precision.t[@static]) = `Highest)
+  (() : (unit[@static]))
+  ?(bias : (Value.t[@shape [ outputs ]]) option)
+  ~(input_step : (Value.t[@shape []]))
+  ~(weight : (Value.t[@shape [ inputs; outputs ]]))
+  (x : (Value.t[@shape prefix @ [ inputs ]]))
+  : (Value.t[@shape prefix @ [ outputs ]])
+  =
+  (match Value.type_ input_step, Value.type_ x with
+   | T Float32, T Bfloat16 -> ()
+   | _ -> invalid_arg "Fox_nn.fp8_linear_step: expected Float32 step and Bfloat16 input");
+  let step = (safe_step [@fox]) input_step in
+  let x = Value.cast x Float32 in
+  let expand y = Value.broadcast y ~dims:(Value.dims x) in
+  let factor = Value.div (Value.scalar_like step 1.) step in
+  let rounded =
+    Fox_effect.Private.custom_jvp
+      ~primal:Value.round_e4m3fn
+      ~tangent:(fun ~input:_ ~primal:_ dx -> dx)
+      (Value.mul x (expand factor))
+  in
+  let x = Value.cast (Value.mul rounded (expand step)) Bfloat16 in
+  (project_fp8 ?weight_scale ?gradient_scale ~precision () [@fox]) ?bias ~weight x
 ;;
 
 let%fox embedding

@@ -58,6 +58,26 @@ val%fox fp8_linear
   -> (Value.t[@shape prefix @ [ inputs ]])
   -> (Value.t[@shape prefix @ [ outputs ]])
 
+(** As [fp8_linear] with a runtime Float32 dequantization step. Each Bfloat16 input [x]
+    becomes [round_e4m3fn (x / input_step) * input_step]. This uses straight-through input
+    derivatives, including at saturation. The step carries no gradient. This lets a caller
+    change the calibration between updates without recompiling the projection.
+
+    Nonpositive or nonfinite steps use one. Finite positive steps are clamped to
+    [2⁻¹²⁰, 2¹¹⁹] so both the reciprocal and the largest dequantized value fit in Float32.
+    [weight_scale] and [gradient_scale] have the same meaning and checks as in
+    [fp8_linear]. *)
+val%fox fp8_linear_step
+  :  ?weight_scale:(float[@static])
+  -> ?gradient_scale:(float[@static])
+  -> ?precision:(Matmul_precision.t[@static])
+  -> (unit[@static])
+  -> ?bias:(Value.t[@shape [ outputs ]])
+  -> input_step:(Value.t[@shape []])
+  -> weight:(Value.t[@shape [ inputs; outputs ]])
+  -> (Value.t[@shape prefix @ [ inputs ]])
+  -> (Value.t[@shape prefix @ [ outputs ]])
+
 (** Look up rows of a [vocabulary, width] matrix with an Int64 tensor of any rank.
     Repeated rows accumulate their gradients. *)
 val%fox embedding
