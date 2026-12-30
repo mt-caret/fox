@@ -480,18 +480,25 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   in
   match t with
   | Online_log_softmax input ->
-    (* Include the masked lanes of the final tile in the 32-bit address bound. *)
+    (* The CUDA grid has one program per row. Its base pointer uses a 64-bit offset. The
+       signed 32-bit column loop increments by 4096 on the final iteration, even for a
+       partial tile. Check the Float32 byte size too. *)
     let elements =
       Iarray.fold input.dims ~init:1 ~f:(fun n dim ->
-        if dim <= 0 || n > (0x7fff_ffff - 4096) / dim then 0 else n * dim)
+        if dim <= 0 || n > Int.max_value / 4 / dim then 0 else n * dim)
     in
+    let width = if Iarray.is_empty input.dims then 0 else Iarray.last_exn input.dims in
     (match input.type_ with
-     | T Bfloat16 when (not (Iarray.is_empty input.dims)) && elements > 0 ->
-       Ok { input with type_ = T Float32 }
+     | T Bfloat16
+       when elements > 0
+            && width > 0
+            && width <= 0x7fff_f000
+            && elements / width <= 0x7fff_ffff -> Ok { input with type_ = T Float32 }
      | _ ->
        Or_error.error_s
          [%message
-           "online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit offsets"
+           "online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit row and \
+            column counts"
              ~op:(t : Shape.t t)])
   | Fused_attention { qkv; seed; rate; pass } ->
     let invalid message =

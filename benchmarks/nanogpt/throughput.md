@@ -31,9 +31,10 @@ margin was 5.16% at batch 40. The fourth trial is excluded from the medians.
 All three GPT-2 settings process 491,520 tokens per update. Going from
 12 to 24 windows per microbatch changed throughput by +2.9% for Fox
 and +6.3% for PyTorch. Going from 24 to 40 changed it by +0.9% and
-+2.5% respectively. With 50,304 vocabulary entries, 40 is the largest
-microbatch that divides 480 windows evenly and fits the online loss
-kernel’s signed 32-bit offsets. It produces 2,060,451,840 logits.
++2.5% respectively. With 50,304 vocabulary entries, 40 was the largest
+microbatch that divided 480 windows evenly and fit the signed 32-bit
+offsets used for these runs. It produced 2,060,451,840 logits. The online
+loss kernel now uses 64-bit row offsets.
 
 ## Does it learn?
 

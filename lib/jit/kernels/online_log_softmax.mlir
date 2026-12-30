@@ -20,8 +20,12 @@ module {
     %width = arith.constant $WIDTH : i32
     %row = tt.get_program_id x : i32
     %lane = tt.make_range {end = 4096 : i32, start = 0 : i32} : !offsets
-    %start = arith.muli %row, %width : i32
-    %ptr = tt.addptr %input, %start : !tt.ptr<bf16>, i32
+    // A batch can exceed 2^31 elements. Widen just the row address,
+    // leaving the tile loop and its vector of column indices in i32.
+    %row64 = arith.extui %row : i32 to i64
+    %width64 = arith.extui %width : i32 to i64
+    %start = arith.muli %row64, %width64 : i64
+    %ptr = tt.addptr %input, %start : !tt.ptr<bf16>, i64
     %ptrs = tt.splat %ptr : !tt.ptr<bf16> -> !ptrs
     %stats:2 = scf.for %base = %zero to %width step %tile
         iter_args(%m = %initial_max, %s = %initial_sum) -> (f32, f32) : i32 {
