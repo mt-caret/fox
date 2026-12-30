@@ -6,6 +6,7 @@ type products =
   | Float32
   | Bfloat16_inputs
   | Bfloat16_products
+  | Bfloat16_mixed_ssd
 [@@deriving sexp_of]
 
 val zeros : int iarray -> Value.t
@@ -17,7 +18,8 @@ val weight : ?residuals:int -> inputs:int -> outputs:int -> Splittable_random.t 
 (** The layer returns Float32 in all modes. [Bfloat16_inputs] widens the dot result and
     the two backward products to Float32. [Bfloat16_products] keeps the dot result in
     Bfloat16 until the cast, so its incoming gradient and both backward products are also
-    Bfloat16. *)
+    Bfloat16. [Bfloat16_mixed_ssd] is identical for dense products and also uses Bfloat16
+    in the mixer. *)
 val%fox linear
   :  products:(products[@static])
   -> weight:(Value.t[@shape [ inputs; outputs ]])

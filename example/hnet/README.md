@@ -147,6 +147,13 @@ Both choices keep the router, state-space recurrence, residual stream,
 master weights and optimizer state in Float32. Either works with
 `-fused-attention` on CUDA.
 
+To also test mixed precision in the [Mamba-2 state-space scan](ssd.ml),
+use `-bf16-products -bf16-ssd` on H-Net. This uses Bfloat16 operands
+within each block. Scores, accumulated writes, decay factors and the
+recurrence between blocks stay in Float32. Local outputs and the
+projection of the incoming state round to Bfloat16 before addition.
+This changes both forward and backward rounding.
+
 ## How much work does chunking save?
 
 The [Mamba-2 encoder](mamba2.ml) runs on every byte. The

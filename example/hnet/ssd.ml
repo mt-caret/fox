@@ -25,6 +25,7 @@ let%fox factors (prefix : (Value.t[@shape [ series; time ]]))
 ;;
 
 let%fox scan
+  ~(mixed : (bool[@static]))
   ~(block : (int[@static]))
   ~(log_decay : (Value.t[@shape [ batch; heads; time ]]))
   ~(write : (Value.t[@shape [ batch; time; state ]]))
@@ -53,6 +54,26 @@ let%fox scan
       Value.pad x ~padding)
   in
   let matmul = Value.matmul ~precision:`Highest in
+  (* In mixed mode, keep the decay factors, each block's accumulated writes and the
+     recurrence across blocks in Float32. Round inputs to the local products and their
+     gradients to Bfloat16. *)
+  let project ~lhs ~rhs =
+    match mixed with
+    | false -> matmul lhs rhs
+    | true ->
+      matmul (Value.cast lhs Bfloat16) (Value.cast rhs Bfloat16)
+      |> fun p -> Value.cast p Float32
+  in
+  let accumulate ~lhs ~rhs =
+    match mixed with
+    | false -> matmul lhs rhs
+    | true ->
+      Value.matmul
+        ~precision:`Highest
+        ~out_type:(T Float32)
+        (Value.cast lhs Bfloat16)
+        (Value.cast rhs Bfloat16)
+  in
   let vectors x =
     pad x ~dim:1 |> Value.reshape ~dims:[: batch; 1; blocks; block; state :]
   in
@@ -70,8 +91,10 @@ let%fox scan
       (factors [@fox]) prefix
       |> Value.reshape ~dims:[: batch; heads; blocks; block; block :]
     in
-    let scores = matmul read write_t |> Value.broadcast ~dims:(Value.dims weights) in
-    matmul (Value.mul scores weights) x
+    let scores =
+      accumulate ~lhs:read ~rhs:write_t |> Value.broadcast ~dims:(Value.dims weights)
+    in
+    project ~lhs:(Value.mul scores weights) ~rhs:x
   in
   let output =
     if blocks = 1
@@ -88,7 +111,7 @@ let%fox scan
         let remaining =
           Value.sub (Value.broadcast last ~dims:(Value.dims prefix)) prefix
         in
-        matmul write_t (Value.mul (scale remaining) x)
+        accumulate ~lhs:write_t ~rhs:(Value.mul (scale remaining) x)
         |> Value.reshape ~dims:[: batch * heads; blocks; state * depth :]
       in
       (* Run the same recurrence at block granularity and shift by one to obtain the state
@@ -105,7 +128,7 @@ let%fox scan
         |> Value.pad ~padding:[: zero; ~before:1, ~after:0; zero :]
         |> Value.reshape ~dims:[: batch; heads; blocks; state; depth :]
       in
-      Value.add local (Value.mul (scale prefix) (matmul read incoming)))
+      Value.add local (Value.mul (scale prefix) (project ~lhs:read ~rhs:incoming)))
   in
   Value.reshape output ~dims:[: batch; heads; padded; depth :]
   |> Value.slice ~dim:2 ~start:0 ~stop:time

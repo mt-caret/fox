@@ -112,7 +112,7 @@ module Config = struct
     let uses_bfloat16 =
       match products with
       | Float32 -> false
-      | Bfloat16_inputs | Bfloat16_products -> true
+      | Bfloat16_inputs | Bfloat16_products | Bfloat16_mixed_ssd -> true
     in
     if width <= 0
        || layers <= 0

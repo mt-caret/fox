@@ -322,6 +322,11 @@ let command =
       "-bf16-products"
       no_arg
       ~doc:" Round dense outputs and backward products too (implies -bf16)"
+  and bf16_ssd =
+    flag
+      "-bf16-ssd"
+      no_arg
+      ~doc:" Also use Bfloat16 products in local SSD (needs -bf16-products)"
   and fused_attention =
     flag "-fused-attention" no_arg ~doc:" Use cuDNN attention with -cuda -bf16"
   in
@@ -350,10 +355,12 @@ let command =
       | _ -> invalid_arg "Unknown -model"
     in
     let products : Layers.products =
-      match bf16, bf16_products with
-      | _, true -> Bfloat16_products
-      | true, false -> Bfloat16_inputs
-      | false, false -> Float32
+      match bf16, bf16_products, bf16_ssd, config.architecture with
+      | _, true, true, Hnet -> Bfloat16_mixed_ssd
+      | _, _, true, _ -> invalid_arg "-bf16-ssd requires -model hnet and -bf16-products"
+      | _, true, false, _ -> Bfloat16_products
+      | true, false, false, _ -> Bfloat16_inputs
+      | false, false, false, _ -> Float32
     in
     if fused_attention && not (cuda && (bf16 || bf16_products))
     then invalid_arg "-fused-attention requires -cuda and either -bf16 or -bf16-products";

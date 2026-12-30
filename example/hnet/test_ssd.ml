@@ -28,7 +28,7 @@ let%expect_test "SSD factors across blocks, including a short final block" =
   in
   let cotangents = Tensor.Typed.ones ~dims |> Value.of_typed_tensor in
   let run ~block =
-    let f = Fox.jit ~result:`Host (Fox.vjp (Ssd.scan ~block)) in
+    let f = Fox.jit ~result:`Host (Fox.vjp (Ssd.scan ~mixed:false ~block)) in
     let ~value:y, ~cotangent:(~log_decay:da, ~write:db, ~read:dc, dx) =
       f ~log_decay ~write ~read x ~cotangents
     in
@@ -64,4 +64,51 @@ let%expect_test "SSD factors across blocks, including a short final block" =
     [%message
       "" ~serial:(equivalent ~block:1 : bool) ~single_block:(equivalent ~block:5 : bool)];
   [%expect {| ((serial true) (single_block true)) |}]
+;;
+
+let%expect_test "mixed SSD retains Float32 states across three blocks" =
+  (* Block one contributes (129/128)^2. Block two removes 65/64. The remaining 1/16384
+     vanishes if the carry rounds to Bfloat16. At the end of block two, the local output
+     cancels at Bfloat16 precision. *)
+  let series ~dims xs =
+    Tensor.of_list Float32 xs |> Tensor.reshape ~dims |> Value.of_tensor
+  in
+  let log_decay = series ~dims:[: 1; 1; 5 :] [ 0.s; 0.s; 0.s; 0.s; 0.s ] in
+  let vector = series ~dims:[: 1; 5; 1 :] in
+  let write = vector [ 1.0078125s; 1.s; 1.s; 1.s; 1.s ] in
+  let read = vector [ 0.s; 1.s; 0.s; 1.s; 1.s ] in
+  let hidden = series ~dims:[: 1; 1; 5; 1 :] in
+  let x = hidden [ 1.0078125s; 0.s; -1.015625s; 0.s; 0.25s ] in
+  let cotangents = hidden [ 0.s; 0.s; 0.s; 0.s; 1.s ] in
+  let run ~mixed =
+    let f = Fox.jit ~result:`Host (Fox.vjp (Ssd.scan ~mixed ~block:2)) in
+    let ~value, ~cotangent:(~log_decay, ~write:_, ~read:_, dx) =
+      f ~log_decay ~write ~read x ~cotangents
+    in
+    print_s [%message (value : Value.t) ~d_log_decay:(log_decay : Value.t) (dx : Value.t)]
+  in
+  run ~mixed:false;
+  [%expect
+    {|
+    ((value
+      (Tensor ((((0) (1.01568604) (0) (6.10351562E-05) (0.250061035))))
+       (dims (1 1 5 1)) (type_ Float32)))
+     (d_log_decay
+      (Tensor (((0 1.01568604 1.01568604 6.10351562E-05 6.10351562E-05)))
+       (dims (1 1 5)) (type_ Float32)))
+     (dx
+      (Tensor ((((1.0078125) (1) (1) (1) (1)))) (dims (1 1 5 1)) (type_ Float32))))
+    |}];
+  run ~mixed:true;
+  [%expect
+    {|
+    ((value
+      (Tensor ((((0) (1.015625) (0) (0) (0.250061035)))) (dims (1 1 5 1))
+       (type_ Float32)))
+     (d_log_decay
+      (Tensor (((0 1.01568604 1.01568604 6.10351562E-05 6.10351562E-05)))
+       (dims (1 1 5)) (type_ Float32)))
+     (dx
+      (Tensor ((((1.0078125) (1) (1) (1) (1)))) (dims (1 1 5 1)) (type_ Float32))))
+    |}]
 ;;

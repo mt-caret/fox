@@ -128,8 +128,13 @@ let%fox forward
     let s = Value.reshape s ~dims:[: batch; heads; time; 1 :] in
     Value.mul features (Value.broadcast s ~dims:(Value.dims features))
   in
+  let low_precision =
+    match products with
+    | Bfloat16_mixed_ssd -> true
+    | Float32 | Bfloat16_inputs | Bfloat16_products -> false
+  in
   let mixed =
-    (Ssd.scan ~block [@fox]) ~log_decay ~write ~read (scale dt)
+    (Ssd.scan ~mixed:low_precision ~block [@fox]) ~log_decay ~write ~read (scale dt)
     |> Value.add (scale (per_head skip))
     |> Value.permute ~axes:[: 0; 2; 1; 3 :]
     |> Value.reshape ~dims:[: batch; time; inner :]

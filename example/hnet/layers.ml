@@ -6,6 +6,7 @@ type products =
   | Float32
   | Bfloat16_inputs
   | Bfloat16_products
+  | Bfloat16_mixed_ssd
 [@@deriving sexp_of]
 
 let zeros dims = Tensor.Typed.create Float32 ~dims 0.s |> Value.of_typed_tensor
@@ -31,7 +32,7 @@ let%fox linear
     (Fox_nn.linear ~precision:`Highest ~out_type:(T Float32) () [@fox])
       ~weight:(Value.cast weight Bfloat16)
       (Value.cast x Bfloat16)
-  | Bfloat16_products ->
+  | Bfloat16_products | Bfloat16_mixed_ssd ->
     (* Cast after the dot so its transpose also uses Bfloat16 operands. *)
     (Fox_nn.linear ~precision:`Highest () [@fox])
       ~weight:(Value.cast weight Bfloat16)
