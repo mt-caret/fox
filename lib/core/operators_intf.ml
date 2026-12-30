@@ -70,6 +70,16 @@ module type S = sig
   module For_backend : sig
     val online_log_softmax : t -> t
 
+    (** The histogram of [ids] partitions the rows into contiguous runs in ascending group
+        order. The matrices must already have this order. *)
+    val ragged_dot
+      :  lhs:t
+      -> rhs:t
+      -> ids:t
+      -> groups:int
+      -> mode:[ `Matmul | `Matmul_transposed | `Outer_sum ]
+      -> t
+
     val fused_attention
       :  t
       -> seed:t

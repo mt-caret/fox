@@ -60,6 +60,17 @@ val%fox linear
   -> (Value.t[@shape [ blocks; block_size; inputs ]])
   -> (Value.t[@shape [ blocks; block_size; outputs ]])
 
+(** Experimental CUDA alternative to [linear]. Use the [blocks] and [expert_ids] from
+    [dispatch ~block_size:1] together. Rows must already be sorted by expert. The
+    histogram of [expert_ids] determines where each contiguous group ends. Each expert
+    matrix is stored once, even for an expert selected by every token. Requires a CUDA
+    jit, compute capability 8.0 or later and Float32 or Bfloat16 matrices. *)
+val%fox ragged_linear
+  :  expert_ids:(Value.t[@shape [ rows ]])
+  -> weight:(Value.t[@shape [ experts; inputs; outputs ]])
+  -> (Value.t[@shape [ rows; 1; inputs ]])
+  -> (Value.t[@shape [ rows; 1; outputs ]])
+
 (** Undo [dispatch] with its unmodified [order], discard padding and sum the [k] weighted
     expert outputs per token. Use row-wise operations on each block so padding cannot
     affect the real rows. *)

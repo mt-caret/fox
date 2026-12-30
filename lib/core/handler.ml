@@ -408,6 +408,24 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
             (match dw with
              | Value _ -> ct_env
              | Var var -> accum_gradient ~ct_env var (gradient `Weight))
+          | Ragged_dot { lhs = Var var; rhs = Value rhs; ids = Value ids; groups; mode }
+            ->
+            let dot = Value.For_backend.ragged_dot ~ids:(materialize ids) ~groups in
+            let rhs = materialize rhs in
+            (match mode with
+             | `Matmul -> dot ~mode:`Matmul_transposed ~lhs:cotangent ~rhs
+             | `Matmul_transposed -> dot ~mode:`Matmul ~lhs:cotangent ~rhs
+             | `Outer_sum -> dot ~mode:`Matmul_transposed ~lhs:rhs ~rhs:cotangent)
+            |> accum_gradient ~ct_env var
+          | Ragged_dot { lhs = Value lhs; rhs = Var var; ids = Value ids; groups; mode }
+            ->
+            let dot = Value.For_backend.ragged_dot ~ids:(materialize ids) ~groups in
+            let lhs = materialize lhs in
+            (match mode with
+             | `Matmul -> dot ~mode:`Outer_sum ~lhs ~rhs:cotangent
+             | `Matmul_transposed -> dot ~mode:`Outer_sum ~lhs:cotangent ~rhs:lhs
+             | `Outer_sum -> dot ~mode:`Matmul ~lhs ~rhs:cotangent)
+            |> accum_gradient ~ct_env var
           | Matmul { lhs = Var var; rhs = Value v; precision; out_type = _ } ->
             accum_gradient
               ~ct_env
@@ -519,6 +537,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
           | Online_log_softmax _
           | Fused_attention _
           | Fused_layer_norm _
+          | Ragged_dot _
           | Random_bits _
           | Cast _
           | Argmax _
