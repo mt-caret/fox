@@ -9,15 +9,44 @@ let usage =
    N] -- COMMAND [ARG ...]"
 ;;
 
-(* CUDA treats "0", "00" and " 0" as the same device. Leave GPU and MIG identifiers intact
-   so the driver can resolve them. *)
-let normalize_device id =
+let decimal s = (not (String.is_empty s)) && String.for_all s ~f:Char.is_digit
+
+let uuid_prefix id ~prefix =
+  match String.chop_prefix id ~prefix with
+  | Some uuid when (not (String.is_empty uuid)) && String.length uuid <= 36 ->
+    String.for_alli uuid ~f:(fun i c ->
+      match i with
+      | 8 | 13 | 18 | 23 -> Char.equal c '-'
+      | _ -> Char.is_hex_digit c)
+  | _ -> false
+;;
+
+(* CUDA treats "0", "00" and " 0" as the same device. Keep GPU UUID prefixes and both
+   formats of MIG identifiers intact so the driver can resolve them. *)
+let normalize_device ordinal id =
   let id = String.strip id in
-  if String.is_empty id || not (String.for_all id ~f:Char.is_digit)
-  then id
-  else (
+  if decimal id
+  then (
     let digits = String.lstrip id ~drop:(Char.equal '0') in
     if String.is_empty digits then "0" else digits)
+  else (
+    match String.split id ~on:'/' with
+    | [ name ] when uuid_prefix name ~prefix:"GPU-" || uuid_prefix name ~prefix:"MIG-" ->
+      id
+    | [ parent; gpu; compute ]
+      when uuid_prefix parent ~prefix:"MIG-GPU-" && decimal gpu && decimal compute -> id
+    | _ ->
+      invalid_arg
+        (Printf.sprintf "Invalid CUDA_VISIBLE_DEVICES entry at ordinal %d" ordinal))
+;;
+
+let visible_devices ids =
+  (* CUDA stops at an invalid entry. Validating only the requested ordinals could expose
+     devices after that entry when we split the list. *)
+  let ids = String.split ids ~on:',' |> List.mapi ~f:normalize_device in
+  if List.contains_dup ids ~compare:String.Caseless.compare
+  then invalid_arg "Duplicate devices in CUDA_VISIBLE_DEVICES";
+  ids
 ;;
 
 let parse () =
@@ -51,18 +80,15 @@ let parse () =
         | Some n when n >= 0 -> n
         | _ -> invalid_arg "Expected nonnegative GPU ordinals")
   in
-  let available =
-    Option.map (Sys.getenv "CUDA_VISIBLE_DEVICES") ~f:(fun ids ->
-      String.split ids ~on:',' |> List.map ~f:normalize_device)
-  in
+  let available = Option.map (Sys.getenv "CUDA_VISIBLE_DEVICES") ~f:visible_devices in
   let devices =
     List.map ordinals ~f:(fun ordinal ->
       match available with
       | None -> Int.to_string ordinal
       | Some ids ->
         (match List.nth ids ordinal with
-         | Some id when not (String.is_empty id) -> id
-         | _ -> invalid_arg "GPU ordinal outside CUDA_VISIBLE_DEVICES"))
+         | Some id -> id
+         | None -> invalid_arg "GPU ordinal outside CUDA_VISIBLE_DEVICES"))
   in
   if List.contains_dup devices ~compare:String.compare
   then invalid_arg "Workers must use distinct GPUs";

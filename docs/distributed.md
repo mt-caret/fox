@@ -17,9 +17,17 @@ By default, the launcher starts one process per selected device. Ordinals refer 
 the current `CUDA_VISIBLE_DEVICES`. For example, with
 `CUDA_VISIBLE_DEVICES=7,3`, `--devices 1,0` assigns GPU 3 to the first
 worker and GPU 7 to the second. The selected device IDs must be distinct.
-The launcher trims whitespace and normalizes decimal IDs. It passes GPU
-and MIG identifiers through to CUDA. Avoid mixing ordinals, UUIDs and
-abbreviations that could refer to the same physical device.
+The launcher checks the **whole** inherited list before assigning devices.
+[CUDA stops at the first invalid index](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-visible-devices).
+For example, with `CUDA_VISIBLE_DEVICES=0,-1,1`, GPU 1 is hidden. The launcher
+rejects that list to keep GPU 1 hidden. Remove invalid, empty
+or duplicate entries first, keeping only the devices you intend to use.
+
+The launcher trims whitespace and normalizes decimal IDs. It accepts GPU
+UUIDs and unique prefixes, plus [both MIG identifier formats](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/mig-device-names.html).
+It checks syntax without querying the driver, so use valid device IDs and
+avoid aliases that could identify the same GPU.
+
 To run two processes with two GPUs each, group the devices in pairs.
 
 ```sh
