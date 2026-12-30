@@ -34,6 +34,35 @@ All three modes should report coefficients close to `(3 -2)` for both
 `expected` and `actual`. Each mode uses the same shape contracts. For more
 on the training step, see [how to use pmap](../../lib/jit/parallel.md).
 
+## Share AdamW's moment buffers
+
+[sharded.ml](sharded.ml) fits a vector to the mean of two targets. It trains
+twice, comparing the weights and both AdamW moments against a replicated
+reference. The default uses an odd number of weights on two virtual CPUs.
+
+```bash
+opam exec -- dune build example/data_parallel/sharded.exe
+sharded=_build/default/example/data_parallel/sharded.exe
+opam exec -- "$sharded"
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- "$sharded" -cuda -width 4194304
+```
+
+Each replica keeps all weights and one slice of each moment. For 4,194,304
+Float32 weights, the three arrays use 48 MiB per replica with replication,
+or 32 MiB with two-way sharding. The example reports the change in allocator
+bytes on the first local GPU after upload and after training. Allocator rounding
+can affect these numbers. Peak memory also depends on temporary buffers.
+
+1. Use `Fox_jit.device_put_sharded` to upload each replica's initial state
+   from `Adam.Sharded.of_state`.
+2. Pass full local gradients to `Adam.Sharded.adamw`. It averages the gradients
+   with reduce-scatter, clips by the global norm if requested, updates each
+   slice and gathers the new weights. Skip the separate `pmean` on this path.
+   The order of floating-point reductions can change the last bits.
+3. To save a checkpoint, call `Adam.Sharded.gather ~client states` on all
+   workers. Process zero receives a full host state that can be reloaded
+   with a different replica count.
+
 ## Processes and replicas
 
 Following the [multi-controller JAX model](https://docs.jax.dev/en/latest/multi_process.html),
