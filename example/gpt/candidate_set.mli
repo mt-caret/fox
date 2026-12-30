@@ -20,3 +20,23 @@ val create
   -> step:int
   -> Value.t
   -> t
+
+type sampling =
+  | Rotating
+  | Corrected
+
+(** Always keep each distinct positive target. In [Corrected] a uniform sample without
+    replacement estimates the remaining mass. With [reserve_last] the final vocabulary
+    entry is also kept with unit weight. Return the logarithm of one over each class's
+    conditional inclusion probability for [Corrected], [None] for [Rotating]. *)
+val draw
+  :  sampling:sampling
+  -> seed:int
+  -> reserve_last:bool
+  -> vocabulary:int
+  -> classes:int
+  -> replica:int
+  -> replicas:int
+  -> step:int
+  -> Value.t
+  -> selection:t * log_inverse:Value.t option
