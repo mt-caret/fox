@@ -386,7 +386,9 @@ outer function can still propagate gradients through the capture.
 to run one copy of a function per device. Pass an immutable array with one
 packed input per local device. The result has the same outer structure.
 For equal-sized batches, average gradients across replicas before clipping
-and updating the replicated weights.
+and updating the replicated weights. [The regression example](example/data_parallel)
+runs on two CPU devices, two GPUs in one process, or one GPU per process
+with `openxla-run`.
 
 Use `Fox.Parallel.psum x` to sum corresponding elements across replicas or
 `Fox.Parallel.pmean x` to average floating-point values, for example a
@@ -662,7 +664,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/927e9a15aef99d7f3b2721ecd08174566ada17b8)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/2479ee6f5d9fb675f347b965a247d9e1fe93fd8a)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
 the pin, reinstall the locked bindings, rebuild the runtime and check that
@@ -737,7 +739,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/927e9a15aef99d7f3b2721ecd08174566ada17b8/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/2479ee6f5d9fb675f347b965a247d9e1fe93fd8a/docs/building.md#cuda)
 at the pinned revision. The CPU helper above builds only the adapter. To use
 the adapter and plugin from a CUDA Dune build, set both paths from the Fox
 root. Here `ox` points to the separate ocaml-openxla checkout and `cuda_work`

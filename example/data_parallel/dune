@@ -1,0 +1,25 @@
+(executable
+ (name train)
+ (libraries core core_unix.command_unix fox fox_core fox_jit openxla ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(rule
+ (alias runtest)
+ (action
+  (run %{exe:train.exe})))
+
+(rule
+ (alias runtest-multi-gpu)
+ (action
+  (progn
+   (run %{exe:train.exe} -cuda)
+   (run
+    %{bin:openxla-run}
+    --devices
+    0,1
+    --timeout-seconds
+    120
+    --
+    ./%{exe:train.exe}
+    -distributed))))
