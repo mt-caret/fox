@@ -587,6 +587,14 @@ let dynamic_update_slice operand update (starts @ local) =
      : op value)]
 ;;
 
+let replica_id builder =
+  [%c.alloc
+    ({|
+    RETURN_OP(replica_id, get_handle(%{builder:builder value}, OX_BUILDER));
+  |}
+     : op value)]
+;;
+
 let iota builder dtype (dims @ local) axis =
   [%c.alloc
     ({|
@@ -761,7 +769,7 @@ let hlo_text computation =
      : string value)]
 ;;
 
-let compile client computation =
+let compile ~replicated client computation =
   [%c.alloc
     ({|
     CAMLlocal1(result);
@@ -769,7 +777,8 @@ let compile client computation =
     void *c = get_handle(%{client:client value}, OX_CLIENT);
     void *comp = get_handle(%{computation:computation value}, OX_COMPUTATION);
     struct handle *owner = Handle(result);
-    BLOCKING_CALL(api->compile(c, comp, &owner->pointer));
+    int all = Bool_val(%{replicated:bool value});
+    BLOCKING_CALL(api->compile(c, comp, all, &owner->pointer));
     CAMLreturn(result);
   |}
      : executable value)]
@@ -781,28 +790,31 @@ let execute_slots executable (arguments @ local) (mixed @ local) asynchronous =
     CAMLlocal2(result, item);
     void *e = get_handle(%{executable:executable value}, OX_EXECUTABLE);
     int async = Bool_val(%{asynchronous:bool value});
-    int inputs, outputs;
-    check(api->executable_counts(e, &inputs, &outputs));
-    read_arguments(%{arguments:buffer iarray local_value},
-                   %{mixed:argument list local_value}, inputs, NULL);
+    int devices, inputs, outputs;
+    check(api->executable_counts(e, &devices, &inputs, &outputs));
+    if (devices <= 0 || inputs > INT_MAX / devices || outputs > INT_MAX / devices)
+      caml_invalid_argument("Openxla: invalid executable dimensions");
+    read_replicas(%{arguments:buffer iarray iarray local_value},
+                  %{mixed:argument list list local_value}, devices, inputs, NULL);
+    outputs *= devices;
     result = caml_alloc(outputs, 0);
     for (int i = 0; i < outputs; ++i) Store_field(result, i, Val_unit);
     for (int i = 0; i < outputs; ++i) {
       item = allocate_handle(OX_BUFFER, 0);
       Store_field(result, i, item);
     }
-    ox_argument *args = calloc(inputs ? inputs : 1, sizeof(ox_argument));
+    ox_argument *args = calloc(inputs ? devices * inputs : 1, sizeof(ox_argument));
     void **out = calloc(outputs, sizeof(void *));
     struct handle **owners = calloc(outputs, sizeof(struct handle *));
     if (!args || !out || !owners) {
       free(args); free(out); free(owners);
       caml_raise_out_of_memory();
     }
-    read_arguments(%{arguments}, %{mixed}, inputs, args);
+    read_replicas(%{arguments}, %{mixed}, devices, inputs, args);
     for (int i = 0; i < outputs; ++i) owners[i] = Handle(Field(result, i));
     char error[4096];
     caml_enter_blocking_section();
-    int status = api->execute(e, args, inputs, async, out);
+    int status = api->execute(e, args, devices, inputs, async, out);
     save_error(status, error, sizeof(error));
     for (int i = 0; i < outputs; ++i) owners[i]->pointer = out[i];
     free(args);
@@ -815,15 +827,15 @@ let execute_slots executable (arguments @ local) (mixed @ local) asynchronous =
      : buffer_slot array value)]
 ;;
 
-let execute ?(asynchronous = false) executable (arguments @ local) (mixed @ local) =
-  let slots = execute_slots executable arguments mixed asynchronous in
+let attach slots ~start ~count (mixed @ local) =
   (* PJRT may decline donation. Only a consumed input transfers its accounting block.
      [run_donating] and [run_map] release the input slots after this call. *)
   let donors = Array.create_local ~len:(List.length mixed) Null in
   [%template List.iteri [@mode local]] mixed ~f:(fun i -> function
     | Borrow _ -> ()
     | Donate b -> donors.(i) <- b.handle.memory);
-  Array.map slots ~f:(fun slot ->
+  Array.init count ~f:(fun i ->
+    let slot = slots.(start + i) in
     let memory =
       match donated_parameter slot with
       | -1 -> buffer_memory slot
@@ -831,4 +843,31 @@ let execute ?(asynchronous = false) executable (arguments @ local) (mixed @ loca
     in
     { handle = { slot; memory = This memory } })
   [@nontail]
+;;
+
+let execute ?(asynchronous = false) executable (arguments @ local) (mixed @ local) =
+  let slots =
+    match mixed with
+    | [] -> execute_slots executable (local_ [: arguments :]) [] asynchronous
+    | _ :: _ -> execute_slots executable [::] (local_ [ mixed ]) asynchronous
+  in
+  attach slots ~start:0 ~count:(Array.length slots) mixed [@nontail]
+;;
+
+let execute_replicated ~asynchronous executable (arguments @ local) (mixed @ local) =
+  let slots = execute_slots executable arguments mixed asynchronous in
+  (* The native boundary validates the number of rows and arguments before running.
+     Donation metadata refers to parameter numbers within one replica. *)
+  match mixed with
+  | [] ->
+    let rows = Iarray.length arguments in
+    let count = Array.length slots / rows in
+    Array.init rows ~f:(fun r -> attach slots ~start:(r * count) ~count [])
+  | _ :: _ ->
+    let rows = List.length mixed in
+    let count = Array.length slots / rows in
+    let result = Array.create ~len:rows [||] in
+    [%template List.iteri [@mode local]] mixed ~f:(fun r row ->
+      result.(r) <- attach slots ~start:(r * count) ~count row);
+    result
 ;;

@@ -392,6 +392,8 @@ module Op = struct
   ;;
 
   let optimization_barrier = Raw.unary 15
+  let all_reduce_sum = Raw.unary 16
+  let replica_id = Raw.replica_id
   let optimization_barrier_many = Raw.optimization_barrier_many
 
   module Cudnn_attention = struct
@@ -826,7 +828,15 @@ end
 module Executable = struct
   type t = Raw.executable
 
-  let compile = Raw.compile
+  let compile client computation = Raw.compile ~replicated:false client computation
+
+  let compile_replicated client computation =
+    Raw.compile ~replicated:true client computation
+  ;;
+
+  let run_replicated executable (arguments @ local) =
+    Raw.execute_replicated ~asynchronous:false executable arguments []
+  ;;
 
   (* Keep each handle rooted even if the caller mutates its argument array while execution
      releases the runtime lock. *)
@@ -869,6 +879,25 @@ module Executable = struct
 
   let run_donating = submit ~asynchronous:false
   let run_donating_async = submit ~asynchronous:true
+
+  let submit_replicated ~asynchronous executable (arguments @ local unique)
+    : Buffer.t list list @ unique
+    =
+    let outputs =
+      Stdlib.Fun.protect
+        ~finally:(fun () ->
+          [%template List.iter [@mode local]] arguments ~f:release_donors [@nontail])
+        (fun () ->
+          Raw.execute_replicated ~asynchronous executable [::] arguments [@nontail])
+    in
+    let rec collect i (acc @ unique) : Buffer.t list list @ unique =
+      if i < 0 then acc else collect (i - 1) (owned_results outputs.(i) :: acc)
+    in
+    collect (Array.length outputs - 1) []
+  ;;
+
+  let run_replicated_donating = submit_replicated ~asynchronous:false
+  let run_replicated_donating_async = submit_replicated ~asynchronous:true
 
   let run_in (scope @ local) executable (arguments @ local) =
     let outputs = run_iarray executable arguments in

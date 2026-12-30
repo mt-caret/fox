@@ -369,6 +369,14 @@ module Op : sig
       same signed integer type. XLA clamps each start so the entire update fits. *)
   val dynamic_update_slice : t -> update:t -> starts:t iarray @ local -> t
 
+  (** Global zero-based replica index as an [S64] scalar. *)
+  val replica_id : Builder.t -> t
+
+  (** Sum a numeric operand elementwise over all replicas. Each replica gets the same
+      result. Replicas must execute collectives in the same order, including in branches
+      and loops. *)
+  val all_reduce_sum : t -> t
+
   (** Fill a numeric array with the zero-based coordinate along [axis], converted to the
       element type of the shape. Negative axes count from the end. *)
   val iota : Builder.t -> axis:int -> Shape.t -> t
@@ -518,6 +526,14 @@ module Executable : sig @@ portable
 
   val compile : Client.t -> Computation.t -> t
 
+  (** Compile one replica per device. All replicas run the same computation with their own
+      parameters and share the same input/output alias specification. *)
+  val compile_replicated : Client.t -> Computation.t -> t
+
+  (** One row per local device, in local device order. Each argument must already be on
+      that device. The inner rows follow the parameter and output orders of [run]. *)
+  val run_replicated : t -> Buffer.t iarray iarray @ local -> Buffer.t array array
+
   (** Arguments are in parameter-index order and must belong to the compiling client.
       Results are in tuple order, or a singleton for [Computation.build]. Executables and
       input buffers can be reused across runs. Array elements are GC-managed. Use
@@ -548,6 +564,21 @@ module Executable : sig @@ portable
       execution errors, including those from earlier steps in a chain. Releasing a buffer
       alone does not check for errors. *)
   val run_donating_async : t -> argument list @ local unique -> Buffer.t list @ unique
+
+  (** As [run_replicated], consuming donated inputs as in [run_donating]. PJRT permits
+      donation of a parameter only if every local replica can donate it. Every [Donate]
+      handle is consumed even if a replica fails validation. *)
+  val run_replicated_donating
+    :  t
+    -> argument list list @ local unique
+    -> Buffer.t list list @ unique
+
+  (** Submit all local replicas and return without waiting. Waiting for any output checks
+      the execution status of every local replica. *)
+  val run_replicated_donating_async
+    :  t
+    -> argument list list @ local unique
+    -> Buffer.t list list @ unique
 
   (** Register every output with the scope. Use [Buffer.retain] to keep selected results.
       Inputs are borrowed for the duration of execution. *)

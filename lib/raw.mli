@@ -58,6 +58,7 @@ val optimization_barrier_many : op iarray @ local -> op iarray
 val select : op -> op -> op -> op
 val slice : op -> int iarray @ local -> int iarray @ local -> int iarray @ local -> op
 val dynamic_update_slice : op -> op -> op iarray @ local -> op
+val replica_id : builder -> op
 val iota : builder -> int -> int iarray @ local -> int -> op
 val argsort : op -> int -> bool -> op
 val gather : op -> int -> op -> op
@@ -86,7 +87,7 @@ val conditional
   -> op iarray
 
 val hlo_text : computation -> string
-val compile : client -> computation -> executable
+val compile : replicated:bool -> client -> computation -> executable
 
 val execute
   :  ?asynchronous:bool
@@ -94,3 +95,10 @@ val execute
   -> buffer iarray @ local
   -> argument list @ local
   -> buffer array
+
+val execute_replicated
+  :  asynchronous:bool
+  -> executable
+  -> buffer iarray iarray @ local
+  -> argument list list @ local
+  -> buffer array array

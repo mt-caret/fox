@@ -193,6 +193,21 @@ static void read_arguments(value array, value mixed, int count, ox_argument *out
     }
   }
 }
+static void read_replicas(value rows, value mixed, int devices, int inputs, ox_argument *out) {
+  if (Is_block(mixed)) {
+    for (int r = 0; r < devices; ++r) {
+      if (!Is_block(mixed)) caml_invalid_argument("Openxla: too few local replicas");
+      read_arguments(Atom(0), Field(mixed, 0), inputs, out ? out + r * inputs : NULL);
+      mixed = Field(mixed, 1);
+    }
+    if (Is_block(mixed)) caml_invalid_argument("Openxla: too many local replicas");
+  } else {
+    if (Wosize_val(rows) != (mlsize_t)devices)
+      caml_invalid_argument("Openxla: incorrect number of local replicas");
+    for (int r = 0; r < devices; ++r)
+      read_arguments(Field(rows, r), Val_emptylist, inputs, out ? out + r * inputs : NULL);
+  }
+}
 static void check(int status) { if (status) raise_error(api->error()); }
 /* Preserve errors before reacquiring the runtime, which can run signal handlers.
    Native results are attached to stable C-heap owners before that point too:

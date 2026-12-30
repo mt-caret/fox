@@ -33,7 +33,7 @@ enum ox_binary {
 enum ox_unary {
   OX_NEG, OX_EXP, OX_LOG, OX_TANH, OX_SQRT, OX_ABS,
   OX_SIN, OX_COS, OX_NOT, OX_EXPM1, OX_LOG1P, OX_RSQRT, OX_ERF,
-  OX_ZEROS_LIKE, OX_ONES_LIKE, OX_OPTIMIZATION_BARRIER
+  OX_ZEROS_LIKE, OX_ONES_LIKE, OX_OPTIMIZATION_BARRIER, OX_ALL_REDUCE_SUM
 };
 
 typedef struct {
@@ -81,6 +81,7 @@ typedef struct {
   int (*select)(void *mask, void *when_true, void *when_false, void **out);
   int (*slice)(void *operand, int rank, const int64_t *starts, const int64_t *limits,
                const int64_t *strides, void **out);
+  int (*replica_id)(void *builder, void **out);
   int (*iota)(void *builder, const ox_shape *shape, int axis, void **out);
   int (*argsort)(void *operand, int axis, int descending, void **out);
   int (*gather)(void *operand, int axis, void *indices, void **out);
@@ -96,11 +97,12 @@ typedef struct {
   int (*computation_build)(void *const *roots, int count, int tuple,
                            const ox_alias *aliases, int alias_count, void **out);
   int (*hlo_text)(void *computation, const char **out);
-  int (*compile)(void *client, void *computation, void **out);
-  int (*executable_counts)(void *executable, int *inputs, int *outputs);
+  int (*compile)(void *client, void *computation, int replicated, void **out);
+  int (*executable_counts)(void *executable, int *devices, int *inputs, int *outputs);
   int (*executable_output_shape)(void *executable, int index, ox_shape *out);
-  int (*execute)(void *executable, const ox_argument *arguments, int count,
-                 int asynchronous, void **outputs);
+  /* Arguments and outputs are flat, in local-device-major order. */
+  int (*execute)(void *executable, const ox_argument *arguments, int devices,
+                 int count, int asynchronous, void **outputs);
   int (*while_loop)(void *condition, const ox_branch *body, void **outputs);
   int (*tuple_size)(void *computation, int *out);
   int (*conditional)(void *predicate, const ox_branch *on_true, const ox_branch *on_false,
