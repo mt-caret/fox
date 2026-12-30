@@ -145,9 +145,14 @@ end
 module Client = struct
   type t = Raw.client
 
-  let cpu = Raw.client
+  let cpu () = Raw.client 0
 
-  let gpu ?plugin ?(device = 0) ?(memory_fraction = 0.75) ?(preallocate = false) () =
+  let cpus ~count =
+    if count < 1 then invalid_arg "Openxla: expected at least one CPU device";
+    Raw.client count
+  ;;
+
+  let gpus ?plugin ?(memory_fraction = 0.75) ?(preallocate = false) ~(devices @ local) () =
     let path =
       match plugin with
       | Some "" -> invalid_arg "Openxla: empty GPU plugin path"
@@ -156,12 +161,17 @@ module Client = struct
     in
     if not Float.(memory_fraction > 0. && memory_fraction <= 1.)
     then invalid_arg "Openxla: GPU memory fraction must be in (0, 1]";
-    Raw.gpu path device memory_fraction preallocate
+    Raw.gpu path devices memory_fraction preallocate
+  ;;
+
+  let gpu ?plugin ?(device = 0) ?memory_fraction ?preallocate () =
+    gpus ?plugin ?memory_fraction ?preallocate ~devices:[: device :] ()
   ;;
 
   let platform_name client = fst (Raw.client_info client)
   let device_kind client = snd (Raw.client_info client)
-  let device_count = Raw.device_count
+  let device_count client = Raw.device_count client ~local_only:false
+  let local_device_count client = Raw.device_count client ~local_only:true
 
   let bytes_in_use client =
     let bytes = Raw.bytes_in_use client in
@@ -172,14 +182,15 @@ end
 module Buffer = struct
   type t = Raw.buffer
 
-  let of_bigarray client (array @ local) : t @ unique =
-    { Raw.handle = Raw.buffer client array false }
+  let of_bigarray ?(device = 0) client (array @ local) : t @ unique =
+    { Raw.handle = Raw.buffer client ~device array false }
   ;;
 
-  let of_bf16_bits client (array @ local) : t @ unique =
-    { Raw.handle = Raw.buffer client array true }
+  let of_bf16_bits ?(device = 0) client (array @ local) : t @ unique =
+    { Raw.handle = Raw.buffer client ~device array true }
   ;;
 
+  let device = Raw.buffer_device
   let await_ready = Raw.buffer_await_ready
   let shape (t @ local) = Shape.of_raw (Raw.buffer_shape t)
 
@@ -247,12 +258,12 @@ module Buffer = struct
     t
   ;;
 
-  let of_bigarray_in (scope @ local) client (array @ local) =
-    register scope (of_bigarray client array)
+  let of_bigarray_in ?device (scope @ local) client (array @ local) =
+    register scope (of_bigarray ?device client array)
   ;;
 
-  let of_bf16_bits_in (scope @ local) client (array @ local) =
-    register scope (of_bf16_bits client array)
+  let of_bf16_bits_in ?device (scope @ local) client (array @ local) =
+    register scope (of_bf16_bits ?device client array)
   ;;
 
   let retain_in (scope @ local) (t @ local) = register scope (retain t)

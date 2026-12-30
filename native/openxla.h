@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 13
+#define OX_ABI_VERSION 14
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -53,18 +53,19 @@ typedef struct {
   size_t size;
   const char *(*error)(void);
   void (*destroy)(int kind, void *handle);
-  int (*client_create)(void **out);
-  int (*gpu_create)(const char *plugin, int device, float fraction,
-                    int preallocate, void **out);
+  int (*client_create)(int count, void **out);
+  int (*gpu_create)(const char *plugin, const int64_t *devices, int count,
+                    float fraction, int preallocate, void **out);
   int (*client_info)(void *client, char *platform, char *device, size_t size);
-  int (*client_device_count)(void *client, int *out);
+  int (*client_device_count)(void *client, int local, int *out);
   int (*client_bytes_in_use)(void *client, int64_t *out);
-  int (*buffer_create)(void *client, const ox_shape *shape, const void *data,
-                       size_t bytes, void **out);
+  int (*buffer_create)(void *client, int device, const ox_shape *shape,
+                       const void *data, size_t bytes, void **out);
   int (*buffer_retain)(void *buffer, void **out);
   void (*buffer_release)(void *buffer);
   int64_t (*buffer_reference_count)(void *buffer);
   int (*buffer_donated_parameter)(void *buffer, int *parameter);
+  int (*buffer_device)(void *buffer, int *device);
   int (*buffer_shape)(void *buffer, ox_shape *out);
   int (*buffer_await_ready)(void *buffer);
   int (*buffer_copy)(void *buffer, void *data, size_t bytes);

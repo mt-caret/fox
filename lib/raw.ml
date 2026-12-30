@@ -60,26 +60,26 @@ let load path =
   |}]
 ;;
 
-let client () =
+let client count =
   [%c.alloc
     ({|
     CAMLlocal1(result);
     ensure_backend(NULL);
     result = allocate_handle(OX_CLIENT, 1024 * 1024);
     struct handle *owner = Handle(result);
-    BLOCKING_CALL(api->client_create(&owner->pointer));
+    intnat n = Long_val(%{count:int value});
+    if (n < 0 || n > INT_MAX) caml_invalid_argument("Openxla: invalid CPU device count");
+    BLOCKING_CALL(api->client_create((int)n, &owner->pointer));
     CAMLreturn(result);
   |}
      : client value)]
 ;;
 
-let gpu path device fraction preallocate =
+let gpu path (devices @ local) fraction preallocate =
   [%c.alloc
     ({|
     CAMLlocal1(result);
     ensure_backend(NULL);
-    intnat index = Long_val(%{device:int value});
-    if (index < 0 || index > INT_MAX) caml_invalid_argument("Openxla: invalid GPU ordinal");
     int reserve = Bool_val(%{preallocate:bool value});
     float limit = Double_val(%{fraction:float value});
     if (!(limit > 0 && limit <= 1)) caml_invalid_argument("Openxla: invalid GPU memory fraction");
@@ -87,7 +87,15 @@ let gpu path device fraction preallocate =
     resolve_plugin(%{path:string value}, plugin);
     result = allocate_handle(OX_CLIENT, 1024 * 1024);
     struct handle *owner = Handle(result);
-    BLOCKING_CALL(api->gpu_create(plugin, (int)index, limit, reserve, &owner->pointer));
+    int count;
+    int64_t *ordinals = gpu_ordinals(%{devices:int iarray local_value}, &count);
+    char error[4096];
+    caml_enter_blocking_section();
+    int status = api->gpu_create(plugin, ordinals, count, limit, reserve, &owner->pointer);
+    save_error(status, error, sizeof(error));
+    free(ordinals);
+    caml_leave_blocking_section();
+    if (status) raise_error(error);
     CAMLreturn(result);
   |}
      : client value)]
@@ -110,11 +118,12 @@ let client_info client =
      : (string * string) value)]
 ;;
 
-let device_count client =
+let device_count client ~local_only =
   [%c.alloc
     ({|
     int count;
-    check(api->client_device_count(get_handle(%{client:client value}, OX_CLIENT), &count));
+    check(api->client_device_count(get_handle(%{client:client value}, OX_CLIENT),
+                                    Bool_val(%{local_only:bool value}), &count));
     CAMLreturn(Val_int(count));
   |}
      : int value)]
@@ -151,7 +160,7 @@ let buffer_memory slot =
      : buffer_memory value)]
 ;;
 
-let upload client (array @ local) bf16_bits =
+let upload client ~device (array @ local) bf16_bits =
   [%c.alloc
     ({|
     CAMLlocal1(result);
@@ -161,15 +170,27 @@ let upload client (array @ local) bf16_bits =
     void *c = get_handle(%{client:client value}, OX_CLIENT);
     void *data = Caml_ba_data_val(%{array});
     struct handle *owner = Handle(result);
-    BLOCKING_CALL(api->buffer_create(c, &shape, data, bytes, &owner->pointer));
+    intnat index = Long_val(%{device:int value});
+    if (index < 0 || index > INT_MAX) caml_invalid_argument("Openxla: invalid local device");
+    BLOCKING_CALL(api->buffer_create(c, (int)index, &shape, data, bytes, &owner->pointer));
     CAMLreturn(result);
   |}
      : buffer_slot value)]
 ;;
 
-let buffer client (array @ local) bf16_bits =
-  let slot = upload client array bf16_bits in
+let buffer client ~device (array @ local) bf16_bits =
+  let slot = upload client ~device array bf16_bits in
   { slot; memory = This (buffer_memory slot) }
+;;
+
+let buffer_device (buffer @ local) =
+  [%c.alloc
+    ({|
+    int device;
+    check(api->buffer_device(get_buffer(%{buffer:buffer local_value}), &device));
+    CAMLreturn(Val_int(device));
+  |}
+     : int value)]
 ;;
 
 let retain_slot (buffer @ local) =

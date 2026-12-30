@@ -200,6 +200,23 @@ static void check(int status) { if (status) raise_error(api->error()); }
 static void save_error(int status, char *error, size_t size) {
   if (status) snprintf(error, size, "%s", api->error());
 }
+/* The client may release the runtime lock while initializing CUDA. */
+static int64_t *gpu_ordinals(value array, int *count) {
+  mlsize_t n = Wosize_val(array);
+  if (!n || n > INT_MAX) caml_invalid_argument("Openxla: expected at least one GPU");
+  intnat previous = -1;
+  for (mlsize_t i = 0; i < n; ++i) {
+    intnat device = Long_val(Field(array, i));
+    if (device < 0 || device > INT_MAX) caml_invalid_argument("Openxla: invalid GPU ordinal");
+    if (device <= previous) caml_invalid_argument("Openxla: GPU ordinals must be increasing");
+    previous = device;
+  }
+  int64_t *devices = calloc(n, sizeof(int64_t));
+  if (!devices) caml_raise_out_of_memory();
+  for (mlsize_t i = 0; i < n; ++i) devices[i] = Long_val(Field(array, i));
+  *count = (int)n;
+  return devices;
+}
 static int dimensions(value array, int64_t *dims) {
   mlsize_t count = Wosize_val(array);
   if (count > OX_MAX_RANK) caml_invalid_argument("Openxla: maximum rank is 16");

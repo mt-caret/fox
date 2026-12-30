@@ -26,13 +26,14 @@ type shape = int * int iarray
 type ('a, 'b) host = ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t
 
 val load : string -> unit
-val client : unit -> client
-val gpu : string -> int -> float -> bool -> client
+val client : int -> client
+val gpu : string -> int iarray @ local -> float -> bool -> client
 val client_info : client -> string * string
-val device_count : client -> int
+val device_count : client -> local_only:bool -> int
 val element_type : ('a, 'b) Bigarray.kind -> int
 val bytes_in_use : client -> int64
-val buffer : client -> ('a, 'b) host @ local -> bool -> buffer_handle
+val buffer : client -> device:int -> ('a, 'b) host @ local -> bool -> buffer_handle
+val buffer_device : buffer @ local -> int
 val buffer_retain : buffer @ local -> buffer_handle
 val buffer_release : buffer @ local -> unit
 val buffer_reference_count : buffer @ local -> int

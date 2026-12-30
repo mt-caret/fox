@@ -210,44 +210,52 @@ void Destroy(int kind, void* handle) {
     case OX_EXECUTABLE: delete static_cast<Executable*>(handle); break;
   }
 }
-int ClientCreate(void** out) {
+int ClientCreate(int count, void** out) {
   return Guard([&]() -> absl::Status {
-    TRY(client, xla::GetXlaPjrtCpuClient(xla::CpuClientOptions()));
+    xla::CpuClientOptions options;
+    if (count) options.cpu_device_count = count;
+    TRY(client, xla::GetXlaPjrtCpuClient(options));
     *out = new Client(std::make_shared<ClientState>(std::move(client)));
     return absl::OkStatus();
   });
 }
-int GpuCreate(const char* plugin, int device, float fraction, int preallocate, void** out) {
-  return Guard([&]() -> absl::Status {
-    // The PJRT plugin registry is process-wide and is not thread safe. Keep
-    // registration, initialization and client creation under the same lock.
-    static std::mutex mutex;
-    static std::string registered_path;
-    static bool initialized = false;
-    std::lock_guard<std::mutex> lock(mutex);
-    if (registered_path.empty()) {
-      auto loaded = pjrt::LoadPjrtPlugin("cuda", plugin);
-      if (!loaded.ok()) return loaded.status();
-      registered_path = plugin;
-    } else if (registered_path != plugin) {
-      return Invalid("A different CUDA PJRT plugin is already registered");
-    }
-    if (!initialized) {
-      CHECK_STATUS(pjrt::InitializePjrtPlugin("cuda"));
-      initialized = true;
-    }
-    if (device < 0 || !(fraction > 0 && fraction <= 1))
-      return Invalid("Invalid GPU device or memory fraction");
-    TRY(client, xla::GetCApiClient("cuda", {
-        {"visible_devices", std::vector<int64_t>{device}},
-        {"preallocate", preallocate != 0}, {"memory_fraction", fraction}}));
-    if (client->platform_name() != "cuda" && client->platform_name() != "CUDA")
-      return Invalid("The PJRT plugin did not create a CUDA client");
-    if (client->addressable_devices().size() != 1 ||
-        client->addressable_devices()[0]->local_hardware_id().value() != device)
-      return Invalid("The selected CUDA device is not available");
-    *out = new Client(std::make_shared<ClientState>(std::move(client)));
-    return absl::OkStatus();
+absl::Status GpuClient(const char* plugin, const int64_t* devices, int count,
+                       float fraction, int preallocate, void** out) {
+  // The PJRT plugin registry is process-wide and is not thread safe. Keep
+  // registration, initialization and client creation under the same lock.
+  static std::mutex mutex;
+  static std::string registered_path;
+  static bool initialized = false;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (registered_path.empty()) {
+    auto loaded = pjrt::LoadPjrtPlugin("cuda", plugin);
+    if (!loaded.ok()) return loaded.status();
+    registered_path = plugin;
+  } else if (registered_path != plugin) {
+    return Invalid("A different CUDA PJRT plugin is already registered");
+  }
+  if (!initialized) {
+    CHECK_STATUS(pjrt::InitializePjrtPlugin("cuda"));
+    initialized = true;
+  }
+  TRY(client, xla::GetCApiClient("cuda", {
+      {"visible_devices", std::vector<int64_t>(devices, devices + count)},
+      {"preallocate", preallocate != 0}, {"memory_fraction", fraction}}));
+  if (client->platform_name() != "cuda" && client->platform_name() != "CUDA")
+    return Invalid("The PJRT plugin did not create a CUDA client");
+  if (client->addressable_device_count() != count)
+    return Invalid("One or more selected CUDA devices are unavailable");
+  for (int i = 0; i < count; ++i) {
+    if (client->addressable_devices()[i]->local_hardware_id().value() != devices[i])
+      return Invalid("CUDA device assignment does not match the requested ordinals");
+  }
+  *out = new Client(std::make_shared<ClientState>(std::move(client)));
+  return absl::OkStatus();
+}
+int GpuCreate(const char* plugin, const int64_t* devices, int count,
+              float fraction, int preallocate, void** out) {
+  return Guard([&]() {
+    return GpuClient(plugin, devices, count, fraction, preallocate, out);
   });
 }
 int ClientInfo(void* client, char* platform, char* device, size_t size) {
@@ -259,9 +267,10 @@ int ClientInfo(void* client, char* platform, char* device, size_t size) {
     return absl::OkStatus();
   });
 }
-int ClientDeviceCount(void* client, int* out) {
+int ClientDeviceCount(void* client, int local, int* out) {
   return Guard([&]() -> absl::Status {
-    *out = (*static_cast<Client*>(client))->value->addressable_device_count();
+    const auto& c = *static_cast<Client*>(client);
+    *out = local ? c->value->addressable_device_count() : c->value->device_count();
     return absl::OkStatus();
   });
 }
@@ -307,18 +316,30 @@ int BufferDonatedParameter(void* handle, int* parameter) {
     return absl::OkStatus();
   });
 }
-int BufferCreate(void* client, const ox_shape* s, const void* data, size_t bytes, void** out) {
+int BufferCreate(void* client, int device, const ox_shape* s, const void* data,
+                 size_t bytes, void** out) {
   return Guard([&]() -> absl::Status {
     TRY(shape, Shape(*s));
     if (bytes != static_cast<size_t>(xla::ShapeUtil::ByteSizeOf(shape)))
       return Invalid("Host data size does not match its shape");
     const auto& c = *static_cast<Client*>(client);
-    if (c->value->addressable_devices().empty()) return Invalid("Client has no addressable device");
-    TRY(memory, c->value->addressable_devices()[0]->default_memory_space());
+    if (device < 0 || device >= c->value->addressable_device_count())
+      return Invalid("Local device index out of range");
+    TRY(memory, c->value->addressable_devices()[device]->default_memory_space());
     TRY(buffer, c->value->BufferFromHostBuffer(data, shape.element_type(), shape.dimensions(),
         std::nullopt, xla::PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
         nullptr, memory, nullptr));
     *out = new BufferSlot(Buffer(new Storage(c, std::move(buffer))));
+    return absl::OkStatus();
+  });
+}
+int BufferDevice(void* handle, int* out) {
+  return Guard([&]() -> absl::Status {
+    TRY(buffer, Borrow(handle));
+    auto devices = buffer->client->value->addressable_devices();
+    auto it = std::find(devices.begin(), devices.end(), buffer->value->device());
+    if (it == devices.end()) return Invalid("Buffer is not on an addressable device");
+    *out = it - devices.begin();
     return absl::OkStatus();
   });
 }
@@ -1113,7 +1134,7 @@ int Execute(void* executable, const ox_argument* arguments, int count,
 const ox_api api = {
     sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientInfo, ClientDeviceCount,
     ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
-    BufferDonatedParameter, BufferShape, BufferAwaitReady, BufferCopy, BuilderCreate,
+    BufferDonatedParameter, BufferDevice, BufferShape, BufferAwaitReady, BufferCopy, BuilderCreate,
     Parameter, Constant, Binary, Dot, Unary, OptimizationBarrierMany, Select, Slice,
     Iota, Argsort, Gather,
     IndexAdd, Concatenate, Reshape, Transpose,
