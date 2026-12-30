@@ -2,6 +2,51 @@ open! Core
 open! Expect_test_helpers_core
 open! Fox_core
 
+let%expect_test "tensor trees traverse siblings by name, including empty branches" =
+  let module Tree = Value_tree in
+  let leaf x = Tree.of_value (Value.of_float x) in
+  let tree =
+    Tree.node
+      (String.Map.of_alist_exn
+         [ "z", Tree.pair (leaf 3.) (leaf 4.)
+         ; "2", leaf 2.
+         ; "absent", Tree.of_option None
+         ; "10", Tree.of_option (Some (leaf 1.))
+         ])
+  in
+  let def = Tree.to_def tree in
+  let values = Tree.flatten tree in
+  print_s [%sexp (values : Value.t list)];
+  [%expect
+    {|
+    ((Tensor 1 Float)
+     (Tensor 2 Float)
+     (Tensor 3 Float)
+     (Tensor 4 Float))
+    |}];
+  let rebuilt =
+    eval ~f:(fun () -> Tree.unflatten (List.rev values) ~def |> Tree.map ~f:Value.neg)
+  in
+  let pair = Tree.get_exn rebuilt "z" in
+  let first = Tree.get_exn pair "fst" |> Tree.to_value_exn in
+  let other =
+    Tree.get_exn rebuilt "10"
+    |> Tree.to_option_exn
+    |> Option.value_exn
+    |> Tree.to_value_exn
+  in
+  print_s [%message (first : Value.t) (other : Value.t)];
+  [%expect {|
+    ((first (Tensor -2 Float))
+     (other (Tensor -4 Float)))
+    |}];
+  require_does_raise (fun () -> Tree.unflatten (List.tl_exn values) ~def);
+  [%expect {| ("Expected singleton leaf value" (values ())) |}];
+  require_does_raise (fun () -> Tree.unflatten (values @ [ Value.of_float 5. ]) ~def);
+  [%expect
+    {| ("Values remaining after unflattening" (remaining_values ((Tensor 5 Float)))) |}]
+;;
+
 let foo x = Value.O.(x * (x + Value.of_float 3.))
 
 let%expect_test "build_expr" =

@@ -16,7 +16,8 @@ module General = struct
 
   let rec length : _ t -> int = function
     | Leaf _ -> 1
-    | Node children -> Map.data children |> List.sum (module Int) ~f:length
+    | Node children ->
+      Map.fold children ~init:0 ~f:(fun ~key:_ ~data n -> n + length data)
   ;;
 
   let rec map t ~f =
@@ -30,6 +31,7 @@ type t = Value0.t General.t [@@deriving sexp_of]
 
 let node = General.node
 let pair = General.pair
+let map = General.map
 
 let num_children_exn : t -> int = function
   | Node children -> Map.length children
@@ -57,11 +59,14 @@ let to_value_exn : t -> Value0.t = function
   | Node _ as t -> raise_s [%message "Unexpected non-leaf node" (t : t)]
 ;;
 
-let rec flatten : 'value General.t -> 'value list = function
-  | Leaf value -> [ value ]
-  | Node children ->
-    Map.to_alist children ~key_order:`Increasing
-    |> List.concat_map ~f:(fun (_name, t) -> flatten t)
+let flatten t =
+  let rec prepend (t : _ General.t) acc =
+    match t with
+    | Leaf value -> value :: acc
+    | Node children ->
+      Map.fold_right children ~init:acc ~f:(fun ~key:_ ~data acc -> prepend data acc)
+  in
+  prepend t []
 ;;
 
 module Def = struct
@@ -81,38 +86,43 @@ end
 
 let to_def = Def.create
 
-let rec unflatten' values ~(def : Def.t) ~sexp_of_value : _ General.t =
-  match def with
-  | Leaf shape ->
-    (match values with
-     | [ value ] ->
-       let actual = Value0.shape value in
-       if not (Shape.equal actual shape)
-       then
-         invalid_arg
-           (Sexp.to_string_hum
-              [%message
-                "Value_tree.unflatten: unexpected tensor shape"
-                  ~expected:(shape : Shape.t)
-                  (actual : Shape.t)]);
-       Leaf value
-     | _ -> raise_s [%message "Expected singleton leaf value" (values : value list)])
-  | Node children ->
-    let remaining_values, children =
-      Map.to_alist children ~key_order:`Increasing
-      |> List.fold_map ~init:values ~f:(fun values (name, def) ->
-        let #(child_values, remaining_values) =
-          List.split_n values (General.length def)
-        in
-        let child = unflatten' child_values ~def ~sexp_of_value in
-        remaining_values, (name, child))
-    in
-    (match remaining_values with
-     | [] -> ()
-     | _ ->
-       raise_s
-         [%message "Values remaining after unflattening" (remaining_values : value list)]);
-    String.Map.of_alist_exn children |> node
+let unflatten values ~(def : Def.t) =
+  let expected_singleton values =
+    raise_s [%message "Expected singleton leaf value" (values : Value0.t list)]
+  in
+  (match def, values with
+   | Leaf _, _ :: _ :: _ -> expected_singleton values
+   | _ -> ());
+  let remaining = ref values in
+  let rec fill (def : Def.t) : t =
+    match def with
+    | Leaf expected ->
+      (match !remaining with
+       | [] -> expected_singleton []
+       | value :: rest ->
+         remaining := rest;
+         let actual = Value0.shape value in
+         if not (Shape.equal actual expected)
+         then
+           invalid_arg
+             (Sexp.to_string_hum
+                [%message
+                  "Value_tree.unflatten: unexpected tensor shape"
+                    (expected : Shape.t)
+                    (actual : Shape.t)]);
+         Leaf value)
+    | Node children ->
+      (* [Map.fold] visits keys in increasing order, just as [flatten] does. Prepending
+         keeps the keys distinct and sorted in reverse order for linear construction. *)
+      Map.fold children ~init:[] ~f:(fun ~key ~data acc -> (key, fill data) :: acc)
+      |> Array.of_list
+      |> String.Map.of_sorted_array_unchecked
+      |> node
+  in
+  let result = fill def in
+  match !remaining with
+  | [] -> result
+  | remaining_values ->
+    raise_s
+      [%message "Values remaining after unflattening" (remaining_values : Value0.t list)]
 ;;
-
-let unflatten values ~def = unflatten' values ~def ~sexp_of_value:[%sexp_of: Value0.t]
