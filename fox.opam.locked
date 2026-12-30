@@ -78,7 +78,7 @@ depends: [
   "ocamlformat-lib" {= "0.29.0+ox"}
   "ocp-indent" {= "1.10.0"}
   "odoc-parser" {= "3.2.2"}
-  "openxla" {= "dev+git.c59db3f"}
+  "openxla" {= "dev+git.452cc5c"}
   "ox" {= "v0.18~preview.133.03+642"}
   "oxcaml" {= "latest"}
   "oxcaml-alcotest" {= "guard"}
