@@ -89,3 +89,28 @@ let%expect_test "the online loss soft cap stays bounded past Float32 square over
   show (Fox.jit ~result:`Host (Fox.grad slopes) x);
   [%expect {| (0 0.0207519531 -0 -0.0207519531 -0) |}]
 ;;
+
+let%expect_test "weighted labels can repeat within a row and need not sum to one" =
+  let targets =
+    Tensor.indices [: 0; 2; 0; 1; 1; 2 :]
+    |> Tensor.reshape ~dims:[: 2; 3 :]
+    |> Value.of_tensor
+  in
+  let weights =
+    Tensor.of_list2_exn Float32 [ [ 1.s; 0.5s; 0.25s ]; [ 1.s; 0.5s; 0.s ] ]
+    |> Value.of_tensor
+  in
+  let%fox objective (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+    (Fox_loss.Sparse.weighted_cross_entropy () [@fox]) ~targets ~weights x
+  in
+  let x = Tensor.init Float32 ~dims:[: 2; 3 :] ~f:(fun _ -> 0.s) |> Value.of_tensor in
+  let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) x in
+  print_s [%sexp (Value.to_float_exn value : float)];
+  [%expect {| 1.7852450609207153 |}];
+  print_s [%sexp (Value.to_tensor_exn gradient : Tensor.t)];
+  [%expect
+    {|
+    ((-0.333333343 0.291666657 0.0416666493)
+     (0.249999985  -0.5        0.249999985))
+    |}]
+;;

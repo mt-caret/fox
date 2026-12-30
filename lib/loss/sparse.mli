@@ -37,6 +37,23 @@ val%fox online_cross_entropy
   -> (Value.t[@shape rows @ [ classes ]])
   -> (Value.t[@shape []])
 
+(** Average over rows of the weighted sum of negative log probabilities. Targets are Int64
+    class indices. Repeated indices contribute all their weights. Weights are not
+    normalized. For an absent target, supply a valid index and weight zero.
+
+    By default weights and logits have the same precision. [~online:true] requires a CUDA
+    jit and Bfloat16 logits and uses Float32 weights and result. With the [soft_cap] of
+    [online_cross_entropy] between [2^-63] and [20], the online CUDA pullback can fuse up
+    to four choices per row. *)
+val%fox weighted_cross_entropy
+  :  ?online:(bool[@static])
+  -> ?soft_cap:(float[@static])
+  -> (unit[@static])
+  -> targets:(Value.t[@shape rows @ [ choices ]])
+  -> weights:(Value.t[@shape rows @ [ choices ]])
+  -> (Value.t[@shape rows @ [ classes ]])
+  -> (Value.t[@shape []])
+
 (** Fraction of unmasked labels matching the first maximal class. Returns a scalar of the
     logits' precision, or zero if there are no unmasked examples. Out-of-range labels
     count as incorrect unless ignored. *)
