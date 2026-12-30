@@ -200,3 +200,28 @@ microbatch with a full vocabulary, then switch to Bfloat16 at count three.
   loss 3.1877
   8 704 3
   loss 3.1593
+
+One copy gate belongs to the classifier in every replica. Repeated input
+tokens become useful once the 32-token synthetic stream wraps around.
+
+  $ score () {
+  >   ./train.exe -tiny -copy-head -validation-f32 -bias -accumulation 2 \
+  >     -steps 6 -gap 3 "$@" >training.log &&
+  >   awk -F'[ =]' '/^validation / { printf "%d %.4f\n", $3, $5 }' training.log
+  > }
+  $ score -context 40 -devices 1 -batch 4
+  0 3.4886
+  3 3.3183
+  6 3.2302
+  $ score -context 40 -devices 2 -batch 2
+  0 3.4886
+  3 3.3183
+  6 3.2302
+
+Reserve the copy gate in the sampled classifier too. Switch back to full
+vocabulary while the model continues to predict multiple horizons.
+
+  $ score -context 9 -devices 2 -batch 1 -sampled-classes 20 -sampled-updates 2 -mtp-schedule-steps 6
+  0 3.4965
+  3 3.3464
+  6 3.2499

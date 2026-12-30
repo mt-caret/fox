@@ -21,6 +21,7 @@ let run
   ~architecture
   ~tiny
   ~bias
+  ~copy_head
   ~fp8_head
   ~fp8_mlp
   ~fp8_dscale
@@ -68,6 +69,11 @@ let run
     | _ -> invalid_arg "Expected muon, normuon or normuon12"
   in
   let base = if tiny then Model.Config.tiny else Model.Config.reference in
+  (* Real data already leaves spare classes. Give both tiny configurations the same input
+     stream by adding a new class for the copy head. *)
+  let base =
+    if tiny && copy_head then { base with vocabulary = base.vocabulary + 1 } else base
+  in
   let config =
     match architecture with
     | "default" -> base
@@ -176,6 +182,7 @@ let run
            ~counts:(Iarray.map plan ~f:(fun stage -> stage.count)))
     | None, _ | _, false -> None
   in
+  let input_vocabulary = config.vocabulary - Bool.to_int copy_head in
   let windows ~replica ~split ~index =
     let ~data, ~step, ~count =
       match split with
@@ -208,7 +215,7 @@ let run
         ~f:(fun ~row ~column ->
           let microbatch = step + (row / batch) in
           let i = (microbatch * global_batch) + (replica * batch) + (row % batch) in
-          I64.of_int (((i * time) + column) % config.vocabulary))
+          I64.of_int (((i * time) + column) % input_vocabulary))
       |> Value.of_typed_tensor
   in
   let client =
@@ -250,7 +257,8 @@ let run
   Option.iter mtp_schedule_steps ~f:(fun steps ->
     printf "mtp_schedule_steps=%d\n%!" steps);
   let state =
-    let params = Model.create ~config ~seed ~bias in
+    if copy_head then printf "copy_head=true depth=%d\n%!" config.depth;
+    let params = Model.create ~config ~seed ~bias ~copy_head in
     let parameters =
       Model.tree_of_t params
       |> Value_tree.flatten
@@ -338,6 +346,7 @@ let run
               |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
               |> Step.Batch.stack
                    ~step
+                   ~copy_head
                    ~mtp_schedule_steps
                    ~replica
                    ~replicas:devices
@@ -397,6 +406,11 @@ let command =
          "-bias"
          no_arg
          ~doc:" Train biases for all linear layers, including the output"
+     and copy_head =
+       flag
+         "-copy-head"
+         no_arg
+         ~doc:" Mix predictions with earlier tokens from the same document"
      and fp8_head =
        flag "-fp8-head" (optional string) ~doc:"MODE ste or full for the classifier"
      and fp8_mlp =
@@ -489,6 +503,7 @@ let command =
          ~architecture
          ~tiny
          ~bias
+         ~copy_head
          ~fp8_head
          ~fp8_mlp
          ~fp8_dscale

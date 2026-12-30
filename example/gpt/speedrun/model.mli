@@ -96,6 +96,8 @@ module Auxiliary : sig
     { embedding : Value.t [@shape [ vocabulary; width ]]
     ; head : Value.t [@shape [ vocabulary; width ]]
     ; gains : Value.t [@shape [ norms; width ]]
+    ; pointer :
+        (Copy_head.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Copy_head))])
     ; bias : (Bias.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Bias))])
     }
   [@@deriving fox]
@@ -108,8 +110,9 @@ type t =
 [@@deriving fox]
 
 (** Initialize the residual projections and untied output classifier to zero. [bias]
-    enables a trainable, zero-initialized bias for each linear layer. *)
-val create : config:Config.t -> seed:int -> bias:bool -> t
+    enables a trainable, zero-initialized bias for each linear layer. With [copy_head] the
+    final vocabulary slot is reserved for copying a visible input. *)
+val create : config:Config.t -> seed:int -> bias:bool -> copy_head:bool -> t
 
 (** Hidden states after the final RMS normalization. [ids] contains Int64 token IDs. *)
 val%fox features
@@ -119,7 +122,8 @@ val%fox features
   -> (Value.t[@shape [ batch; time; width ]])
 
 (** Bounded Float32 logits for next-token prediction. The last axis covers the entire
-    vocabulary, including padding. *)
+    vocabulary, including padding. With a copy head this includes its gate, before
+    redistributing the gate's mass. *)
 val%fox forward
   :  config:(Config.t[@static])
   -> t
@@ -129,7 +133,9 @@ val%fox forward
 (** Mean cross entropy in nats across all positions. The targets are already shifted by
     one token. Bound the logits smoothly before normalization. With [classes], project
     only these rows of the classifier and its bias. [targets] then indexes [classes]. With
-    [prediction], supervise the next three tokens using the supplied weights. *)
+    [prediction], supervise the next three tokens using the supplied weights. With a copy
+    head, reserve the final class for its gate and exclude that class from targets. The
+    copy bonus applies only to the first prediction horizon. *)
 val%fox loss
   :  config:(Config.t[@static])
   -> ?classes:(Value.t[@shape [ selected ]])
