@@ -57,10 +57,11 @@ val make_evaluate
 (** Compile a training step for a device-resident copy of [initial] per local device. Each
     update consumes the old states, returning their replacements and one global mean loss.
     [batch] draws one fresh window tensor per replica per microbatch. Replica numbers are
-    global and start at zero. Microbatches count from one across updates. Run all updates
-    inside [f] so the gradient buffers can be released promptly. [shard_optimizer]
-    defaults to false and must match [State.upload] and [State.for_checkpoint].
-    [check_indices] defaults to true and has the same precondition as in [make_evaluate]. *)
+    global and start at zero. Updates and microbatches count from one across the run. Both
+    must fit in [int]. Invalid steps are rejected before sampling. Run all updates inside
+    [f] so the gradient buffers can be released promptly. [shard_optimizer] defaults to
+    false and must match [State.upload] and [State.for_checkpoint]. [check_indices]
+    defaults to true and has the same precondition as in [make_evaluate]. *)
 val with_update
   :  ?shard_optimizer:bool
   -> ?transfers:Fox_jit.Transfers.t
