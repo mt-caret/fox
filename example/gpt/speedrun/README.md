@@ -146,6 +146,12 @@ squaring and rounding. The earlier straight-through rule still multiplied
 its incoming gradient by 200. This could send validation loss sharply
 upward after several hundred apparently healthy FineWeb updates.
 
+In a [paired RTX 4090 run](../../../benchmarks/speedrun/saturation/README.md),
+both rules gave similar losses through update 275. By update 300 the
+straight-through run's validation loss had jumped from 4.8955 to 9.0318.
+Stopping the gradient above 224 kept the loss falling, from 4.8727 to
+4.8304. At update 500 the losses were 9.0094 and 4.5406, respectively.
+
 For a comparison with that earlier behavior, use the following command.
 Omit `-fp8-unbounded-down` for the default rule. Both runs use the same
 forward rounding, classifier and optimizer.
