@@ -7,11 +7,10 @@ from pathlib import Path
 
 import llmc
 
-
 MODES = ("fox", "fox-local", "fox-workers", "llmc", "llmc-workers")
 
 
-def check_configuration(directory, mode, gpus, batch, microbatches, tokens):
+def check_configuration(directory, mode, gpus, batch, microbatches, tokens, *, gelu=2):
     """Catch an unintended single-rank build or a per-rank/global batch mix-up."""
     log = (directory / "run.log").read_text(errors="replace")
     if mode.startswith("fox"):
@@ -21,17 +20,17 @@ def check_configuration(directory, mode, gpus, batch, microbatches, tokens):
         )
     else:
         expected = (
-            rf"batch_size B={batch} \* seq_len T=1024 \* num_processes={gpus} "
-            rf"and total_batch_size={tokens}\b",
+            (rf"batch_size B={batch} \* seq_len T=1024 \* num_processes={gpus} "
+            rf"and total_batch_size={tokens}\b"),
             rf"grad_accum_steps={microbatches}\b",
-            r"\| gelu_fusion\s+\| 2\s+\|",
+            rf"\| gelu_fusion\s+\| {gelu}\s+\|",
         )
     for pattern in expected:
         if not re.search(pattern, log):
             raise ValueError(f"Expected {pattern!r} in {directory / 'run.log'}")
 
 
-def command(args, mode, batch, tokens, directory):
+def command(args, mode, batch, tokens, directory, *, gelu=2, devices_per_process=1):
     n = args.replicas
     devices = ",".join(map(str, range(n)))
     if mode.startswith("fox"):
@@ -40,13 +39,14 @@ def command(args, mode, batch, tokens, directory):
         if mode == "fox-local":
             return [*cmd, "-devices", devices]
         if mode == "fox-workers":
+            group = [] if devices_per_process == 1 else ["--devices-per-process", devices_per_process]
             return [
-                "openxla-run", "--devices", devices, "--timeout-seconds", 600, "--",
+                "openxla-run", "--devices", devices, *group, "--timeout-seconds", 600, "--",
                 *cmd, "-distributed",
             ]
         return cmd
     # llm.c's -b is per rank. Fox's -batch-size is global.
-    cmd = llmc.command(args, "llmc-ge2", batch, tokens)
+    cmd = llmc.command(args, f"llmc-ge{gelu}", batch, tokens)
     if mode == "llmc-workers":
         launcher = Path(__file__).with_name("llmc-workers")
         return ["bash", launcher, n, directory, args.llmc_multi, *cmd[1:]]
