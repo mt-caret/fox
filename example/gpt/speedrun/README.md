@@ -54,9 +54,16 @@ choices affect the learning curve. Compare against a rerun of this recipe
 when measuring an optimization.
 
 The CUDA configuration fuses the input, residual and final RMS normalizations.
-Their reductions and gain gradients use Float32. Keep a fixed microbatch size
-and device count when comparing learning curves. Changing the order of the
-reductions can affect the last digits and eventually the training trajectory.
+Their reductions and gain gradients use Float32. One additional kernel normalizes
+the projected queries and keys, applies split-half rotary embeddings, scales the
+queries and packs them for attention. These operations use Float32 with a single
+rounding to Bfloat16 at the end. The backward pass recomputes the two RMS values
+per head from the projection. The value rows pass through unchanged in both
+directions.
+
+Keep the microbatch size and device count fixed when comparing learning curves.
+Changing the reduction order can affect the last digits and eventually the
+training trajectory.
 
 ## NorMuon
 
