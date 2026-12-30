@@ -360,3 +360,54 @@ let%expect_test "a replicated SGD step agrees with training on the global batch"
     |}];
   Iarray.iter replicas ~f:Fox_jit.release
 ;;
+
+let%expect_test "donation selects each input handle once and leaves retained owners alive"
+  =
+  let%fox add ~(left : (Value.t[@shape [ n ]])) ~(right : (Value.t[@shape [ n ]]))
+    : (Value.t[@shape [ n ]])
+    =
+    Value.add left right
+  in
+  let values = Fox_jit.device_put_replicated (module Value) ~client (vector [ 1.; 2. ]) in
+  let retained =
+    Iarray.mapi values ~f:(fun device x -> Fox_jit.device_put ~client ~device x)
+  in
+  let inputs = Iarray.map values ~f:(fun x -> ~left:x, ~right:x) in
+  let bad =
+    Fox.pmap ~client ~donate:(fun (~left, ~right:_) -> [ left; retained.:(0) ]) add
+  in
+  require_does_raise (fun () -> ignore (bad inputs : Value.t iarray));
+  [%expect {| (Invalid_argument "Fox: only inputs can be donated") |}];
+  let donate (~left, ~right) = [ right; left; left ] in
+  let run = Fox.pmap ~client ~dispatch:`Async ~donate add in
+  let outputs = run inputs in
+  show outputs;
+  [%expect
+    {|
+    ((Tensor (2 4) (dims (2)) (type_ Float))
+     (Tensor (2 4) (dims (2)) (type_ Float)))
+    |}];
+  let check_donated value =
+    require_does_raise (fun () -> Fox_jit.block_until_ready value);
+    [%expect {| (Invalid_argument "Fox: device value has been donated") |}]
+  in
+  Iarray.iter values ~f:check_donated;
+  show retained;
+  [%expect
+    {|
+    ((Tensor (1 2) (dims (2)) (type_ Float))
+     (Tensor (1 2) (dims (2)) (type_ Float)))
+    |}];
+  let result =
+    run (Iarray.map2_exn outputs retained ~f:(fun left right -> ~left, ~right))
+  in
+  show result;
+  [%expect
+    {|
+    ((Tensor (3 6) (dims (2)) (type_ Float))
+     (Tensor (3 6) (dims (2)) (type_ Float)))
+    |}];
+  Iarray.iter outputs ~f:check_donated;
+  Iarray.iter retained ~f:check_donated;
+  Iarray.iter result ~f:Fox_jit.release
+;;

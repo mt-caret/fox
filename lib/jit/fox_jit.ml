@@ -1025,12 +1025,38 @@ module Cache_key = struct
   [@@deriving compare, hash, sexp_of]
 end
 
-let donor_positions inputs selected =
-  List.map selected ~f:(fun value ->
-    match List.findi inputs ~f:(fun _ input -> phys_equal value input) with
-    | None -> invalid_arg "Fox: only inputs can be donated"
-    | Some (index, _) -> index)
-  |> List.dedup_and_sort ~compare:Int.compare
+(* [Stdlib.Hashtbl.Make] accepts [phys_equal] directly, so we can hash the opaque ID
+   without defining an ordering on handles. Donating one handle must leave other owners of
+   the same buffer alive. *)
+module Donor_table = Stdlib.Hashtbl.Make (struct
+    type t = Value.t
+
+    let equal = phys_equal
+    let hash (Value.T { id; shape = _; type_id = _; value = _ }) = (id :> int)
+  end)
+
+let donor_positions ~inputs ~selected =
+  match selected with
+  | [] -> []
+  | [ value ] ->
+    (match List.findi inputs ~f:(fun _ input -> phys_equal value input) with
+     | None -> invalid_arg "Fox: only inputs can be donated"
+     | Some (index, _) -> [ index ])
+  | selected ->
+    (* Traversing inputs once gives sorted positions. Consume each request on its first
+       occurrence, even if the same value is present in several leaves. *)
+    let donors = Donor_table.create (List.length selected) in
+    List.iter selected ~f:(fun x -> Donor_table.replace donors x ());
+    let positions =
+      List.filter_mapi inputs ~f:(fun i x ->
+        if Donor_table.mem donors x
+        then (
+          Donor_table.remove donors x;
+          Some i)
+        else None)
+    in
+    if Donor_table.length donors <> 0 then invalid_arg "Fox: only inputs can be donated";
+    positions
 ;;
 
 (* A single trace may need several executables. Donation and the location of index tensors
@@ -1167,7 +1193,7 @@ let jit
     let input_tree = In.tree_of_t input in
     let in_tree_def = Value_tree.to_def input_tree in
     let inputs = Value_tree.flatten input_tree in
-    let donors = donor_positions inputs (donate input) in
+    let donors = donor_positions ~inputs ~selected:(donate input) in
     let outputs, def = lookup in_tree_def ~donors inputs in
     match Value_tree.unflatten outputs ~def |> Out.t_of_tree with
     | result -> result
@@ -1284,7 +1310,7 @@ let pmap
       let tree = In.tree_of_t input in
       let values = Value_tree.flatten tree in
       ( ~def:(Value_tree.to_def tree)
-      , ~donors:(donor_positions values (donate input))
+      , ~donors:(donor_positions ~inputs:values ~selected:(donate input))
       , ~values )
     in
     let ~def, ~donors, ~values = flatten shards.:(0) in
