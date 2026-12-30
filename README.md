@@ -660,7 +660,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/04fa4e3e3e952f3ade672e2757fb1029ffadf836)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/c59db3f29495b6196d88f0c8cc16590236a7b921)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
 the pin, reinstall the locked bindings, rebuild the runtime and check that
@@ -735,7 +735,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/04fa4e3e3e952f3ade672e2757fb1029ffadf836/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/c59db3f29495b6196d88f0c8cc16590236a7b921/docs/building.md#cuda)
 at the pinned revision. The CPU helper above builds only the adapter. To use
 the adapter and plugin from a CUDA Dune build, set both paths from the Fox
 root. Here `ox` points to the separate ocaml-openxla checkout and `cuda_work`
