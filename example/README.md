@@ -63,3 +63,9 @@ The [fully connected classifier](mnist.ml) uses float64 and SGD. Run
 train for one epoch on the same cached MNIST files as ViT. Omit `-download`
 to use the four uncompressed IDX files in `mnist/`, or pass `-check` to compare
 three compiled updates against host updates on synthetic data.
+
+## Byte language models
+
+[Train H-Net](hnet/README.md) to learn chunk boundaries directly from bytes.
+Compare it with a similarly sized byte Transformer on the same held-out
+targets and measure how much time padding and compilation cost.
