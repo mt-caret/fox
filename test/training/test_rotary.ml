@@ -1,0 +1,83 @@
+open! Core
+open! Ox
+open! Fox_core
+
+let%expect_test "RMSNorm divides by the root mean square without centering" =
+  let%fox loss
+    ~(weight : (Value.t[@shape [ width ]]))
+    (x : (Value.t[@shape [ rows; width ]]))
+    : (Value.t[@shape []])
+    =
+    (Fox_nn.rms_norm ~eps:3.5 () [@fox]) ~weight x |> Value.sum
+  in
+  let x = Value.of_tensor (Tensor.of_list2_exn Float [ [ 3.; 4. ] ]) in
+  let weight = Value.of_tensor (Tensor.of_list Float [ 2.; 1. ]) in
+  let y = eval ~f:(fun () -> (Fox_nn.rms_norm ~eps:3.5 () [@fox]) ~weight x) in
+  print_s [%sexp (y : Value.t)];
+  [%expect {| (Tensor ((1.5 1)) (dims (1 2)) (type_ Float)) |}];
+  let ~weight, dx = Fox.jit ~result:`Host (Fox.grad loss) ~weight x in
+  print_s [%message (weight : Value.t) (dx : Value.t)];
+  [%expect
+    {|
+    ((weight (Tensor (0.75 1) (dims (2)) (type_ Float)))
+     (dx (Tensor ((0.265625 -0.0625)) (dims (1 2)) (type_ Float))))
+    |}]
+;;
+
+let%expect_test "split and interleaved rotary embeddings group different pairs" =
+  let table = Fox_nn.Rotary.create ~time:2 ~depth:4 ~theta:100. () in
+  let x =
+    Tensor.of_list2_exn Float32 (List.init 2 ~f:(fun _ -> [ 1.s; 2.s; 3.s; 4.s ]))
+    |> Value.of_tensor
+  in
+  let show layout =
+    let apply = Fox_nn.Rotary.apply ~layout in
+    let eager = eval ~f:(fun () -> (apply [@fox]) table x) |> Value.to_tensor_exn in
+    let result = Fox.jit ~result:`Host apply table x in
+    let jit = Value.to_tensor_exn result in
+    if not (Tensor.allclose eager jit)
+    then raise_s [%message (eager : Tensor.t) (jit : Tensor.t)];
+    let rounded =
+      Value.to_typed_tensor_exn Float32 result
+      |> Tensor.Typed.map Float ~f:(fun x ->
+        Float.round_decimal ~decimal_digits:5 (Float32.to_float x))
+      |> Tensor.of_typed
+    in
+    print_s [%sexp (rounded : Tensor.t)]
+  in
+  show `Split_half;
+  [%expect {| ((1 2 3 4) (-1.98411 1.59067 2.46238 4.17968)) |}];
+  show `Interleaved;
+  [%expect {| ((1 2 3 4) (-1.14264 1.92208 2.58568 4.27952)) |}]
+;;
+
+let%test_unit "rotary offsets match a full table and preserve the squared norm gradient" =
+  let table = Fox_nn.Rotary.create ~offset:37 ~time:3 ~depth:16 () in
+  let full = Fox_nn.Rotary.create ~time:40 ~depth:16 () in
+  let x =
+    Tensor.Typed.F32.init_flat ~dims:[: 2; 4; 3; 16 :] ~f:(fun i ->
+      F32.mul #0.001s (F32.of_int i))
+    |> Value.of_typed_tensor
+  in
+  List.iter [ `Interleaved; `Split_half ] ~f:(fun layout ->
+    let rotate = Fox_nn.Rotary.apply ~layout [@fox] in
+    let check ~expected ~actual =
+      let expected = Value.to_tensor_exn expected in
+      let actual = Value.to_tensor_exn actual in
+      if not (Tensor.allclose actual expected)
+      then raise_s [%message (actual : Tensor.t) (expected : Tensor.t)]
+    in
+    eval ~f:(fun () ->
+      let padded =
+        let none = ~before:0, ~after:0 in
+        Value.pad x ~padding:[: none; none; ~before:37, ~after:0; none :]
+      in
+      let expected = Value.slice (rotate full padded) ~dim:2 ~start:37 ~stop:40 in
+      check ~expected ~actual:(rotate table x));
+    let%fox loss (x : (Value.t[@shape dims])) : (Value.t[@shape []]) =
+      let y = rotate table x in
+      Value.sum (Value.mul y y)
+    in
+    let expected = eval ~f:(fun () -> Value.scale x 2.) in
+    check ~expected ~actual:(Fox.jit ~result:`Host (Fox.grad loss) x))
+;;
