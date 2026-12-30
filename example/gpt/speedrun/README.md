@@ -496,6 +496,11 @@ on CUDA and the selected Fox matrix optimizer. The source uses specialized
 FP8 kernels and a different optimizer. The `-tiny` model gathers the
 selected matrices explicitly, which also lets it run on CPU.
 
+In [the one-GPU comparison](../../../benchmarks/nanogpt/experts/README.md),
+eight 1,024-unit experts improved held-out loss from 4.126 to 4.081 nats
+after 49.15 million targets and increased training time from 111 to 151
+seconds. With the same time budget, a single 512-unit MLP reached 3.998.
+
 ## Score a document-local predictor
 
 With `-validation-f32 -score-suffix`, validation also prints `suffix` lines.
