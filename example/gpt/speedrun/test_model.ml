@@ -25,7 +25,7 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
       |> Float.round_decimal ~decimal_digits:4
     in
     let { Model.matrices = { attention; up; down }
-        ; auxiliary = { embedding; head; gains }
+        ; auxiliary = { embedding; head; gains; bias = _ }
         }
       =
       gradient
@@ -41,7 +41,7 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
           ~head:(norm head : float)
           ~gains:(norm gains : float)]
   in
-  let init = Model.create ~config ~seed:109 in
+  let init = Model.create ~config ~seed:109 ~bias:false in
   show init;
   [%expect
     {|
@@ -68,5 +68,64 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
     {|
     ((loss 3.70143) (attention 0.8524) (up 1.1649) (down 1.0207)
      (embedding 1.5527) (head 1.2933) (gains 0.3433))
+    |}]
+;;
+
+let%expect_test "zero biases preserve features and all projections learn a bias" =
+  let tokens values = Tensor.of_list2_exn Int64 [ values ] |> Value.of_tensor in
+  let inputs = tokens [ 1L; 2L; 5L; 2L; 17L; 11L; 24L; 30L ] in
+  let targets = tokens [ 2L; 1L; 0L; 3L; 1L; 2L; 0L; 1L ] in
+  let params = Model.create ~config ~seed:42 ~bias:true in
+  let plain = Model.create ~config ~seed:42 ~bias:false in
+  let features = Fox.jit ~result:`Host (Model.features ~config) in
+  let difference =
+    let enabled = features params inputs in
+    let disabled = features plain inputs in
+    eval ~f:(fun () ->
+      let delta = Value.sub enabled disabled in
+      Value.sum (Value.mul delta delta))
+  in
+  print_s [%message (difference : Value.t)];
+  [%expect {| (difference (Tensor 0 Float32)) |}];
+  (* Give every weight and bias a deterministic nonzero perturbation so the backward pass
+     reaches all the projections. Compared with PyTorch Float32. *)
+  let params =
+    Model.tree_of_t params
+    |> Value_tree.map ~f:(fun x ->
+      let dims = Value.dims x in
+      let n = Iarray.fold dims ~init:1 ~f:Int.( * ) in
+      let offset =
+        Tensor.Typed.F32.init_flat ~dims ~f:(fun i ->
+          let value = 0.05 *. Float.sin (Float.of_int (i + n)) in
+          F32.of_f64 (F64.unbox value))
+        |> Value.of_typed_tensor
+      in
+      eval ~f:(fun () -> Value.add x offset))
+    |> Model.t_of_tree
+  in
+  let%fox objective (params : Model.t) : (Value.t[@shape []]) =
+    (Model.loss ~config [@fox]) params ~inputs ~targets
+  in
+  let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) params in
+  let { Model.Bias.attention; up; down; head } =
+    Option.value_exn gradient.auxiliary.bias
+  in
+  let norm x =
+    eval ~f:(fun () -> Value.maximum x (Value.neg x) |> Value.sum)
+    |> Value.to_float_exn
+    |> Float.round_decimal ~decimal_digits:5
+  in
+  let loss = Value.to_float_exn value |> Float.round_decimal ~decimal_digits:5 in
+  print_s
+    [%message
+      (loss : float)
+        ~attention:(norm attention : float)
+        ~up:(norm up : float)
+        ~down:(norm down : float)
+        ~head:(norm head : float)];
+  [%expect
+    {|
+    ((loss 3.48398) (attention 0.21924) (up 0.27703) (down 0.14109)
+     (head 1.74646))
     |}]
 ;;

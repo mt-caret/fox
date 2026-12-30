@@ -59,11 +59,22 @@ module Matrices = struct
   [@@deriving fox]
 end
 
+module Bias = struct
+  type t =
+    { attention : Value.t [@shape [ 4 * layers; width ]]
+    ; up : Value.t [@shape [ layers; 4 * width ]]
+    ; down : Value.t [@shape [ layers; width ]]
+    ; head : Value.t [@shape [ vocabulary ]]
+    }
+  [@@deriving fox]
+end
+
 module Auxiliary = struct
   type t =
     { embedding : Value.t [@shape [ vocabulary; width ]]
     ; head : Value.t [@shape [ vocabulary; width ]]
     ; gains : Value.t [@shape [ norms; width ]]
+    ; bias : (Bias.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Bias))])
     }
   [@@deriving fox]
 end
@@ -76,7 +87,7 @@ type t =
 
 let fill dims x = Tensor.Typed.F32.create ~dims (F32.unbox x) |> Value.of_typed_tensor
 
-let create ~(config : Config.t) ~seed =
+let create ~(config : Config.t) ~seed ~bias =
   Config.validate config;
   let { Config.width
       ; depth = _
@@ -104,7 +115,18 @@ let create ~(config : Config.t) ~seed =
   let embedding = sample ~std:1. ~dims:[: vocabulary; width :] 3 in
   let head = fill [: vocabulary; width :] 0.s in
   let gains = fill [: (2 * layers) + 2; width :] 1.s in
-  { matrices = { attention; up; down }; auxiliary = { embedding; head; gains } }
+  let bias =
+    match bias with
+    | false -> None
+    | true ->
+      Some
+        { Bias.attention = fill [: 4 * layers; width :] 0.s
+        ; up = fill [: layers; 4 * width :] 0.s
+        ; down = fill [: layers; width :] 0.s
+        ; head = fill [: vocabulary :] 0.s
+        }
+  in
+  { matrices = { attention; up; down }; auxiliary = { embedding; head; gains; bias } }
 ;;
 
 (* Frequencies are negative for clockwise rotations. The remaining pairs carry content
@@ -130,17 +152,20 @@ let%fox round_activation ~(bf16 : (bool[@static])) (x : (Value.t[@shape dims]))
 
 let%fox linear
   ~(bf16 : (bool[@static]))
+  ?(bias : (Value.t[@shape [ outputs ]]) option)
   ~(weight : (Value.t[@shape [ outputs; inputs ]]))
   (x : (Value.t[@shape [ batch; time; inputs ]]))
   : (Value.t[@shape [ batch; time; outputs ]])
   =
   let round = round_activation ~bf16 [@fox] in
   let weight = Value.transpose (round weight) in
-  (Fox_nn.linear ~precision:`Highest () [@fox]) ~weight (round x)
+  let bias = Option.map bias ~f:round in
+  (Fox_nn.linear ~precision:`Highest () [@fox]) ?bias ~weight (round x)
 ;;
 
 let%fox attention
   ~(config : (Config.t[@static]))
+  ?(bias : (Value.t[@shape [ width ]]) option)
   ~(project : (Value.t[@shape [ width; width ]]))
   (position : Fox_nn.Rotary.t)
   (qkv : (Value.t[@shape [ batch; time; 3 * width ]]))
@@ -187,13 +212,14 @@ let%fox attention
       |> Value.permute ~axes:[: 0; 2; 1; 3 :]
       |> round
   in
-  Value.reshape y ~dims:[: batch; time; width :] |> (linear ~bf16 [@fox]) ~weight:project
+  Value.reshape y ~dims:[: batch; time; width :]
+  |> (linear ~bf16 [@fox]) ?bias ~weight:project
 ;;
 
 let%fox features
   ~(config : (Config.t[@static]))
   ({ matrices = { attention = projections; up; down }
-   ; auxiliary = { embedding; head = _; gains }
+   ; auxiliary = { embedding; head = _; gains; bias }
    } :
     t)
   (ids : (Value.t[@shape [ batch; time ]]))
@@ -219,14 +245,30 @@ let%fox features
     let project = slice projections ~start:((3 * layers) + i) ~dims:[: width; width :] in
     let expand = slice up ~start:i ~dims:[: 4 * width; width :] in
     let contract = slice down ~start:i ~dims:[: width; 4 * width :] in
+    let qkv_bias =
+      Option.map bias ~f:(fun b ->
+        slice b.attention ~start:(3 * i) ~length:3 ~dims:[: 3 * width :])
+    in
+    let project_bias =
+      Option.map bias ~f:(fun b ->
+        slice b.attention ~start:((3 * layers) + i) ~dims:[: width :])
+    in
+    let up_bias =
+      Option.map bias ~f:(fun b -> slice b.up ~start:i ~dims:[: 4 * width :])
+    in
+    let down_bias =
+      Option.map bias ~f:(fun b -> slice b.down ~start:i ~dims:[: width :])
+    in
     let attended =
       norm ((2 * i) + 1) x
-      |> linear ~weight:qkv
-      |> (attention ~config [@fox]) ~project positions
+      |> linear ?bias:qkv_bias ~weight:qkv
+      |> (attention ~config [@fox]) ?bias:project_bias ~project positions
     in
     let x = Value.add x attended in
-    let h = norm ((2 * i) + 2) x |> linear ~weight:expand |> (Fox_nn.relu [@fox]) in
-    Value.add x (linear ~weight:contract (Value.mul h h))
+    let h =
+      norm ((2 * i) + 2) x |> linear ?bias:up_bias ~weight:expand |> (Fox_nn.relu [@fox])
+    in
+    Value.add x (linear ?bias:down_bias ~weight:contract (Value.mul h h))
   in
   let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> norm 0 in
   List.fold (List.range 0 layers) ~init:initial ~f:(fun x i -> block i x)
@@ -248,7 +290,8 @@ let%fox forward
   : (Value.t[@shape [ batch; time; vocabulary ]])
   =
   let x = (features ~config [@fox]) params inputs in
-  (linear ~bf16:config.bf16 [@fox]) ~weight:params.auxiliary.head x |> (cap [@fox])
+  let bias = Option.map params.auxiliary.bias ~f:(fun b -> b.head) in
+  (linear ~bf16:config.bf16 [@fox]) ?bias ~weight:params.auxiliary.head x |> (cap [@fox])
 ;;
 
 let%fox loss

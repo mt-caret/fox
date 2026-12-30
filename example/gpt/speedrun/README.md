@@ -45,7 +45,7 @@ each sublayer and also normalizes queries and keys. Half the head dimensions
 rotate. Feed-forward blocks square their ReLU outputs. A separate zero-initialized
 head and a smooth bound of 15 precede cross entropy.
 
-This Fox variant omits biases. It keeps Float32 master weights and optimizer
+The default decoder omits biases. It keeps Float32 master weights and optimizer
 state, accumulates **mean** gradients, and reads consecutive tokens across
 shards. CUDA uses Bfloat16 activations and an online loss over Bfloat16
 logits. By default, hidden matrices use five iterations of the Polar Express approximation
@@ -87,8 +87,16 @@ smaller microbatches, preserve the training and validation token counts with
 ```sh
 dune exec --profile release example/gpt/speedrun/train.exe -- \
   -cuda -batch 16 -accumulation 32 -validation 640 -gap 125 \
-  -steps 3300 -optimizer normuon12 -record-rates
+  -steps 3300 -optimizer normuon12 -record-rates -bias
 ```
 
 To compare just the first 125 updates, add `-schedule-steps 3300` and change
 `-steps` to `125`. Use the same validation prefix for both runs.
+
+## Projection biases
+
+`-bias` enables a trainable bias for the query, key, value and output
+projections of attention, both feed-forward projections and the classifier.
+All start at zero and follow the AdamW schedule of the normalization gains.
+This adds 133,248 parameters at the full width. Compare with and without the
+flag at fixed `-optimizer` and `-record-rates` settings.
