@@ -1071,6 +1071,9 @@ int CudnnAttention(double rate, int backward, void* const* operands, int count, 
     const int64_t heads = qkv.dimensions(3), depth = qkv.dimensions(4);
     TRY(stats, xla::ShapeUtil::MakeValidatedShape(xla::F32, {batch, heads, time}));
     if (backward) {
+      if (time == 1)
+        return Invalid("cuDNN attention backward requires at least two time steps. "
+                       "Use unfused attention for a single time step.");
       const auto output = xla::ShapeUtil::MakeShape(type, {batch, time, heads, depth});
       if (!xla::ShapeUtil::Compatible(layouts[1], stats) ||
           !xla::ShapeUtil::Compatible(layouts[2], output) ||
