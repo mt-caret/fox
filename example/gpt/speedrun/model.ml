@@ -757,23 +757,23 @@ let%fox features_and_peaks
         x
   in
   let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> norm 0 in
-  let x, peaks, balance =
-    List.foldi schedule ~init:(initial, [], zero) ~f:(fun i (x, peaks, balance) stage ->
+  let ~x, ~peaks, ~balance =
+    let init = ~x:initial, ~peaks:[], ~balance:zero in
+    List.foldi schedule ~init ~f:(fun i (~x, ~peaks, ~balance) stage ->
       let normalized = norm (i + 1) x in
-      let delta, peaks, balance =
+      let ~delta, ~peaks, ~balance =
         match stage with
-        | `Wide slot -> attend slot normalized, peaks, balance
-        | `Narrow slot -> attend_narrow slot normalized, peaks, balance
+        | `Wide slot -> ~delta:(attend slot normalized), ~peaks, ~balance
+        | `Narrow slot -> ~delta:(attend_narrow slot normalized), ~peaks, ~balance
         | `Compact slot ->
           let ~delta, ~balance:load = compact_mlp slot normalized in
-          delta, peaks, Value.add balance load
+          ~delta, ~peaks, ~balance:(Value.add balance load)
         | `Mlp layer ->
           let ~delta, ~peak = mlp layer normalized in
-          ( delta
-          , Option.fold peak ~init:peaks ~f:(fun peaks peak -> peak :: peaks)
-          , balance )
+          let peaks = Option.fold peak ~init:peaks ~f:(fun peaks peak -> peak :: peaks) in
+          ~delta, ~peaks, ~balance
       in
-      Value.add x delta, peaks, balance)
+      ~x:(Value.add x delta), ~peaks, ~balance)
   in
   let peaks =
     match List.rev peaks with
