@@ -19,6 +19,7 @@ let mean_and_release values =
 
 let run
   ~tiny
+  ~bias
   ~optimizer:optimizer_name
   ~record_rates
   ~cuda
@@ -126,7 +127,7 @@ let run
   in
   printf
     "speedrun batch=%d accumulation=%d replicas=%d tokens_per_update=%d eval_tokens=%d \
-     steps=%d seed=%d optimizer=%s record_rates=%b\n\
+     steps=%d seed=%d optimizer=%s record_rates=%b bias=%b\n\
      %!"
     batch
     count
@@ -136,9 +137,10 @@ let run
     steps
     seed
     optimizer_name
-    record_rates;
+    record_rates
+    bias;
   let state =
-    let params = Model.create ~config ~seed in
+    let params = Model.create ~config ~seed ~bias in
     let init = Fox.pmap ~client (State.create ~optimizer) in
     init (Iarray.init devices ~f:(fun _ -> params))
   in
@@ -235,6 +237,11 @@ let command =
     ~summary:"Measure a modern decoder on consecutive FineWeb tokens"
     (let%map_open.Command tiny =
        flag "-tiny" no_arg ~doc:" Run a small deterministic task"
+     and bias =
+       flag
+         "-bias"
+         no_arg
+         ~doc:" Train biases for all linear layers, including the output"
      and optimizer =
        flag
          "-optimizer"
@@ -265,6 +272,7 @@ let command =
      fun () ->
        run
          ~tiny
+         ~bias
          ~optimizer
          ~record_rates
          ~cuda

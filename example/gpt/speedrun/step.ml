@@ -4,13 +4,13 @@ open! Fox_core
 module Matrices = Model.Matrices
 module Auxiliary = Model.Auxiliary
 
-module Adam =
-  Fox_optim.Make_with_betas
-    (Value)
-    (struct
-      let beta1 = 0.8
-      let beta2 = 0.95
-    end)
+module Betas = struct
+  let beta1 = 0.8
+  let beta2 = 0.95
+end
+
+module Adam = Fox_optim.Make_with_betas (Value) (Betas)
+module Bias_adam = Fox_optim.Make_with_betas (Model.Bias) (Betas)
 
 module Schedule = struct
   type t =
@@ -206,11 +206,11 @@ let%fox auxiliary
     | false -> ~embedding_lr:0.7, ~head_lr:0.004, ~gains_lr:0.015, ~weight_decay:0.001
   in
   let step = Adam.adamw ~weight_decay ~eps:1e-10 () [@fox] in
+  let corrections =
+    ~first_moment:schedule.correction1, ~second_moment:schedule.correction2
+  in
   let update ~peak get =
     let learning_rate = Value.scale schedule.rate peak in
-    let corrections =
-      ~first_moment:schedule.correction1, ~second_moment:schedule.correction2
-    in
     step
       ~learning_rate
       ~corrections
@@ -226,9 +226,25 @@ let%fox auxiliary
   let ~params:gains, ~first_moment:gm, ~second_moment:gv =
     update ~peak:gains_lr (fun t -> t.gains)
   in
-  ( ~params:{ embedding; head; gains }
-  , ~first:{ embedding = em; head = hm; gains = gm }
-  , ~second:{ embedding = ev; head = hv; gains = gv } )
+  let ~bias, ~first_bias, ~second_bias =
+    match params.bias, first.bias, second.bias, gradients.bias with
+    | None, None, None, None -> ~bias:None, ~first_bias:None, ~second_bias:None
+    | Some params, Some first_moment, Some second_moment, Some gradients ->
+      let ~params, ~first_moment, ~second_moment =
+        (Bias_adam.adamw ~weight_decay ~eps:1e-10 () [@fox])
+          ~learning_rate:(Value.scale schedule.rate gains_lr)
+          ~corrections
+          ~gradients
+          (~params, ~first_moment, ~second_moment)
+      in
+      ( ~bias:(Some params)
+      , ~first_bias:(Some first_moment)
+      , ~second_bias:(Some second_moment) )
+    | _ -> invalid_arg "Mismatched projection-bias state"
+  in
+  ( ~params:{ embedding; head; gains; bias }
+  , ~first:{ embedding = em; head = hm; gains = gm; bias = first_bias }
+  , ~second:{ embedding = ev; head = hv; gains = gv; bias = second_bias } )
 ;;
 
 let%fox finish

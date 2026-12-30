@@ -35,11 +35,24 @@ module Matrices : sig
   [@@deriving fox]
 end
 
+(** Biases follow the same projection order as [Matrices]. The head bias is indexed by
+    vocabulary ID. *)
+module Bias : sig
+  type t =
+    { attention : Value.t [@shape [ 4 * layers; width ]]
+    ; up : Value.t [@shape [ layers; 4 * width ]]
+    ; down : Value.t [@shape [ layers; width ]]
+    ; head : Value.t [@shape [ vocabulary ]]
+    }
+  [@@deriving fox]
+end
+
 module Auxiliary : sig
   type t =
     { embedding : Value.t [@shape [ vocabulary; width ]]
     ; head : Value.t [@shape [ vocabulary; width ]]
     ; gains : Value.t [@shape [ norms; width ]]
+    ; bias : (Bias.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Bias))])
     }
   [@@deriving fox]
 end
@@ -50,8 +63,9 @@ type t =
   }
 [@@deriving fox]
 
-(** Initialize the residual projections and untied output classifier to zero. *)
-val create : config:Config.t -> seed:int -> t
+(** Initialize the residual projections and untied output classifier to zero. [bias]
+    enables a trainable, zero-initialized bias for each linear layer. *)
+val create : config:Config.t -> seed:int -> bias:bool -> t
 
 (** Hidden states after the final RMS normalization. [ids] contains Int64 token IDs. *)
 val%fox features

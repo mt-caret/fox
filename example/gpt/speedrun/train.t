@@ -33,3 +33,10 @@ rates independently of the matrix optimizer.
   0 3.4657
   5 3.2267
   10 3.1132
+
+Train biases for all projections, including the classifier.
+
+  $ train 2 2 -optimizer normuon12 -record-rates -bias
+  0 3.4657
+  5 3.2230
+  10 3.1096
