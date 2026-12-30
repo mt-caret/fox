@@ -109,6 +109,7 @@ let run
   ~fp8_mlp
   ~fp8_dscale
   ~fp8_updates
+  ~keep_fp8_head
   ~unbounded_down
   ~lagged
   ~optimizer:optimizer_name
@@ -250,6 +251,8 @@ let run
   let use_fp8 =
     List.exists [ fp8_head; fp8_qkv; fp8_project; fp8_mlp ] ~f:Option.is_some
   in
+  if keep_fp8_head && Option.is_none fp8_head
+  then invalid_arg "-keep-fp8-head requires -fp8-head";
   let fp8_updates =
     match fp8_updates with
     | None -> if use_fp8 then schedule_steps else 0
@@ -380,6 +383,7 @@ let run
     unbounded_down
     lagged
     fp8_updates;
+  if keep_fp8_head then printf "keep_fp8_head=true\n%!";
   Option.iter mtp_schedule_steps ~f:(fun steps ->
     printf "mtp_schedule_steps=%d\n%!" steps);
   if tie_steps > 0 then printf "tie_steps=%d\n%!" tie_steps;
@@ -460,7 +464,12 @@ let run
   let accumulate ~count ~fp8_active =
     let scans = if fp8_active then fp8_scans else ordinary_scans in
     Hashtbl.find_or_add scans count ~default:(fun () ->
-      let config = if fp8_active then training ~count else config in
+      let config =
+        match fp8_active, keep_fp8_head with
+        | true, _ -> training ~count
+        | false, true -> { config with fp8_head = (training ~count).fp8_head }
+        | false, false -> config
+      in
       Fox.pmap_scan
         ~client
         ~check_indices:false
@@ -649,6 +658,11 @@ let command =
          ~doc:
            "N Use the selected FP8 projections for updates 1 through N, then return to \
             Bfloat16"
+     and keep_fp8_head =
+       flag
+         "-keep-fp8-head"
+         no_arg
+         ~doc:" Retain the selected classifier precision after -fp8-updates"
      and lagged =
        flag
          "-fp8-lagged"
@@ -757,6 +771,7 @@ let command =
          ~fp8_mlp
          ~fp8_dscale
          ~fp8_updates
+         ~keep_fp8_head
          ~unbounded_down
          ~lagged
          ~optimizer

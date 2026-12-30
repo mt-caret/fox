@@ -82,6 +82,15 @@ prefix length to zero also runs the first five updates in Bfloat16.
   5 3.2230
   10 3.1097
 
+Keep the FP8 classifier when the MLPs switch to Bfloat16. The first
+five updates match the all-FP8 run above.
+
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full \
+  >   -fp8-updates 5 -keep-fp8-head
+  0 3.4657
+  5 3.2233
+  10 3.1098
+
 Use the preceding update's MLP ranges on each replica. Both runs see the
 same prefix. The second changes to Bfloat16 after five FP8 updates.
 

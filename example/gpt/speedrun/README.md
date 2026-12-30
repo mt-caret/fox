@@ -232,6 +232,14 @@ the last 200 updates in Bfloat16. Use `-fp8-updates 0` for a Bfloat16
 control or omit the flag to keep the selected projections throughout.
 Validation always uses Bfloat16 projections in these comparisons.
 
+When a sampled vocabulary expands to the full set of classes, the
+classifier becomes more expensive. Add `-keep-fp8-head` to leave that
+projection in its selected mode. For example, `-fp8-head full -fp8-mlp
+full -fp8-updates 800 -keep-fp8-head` switches the MLPs to Bfloat16
+at update 801 and keeps FP8 in the classifier through the end of
+training. Validation still uses the full vocabulary and Bfloat16
+projections.
+
 ### Calibrate squared ReLU between updates
 
 The fixed contraction scale clips squared ReLU values above 224. With
