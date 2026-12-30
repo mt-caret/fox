@@ -19,11 +19,14 @@ val vocabulary : t -> int
 val length : t -> split:[ `Train | `Validation ] -> int
 
 (** Draw [batch_size] independent windows with replacement. The returned Int64 tensor has
-    shape [[batch_size; context + 1]]. Consecutive columns provide the inputs and
-    next-token labels in a single upload. A given [seed], [step] and [split] always
-    reproduce the same windows. *)
+    shape [[batch_size / replicas; context + 1]]. Consecutive columns provide the inputs
+    and next-token labels in a single upload. A given [seed], [step] and [split] always
+    reproduce the same windows. [replica] selects a contiguous, equal share of the global
+    batch, numbered from zero. By default return the whole batch. *)
 val batch
-  :  t
+  :  ?replicas:int
+  -> ?replica:int
+  -> t
   -> split:[ `Train | `Validation ]
   -> batch_size:int
   -> context:int

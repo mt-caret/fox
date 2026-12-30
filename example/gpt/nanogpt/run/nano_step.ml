@@ -56,12 +56,16 @@ module Batch = struct
     }
   [@@deriving fox]
 
-  let create ~dropout ~seed ~step ~windows =
+  let create ~dropout ~seed ~step ~replica ~windows =
     let key =
       if Float.equal dropout 0.
       then None
-      else
-        Some (Fox_random.fold_in (Fox_random.key (seed + 1)) step |> Fox_random.device_key)
+      else (
+        let key = Fox_random.fold_in (Fox_random.key (seed + 1)) step in
+        (* Preserve the single-device stream. Derive the others independently of the
+           replica count so resizing a job cannot rewind the microbatch counter. *)
+        let key = if replica = 0 then key else Fox_random.fold_in key replica in
+        Some (Fox_random.device_key key))
     in
     { windows; key }
   ;;
@@ -111,6 +115,16 @@ module Accumulator = struct
   [@@deriving fox]
 
   let leaves t = tree_of_t t |> Value_tree.flatten
+
+  (* Average the whole update once, before clipping and computing Adam's moments. The
+     collective is the identity on a single device. *)
+  let%fox global_mean (t : t) : t =
+    let tree = tree_of_t t in
+    Value_tree.flatten tree
+    |> List.map ~f:Fox.Parallel.pmean
+    |> Value_tree.unflatten ~def:(Value_tree.to_def tree)
+    |> t_of_tree
+  ;;
 
   let%fox zeros (weights : Network.t) : t =
     let tree = Network.tree_of_t weights in
@@ -189,6 +203,7 @@ let%fox update
   =
   let { Accumulator.loss; gradients } =
     (differentiate ~config ~bf16 ~microbatches:1 [@fox]) weights batch
+    |> (Accumulator.global_mean [@fox])
   in
   ~state:((apply ~preset [@fox]) state gradients schedule), ~loss
 ;;
@@ -209,16 +224,59 @@ let%fox accumulate
 let%fox finish
   ~(preset : (Preset.t[@static]))
   (state : (State.t[@fox.spec state_spec]))
-  ({ loss; gradients } : Accumulator.t)
+  (local_sums : Accumulator.t)
   (schedule : Schedule.t)
   : state:(State.t[@fox.spec state_spec]) * next:Accumulator.t * loss:(Value.t[@shape []])
   =
+  let { Accumulator.loss; gradients } = (Accumulator.global_mean [@fox]) local_sums in
   let state = (apply ~preset [@fox]) state gradients schedule in
   let next = (Accumulator.zeros [@fox]) gradients in
   ~state, ~next, ~loss
 ;;
 
 let leaves state = Value_tree.flatten (State.tree_of_t state)
+
+let compile ?transfers ?donate ?(pack_scalars = false) ~client fn =
+  if Openxla.Client.device_count client = 1
+  then (
+    let run =
+      Fox.jit_uncurried ?transfers ?donate ~client ~dispatch:`Async ~pack_scalars fn
+    in
+    fun shards -> [: run shards.:(0) :])
+  else Fox.pmap ?transfers ?donate ~client ~dispatch:`Async fn
+;;
+
+let map_replicas ~client states ~f =
+  let first =
+    Openxla.Client.process_index client * Openxla.Client.local_device_count client
+  in
+  Iarray.mapi states ~f:(fun device state -> f state ~replica:(first + device))
+;;
+
+let one_loss losses =
+  (* Every output is the same global mean. Keep just one device owner per process. *)
+  Iarray.iteri losses ~f:(fun i loss -> if i > 0 then Fox_jit.release loss);
+  losses.:(0)
+;;
+
+let%fox evaluate
+  ~(config : (Network.Config.t[@static]))
+  ~(bf16 : (bool[@static]))
+  (weights : Network.t)
+  (windows : (Value.t[@shape [ batch; window ]]))
+  : (Value.t[@shape []])
+  =
+  (objective ~config ~bf16 [@fox]) ?key:None weights windows |> Fox.Parallel.pmean
+;;
+
+let make_evaluate ~client ~config ~bf16 =
+  let run = compile ~client (evaluate ~config ~bf16) in
+  fun states ~batch ->
+    map_replicas ~client states ~f:(fun state ~replica ->
+      State.params state, batch ~replica)
+    |> run
+    |> one_loss
+;;
 
 let with_update
   ?transfers
@@ -234,56 +292,85 @@ let with_update
   ()
   =
   if microbatches < 1 then invalid_arg "Expected a positive microbatch count";
-  let inputs ~step =
-    Batch.create ~dropout:config.Network.Config.dropout ~seed ~step ~windows:(batch ~step)
+  let inputs ~step ~replica =
+    Batch.create
+      ~dropout:config.Network.Config.dropout
+      ~seed
+      ~step
+      ~replica
+      ~windows:(batch ~step ~replica)
   in
   match microbatches with
   | 1 ->
     let run =
-      Fox.jit
+      compile
         ?transfers
         ~client
-        ~dispatch:`Async
         ~pack_scalars:true
         ~donate:(fun (state, _, _) -> leaves state)
         (update ~preset ~config ~bf16)
     in
-    f ~update:(fun state ~step ->
-      run state (inputs ~step) (Schedule.create ~preset ~step))
+    f ~update:(fun states ~step ->
+      let schedule = Schedule.create ~preset ~step in
+      let outputs =
+        map_replicas ~client states ~f:(fun state ~replica ->
+          state, inputs ~step ~replica, schedule)
+        |> run
+      in
+      let state = Iarray.map outputs ~f:(fun (~state, ~loss:_) -> state) in
+      let loss = Iarray.map outputs ~f:(fun (~state:_, ~loss) -> loss) |> one_loss in
+      ~state, ~loss)
   | _ ->
     let add =
-      Fox.jit
+      compile
         ?transfers
         ~client
-        ~dispatch:`Async
         ~donate:(fun (_, previous, _) -> Accumulator.leaves previous)
         (accumulate ~config ~bf16 ~microbatches)
     in
     let apply =
-      Fox.jit
+      compile
         ?transfers
         ~client
-        ~dispatch:`Async
         ~pack_scalars:true
         ~donate:(fun (state, sums, _) -> leaves state @ Accumulator.leaves sums)
         (finish ~preset)
     in
     let sums =
-      ref (Fox.jit ?transfers ~client Accumulator.zeros (State.params initial))
+      ref
+        (compile
+           ?transfers
+           ~client
+           Accumulator.zeros
+           (Iarray.map initial ~f:State.params))
     in
-    let update state ~step =
-      let weights = State.params state in
+    let update states ~step =
+      let weights = Iarray.map states ~f:State.params in
       for i = 1 to microbatches do
-        let inputs = inputs ~step:(((step - 1) * microbatches) + i) in
-        sums := add weights !sums inputs
+        let step = ((step - 1) * microbatches) + i in
+        sums
+        := map_replicas
+             ~client
+             (Iarray.zip_exn weights !sums)
+             ~f:(fun (weights, sums) ~replica -> weights, sums, inputs ~step ~replica)
+           |> add
       done;
-      let ~state, ~next, ~loss = apply state !sums (Schedule.create ~preset ~step) in
-      sums := next;
+      let schedule = Schedule.create ~preset ~step in
+      let outputs =
+        Iarray.map2_exn states !sums ~f:(fun state sums -> state, sums, schedule) |> apply
+      in
+      sums := Iarray.map outputs ~f:(fun (~state:_, ~next, ~loss:_) -> next);
+      let state = Iarray.map outputs ~f:(fun (~state, ~next:_, ~loss:_) -> state) in
+      let loss =
+        Iarray.map outputs ~f:(fun (~state:_, ~next:_, ~loss) -> loss) |> one_loss
+      in
       ~state, ~loss
     in
     Exn.protect
       ~f:(fun () -> f ~update)
-      ~finally:(fun () -> List.iter (Accumulator.leaves !sums) ~f:Fox_jit.release)
+      ~finally:(fun () ->
+        Iarray.iter !sums ~f:(fun sums ->
+          List.iter (Accumulator.leaves sums) ~f:Fox_jit.release))
 ;;
 
 let%expect_test "Shakespeare warmup, peak and final scheduled rate" =
@@ -303,6 +390,41 @@ let%expect_test "Shakespeare warmup, peak and final scheduled rate" =
   [%expect {| ((update 5000) (learning_rate 0.000100000092)) |}];
   show 5001;
   [%expect {| ((update 5001) (learning_rate 0.0001)) |}]
+;;
+
+let%expect_test "dropout keys depend on the global replica and restart at the saved step" =
+  let windows =
+    Tensor.indices [: 0; 1 :] |> Tensor.reshape ~dims:[: 1; 2 :] |> Value.of_tensor
+  in
+  let show ~step =
+    let keys =
+      Iarray.init 2 ~f:(fun replica ->
+        let batch = Batch.create ~dropout:0.2 ~seed:1337 ~step ~replica ~windows in
+        Option.value_exn batch.key)
+    in
+    print_s [%message (step : int) (keys : Value.t iarray)]
+  in
+  show ~step:1;
+  [%expect
+    {|
+    ((step 1)
+     (keys
+      ((Tensor -6586558885556985363 Int64) (Tensor -6249381301442850912 Int64))))
+    |}];
+  show ~step:2;
+  [%expect
+    {|
+    ((step 2)
+     (keys
+      ((Tensor -8445134577055211810 Int64) (Tensor 8674089387452101247 Int64))))
+    |}];
+  show ~step:1;
+  [%expect
+    {|
+    ((step 1)
+     (keys
+      ((Tensor -6586558885556985363 Int64) (Tensor -6249381301442850912 Int64))))
+    |}]
 ;;
 
 let%expect_test "one compiled AdamW update on a fixed window" =
@@ -329,7 +451,7 @@ let%expect_test "one compiled AdamW update on a fixed window" =
   let ~state, ~loss:before =
     run
       state
-      (Batch.create ~dropout:config.dropout ~seed ~step:1 ~windows)
+      (Batch.create ~dropout:config.dropout ~seed ~step:1 ~replica:0 ~windows)
       (Schedule.create ~preset:Shakespeare ~step:1)
   in
   let evaluate = Fox.jit ~result:`Host (objective ~config ~bf16:false) in
@@ -354,18 +476,17 @@ let%expect_test "accumulated updates agree with full batches including both Adam
     ; online_loss = false
     }
   in
-  let client = Openxla.Client.cpu () in
   let seed = 1337 in
   let initial = Network.create ~config ~seed |> init in
-  let run microbatches =
-    let batch_size = 3 / microbatches in
-    let batch ~step =
+  let run ~replicas ~microbatches =
+    let client = Openxla.Client.cpus ~count:replicas in
+    let batch ~batch_size ~step ~replica =
       Tensor.Typed.I64.init_flat ~dims:[: batch_size; 5 :] ~f:(fun i ->
-        let j = ((step - 1) * batch_size * 5) + i in
+        let j = ((((step - 1) * replicas) + replica) * batch_size * 5) + i in
         I64.of_int ((j + (j / 4)) % 3))
       |> Value.of_typed_tensor
     in
-    let initial = Gpt.Device_state.upload (module State) ~client initial in
+    let initial = Fox_jit.device_put_replicated (module State) ~client initial in
     let transfers = Fox_jit.Transfers.create () in
     let final, losses =
       with_update
@@ -376,7 +497,7 @@ let%expect_test "accumulated updates agree with full batches including both Adam
         ~bf16:false
         ~microbatches
         ~seed
-        ~batch
+        ~batch:(batch ~batch_size:(4 / (microbatches * replicas)))
         ~initial
         ~f:(fun ~update ->
           List.fold_map [ 1; 2 ] ~init:initial ~f:(fun state step ->
@@ -388,21 +509,54 @@ let%expect_test "accumulated updates agree with full batches including both Adam
     in
     let uploads = Fox_jit.Transfers.uploaded_elements transfers in
     let downloads = Fox_jit.Transfers.downloaded_elements transfers in
+    let evaluate = make_evaluate ~client ~config ~bf16:false in
+    let loss = evaluate final ~batch:(batch ~batch_size:(4 / replicas) ~step:1) in
+    let evaluation = Float.round_decimal ~decimal_digits:5 (Value.to_float_exn loss) in
+    Fox_jit.release loss;
     print_s
       [%message
-        (microbatches : int) (losses : float list) (uploads : int) (downloads : int)];
-    List.map (leaves final) ~f:(fun value ->
-      let tensor = Value.to_tensor_exn value in
-      Fox_jit.release value;
-      tensor)
+        (replicas : int)
+          (microbatches : int)
+          (losses : float list)
+          (evaluation : float)
+          (uploads : int)
+          (downloads : int)];
+    Iarray.map final ~f:(fun state ->
+      List.map (leaves state) ~f:(fun value ->
+        let tensor = Value.to_tensor_exn value in
+        Fox_jit.release value;
+        tensor))
   in
-  let full = run 1 in
-  [%expect {| ((microbatches 1) (losses (1.11898 1.13667)) (uploads 36) (downloads 2)) |}];
-  let accumulated = run 3 in
-  [%expect {| ((microbatches 3) (losses (1.11898 1.13667)) (uploads 36) (downloads 2)) |}];
-  List.iter2_exn full accumulated ~f:(fun expected actual ->
-    if not (Tensor.allclose expected actual)
-    then raise_s [%message (expected : Tensor.t) (actual : Tensor.t)])
+  let full = run ~replicas:1 ~microbatches:1 in
+  [%expect
+    {|
+    ((replicas 1) (microbatches 1) (losses (1.12095 1.13831))
+     (evaluation 1.12072) (uploads 46) (downloads 2))
+    |}];
+  let check ~replicas ~microbatches =
+    Iarray.iter (run ~replicas ~microbatches) ~f:(fun shard ->
+      List.iter2_exn full.:(0) shard ~f:(fun expected actual ->
+        if not (Tensor.allclose expected actual)
+        then raise_s [%message (expected : Tensor.t) (actual : Tensor.t)]))
+  in
+  check ~replicas:1 ~microbatches:2;
+  [%expect
+    {|
+    ((replicas 1) (microbatches 2) (losses (1.12095 1.13831))
+     (evaluation 1.12072) (uploads 46) (downloads 2))
+    |}];
+  check ~replicas:2 ~microbatches:1;
+  [%expect
+    {|
+    ((replicas 2) (microbatches 1) (losses (1.12095 1.13831))
+     (evaluation 1.12072) (uploads 52) (downloads 4))
+    |}];
+  check ~replicas:2 ~microbatches:2;
+  [%expect
+    {|
+    ((replicas 2) (microbatches 2) (losses (1.12095 1.13831))
+     (evaluation 1.12072) (uploads 52) (downloads 6))
+    |}]
 ;;
 
 let%expect_test "GPT-2 warmup, peak, midpoint and final scheduled rate" =

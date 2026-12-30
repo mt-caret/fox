@@ -25,6 +25,38 @@ Triton kernels directly from [source](../../../lib/jit/kernels). The formulas
 are the same, but parallel sums can round differently. Reuse the flag when
 evaluating a saved model.
 
+## Train on several GPUs
+
+Use the [NCCL-enabled CUDA build](../../data_parallel/README.md) and choose
+one of these launches. Both run ten updates, splitting 64 Shakespeare windows
+into 32 per GPU.
+
+```bash
+train=_build/default/example/gpt/nanogpt/run/train.exe
+
+# One process with two GPUs
+opam exec -- "$train" -devices 0,1 -steps 10 -eval-iters 2
+
+# Two processes with one GPU each
+opam exec -- openxla-run --devices 0,1 -- "$train" -distributed -steps 10 -eval-iters 2
+```
+
+The same flags work with `-openwebtext`. The global `-batch-size` must divide
+evenly among the GPUs. For example, `-batch-size 24 -gradient-accumulation-steps 20`
+on two GPUs gives each one 12 windows per microbatch and still trains on
+491,520 tokens per update. Throughput counts the global tokens once.
+
+Each replica holds the whole model and both Adam moments. It sums gradients
+locally across microbatches. [The update](run/nano_step.ml) averages those
+gradients across GPUs **before** clipping and AdamW. Training and validation
+report mean losses across the same replicas.
+
+All processes need the same corpus and, when resuming, the same checkpoint.
+Only process zero reports progress and writes checkpoints. Sampling preserves
+the original global windows. Dropout uses separate streams per replica.
+Keep the replica count, batch size and accumulation settings fixed to reproduce
+the same windows and masks on resume. Collective reductions can change rounding.
+
 ## Tiny Shakespeare
 
 The reference reports a best validation cross entropy of 1.4697 nats per

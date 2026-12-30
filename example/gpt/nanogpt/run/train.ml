@@ -22,6 +22,8 @@ let read_loss loss =
 
 let train
   ~cuda
+  ~devices
+  ~distributed
   ~bf16
   ~openwebtext
   ~fused_attention
@@ -63,6 +65,7 @@ let train
   if eval_only && Option.is_none resume then invalid_arg "-eval-only requires -resume";
   if eval_only && Option.is_some checkpoint
   then invalid_arg "-eval-only cannot save a checkpoint";
+  let cuda = cuda || Option.is_some devices || distributed in
   if fused_attention && not (cuda && bf16)
   then invalid_arg "-fused-attention requires -cuda and Bfloat16 products";
   if fused_layer_norm && not (cuda && bf16)
@@ -71,10 +74,26 @@ let train
   then invalid_arg "-online-loss requires -cuda and Bfloat16 products";
   let started = now () in
   let client =
-    match cuda with
-    | true -> Openxla.Client.gpu ()
-    | false -> Openxla.Client.cpu ()
+    let devices =
+      match devices with
+      | None -> [: 0 :]
+      | Some devices -> Iarray.of_list devices
+    in
+    if distributed
+    then Openxla.Client.distributed_gpus_from_env ~devices ()
+    else if cuda
+    then Openxla.Client.gpus ~devices ()
+    else Openxla.Client.cpu ()
   in
+  let replicas = Openxla.Client.device_count client in
+  let primary = Openxla.Client.process_index client = 0 in
+  if batch_size % replicas <> 0
+  then
+    raise_s
+      [%message
+        "-batch-size must be divisible by the number of replicas"
+          (batch_size : int)
+          (replicas : int)];
   let data =
     match openwebtext with
     | None -> Nano_data.load_shakespeare ()
@@ -121,27 +140,40 @@ let train
   in
   let steps = if eval_only then start else steps in
   if start > steps then invalid_arg "-steps is earlier than the saved update";
-  print_s
-    [%message
-      "nanoGPT"
-        (preset : Preset.t)
-        (config : Network.Config.t)
-        ~train_tokens:(Nano_data.length data ~split:`Train : int)
-        ~validation_tokens:(Nano_data.length data ~split:`Validation : int)
-        (parameters : int)
-        (seed : int)
-        ~device:(Openxla.Client.device_kind client : string)
-        (bf16 : bool)
-        (batch_size : int)
-        (microbatches : int)
-        (tokens_per_update : int)
-        (start : int)
-        (steps : int)
-        (eval_interval : int)
-        (eval_iters : int)];
-  let state = ref (state |> Gpt.Device_state.upload (module State) ~client) in
-  let evaluate = Fox.jit ~client ~dispatch:`Async (objective ~config ~bf16) in
-  let batch = Nano_data.batch data ~context:config.context ~batch_size in
+  if primary
+  then
+    print_s
+      [%message
+        "nanoGPT"
+          (preset : Preset.t)
+          (config : Network.Config.t)
+          ~train_tokens:(Nano_data.length data ~split:`Train : int)
+          ~validation_tokens:(Nano_data.length data ~split:`Validation : int)
+          (parameters : int)
+          (seed : int)
+          ~device:(Openxla.Client.device_kind client : string)
+          (replicas : int)
+          (bf16 : bool)
+          (batch_size : int)
+          (microbatches : int)
+          (tokens_per_update : int)
+          (start : int)
+          (steps : int)
+          (eval_interval : int)
+          (eval_iters : int)];
+  let state = ref (Fox_jit.device_put_replicated (module State) ~client state) in
+  let evaluate = make_evaluate ~client ~config ~bf16 in
+  let batch ~seed ~split ~step ~replica =
+    Nano_data.batch
+      ~replicas
+      ~replica
+      data
+      ~context:config.context
+      ~batch_size
+      ~seed
+      ~split
+      ~step
+  in
   let pending = Queue.create () in
   let submit loss ~f =
     Queue.enqueue pending loss;
@@ -156,8 +188,8 @@ let train
     let total = ref 0. in
     let add loss = total := !total +. loss in
     for i = 0 to eval_iters - 1 do
-      let windows = batch ~seed:(seed + 2) ~split ~step:((round * eval_iters) + i) in
-      submit (evaluate ?key:None (State.params !state) windows) ~f:add
+      let batch = batch ~seed:(seed + 2) ~split ~step:((round * eval_iters) + i) in
+      submit (evaluate !state ~batch) ~f:add
     done;
     drain ~f:add;
     !total /. Float.of_int eval_iters
@@ -169,25 +201,27 @@ let train
     let train = estimate `Train ~round in
     let validation = estimate `Validation ~round in
     let elapsed = now () -. started in
-    printf
-      "validation step=%d train=%.8f val=%.8f elapsed_s=%.6f training_s=%.6f\n%!"
-      step
-      train
-      validation
-      elapsed
-      !training_s;
+    if primary
+    then
+      printf
+        "validation step=%d train=%.8f val=%.8f elapsed_s=%.6f training_s=%.6f\n%!"
+        step
+        train
+        validation
+        elapsed
+        !training_s;
     if Float.(validation < !best)
     then (
       best := validation;
-      if step > start
+      if primary && step > start
       then
         Option.iter checkpoint ~f:(fun path ->
-          Fox_checkpoint.save (module State) ~path ~step ~seed !state))
+          Fox_checkpoint.save (module State) ~path ~step ~seed !state.:(0)))
   in
   Exn.protect
     ~finally:(fun () ->
       Queue.iter pending ~f:Fox_jit.release;
-      List.iter (leaves !state) ~f:Fox_jit.release)
+      Iarray.iter !state ~f:(fun state -> List.iter (leaves state) ~f:Fox_jit.release))
     ~f:(fun () ->
       validate ~step:start;
       let origin = ref (now ()) in
@@ -217,24 +251,38 @@ let train
                 let seconds = now () -. !origin in
                 training_s := !training_s +. seconds;
                 let tokens = (step - !previous) * tokens_per_update in
-                printf
-                  "update step=%d loss=%.6f tokens_per_s=%.1f training_s=%.6f\n%!"
-                  step
-                  !last
-                  (Float.of_int tokens /. seconds)
-                  !training_s;
+                if primary
+                then
+                  printf
+                    "update step=%d loss=%.6f tokens_per_s=%.1f training_s=%.6f\n%!"
+                    step
+                    !last
+                    (Float.of_int tokens /. seconds)
+                    !training_s;
                 previous := step;
                 if report then validate ~step;
                 origin := now ())
             done)
           ();
-      printf "best_validation=%.8f elapsed_s=%.6f\n%!" !best (now () -. started))
+      if primary
+      then printf "best_validation=%.8f elapsed_s=%.6f\n%!" !best (now () -. started));
+  Openxla.Client.shutdown client
 ;;
 
 let command =
   Command.basic
     ~summary:"Train nanoGPT on Tiny Shakespeare or GPT-2 on OpenWebText"
     (let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Use GPU 0"
+     and devices =
+       flag
+         "-devices"
+         (optional (Arg_type.comma_separated int))
+         ~doc:"IDS Use listed GPUs, e.g. 0,1"
+     and distributed =
+       flag
+         "-distributed"
+         no_arg
+         ~doc:" Join the other GPU workers started by openxla-run"
      and fused_attention =
        flag "-fused-attention" no_arg ~doc:" Use fused causal attention on CUDA"
      and fused_layer_norm =
@@ -254,7 +302,8 @@ let command =
          "-steps"
          (optional int)
          ~doc:"N Stop after N updates without changing the schedule"
-     and batch_size = flag "-batch-size" (optional int) ~doc:"N Windows per microbatch"
+     and batch_size =
+       flag "-batch-size" (optional int) ~doc:"N Global windows per microbatch"
      and microbatches =
        flag
          "-gradient-accumulation-steps"
@@ -280,6 +329,8 @@ let command =
      fun () ->
        train
          ~cuda
+         ~devices
+         ~distributed
          ~bf16:(not float32)
          ~openwebtext
          ~log_interval
