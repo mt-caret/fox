@@ -191,3 +191,73 @@ let%expect_test "compressed reverse products reject forward and higher derivativ
      "Fox_nn.fp8_linear: gradient_scale supports only first-order reverse mode. Omit gradient_scale for forward or higher derivatives.")
     |}]
 ;;
+
+let%expect_test "the same program follows the current range of each operand" =
+  let%fox objective
+    ~(weight : (Value.t[@shape [ 2; 1 ]]))
+    (x : (Value.t[@shape [ 2; 2 ]]))
+    : (Value.t[@shape []])
+    =
+    Value.sum ((Fox_nn.fp8_linear () [@fox]) ?bias:None ~weight x)
+  in
+  let differentiate = Fox.grad_and_value objective in
+  let compiled = Fox.jit ~result:`Host differentiate in
+  let show (~value, ~gradient:(~weight:dw, dx)) =
+    let tensor = Value.to_tensor_exn in
+    print_s
+      [%message
+        ""
+          ~value:(tensor value : Tensor.t)
+          ~dw:(tensor dw : Tensor.t)
+          ~dx:(tensor dx : Tensor.t)]
+  in
+  let x = bf16 ~dims:[: 2; 2 :] [ 896.; 0.; 0.; -29.5 ] in
+  let weight = bf16 ~dims:[: 2; 1 :] [ 1.03125; 7. ] in
+  show (eval ~f:(fun () -> (differentiate [@fox]) ~weight x));
+  [%expect
+    {|
+    ((value 688)
+     (dw (
+       (896)
+       (-30)))
+     (dx (
+       (1 7)
+       (1 7))))
+    |}];
+  show (compiled ~weight x);
+  [%expect
+    {|
+    ((value 688)
+     (dw (
+       (896)
+       (-30)))
+     (dx (
+       (1 7)
+       (1 7))))
+    |}];
+  let x = bf16 ~dims:[: 2; 2 :] [ 0.; 0.; 0.; 0. ] in
+  show (compiled ~weight x);
+  [%expect
+    {|
+    ((value 0)
+     (dw (
+       (0)
+       (0)))
+     (dx (
+       (1 7)
+       (1 7))))
+    |}];
+  let x = bf16 ~dims:[: 2; 2 :] [ 0.5; 1.; 1.; 0.5 ] in
+  let weight = bf16 ~dims:[: 2; 1 :] [ 0.; 0. ] in
+  show (compiled ~weight x);
+  [%expect
+    {|
+    ((value 0)
+     (dw (
+       (1.5)
+       (1.5)))
+     (dx (
+       (0 0)
+       (0 0))))
+    |}]
+;;

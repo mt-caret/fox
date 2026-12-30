@@ -44,7 +44,26 @@ let check_fp8_scale ~name scale =
          name)
 ;;
 
-let%fox fp8_operand ~(scale : (float[@static])) (x : (Value.t[@shape dims]))
+let%fox current_e4m3fn (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =
+  let x = Value.cast x Float32 in
+  let scalar = Value.scalar_like x in
+  let expand y = Value.broadcast y ~dims:(Value.dims x) in
+  let peak = Value.max (Value.maximum x (Value.neg x)) in
+  (* A normal lower bound keeps both the step and its reciprocal finite even for
+     zero-initialized projections. Preserve NaNs locally by falling back to unit scaling
+     when the maximum isn't finite. *)
+  let step =
+    Value.select
+      ~mask:(Value.lt peak (scalar Float.infinity))
+      ~on_true:(Value.maximum (Value.div peak (scalar 448.)) (scalar 0x1p-120))
+      ~on_false:(scalar 1.)
+  in
+  let factor = Value.div (scalar 1.) step in
+  let rounded = Value.round_e4m3fn (Value.mul x (expand factor)) in
+  Value.cast (Value.mul rounded (expand step)) Bfloat16
+;;
+
+let%fox fp8_operand ~(scale : (float option[@static])) (x : (Value.t[@shape dims]))
   : (Value.t[@shape dims])
   =
   (match Value.type_ x with
@@ -52,13 +71,16 @@ let%fox fp8_operand ~(scale : (float[@static])) (x : (Value.t[@shape dims]))
    | _ -> invalid_arg "Fox_nn.fp8_linear: expected Bfloat16 input and weight");
   Fox_effect.Private.custom_jvp
     x
-    ~primal:(fun x -> Value.For_backend.scaled_e4m3fn x ~factor:scale)
+    ~primal:(fun x ->
+      match scale with
+      | None -> (current_e4m3fn [@fox]) x
+      | Some factor -> Value.For_backend.scaled_e4m3fn x ~factor)
     ~tangent:(fun ~input:_ ~primal:_ dx -> dx)
 ;;
 
 let%fox fp8_linear
-  ~(input_scale : (float[@static]))
-  ~(weight_scale : (float[@static]))
+  ?(input_scale : (float option[@static]))
+  ?(weight_scale : (float option[@static]))
   ?(gradient_scale : (float option[@static]))
   ?(precision : (Matmul_precision.t[@static]) = `Highest)
   (() : (unit[@static]))
@@ -67,8 +89,8 @@ let%fox fp8_linear
   (x : (Value.t[@shape prefix @ [ inputs ]]))
   : (Value.t[@shape prefix @ [ outputs ]])
   =
-  check_fp8_scale ~name:"input_scale" input_scale;
-  check_fp8_scale ~name:"weight_scale" weight_scale;
+  Option.iter input_scale ~f:(check_fp8_scale ~name:"input_scale");
+  Option.iter weight_scale ~f:(check_fp8_scale ~name:"weight_scale");
   let x = (fp8_operand ~scale:input_scale [@fox]) x in
   let weight = (fp8_operand ~scale:weight_scale [@fox]) weight in
   let y = (linear ~precision () [@fox]) ?bias:None ~weight x in
