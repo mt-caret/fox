@@ -49,7 +49,7 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
       |> Value.to_float_exn
       |> Float.round_decimal ~decimal_digits:4
     in
-    let { Model.matrices = { attention; up; down }
+    let { Model.matrices = { attention; narrow = _; up; down }
         ; auxiliary = { embedding; head; gains; bias = _ }
         }
       =
@@ -96,6 +96,77 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
     |}]
 ;;
 
+(* Ensure the backward pass reaches the initially zero classifier and projections. *)
+let perturb params =
+  Model.tree_of_t params
+  |> Value_tree.map ~f:(fun x ->
+    let dims = Value.dims x in
+    let n = Iarray.fold dims ~init:1 ~f:Int.( * ) in
+    let offset =
+      Tensor.Typed.F32.init_flat ~dims ~f:(fun i ->
+        let value = 0.05 *. Float.sin (Float.of_int (i + n)) in
+        F32.of_f64 (F64.unbox value))
+      |> Value.of_typed_tensor
+    in
+    eval ~f:(fun () -> Value.add x offset))
+  |> Model.t_of_tree
+;;
+
+let%expect_test "an eleven-block model with seven attention sublayers has no unused slots"
+  =
+  let gradient config =
+    let params = Model.create ~config ~seed:42 ~bias:true |> perturb in
+    let%fox objective (params : Model.t) : (Value.t[@shape []]) =
+      (Model.loss ~config [@fox]) params ~inputs ~targets
+    in
+    Fox.jit ~result:`Host (Fox.grad objective) params
+  in
+  let summarize name leaf =
+    let dims = Value.dims leaf in
+    let slots = dims.:(0) in
+    let active = Array.create ~len:slots false in
+    Value.to_typed_tensor_exn Float32 leaf
+    |> Tensor.Typed.iteri ~f:(fun index value ->
+      if Float32.is_finite value && Float32.(value <> 0.s)
+      then active.(index.:(0)) <- true);
+    let receiving_gradients = Array.count active ~f:Fn.id in
+    print_s [%message (name : string) (dims : int iarray) (receiving_gradients : int)]
+  in
+  let full = gradient (Model.Config.seven config) in
+  summarize "attention" full.matrices.attention;
+  summarize "attention bias" (Option.value_exn full.auxiliary.bias).attention;
+  summarize "feed-forward up" full.matrices.up;
+  summarize "feed-forward down" full.matrices.down;
+  summarize "gains" full.auxiliary.gains;
+  [%expect
+    {|
+    ((name attention) (dims (28 16 16)) (receiving_gradients 28))
+    ((name "attention bias") (dims (28 16)) (receiving_gradients 28))
+    ((name "feed-forward up") (dims (11 64 16)) (receiving_gradients 11))
+    ((name "feed-forward down") (dims (11 16 64)) (receiving_gradients 11))
+    ((name gains) (dims (20 16)) (receiving_gradients 20))
+    |}];
+  let mixed = gradient (Model.Config.mixed config) in
+  let narrow = Option.value_exn mixed.matrices.narrow in
+  let bias = Option.value_exn mixed.auxiliary.bias in
+  let narrow_bias = Option.value_exn bias.narrow in
+  summarize "wide attention" mixed.matrices.attention;
+  summarize "wide bias" bias.attention;
+  summarize "narrow QKV" narrow.qkv;
+  summarize "narrow projection" narrow.project;
+  summarize "narrow QKV bias" narrow_bias.qkv;
+  summarize "narrow projection bias" narrow_bias.project;
+  [%expect
+    {|
+    ((name "wide attention") (dims (8 16 16)) (receiving_gradients 8))
+    ((name "wide bias") (dims (8 16)) (receiving_gradients 8))
+    ((name "narrow QKV") (dims (15 8 16)) (receiving_gradients 15))
+    ((name "narrow projection") (dims (5 16 8)) (receiving_gradients 5))
+    ((name "narrow QKV bias") (dims (15 8)) (receiving_gradients 15))
+    ((name "narrow projection bias") (dims (5 16)) (receiving_gradients 5))
+    |}]
+;;
+
 let%expect_test "zero biases preserve features and all projections learn a bias" =
   let tokens values = Tensor.of_list2_exn Int64 [ values ] |> Value.of_tensor in
   let inputs = tokens [ 1L; 2L; 5L; 2L; 17L; 11L; 24L; 30L ] in
@@ -112,27 +183,13 @@ let%expect_test "zero biases preserve features and all projections learn a bias"
   in
   print_s [%message (difference : Value.t)];
   [%expect {| (difference (Tensor 0 Float32)) |}];
-  (* Give every weight and bias a deterministic nonzero perturbation so the backward pass
-     reaches all the projections. Compared with PyTorch Float32. *)
-  let params =
-    Model.tree_of_t params
-    |> Value_tree.map ~f:(fun x ->
-      let dims = Value.dims x in
-      let n = Iarray.fold dims ~init:1 ~f:Int.( * ) in
-      let offset =
-        Tensor.Typed.F32.init_flat ~dims ~f:(fun i ->
-          let value = 0.05 *. Float.sin (Float.of_int (i + n)) in
-          F32.of_f64 (F64.unbox value))
-        |> Value.of_typed_tensor
-      in
-      eval ~f:(fun () -> Value.add x offset))
-    |> Model.t_of_tree
-  in
+  (* Compared with PyTorch Float32. *)
+  let params = perturb params in
   let%fox objective (params : Model.t) : (Value.t[@shape []]) =
     (Model.loss ~config [@fox]) params ~inputs ~targets
   in
   let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) params in
-  let { Model.Bias.attention; up; down; head } =
+  let { Model.Bias.attention; narrow = _; up; down; head } =
     Option.value_exn gradient.auxiliary.bias
   in
   let norm x =
