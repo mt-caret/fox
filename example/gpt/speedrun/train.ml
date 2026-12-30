@@ -28,6 +28,8 @@ let run
   ~lagged
   ~optimizer:optimizer_name
   ~record_rates
+  ~shard_local
+  ~validation_f32
   ~cuda
   ~devices
   ~batch
@@ -131,6 +133,11 @@ let run
   ignore (product (product count batch) (time + 1) : int);
   let data = if tiny then None else Some (Nano_data.load_fineweb ~shards) in
   Option.iter data ~f:(fun data ->
+    if shard_local
+    then
+      ignore
+        (Nano_data.training_shard data ~targets_per_update:tokens ~update:(steps - 1)
+         : Nano_data.t * int);
     if train_tokens >= Nano_data.length data ~split:`Train
     then invalid_arg "Increase -shards for this many training tokens";
     if eval_tokens >= Nano_data.length data ~split:`Validation
@@ -138,6 +145,15 @@ let run
   let windows ~step ~replica ~split ~count =
     match data with
     | Some data ->
+      let data, step =
+        match split with
+        | `Train when shard_local ->
+          let shard, update =
+            Nano_data.training_shard data ~targets_per_update:tokens ~update:(step / count)
+          in
+          shard, update * count
+        | `Train | `Validation -> data, step
+      in
       Nano_data.batch
         ~sequential:true
         ~replicas:devices
@@ -199,7 +215,10 @@ let run
   in
   (* Nano_data checks every token while decoding it. The tiny counter wraps at the
      vocabulary size. *)
-  let evaluate = Fox.pmap ~client ~check_indices:false (Step.evaluate ~config) in
+  let evaluate =
+    let config = if validation_f32 then { config with online_loss = false } else config in
+    Fox.pmap ~client ~check_indices:false (Step.evaluate ~config)
+  in
   let make_accumulator config =
     Fox.pmap_scan
       ~client
@@ -341,6 +360,10 @@ let command =
          "-record-rates"
          no_arg
          ~doc:" Use the NorMuon record's AdamW rates and disable auxiliary weight decay"
+     and shard_local =
+       flag "-shard-local" no_arg ~doc:" Skip shard tails like modded-nanoGPT"
+     and validation_f32 =
+       flag "-validation-f32" no_arg ~doc:" Score bounded logits in Float32"
      and cuda = flag "-cuda" no_arg ~doc:" Use CUDA"
      and devices =
        flag "-devices" (optional_with_default 1 int) ~doc:"N Local device count"
@@ -370,6 +393,8 @@ let command =
          ~lagged
          ~optimizer
          ~record_rates
+         ~shard_local
+         ~validation_f32
          ~cuda
          ~devices
          ~batch
