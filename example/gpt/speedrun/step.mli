@@ -67,7 +67,9 @@ module Batch : sig
       draw a separate set for each slice and replica. [first_microbatch] counts from 1
       across all updates. Prediction weights depend on the optimizer update [step]. *)
   val stack
-    :  step:int
+    :  sampling:Gpt.Candidate_set.sampling
+    -> seed:int
+    -> step:int
     -> copy_head:bool
     -> mtp_schedule_steps:int option
     -> vocabulary:int

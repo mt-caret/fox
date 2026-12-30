@@ -92,6 +92,17 @@ is log 24. Validation scores all 32 classes even before the switch.
   $ awk -F'[ =]' '/^update step=1 / { printf "%.5f\n", $5 }' training.log
   3.17805
 
+Weighting the sampled negatives by inverse inclusion probabilities recovers
+the full partition for uniform scores. There are 22 exact positive classes
+in each local batch in this example.
+
+  $ train 2 2 -sampled-classes 24 -sampled-updates 10 -sampling corrected
+  0 3.4657
+  5 3.1661
+  10 3.0162
+  $ awk -F'[ =]' '/^update step=1 / { printf "%.5f\n", $5 }' training.log
+  3.46574
+
 Selecting every row in a different order recovers the original training curve.
 
   $ train 2 2 -bias -sampled-classes 32 -sampled-updates 6

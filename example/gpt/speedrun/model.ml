@@ -747,6 +747,7 @@ let%fox loss_and_peaks
   ~(config : (Config.t[@static]))
   ?(post_steps : (Value.t[@shape [ layers ]]) option)
   ?(classes : (Value.t[@shape [ selected ]]) option)
+  ?(log_inverse : (Value.t[@shape [ selected ]]) option)
   ?(prediction : (Value.t[@shape [ 3 ]]) option)
   (params : t)
   ~(inputs : (Value.t[@shape [ batch; time ]]))
@@ -759,25 +760,36 @@ let%fox loss_and_peaks
     | None -> (raw_logits ~config [@fox]) params hidden
     | Some classes -> (sampled_logits ~config [@fox]) ~classes params hidden
   in
-  let logits =
-    match config.online_loss with
-    | true -> raw
-    | false -> (cap [@fox]) raw
+  (* Estimate the partition after the smooth bound. The inverse inclusion probability
+     scales exp(score) only in the denominator. Every possible positive label is included
+     with weight one. *)
+  let ~logits, ~online =
+    match log_inverse, config.online_loss with
+    | None, true -> ~logits:raw, ~online:true
+    | None, false -> ~logits:((cap [@fox]) raw), ~online:false
+    | Some log_inverse, online ->
+      let capped =
+        match online with
+        | false -> (cap [@fox]) raw
+        | true ->
+          Value.cast (Value.For_backend.soft_cap raw ~limit:15. ~part:`Value) Float32
+      in
+      let logits =
+        Value.add capped (Value.broadcast log_inverse ~dims:(Value.dims raw))
+      in
+      ~logits, ~online:false
   in
   let standard () =
     match prediction with
     | None ->
-      (match config.online_loss with
+      (match online with
        | true ->
          (Fox_loss.Sparse.online_cross_entropy ~soft_cap:15. () [@fox]) ~targets logits
        | false -> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits)
     | Some schedule ->
       let ~labels, ~weights = (Prediction.align [@fox]) ~inputs ~targets ~schedule in
-      let soft_cap = Option.some_if config.online_loss 15. in
-      (Fox_loss.Sparse.weighted_cross_entropy
-         ~online:config.online_loss
-         ?soft_cap
-         () [@fox])
+      let soft_cap = Option.some_if online 15. in
+      (Fox_loss.Sparse.weighted_cross_entropy ~online ?soft_cap () [@fox])
         ~targets:labels
         ~weights
         logits
@@ -805,14 +817,9 @@ let%fox loss_and_peaks
              let weights = Value.broadcast (Value.scalar_like probability 1.) ~dims in
              ~labels, ~weights
          in
-         (Copy_head.joint_loss ~online:true [@fox]) ~probability ~labels ~weights logits
+         (Copy_head.joint_loss ~online [@fox]) ~probability ~labels ~weights logits
        | false, _ | true, (Disabled | Straight_through) ->
-         let bonus =
-           (Copy_head.bonus ~online:config.online_loss [@fox])
-             ~targets
-             ~probability
-             logits
-         in
+         let bonus = (Copy_head.bonus ~online [@fox]) ~targets ~probability logits in
          let bonus =
            match prediction with
            | None -> bonus
