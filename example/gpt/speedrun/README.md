@@ -315,9 +315,10 @@ The code adds the log weights **after** the smooth bound and uses a
 Float32 softmax. Averaged over the possible draws, the partition estimate
 equals the full partition. Taking its logarithm and differentiating can
 still introduce bias. A proper subsample needs at least one negative slot.
-The default policy retains the direct sparse CUDA loss. Compare full
-validation loss at equal time, including the cost of estimating the
-partition.
+Both policies can use the fused sparse CUDA loss. With correction, the
+kernel adds a class offset to each bounded score before normalization.
+Compare full validation loss at equal time, including the cost of
+estimating the partition.
 
 ### Staging class counts
 
