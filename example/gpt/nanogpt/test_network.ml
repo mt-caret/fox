@@ -53,6 +53,19 @@ let%expect_test "the same prefix gives the same logits, with no key at evaluatio
     |}]
 ;;
 
+let%expect_test "a shared candidate set changes only the output rows" =
+  let predict = Fox.jit ~result:`Host (Network.sampled_logits ~config ~bf16:false) in
+  let run values =
+    let candidate_ids = Value.indices values in
+    let logits = predict ~candidate_ids weights (ids [: 0; 1 :]) in
+    print_s [%sexp (rounded logits : Tensor.t)]
+  in
+  run [: 2; 0 :];
+  [%expect {| (((0.0715 0.0547) (0.0138 -0.0721))) |}];
+  run [: 1; 2 :];
+  [%expect {| (((0.0489 0.0715) (0.1254 0.0138))) |}]
+;;
+
 let%expect_test "each training key selects new dropout masks within one executable" =
   let run = Fox.jit ~result:`Host (Network.forward ~config ~bf16:false) in
   let ids = ids [: 0; 1 :] in
