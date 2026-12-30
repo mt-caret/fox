@@ -4,6 +4,7 @@
   batch_schedule
   prediction
   copy_head
+  top_one
   suffix
   model
   step
@@ -33,3 +34,15 @@
 
 (cram
  (deps train.exe))
+
+(executable
+ (name test_top_one_cuda)
+ (modules test_top_one_cuda)
+ (libraries core fox fox_core fox_nn openxla ox speed_model)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(rule
+ (alias runtest-gpu)
+ (action
+  (run %{exe:test_top_one_cuda.exe})))

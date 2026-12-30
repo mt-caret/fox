@@ -268,6 +268,14 @@ vocabulary while the model continues to predict multiple horizons.
   3 3.3464
   6 3.2499
 
+Use one routed block with eight experts, the exact copy gate and an FP8 classifier.
+
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -copy-head \
+  >   -compact-mlp 1 -compact-factor 2 -experts 8
+  0 3.4965
+  5 3.2545
+  10 3.1402
+
 Train with every MLP compact. There are no ordinary projections or
 FP8 calibration slots to update.
 

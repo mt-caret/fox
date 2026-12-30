@@ -60,7 +60,7 @@ let%expect_test "the training copy pullback agrees with the differentiable loss"
     | false -> (Model.loss ~config [@fox]) params ~inputs:row ~targets:row
     | true ->
       let config = { config with online_loss = true } in
-      let ~loss, ~peaks:_ =
+      let ~loss, ~peaks:_, ~balance:_ =
         (Model.loss_and_peaks ~config ~first_order:true [@fox])
           ~classes
           ~log_inverse
@@ -110,7 +110,7 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
       |> Float.round_decimal ~decimal_digits:4
     in
     let { Model.matrices = { attention; narrow = _; compact = _; up; down }
-        ; auxiliary = { embedding; head; gains; bias = _; pointer = _ }
+        ; auxiliary = { embedding; head; gains; bias = _; pointer = _; router = _ }
         }
       =
       gradient
@@ -447,7 +447,7 @@ let%expect_test "prediction masks respect document starts and sequence ends" =
 let%expect_test "compact MLPs match dense MLPs with unused output columns zeroed" =
   let full = { config with layers = 3 } in
   let positions = [: 0; 2 :] in
-  let small = { full with compact = Some { positions; factor = 2 } } in
+  let small = { full with compact = Some { positions; factor = 2; experts = 1 } } in
   let create config = Model.create ~copy_head:false ~config ~seed:317 ~bias:false in
   let matrix (p : Model.t) = Option.value_exn p.matrices.compact in
   let slice x ~start ~stop = Value.slice x ~dim:0 ~start ~stop in

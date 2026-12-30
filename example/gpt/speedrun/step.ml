@@ -483,7 +483,9 @@ let%fox accumulate
       Option.map carry.calibration ~f:(fun t -> t.steps)
   in
   let%fox objective (params : Model.t)
-    : loss:(Value.t[@shape []]) * peaks:(Value.t[@shape [ layers ]])
+    : loss:(Value.t[@shape []])
+      * peaks:(Value.t[@shape [ layers ]])
+      * balance:(Value.t[@shape []])
     =
     let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) input.windows in
     let ~classes, ~targets =
@@ -491,7 +493,7 @@ let%fox accumulate
       | None -> ~classes:None, ~targets
       | Some { ids; targets } -> ~classes:(Some ids), ~targets
     in
-    let ~loss, ~peaks =
+    let ~loss, ~peaks, ~balance =
       (Model.loss_and_peaks ~config ~first_order:true [@fox])
         ?post_steps
         ?classes
@@ -501,7 +503,7 @@ let%fox accumulate
         ~inputs
         ~targets
     in
-    ~loss:(Value.scale loss (1. /. Float.of_int count)), ~peaks
+    ~loss:(Value.scale loss (1. /. Float.of_int count)), ~peaks, ~balance
   in
   let one = Value.of_float ~type_:Float32 1. in
   let zero =
@@ -509,8 +511,10 @@ let%fox accumulate
       (Value.of_float ~type_:Float32 0.)
       ~dims:[: Model.Config.ordinary_count config :]
   in
-  let ~value:(~loss:value, ~peaks), ~cotangent:gradient =
-    (Fox.vjp objective [@fox]) carry.params ~cotangents:(~loss:one, ~peaks:zero)
+  (* Only gradients include the routing auxiliary. The reported loss is predictive. *)
+  let balance = Value.of_float ~type_:Float32 (0.01 /. Float.of_int count) in
+  let ~value:(~loss:value, ~peaks, ~balance:_), ~cotangent:gradient =
+    (Fox.vjp objective [@fox]) carry.params ~cotangents:(~loss:one, ~peaks:zero, ~balance)
   in
   let calibration =
     Option.map carry.calibration ~f:(fun t -> (Calibration.observe [@fox]) t ~peaks)
@@ -723,6 +727,17 @@ let%fox auxiliary
       , ~second_bias:(Some second_moment) )
     | _ -> invalid_arg "Mismatched projection-bias state"
   in
+  let ~router, ~first_router, ~second_router =
+    match params.router with
+    | None -> ~router:None, ~first_router:None, ~second_router:None
+    | Some _ ->
+      let ~params, ~first_moment, ~second_moment =
+        update ~peak:0.008 (fun t -> Option.value_exn t.router)
+      in
+      ( ~router:(Some params)
+      , ~first_router:(Some first_moment)
+      , ~second_router:(Some second_moment) )
+  in
   let ~pointer, ~first_pointer, ~second_pointer =
     match params.pointer, first.pointer, second.pointer, gradients.pointer with
     | None, None, None, None -> ~pointer:None, ~first_pointer:None, ~second_pointer:None
@@ -739,17 +754,19 @@ let%fox auxiliary
       , ~second_pointer:(Some second_moment) )
     | _ -> invalid_arg "Mismatched copy-head state"
   in
-  ( ~params:{ embedding; head; gains; bias; pointer }
+  ( ~params:{ embedding; head; gains; bias; pointer; router }
   , ~first:{ embedding = em
            ; head = hm
            ; gains = gm
            ; bias = first_bias
+           ; router = first_router
            ; pointer = first_pointer
            }
   , ~second:{ embedding = ev
             ; head = hv
             ; gains = gv
             ; bias = second_bias
+            ; router = second_router
             ; pointer = second_pointer
             } )
 ;;
@@ -762,11 +779,14 @@ let%expect_test "combine gradients before Adam and transfer both moments when un
     { embedding = table embedding
     ; head = table head
     ; gains = table 0.s
+    ; router = None
     ; pointer = None
     ; bias = None
     }
   in
-  let display ({ embedding; head; gains = _; pointer = _; bias = _ } : Auxiliary.t) =
+  let display
+    ({ embedding; head; gains = _; pointer = _; bias = _; router = _ } : Auxiliary.t)
+    =
     let number x =
       let scalar = Tensor.get_exn Float32 (Value.to_tensor_exn x) [: 0; 0 :] in
       Float.round_significant (Float32.to_float scalar) ~significant_digits:5

@@ -15,10 +15,12 @@ module Config : sig
 
   (** Replace the MLPs at the listed zero-based [positions] with bias-free projections
       through [factor * width] hidden units. Positions are strictly increasing and
-      [factor] is 1, 2 or 3. *)
+      [factor] is 1, 2 or 3. Select one of [experts] such projections per token. One
+      expert omits the gate and gives a matched dense layer. *)
   type compact =
     { positions : int iarray
     ; factor : int
+    ; experts : int
     }
   [@@deriving sexp_of]
 
@@ -116,6 +118,10 @@ module Auxiliary : sig
     { embedding : Value.t [@shape [ vocabulary; width ]]
     ; head : Value.t [@shape [ vocabulary; width ]]
     ; gains : Value.t [@shape [ norms; width ]]
+    ; router :
+        (Value.t option
+        [@fox.spec
+          Fox.Spec.option (Fox.Spec.tensor [ Var "routed"; Var "experts"; Var "width" ])])
     ; pointer :
         (Copy_head.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Copy_head))])
     ; bias : (Bias.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Bias))])
@@ -174,7 +180,8 @@ val%fox loss
   -> (Value.t[@shape []])
 
 (** Training with per-layer dequantization steps from the preceding update. [peaks]
-    contains the largest squared ReLU value per ordinary MLP. Only [loss] has derivatives.
+    contains the largest squared ReLU value per ordinary MLP. [balance] is the sum of the
+    Switch auxiliary losses over all routed layers, kept separate from held-out [loss].
     Omitting [post_steps] keeps the usual FP8 or Bfloat16 projections and returns zeros
     for [peaks]. [first_order:true] lets the online loss share one sparse pullback between
     the observed token and the copy gate. This freezes the posterior split during
@@ -189,4 +196,6 @@ val%fox loss_and_peaks
   -> t
   -> inputs:(Value.t[@shape [ batch; time ]])
   -> targets:(Value.t[@shape [ batch; time ]])
-  -> loss:(Value.t[@shape []]) * peaks:(Value.t[@shape [ layers ]])
+  -> loss:(Value.t[@shape []])
+     * peaks:(Value.t[@shape [ layers ]])
+     * balance:(Value.t[@shape []])
