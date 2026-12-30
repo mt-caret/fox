@@ -429,3 +429,36 @@ let pmap_scan
     |> run
     |> Iarray.map ~f:(fun (carry, outputs) -> ~carry, ~outputs)
 ;;
+
+let stack_host (type a) (module T : Treeable.S with type t = a) xs =
+  let module Def = Value_tree.Def in
+  let count = Iarray.length xs in
+  if count = 0 then invalid_arg "Fox.stack_host: expected at least one input";
+  let trees = Iarray.map xs ~f:T.tree_of_t in
+  let expected = Value_tree.to_def trees.:(0) in
+  Iarray.iteri trees ~f:(fun index tree ->
+    let actual = Value_tree.to_def tree in
+    if Def.compare expected actual <> 0
+    then
+      raise_s
+        [%message
+          "Fox.stack_host: input trees, shapes and types must agree"
+            (index : int)
+            (expected : Def.t)
+            (actual : Def.t)]);
+  let def =
+    Def.map expected ~f:(fun shape ->
+      { shape with dims = Iarray.append [: count :] shape.dims })
+  in
+  let tensor value =
+    if Fox_jit.is_device value then invalid_arg "Fox.stack_host: expected a host value";
+    Value.to_tensor_exn value
+  in
+  Iarray.to_list trees
+  |> List.map ~f:Value_tree.flatten
+  |> List.transpose_exn
+  |> List.map ~f:(fun values ->
+    List.map values ~f:tensor |> Iarray.of_list |> Tensor.stack |> Value.of_tensor)
+  |> Value_tree.unflatten ~def
+  |> T.t_of_tree
+;;
