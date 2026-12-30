@@ -14,6 +14,12 @@ The shorter run keeps the learning-rate schedule intact. The example defaults
 to Bfloat16 products with Float32 master parameters, residuals and optimizer
 state. Pass `-float32` for Float32 products.
 
+With Bfloat16 products, `-bf16-residual` also stores the activations between
+blocks and adds residual branches in Bfloat16. This reduces memory traffic
+and changes rounding at each block. Layer normalization statistics,
+parameter gradients and optimizer state stay in Float32. Use the same
+option for training, evaluation and resume.
+
 For the [B300 runs](../../../benchmarks/nanogpt/throughput.md), add
 `-fused-attention -fused-layer-norm` for either preset and `-online-loss`
 for GPT-2. Use the same flags for evaluation and resume. These are opt-in

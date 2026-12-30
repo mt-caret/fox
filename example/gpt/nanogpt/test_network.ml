@@ -9,6 +9,7 @@ let config : Network.Config.t =
   ; vocabulary = 3
   ; fused_attention = false
   ; fused_layer_norm = false
+  ; bf16_residual = false
   ; tanh_gelu = false
   ; online_loss = false
   ; dropout = 0.2
@@ -83,11 +84,20 @@ let%expect_test "each training key selects new dropout masks within one executab
 let%expect_test "mixed products differentiate through a variable number of blocks" =
   let ids = ids [: 0; 1; 2; 1 :] in
   let key = Fox_random.device_key (Fox_random.key 12) in
-  let run layers =
-    let config = { config with layers } in
+  let run ~bf16_residual layers =
+    let config = { config with layers; bf16_residual } in
     let weights = Network.create ~config ~seed:1337 in
     let%fox loss (weights : Network.t) : (Value.t[@shape []]) =
       (Network.forward ~config ~bf16:true [@fox]) ~key weights ids |> Value.sum
+    in
+    let in_tree_def = Network.tree_of_t weights |> Value_tree.to_def in
+    let expr = Fox.Fn.trace loss ~in_tree_def in
+    let activation_adds =
+      List.filter_map expr.equations ~f:(fun { var; op } ->
+        match op with
+        | Binary (Add, _, _) when [%equal: int iarray] var.shape.dims [: 1; 4; 8 :] ->
+          Some var.shape.type_
+        | _ -> None)
     in
     let run = Fox.jit ~result:`Host (Fox.grad_and_value loss) in
     let ~value, ~gradient = run weights in
@@ -104,11 +114,27 @@ let%expect_test "mixed products differentiate through a variable number of block
         (layers : int)
           (parameters : int)
           (types : Type.Packed.t list)
+          (activation_adds : Type.Packed.t list)
           (rounded value : Tensor.t)]
   in
-  run 1;
-  [%expect {| ((layers 1) (parameters 848) (types (Float32)) ("rounded value" 0.2189)) |}];
-  run 2;
+  run ~bf16_residual:false 1;
   [%expect
-    {| ((layers 2) (parameters 1632) (types (Float32)) ("rounded value" 0.1985)) |}]
+    {|
+    ((layers 1) (parameters 848) (types (Float32))
+     (activation_adds (Float32 Float32 Float32)) ("rounded value" 0.2189))
+    |}];
+  run ~bf16_residual:false 2;
+  [%expect
+    {|
+    ((layers 2) (parameters 1632) (types (Float32))
+     (activation_adds (Float32 Float32 Float32 Float32 Float32))
+     ("rounded value" 0.1985))
+    |}];
+  run ~bf16_residual:true 2;
+  [%expect
+    {|
+    ((layers 2) (parameters 1632) (types (Float32))
+     (activation_adds (Float32 Bfloat16 Bfloat16 Bfloat16 Bfloat16))
+     ("rounded value" 0.1985))
+    |}]
 ;;
