@@ -334,6 +334,15 @@ let fused_attention qkv ~seed ~rate ~pass =
     A.backward call ~cotangent
 ;;
 
+(* A direct BF16-to-F32 conversion is exact. On two replicas each device needs only its
+   peer's BF16 operand. Add in F32 and preserve the all-reduce boundary so XLA cannot
+   reassociate the sum with subsequent operations such as clipping. *)
+let sum_widened_pair x =
+  let open Openxla.Op in
+  let peer = collective_permute (convert x BF16) ~targets:[: Some 1; Some 0 :] in
+  add x (convert peer F32) |> optimization_barrier
+;;
+
 let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
@@ -429,9 +438,12 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
   (* Constant folding also sees through broadcasts and other operations on literals. *)
   let constants = Hash_set.create (module Expr.Var) in
   let divisors = Hash_set.create (module Expr.Var) in
-  List.iter equations ~f:(fun { op; _ } ->
+  let widened = Hash_set.create (module Expr.Var) in
+  List.iter equations ~f:(fun { var; op } ->
     match op with
     | Binary (Div, _, Var var) -> Hash_set.add divisors var
+    | Cast (Var { shape = { type_ = T Bfloat16; _ }; _ }, T Float32)
+      when cuda && replicas = 2 -> Hash_set.add widened var
     | _ -> ());
   let is_constant (atom : Value.t Expr.Atom.t) =
     match atom with
@@ -458,6 +470,11 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
         | Binary (Div, _, divisor) -> is_constant divisor
         | _ -> false
       in
+      let reduce =
+        match op with
+        | (Psum (Var x) | Pmean (Var x)) when Hash_set.mem widened x -> sum_widened_pair
+        | _ -> Openxla.Op.all_reduce_sum
+      in
       let op = Op.map op ~f:(read_operand ~env var) in
       let xla_op =
         match op with
@@ -466,14 +483,14 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
           then Openxla.Op.scalar_s64 builder #0L
           else Openxla.Op.replica_id builder
         | (Psum (x, _) | Pmean (x, _)) when replicas = 1 -> x
-        | Psum (x, _) -> Openxla.Op.all_reduce_sum x
+        | Psum (x, _) -> reduce x
         | Pmean (x, _) ->
           (* The global replica count is known at compile time. Avoid a second rendezvous
              to sum ones, and preserve division as for [Value.div]. *)
           let count =
             scalar var (F64.of_int replicas) |> Openxla.Op.optimization_barrier
           in
-          Openxla.Op.div (Openxla.Op.all_reduce_sum x) count
+          Openxla.Op.div (reduce x) count
         | (All_gather { replicas = expected; _ } | Psum_scatter { replicas = expected; _ })
           when expected <> replicas ->
           raise_s

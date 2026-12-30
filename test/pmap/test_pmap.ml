@@ -54,6 +54,38 @@ let%expect_test "each replica sees its index and the same global reductions" =
     |}]
 ;;
 
+let%expect_test "widened inputs sum in Float32 and full-precision inputs keep low bits" =
+  let%fox reductions (x : (Value.t[@shape [ n ]]))
+    : sum:(Value.t[@shape [ n ]]) * mean:(Value.t[@shape [ n ]])
+    =
+    let x = Value.cast x Float32 in
+    ~sum:(Fox.Parallel.psum x), ~mean:(Fox.Parallel.pmean x)
+  in
+  let run = Fox.pmap ~client ~result:`Host reductions in
+  let show inputs =
+    Iarray.iter (run inputs) ~f:(fun (~sum, ~mean) ->
+      print_s [%message (sum : Value.t) (mean : Value.t)])
+  in
+  let bf16 x = Value.of_tensor (Tensor.of_list Bfloat16 [ Bfloat16.of_float x ]) in
+  show [: bf16 256.; bf16 1. :];
+  [%expect
+    {|
+    ((sum (Tensor (257) (dims (1)) (type_ Float32)))
+     (mean (Tensor (128.5) (dims (1)) (type_ Float32))))
+    ((sum (Tensor (257) (dims (1)) (type_ Float32)))
+     (mean (Tensor (128.5) (dims (1)) (type_ Float32))))
+    |}];
+  let f32 x = Value.of_tensor (Tensor.of_list Float32 [ x ]) in
+  show [: f32 257.s; f32 1.s :];
+  [%expect
+    {|
+    ((sum (Tensor (258) (dims (1)) (type_ Float32)))
+     (mean (Tensor (129) (dims (1)) (type_ Float32))))
+    ((sum (Tensor (258) (dims (1)) (type_ Float32)))
+     (mean (Tensor (129) (dims (1)) (type_ Float32))))
+    |}]
+;;
+
 let%expect_test "sum and mean exchange tangents and cotangents between replicas" =
   let%fox product (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
     Value.mul (Fox.Parallel.psum x) (Fox.Parallel.pmean x)
