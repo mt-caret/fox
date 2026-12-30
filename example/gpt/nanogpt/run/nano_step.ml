@@ -47,24 +47,52 @@ module Preset = struct
   type t =
     | Shakespeare
     | Gpt2
+    | Gpt2_short of
+        { steps : int
+        ; warmup_steps : int
+        ; peak : float
+        }
   [@@deriving sexp_of]
 
   let steps = function
     | Shakespeare -> 5000
     | Gpt2 -> 600_000
+    | Gpt2_short { steps; _ } -> steps
+  ;;
+
+  let peak = function
+    | Shakespeare -> 1e-3
+    | Gpt2 -> 6e-4
+    | Gpt2_short { peak; _ } -> peak
+  ;;
+
+  let warmup_steps = function
+    | Shakespeare -> 100
+    | Gpt2 -> 2000
+    | Gpt2_short { warmup_steps; _ } -> warmup_steps
   ;;
 
   let rate t ~step =
     (* nanoGPT indexes the cosine schedule from zero, Adam updates from one. *)
     let step = step - 1 in
-    let ~warmup_steps, ~peak, ~final =
+    let warmup_steps = warmup_steps t in
+    let peak = peak t in
+    let final =
       match t with
-      | Shakespeare -> ~warmup_steps:100, ~peak:1e-3, ~final:1e-4
-      | Gpt2 -> ~warmup_steps:2000, ~peak:6e-4, ~final:6e-5
+      | Shakespeare -> 1e-4
+      | Gpt2 -> 6e-5
+      | Gpt2_short _ -> peak /. 10.
+    in
+    (* The reference schedule has one extra step. A short schedule reaches its floor on
+       the requested final update. *)
+    let steps =
+      match t with
+      | Shakespeare | Gpt2 -> steps t + 1
+      | Gpt2_short { steps; _ } -> steps
     in
     if step < warmup_steps
     then peak *. Float.of_int (step + 1) /. Float.of_int (warmup_steps + 1)
-    else Fox_optim.cosine_decay ~warmup_steps ~steps:(steps t + 1) ~peak ~final ~step
+    else Fox_optim.cosine_decay ~warmup_steps ~steps ~peak ~final ~step
   ;;
 end
 
@@ -103,7 +131,7 @@ module Schedule = struct
     let corrections =
       match preset with
       | Shakespeare -> Opt.corrections
-      | Gpt2 -> Gpt2_opt.corrections
+      | Gpt2 | Gpt2_short _ -> Gpt2_opt.corrections
     in
     let ~first_moment, ~second_moment = corrections ~type_:Float32 ~step () in
     { learning_rate; first_moment; second_moment }
@@ -204,9 +232,9 @@ let%fox apply
   let adamw =
     match preset, shard_optimizer with
     | Shakespeare, false -> Opt.adamw
-    | Gpt2, false -> Gpt2_opt.adamw
+    | (Gpt2 | Gpt2_short _), false -> Gpt2_opt.adamw
     | Shakespeare, true -> Opt.Sharded.adamw ~max_norm:1.
-    | Gpt2, true -> Gpt2_opt.Sharded.adamw ~max_norm:1.
+    | (Gpt2 | Gpt2_short _), true -> Gpt2_opt.Sharded.adamw ~max_norm:1.
   in
   (adamw ~decay_if ~weight_decay:0.1 () [@fox])
     ~learning_rate
@@ -542,6 +570,22 @@ let with_update
       ~finally:(fun () ->
         Iarray.iter !sums ~f:(fun sums ->
           List.iter (Accumulator.leaves sums) ~f:Fox_jit.release))
+;;
+
+let%expect_test "a short GPT-2 schedule reaches its floor on the final update" =
+  let preset = Preset.Gpt2_short { steps = 7; warmup_steps = 2; peak = 0.0009 } in
+  let show step =
+    let rate = Float.round_significant ~significant_digits:9 (Preset.rate preset ~step) in
+    print_s [%message (step : int) (rate : float)]
+  in
+  show 1;
+  [%expect {| ((step 1) (rate 0.0003)) |}];
+  show 3;
+  [%expect {| ((step 3) (rate 0.0009)) |}];
+  show 5;
+  [%expect {| ((step 5) (rate 0.000495)) |}];
+  show 7;
+  [%expect {| ((step 7) (rate 9E-05)) |}]
 ;;
 
 let%expect_test "Shakespeare warmup, peak and final scheduled rate" =
