@@ -77,3 +77,37 @@ let%expect_test "changing the future and the slot count preserves prefix logits"
   compare 5;
   [%expect {| ((bytes 5) (same true)) |}]
 ;;
+
+let%expect_test "Bfloat16 outputs round the upstream gradient before the backward dots" =
+  (* The inputs are representable in Bfloat16. The result 2.25 + 1/512 and the incoming
+     gradient 1 + 3/1024 both need more precision. *)
+  let matrix rows = Tensor.of_list2_exn Float32 rows |> Value.of_tensor in
+  let x = matrix [ [ 1.5s; 1.s ] ] in
+  let weight = matrix [ [ 1.5s ]; [ 0.001953125s ] ] in
+  let cotangents = matrix [ [ 1.0029296875s ] ] in
+  let show products =
+    let f = Layers.linear ~products in
+    let ~value, ~cotangent:(~weight:dw, dx) =
+      Fox.jit ~result:`Host (Fox.vjp f) ~weight x ~cotangents
+    in
+    print_s
+      [%message
+        (products : Layers.products) (value : Value.t) (dw : Value.t) (dx : Value.t)]
+  in
+  show Bfloat16_inputs;
+  [%expect
+    {|
+    ((products Bfloat16_inputs)
+     (value (Tensor ((2.25195312)) (dims (1 1)) (type_ Float32)))
+     (dw (Tensor ((1.5078125) (1)) (dims (2 1)) (type_ Float32)))
+     (dx (Tensor ((1.5078125 0.001953125)) (dims (1 2)) (type_ Float32))))
+    |}];
+  show Bfloat16_products;
+  [%expect
+    {|
+    ((products Bfloat16_products)
+     (value (Tensor ((2.25)) (dims (1 1)) (type_ Float32)))
+     (dw (Tensor ((1.5) (1)) (dims (2 1)) (type_ Float32)))
+     (dx (Tensor ((1.5 0.001953125)) (dims (1 2)) (type_ Float32))))
+    |}]
+;;

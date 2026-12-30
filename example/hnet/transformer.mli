@@ -10,7 +10,7 @@ val create : width:int -> residuals:int -> Splittable_random.t -> t
 
 val%fox forward
   :  heads:(int[@static])
-  -> bf16:(bool[@static])
+  -> products:(Layers.products[@static])
   -> fused_attention:(bool[@static])
   -> rotary:Fox_nn.Rotary.t
   -> t

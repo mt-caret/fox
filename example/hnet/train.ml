@@ -299,6 +299,11 @@ let command =
   and eval_batches =
     flag "-eval-batches" (optional_with_default 4 int) ~doc:"N Fixed held-out batches"
   and bf16 = flag "-bf16" no_arg ~doc:" Use Bfloat16 operands for dense layers"
+  and bf16_products =
+    flag
+      "-bf16-products"
+      no_arg
+      ~doc:" Round dense outputs and backward products too (implies -bf16)"
   and fused_attention =
     flag "-fused-attention" no_arg ~doc:" Use cuDNN attention with -cuda -bf16"
   in
@@ -319,14 +324,22 @@ let command =
       | "flat" -> Flat
       | _ -> invalid_arg "Unknown -model"
     in
-    if fused_attention && not (cuda && bf16)
-    then invalid_arg "-fused-attention requires -cuda and -bf16";
+    let products : Layers.products =
+      match bf16, bf16_products with
+      | _, true -> Bfloat16_products
+      | true, false -> Bfloat16_inputs
+      | false, false -> Float32
+    in
+    if fused_attention && not (cuda && (bf16 || bf16_products))
+    then invalid_arg "-fused-attention requires -cuda and either -bf16 or -bf16-products";
     (match architecture with
      | Flat when bucket <> 0 || capacity <> 0 ->
        invalid_arg "A flat model has no chunk buckets"
      | _ -> ());
     let layers = Option.value layers ~default:config.layers in
-    let config = { config with architecture; layers; target; bf16; fused_attention } in
+    let config =
+      { config with architecture; layers; target; products; fused_attention }
+    in
     train
       ~config
       ~cuda

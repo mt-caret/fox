@@ -86,7 +86,7 @@ let%fox softplus (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =
 
 let%fox forward
   ~(block : (int[@static]))
-  ~(bf16 : (bool[@static]))
+  ~(products : (Layers.products[@static]))
   ({ gain; input; kernel; bias; dt_bias; log_a; skip; gate_gain; output } : t)
   (x : (Value.t[@shape [ batch; time; width ]]))
   : (Value.t[@shape [ batch; time; width ]])
@@ -99,7 +99,7 @@ let%fox forward
   let depth = inner / heads in
   let channels = (Value.dims bias).:(0) in
   let state = (channels - inner) / 2 in
-  let linear = Layers.linear ~bf16 [@fox] in
+  let linear = Layers.linear ~products [@fox] in
   let projected = (Layers.norm [@fox]) ~weight:gain x |> linear ~weight:input in
   let slice x ~start ~length = Value.slice x ~dim:2 ~start ~stop:(start + length) in
   let gate = slice projected ~start:0 ~length:inner |> Value.silu in

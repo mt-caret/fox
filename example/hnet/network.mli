@@ -23,7 +23,7 @@ module Config : sig
     ; depth : int
     ; block : int
     ; target : float
-    ; bf16 : bool
+    ; products : Layers.products
     ; fused_attention : bool
     }
   [@@deriving sexp_of]

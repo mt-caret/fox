@@ -17,7 +17,7 @@ val create
 
 val%fox forward
   :  block:(int[@static])
-  -> bf16:(bool[@static])
+  -> products:(Layers.products[@static])
   -> t
   -> (Value.t[@shape [ batch; time; width ]])
   -> (Value.t[@shape [ batch; time; width ]])

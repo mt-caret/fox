@@ -20,7 +20,7 @@ module Config = struct
     ; depth : int
     ; block : int
     ; target : float
-    ; bf16 : bool
+    ; products : Layers.products
     ; fused_attention : bool
     }
   [@@deriving sexp_of]
@@ -36,7 +36,7 @@ module Config = struct
     ; depth = 64
     ; block = 256
     ; target = 6.
-    ; bf16 = false
+    ; products = Float32
     ; fused_attention = false
     }
   ;;
@@ -90,7 +90,7 @@ module Config = struct
      ; depth
      ; block
      ; target
-     ; bf16
+     ; products
      ; fused_attention
      } as config)
     =
@@ -109,10 +109,15 @@ module Config = struct
         hierarchical && state > 0 && depth > 0 && 2 * outer_width % depth = 0 && block > 0
       | Transformer_outer -> hierarchical && valid_depth depth && outer_width % depth = 0
     in
+    let uses_bfloat16 =
+      match products with
+      | Float32 -> false
+      | Bfloat16_inputs | Bfloat16_products -> true
+    in
     if width <= 0
        || layers <= 0
        || (not (valid_heads && valid_outer))
-       || (fused_attention && not bf16)
+       || (fused_attention && not uses_bfloat16)
     then raise_s [%message "Invalid H-Net configuration" (config : t)]
   ;;
 end
@@ -145,9 +150,10 @@ module Stack = struct
     (x : (Value.t[@shape [ batch; time; width ]]))
     : (Value.t[@shape [ batch; time; width ]])
     =
-    let { Config.bf16; fused_attention; heads; block; _ } = config in
+    let { Config.products; fused_attention; heads; block; _ } = config in
     let x =
-      Iarray.fold mixers ~init:x ~f:(fun x m -> (Mamba2.forward ~bf16 ~block [@fox]) m x)
+      Iarray.fold mixers ~init:x ~f:(fun x m ->
+        (Mamba2.forward ~products ~block [@fox]) m x)
     in
     let x =
       if Iarray.is_empty blocks
@@ -161,7 +167,7 @@ module Stack = struct
           Fox_nn.Rotary.create ~time:dims.:(1) ~depth:(dims.:(2) / heads / 2) ()
         in
         Iarray.fold blocks ~init:x ~f:(fun x layer ->
-          (Transformer.forward ~bf16 ~heads ~fused_attention [@fox]) ~rotary layer x))
+          (Transformer.forward ~products ~heads ~fused_attention [@fox]) ~rotary layer x))
     in
     (Layers.norm [@fox]) ~weight:gain x
   ;;
@@ -342,6 +348,6 @@ let%fox forward
       in
       ~decoded, ~ratio, ~fraction
   in
-  let logits = (Layers.linear ~bf16:config.bf16 [@fox]) ~weight:output decoded in
+  let logits = (Layers.linear ~products:config.products [@fox]) ~weight:output decoded in
   ~logits, ~ratio, ~fraction
 ;;

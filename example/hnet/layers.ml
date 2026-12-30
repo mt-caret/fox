@@ -2,6 +2,12 @@ open! Core
 open! Ox
 open! Fox_core
 
+type products =
+  | Float32
+  | Bfloat16_inputs
+  | Bfloat16_products
+[@@deriving sexp_of]
+
 let zeros dims = Tensor.Typed.create Float32 ~dims 0.s |> Value.of_typed_tensor
 
 let gain width =
@@ -14,17 +20,23 @@ let weight ?(residuals = 1) ~inputs ~outputs rng =
 ;;
 
 let%fox linear
-  ~(bf16 : (bool[@static]))
+  ~(products : (products[@static]))
   ~(weight : (Value.t[@shape [ inputs; outputs ]]))
   (x : (Value.t[@shape prefix @ [ inputs ]]))
   : (Value.t[@shape prefix @ [ outputs ]])
   =
-  match bf16 with
-  | false -> (Fox_nn.linear ~precision:`Highest () [@fox]) ~weight x
-  | true ->
+  match products with
+  | Float32 -> (Fox_nn.linear ~precision:`Highest () [@fox]) ~weight x
+  | Bfloat16_inputs ->
     (Fox_nn.linear ~precision:`Highest ~out_type:(T Float32) () [@fox])
       ~weight:(Value.cast weight Bfloat16)
       (Value.cast x Bfloat16)
+  | Bfloat16_products ->
+    (* Cast after the dot so its transpose also uses Bfloat16 operands. *)
+    (Fox_nn.linear ~precision:`Highest () [@fox])
+      ~weight:(Value.cast weight Bfloat16)
+      (Value.cast x Bfloat16)
+    |> fun y -> Value.cast y Float32
 ;;
 
 let%fox norm

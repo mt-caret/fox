@@ -55,6 +55,24 @@ per chunk (default 6). AdamW uses global gradient clipping at 1,
 use the learning-rate multiplier from Appendix C. These short runs
 use a different schedule and corpus from the paper.
 
+## Dense product precision
+
+With `-bf16`, the Transformer and Mamba-2 projections and byte
+classifier use Bfloat16 inputs. Their matrix products return Float32,
+so Fox computes both backward matrix products in Float32 before
+rounding gradients back to the input type.
+
+Replace `-bf16` with `-bf16-products` to round the matrix product
+itself to Bfloat16 and widen the result afterwards. This also rounds
+the incoming gradient before each backward product, allowing the GPU
+to use Bfloat16 tensor cores in both directions. The extra rounding
+can change chunk boundaries and the loss curve. Compare both models
+at the same precision.
+
+Both choices keep the router, state-space recurrence, residual stream,
+master weights and optimizer state in Float32. Either works with
+`-fused-attention` on CUDA.
+
 ## How much work does chunking save?
 
 The [Mamba-2 encoder](mamba2.ml) runs on every byte. The

@@ -25,7 +25,7 @@ let create ~width ~residuals rng =
 
 let%fox forward
   ~(heads : (int[@static]))
-  ~(bf16 : (bool[@static]))
+  ~(products : (Layers.products[@static]))
   ~(fused_attention : (bool[@static]))
   ~(rotary : Fox_nn.Rotary.t)
   ({ attention_gain; qkv; project; mlp_gain; up; down } : t)
@@ -37,7 +37,7 @@ let%fox forward
   let time = dims.:(1) in
   let width = dims.:(2) in
   let depth = width / heads in
-  let linear = Layers.linear ~bf16 [@fox] in
+  let linear = Layers.linear ~products [@fox] in
   let norm = Layers.norm [@fox] in
   let packed = norm ~weight:attention_gain x |> linear ~weight:qkv in
   let head i =
