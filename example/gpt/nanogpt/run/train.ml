@@ -140,6 +140,42 @@ let train
   in
   let steps = if eval_only then start else steps in
   if start > steps then invalid_arg "-steps is earlier than the saved update";
+  let train_tokens = Nano_data.length data ~split:`Train in
+  let validation_tokens = Nano_data.length data ~split:`Validation in
+  if distributed
+  then (
+    let int = Int64.of_int in
+    let flag b = int (Bool.to_int b) in
+    check_worker_settings
+      ~client
+      [: "version", 1L
+       ; ( "preset"
+         , match preset with
+           | Shakespeare -> 0L
+           | Gpt2 -> 1L )
+       ; "context", int config.context
+       ; "width", int config.width
+       ; "layers", int config.layers
+       ; "heads", int config.heads
+       ; "vocabulary", int vocabulary
+       ; "dropout", Int64.bits_of_float config.dropout
+       ; "bf16", flag bf16
+       ; "fused_attention", flag fused_attention
+       ; "fused_layer_norm", flag fused_layer_norm
+       ; "online_loss", flag online_loss
+       ; "batch_size", int batch_size
+       ; "microbatches", int microbatches
+       ; "train_tokens", int train_tokens
+       ; "validation_tokens", int validation_tokens
+       ; "seed", int seed
+       ; "resume", flag (Option.is_some resume)
+       ; "start", int start
+       ; "steps", int steps
+       ; "eval_only", flag eval_only
+       ; "eval_interval", int eval_interval
+       ; "eval_iters", int eval_iters
+       ; "log_interval", int log_interval
+      :]);
   if primary
   then
     print_s
@@ -147,8 +183,8 @@ let train
         "nanoGPT"
           (preset : Preset.t)
           (config : Network.Config.t)
-          ~train_tokens:(Nano_data.length data ~split:`Train : int)
-          ~validation_tokens:(Nano_data.length data ~split:`Validation : int)
+          (train_tokens : int)
+          (validation_tokens : int)
           (parameters : int)
           (seed : int)
           ~device:(Openxla.Client.device_kind client : string)

@@ -19,6 +19,10 @@ end
 
 val init : Network.t -> State.t
 
+(** Check the same fixed list of settings on every worker before any model collective.
+    Single-process jobs skip the check. *)
+val check_worker_settings : client:Openxla.Client.t -> (string * int64) iarray -> unit
+
 val%fox objective
   :  config:(Network.Config.t[@static])
   -> bf16:(bool[@static])

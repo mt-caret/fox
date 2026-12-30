@@ -3,6 +3,7 @@
  (modules nano_step)
  (libraries
   core
+  expect_test_helpers_core
   fox
   fox_core
   fox_jit
