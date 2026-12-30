@@ -78,6 +78,24 @@ let ids xs =
   Tensor.indices xs |> Tensor.reshape ~dims:[: 1; Iarray.length xs :] |> Value.of_tensor
 ;;
 
+let%expect_test "dense controls at the full 28-layer budget" =
+  let report baseline =
+    let config = Baseline.configure Model.Config.deepseek_moe_16b (Some baseline) in
+    let middle = Option.value_exn (Model.Config.baseline_width config) in
+    let ~total, ~active = Model.Config.parameter_counts config in
+    print_s [%message (config.width : int) (middle : int) (total : int) (active : int)]
+  in
+  report Active;
+  [%expect
+    {| ((config.width 2048) (middle 11280) (total 2827765760) (active 2827765760)) |}];
+  report Total;
+  [%expect
+    {| ((config.width 2048) (middle 92944) (total 16374843392) (active 16374843392)) |}];
+  report Wide;
+  [%expect
+    {| ((config.width 6144) (middle 21104) (total 16378189824) (active 16378189824)) |}]
+;;
+
 let%expect_test "dense controls replace the routed layers at matched parameter budgets" =
   let tiny = Model.Config.tiny ~vocabulary:65 in
   let report config =

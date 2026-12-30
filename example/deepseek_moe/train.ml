@@ -130,12 +130,7 @@ let train
     | false -> 32, patterns ~vocabulary:32 ~batch_size ~seed
   in
   let config = { (create ~vocabulary) with fused_attention } in
-  let config =
-    match dense_baseline with
-    | Some `Wide -> Model.Config.wider config
-    | None -> config
-    | Some ((`Active | `Total) as budget) -> { config with dense_baseline = Some budget }
-  in
+  let config = Baseline.configure config dense_baseline in
   let windows = windows ~context:config.context in
   let client = if cuda then Openxla.Client.gpu () else Openxla.Client.cpu () in
   let ~total, ~active = Model.Config.parameter_counts config in
@@ -273,18 +268,7 @@ let command =
   and fused_attention =
     flag "-fused-attention" no_arg ~doc:" Use packed BF16 causal attention on CUDA"
   and ragged = flag "-ragged" no_arg ~doc:" Use unpadded CUDA grouped products"
-  and dense_baseline =
-    let budget =
-      Arg_type.create (function
-        | "active" -> `Active
-        | "total" -> `Total
-        | "wide" -> `Wide
-        | _ -> invalid_arg "Expected active, total or wide")
-    in
-    flag
-      "-dense"
-      (optional budget)
-      ~doc:"active|total|wide Match the MoE parameter count with dense layers"
+  and dense_baseline = Baseline.flag
   and block_size =
     flag "-block-size" (optional int) ~doc:"N Routed rows per matrix (default 16)"
   and eval_interval =

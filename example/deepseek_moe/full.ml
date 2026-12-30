@@ -37,6 +37,7 @@ let train
   ~layers
   ~time
   ~batch_size
+  ~dense_baseline
   ~seed
   ~steps
   ~epoch
@@ -52,6 +53,8 @@ let train
   then invalid_arg "Expected 2 to 28 layers and a sequence length from 2 to 4096";
   if batch_size <= 0 || batch_size > Int.max_value / (time + 1)
   then invalid_arg "Invalid batch size";
+  if cache_experts && Option.is_some dense_baseline
+  then invalid_arg "-dense has no routed weights to cache";
   if eval_interval <= 0
      || not (Float.is_finite learning_rate && Float.(learning_rate > 0.))
   then
@@ -60,6 +63,7 @@ let train
   let config =
     { reference with layers; context = time; fused_attention = true; checkpoint }
   in
+  let config = Baseline.configure config dense_baseline in
   let ~total, ~active = Model.Config.parameter_counts config in
   let schedule =
     match epoch, steps with
@@ -73,7 +77,7 @@ let train
   let client = Openxla.Client.gpu ~memory_fraction ~preallocate:true () in
   printf
     "DeepSeekMoE %s layers=%d time=%d batch=%d total=%d active=%d seed=%d lr=%g \
-     checkpoint=%s cache_experts=%b\n\
+     checkpoint=%s cache_experts=%b model=%s width=%d heads=%d\n\
      %!"
     (Openxla.Client.device_kind client)
     layers
@@ -87,7 +91,10 @@ let train
      | None -> "none"
      | Some `Recompute -> "recompute"
      | Some `Save_products -> "save-products")
-    cache_experts;
+    cache_experts
+    (Baseline.name dense_baseline)
+    config.width
+    config.heads;
   let transfers = Transfers.create () in
   let update =
     Fox.jit
@@ -199,6 +206,7 @@ let command =
   and time = flag "-time" (optional_with_default 4096 int) ~doc:"N Tokens per window"
   and batch_size =
     flag "-batch-size" (optional_with_default 1 int) ~doc:"N Windows per update"
+  and dense_baseline = Baseline.flag
   and seed = flag "-seed" (optional_with_default 42 int) ~doc:"INT Initializer seed"
   and steps = flag "-steps" (optional int) ~doc:"N Same-batch updates (default 3)"
   and epoch =
@@ -242,6 +250,7 @@ let command =
       ~layers
       ~time
       ~batch_size
+      ~dense_baseline
       ~seed
       ~steps
       ~epoch
