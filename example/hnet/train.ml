@@ -285,6 +285,12 @@ let command =
       ~doc:"NAME hnet, transformer-outer, flat or flat-narrow"
   and layers =
     flag "-layers" (optional int) ~doc:"N Override main Transformer layer count"
+  and outer_layers =
+    flag "-outer-layers" (optional int) ~doc:"N Layers in each encoder and decoder"
+  and outer_width =
+    flag "-outer-width" (optional int) ~doc:"N Width of the encoder and decoder"
+  and inner_width =
+    flag "-inner-width" (optional int) ~doc:"N Main width at the profile's head depth"
   and context = flag "-context" (optional_with_default 128 int) ~doc:"N Bytes per row"
   and batch = flag "-batch" (optional_with_default 8 int) ~doc:"N Rows per update"
   and bucket =
@@ -369,7 +375,36 @@ let command =
        invalid_arg "A flat model has no chunk buckets"
      | _ -> ());
     let layers = Option.value layers ~default:config.layers in
-    let config = { config with layers; target; products; fused_attention } in
+    let ~outer_width, ~outer_layers =
+      match config.architecture, outer_width, outer_layers with
+      | Flat, None, None ->
+        ~outer_width:config.outer_width, ~outer_layers:config.outer_layers
+      | Flat, _, _ -> invalid_arg "A flat model has no outer layers"
+      | (Hnet | Transformer_outer), _, _ ->
+        ( ~outer_width:(Option.value outer_width ~default:config.outer_width)
+        , ~outer_layers:(Option.value outer_layers ~default:config.outer_layers) )
+    in
+    let width = Option.value inner_width ~default:config.width in
+    let head_depth = config.width / config.heads in
+    if width % head_depth <> 0
+    then
+      raise_s
+        [%message
+          "Inner width must be a multiple of the head depth"
+            (width : int)
+            (head_depth : int)];
+    let config =
+      { config with
+        layers
+      ; outer_width
+      ; outer_layers
+      ; width
+      ; heads = width / head_depth
+      ; target
+      ; products
+      ; fused_attention
+      }
+    in
     train
       ~config
       ~cuda
