@@ -543,3 +543,26 @@ to a single cadence and one accumulator per projection bank or table.
 The moving average uses Float32 and occupies roughly one extra copy of
 the decoder. Its value depends on the learning rate schedule. Measure
 the final loss and runtime together before adopting it.
+
+## Sharing vocabulary weights
+
+Try `-tie-steps 1225` on a 1,500-update schedule. The first 1,225
+updates learn one table for token lookup and prediction. The remaining
+275 let the two tables specialize. Use the schedule length to keep
+them tied throughout. The default is zero, with independent tables
+from initialization.
+
+This adapts [the early tying in ANVIL2](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/config.py#L67-L71).
+The classifier starts with standard deviation 0.005 in a tied run.
+The embedding is 200 times the classifier, preserving its usual unit
+scale. The gradient of the shared table is the classifier gradient
+plus 200 times the lookup gradient. AdamW updates it once at the
+classifier rate. Each embedding moment is the corresponding shared
+moment divided by 200 or 40,000. Both optimizers retain this history
+and the same step counter when the tables separate.
+
+Fox stores both views and their optimizer states, so the parameter
+count in the log includes both tables. The number of independent
+weights during the tied phase is smaller by the vocabulary size times
+the width. The first independent update compiles another optimizer
+step. The model and its gradient scan keep the same shapes.

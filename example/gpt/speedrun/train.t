@@ -41,6 +41,19 @@ Train biases for all projections, including the classifier.
   5 3.2230
   10 3.1096
 
+Keep the output and input tables tied at the first evaluation. Untie
+them after step five in the second run, retaining the Adam moments.
+
+  $ train 1 4 -optimizer normuon12 -record-rates -bias -tie-steps 10
+  0 3.4712
+  5 3.2786
+  10 3.1822
+
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -tie-steps 5
+  0 3.4712
+  5 3.2786
+  10 3.1792
+
 Train the classifier with straight-through gradients, then train both
 projection families with rounded cotangents on two replicas. Each run
 evaluates the learned weights with the ordinary Bfloat16 projections.
