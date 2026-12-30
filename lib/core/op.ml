@@ -39,6 +39,14 @@ type 'value t =
   | Axis_index
   | Psum of 'value
   | Pmean of 'value
+  | All_gather of
+      { value : 'value
+      ; replicas : int
+      }
+  | Psum_scatter of
+      { value : 'value
+      ; replicas : int
+      }
   | Online_log_softmax of 'value
   | Fused_attention of
       { qkv : 'value
@@ -144,6 +152,8 @@ let map t ~f =
   | Axis_index -> Axis_index
   | Psum x -> Psum (f x)
   | Pmean x -> Pmean (f x)
+  | All_gather { value; replicas } -> All_gather { value = f value; replicas }
+  | Psum_scatter { value; replicas } -> Psum_scatter { value = f value; replicas }
   | Online_log_softmax x -> Online_log_softmax (f x)
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
@@ -190,7 +200,10 @@ let map t ~f =
 
 let to_list = function
   | Axis_index -> []
-  | Psum a | Pmean a -> [ a ]
+  | All_gather { value = a; replicas = _ }
+  | Psum_scatter { value = a; replicas = _ }
+  | Psum a
+  | Pmean a -> [ a ]
   | Fused_attention { qkv; seed; rate = _; pass } ->
     (match pass with
      | `Forward -> [ qkv; seed ]
@@ -228,10 +241,23 @@ let to_list = function
 ;;
 
 let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
+  let check_axis_size replicas =
+    let actual = M.Parallel.axis_size () in
+    if replicas <> actual
+    then
+      raise_s
+        [%message "Unexpected replica count" ~expected:(replicas : int) (actual : int)]
+  in
   match t with
   | Axis_index -> M.Parallel.axis_index ()
   | Psum x -> M.Parallel.psum x
   | Pmean x -> M.Parallel.pmean x
+  | All_gather { value; replicas } ->
+    check_axis_size replicas;
+    M.Parallel.all_gather value
+  | Psum_scatter { value; replicas } ->
+    check_axis_size replicas;
+    M.Parallel.psum_scatter value
   | Unary (kind, a) ->
     let f =
       match kind with
@@ -320,6 +346,10 @@ let to_string t ~f =
   | Axis_index -> "axis_index"
   | Psum x -> [%string "psum %{f x}"]
   | Pmean x -> [%string "pmean %{f x}"]
+  | All_gather { value; replicas } ->
+    [%string "all_gather %{f value} replicas=%{replicas#Int}"]
+  | Psum_scatter { value; replicas } ->
+    [%string "psum_scatter %{f value} replicas=%{replicas#Int}"]
   | Online_log_softmax x -> [%string "online_log_softmax %{f x}"]
   | Random_bits { key; dims } -> [%string "random_bits %{f key} dims=[%{ints dims}]"]
   | Argsort { value; dim; descending } ->
@@ -406,6 +436,8 @@ let index_bound t ~dims =
   | Axis_index
   | Psum _
   | Pmean _
+  | All_gather _
+  | Psum_scatter _
   | Online_log_softmax _
   | Fused_attention _
   | Fused_layer_norm _
@@ -499,6 +531,21 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   | Axis_index -> Ok { Shape.dims = [::]; type_ = T Int64 }
   | Psum x -> Or_error.map (require_numeric x.type_) ~f:(fun () -> x)
   | Pmean x -> Or_error.map (require_float x.type_) ~f:(fun () -> x)
+  | (All_gather { replicas; _ } | Psum_scatter { replicas; _ }) when replicas < 1 ->
+    Or_error.error_s [%message "Expected at least one replica" (replicas : int)]
+  | All_gather { value; replicas } ->
+    Ok { value with dims = Iarray.append [: replicas :] value.dims }
+  | Psum_scatter { value; replicas } ->
+    if Iarray.is_empty value.dims || value.dims.:(0) <> replicas
+    then
+      Or_error.error_s
+        [%message
+          "psum_scatter: expected one leading row per replica"
+            (replicas : int)
+            ~dims:(value.dims : int iarray)]
+    else
+      Or_error.map (require_numeric value.type_) ~f:(fun () ->
+        { value with dims = Iarray.subo value.dims ~pos:1 })
   | Online_log_softmax input ->
     (* The CUDA grid has one program per row. Its base pointer uses a 64-bit offset. The
        signed 32-bit column loop increments by 4096 on the final iteration, even for a
@@ -859,6 +906,7 @@ module Make_operators (M : sig
     type t [@@deriving sexp_of]
 
     val of_float : type_:Type.Precision.t -> float -> t
+    val axis_size : unit -> int
     val indices : int iarray -> t
     val eval : t op -> t
     val shape : t -> Shape.t
@@ -904,9 +952,16 @@ module Make_operators (M : sig
   let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
 
   module Parallel = struct
+    let axis_size = M.axis_size
     let axis_index () = eval Axis_index
     let psum x = with_float32_intermediates x ~f:(fun x -> eval (Psum x))
     let pmean x = with_float32_intermediates x ~f:(fun x -> eval (Pmean x))
+    let all_gather value = eval (All_gather { value; replicas = axis_size () })
+
+    let psum_scatter x =
+      with_float32_intermediates x ~f:(fun value ->
+        eval (Psum_scatter { value; replicas = axis_size () }))
+    ;;
   end
 
   module For_backend = struct

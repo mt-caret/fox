@@ -848,3 +848,11 @@ let%expect_test "Bfloat16 comparisons order negative values and NaN as floats" =
   show x ~f:(fun x -> Value.eq x x);
   [%expect {| (Tensor (true true true false) (dims (4)) (type_ Bool)) |}]
 ;;
+
+let%expect_test "gather and scatter preserve empty row shapes on all three backends" =
+  let x = Tensor.of_list Float32 [] in
+  show ~f:Fox.Parallel.all_gather x;
+  [%expect {| (Tensor ((dims (1 0))) (dims (1 0)) (type_ Float32)) |}];
+  show ~f:Fox.Parallel.psum_scatter (Tensor.reshape x ~dims:[: 1; 0 :]);
+  [%expect {| (Tensor ((dims (0))) (dims (0)) (type_ Float32)) |}]
+;;

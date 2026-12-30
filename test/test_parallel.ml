@@ -99,3 +99,30 @@ let%expect_test "remat keeps forward reductions and only communicates their adjo
      (backward (Pmean ())))
     |}]
 ;;
+
+let%expect_test "outside pmap, gather inserts a singleton axis and scatter removes it" =
+  let%fox exchange (x : (Value.t[@shape [ n ]]))
+    : rows:(Value.t[@shape [ 1; n ]]) * row:(Value.t[@shape [ n ]])
+    =
+    let rows = Fox.Parallel.all_gather x in
+    ~rows, ~row:(Fox.Parallel.psum_scatter rows)
+  in
+  let x = Value.indices [: 3; 4 :] in
+  let show (~rows, ~row) = print_s [%message (rows : Value.t) (row : Value.t)] in
+  show (eval ~f:(fun () -> (exchange [@fox]) x));
+  [%expect
+    {|
+    ((rows (Tensor ((3 4)) (dims (1 2)) (type_ Int64)))
+     (row (Tensor (3 4) (dims (2)) (type_ Int64))))
+    |}];
+  show (Fox.jit ~result:`Host exchange x);
+  [%expect
+    {|
+    ((rows (Tensor ((3 4)) (dims (1 2)) (type_ Int64)))
+     (row (Tensor (3 4) (dims (2)) (type_ Int64))))
+    |}];
+  require_does_raise (fun () ->
+    eval ~f:(fun () -> Fox.Parallel.psum_scatter (Value.of_float 1.)));
+  [%expect
+    {| ("psum_scatter: expected one leading row per replica" (replicas 1) (dims ())) |}]
+;;

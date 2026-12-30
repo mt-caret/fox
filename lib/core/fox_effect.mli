@@ -9,6 +9,12 @@ type _ Effect.t += Op : Value0.t Op.t -> Value0.t t
 val handle : f:(unit -> 'a) -> handle:(Value0.t Op.t -> Value0.t) -> 'a
 
 module Private : sig
+  (** Supply [pmap]'s static global replica count while tracing [f]. Outside
+      [with_axis_size] the count is one. *)
+  val with_axis_size : replicas:int -> f:(unit -> 'a) -> 'a
+
+  val axis_size : unit -> int
+
   (** Attach a linearization to a composite unary function. Ordinary handlers evaluate
       [primal] with their usual primitive operations. [tangent] receives both the original
       input and the computed primal. It must be linear in the input tangent so the

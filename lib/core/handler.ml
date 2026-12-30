@@ -421,6 +421,10 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
              the incoming cotangents across the same replicas. *)
           | Psum (Var var) -> accum_gradient ~ct_env var (Value.Parallel.psum cotangent)
           | Pmean (Var var) -> accum_gradient ~ct_env var (Value.Parallel.pmean cotangent)
+          | All_gather { value = Var var; replicas = _ } ->
+            accum_gradient ~ct_env var (Value.Parallel.psum_scatter cotangent)
+          | Psum_scatter { value = Var var; replicas = _ } ->
+            accum_gradient ~ct_env var (Value.Parallel.all_gather cotangent)
           | Transpose (Var var) -> accum_gradient ~ct_env var (Value.transpose cotangent)
           | Permute { value = Var var; axes } ->
             Value.permute cotangent ~axes:(Op.inverse_permutation_exn axes)
@@ -509,6 +513,8 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
           | Axis_index
           | Psum _
           | Pmean _
+          | All_gather _
+          | Psum_scatter _
           | Online_log_softmax _
           | Fused_attention _
           | Fused_layer_norm _

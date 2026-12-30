@@ -138,6 +138,7 @@ include Op.Make_operators (struct
     let of_float ~type_ x = of_float ~type_ x
     let indices = indices
     let eval op = Effect.perform (Fox_effect.Op op)
+    let axis_size = Fox_effect.Private.axis_size
     let shape = shape
   end)
 

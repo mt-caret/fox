@@ -164,7 +164,7 @@ val jit_uncurried
     The outer array is separate from the tensor axes. The result has one entry per local
     device in the same order.
 
-    Use [Parallel.psum], [Parallel.pmean] and [Parallel.axis_index] in the function to
+    Use [Parallel] operations such as [psum], [pmean] and [all_gather] in the function to
     communicate across all replicas. In a training step, compute a local gradient, average
     it with [Parallel.pmean], then update the weights. All processes must run the same
     computations in the same order.
