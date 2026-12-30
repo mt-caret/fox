@@ -501,7 +501,18 @@ let%fox sampled_logits
   let select rows = Value.gather rows ~dim:0 ~indices:classes in
   let bias = Option.map params.auxiliary.bias ~f:(fun b -> select b.head) in
   let weight = select params.auxiliary.head in
-  (linear ~bf16:config.bf16 [@fox]) ?bias ~weight x |> (cap [@fox])
+  (linear ~bf16:config.bf16 [@fox]) ?bias ~weight x
+;;
+
+let%fox raw_logits
+  ~(config : (Config.t[@static]))
+  (params : t)
+  (inputs : (Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape [ batch; time; vocabulary ]])
+  =
+  let x = (features ~config [@fox]) params inputs in
+  let bias = Option.map params.auxiliary.bias ~f:(fun b -> b.head) in
+  (linear ~bf16:config.bf16 [@fox]) ?bias ~weight:params.auxiliary.head x
 ;;
 
 let%fox forward
@@ -510,26 +521,42 @@ let%fox forward
   (inputs : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape [ batch; time; vocabulary ]])
   =
-  let x = (features ~config [@fox]) params inputs in
-  let bias = Option.map params.auxiliary.bias ~f:(fun b -> b.head) in
-  (linear ~bf16:config.bf16 [@fox]) ?bias ~weight:params.auxiliary.head x |> (cap [@fox])
+  (raw_logits ~config [@fox]) params inputs |> (cap [@fox])
 ;;
 
 let%fox loss
   ~(config : (Config.t[@static]))
   ?(classes : (Value.t[@shape [ selected ]]) option)
+  ?(prediction : (Value.t[@shape [ 3 ]]) option)
   (params : t)
   ~(inputs : (Value.t[@shape [ batch; time ]]))
   ~(targets : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape []])
   =
-  let logits =
+  let raw =
     match classes with
-    | None -> (forward ~config [@fox]) params inputs
+    | None -> (raw_logits ~config [@fox]) params inputs
     | Some classes -> (sampled_logits ~config [@fox]) ~classes params inputs
   in
-  match config.online_loss with
-  | true ->
-    (Fox_loss.Sparse.online_cross_entropy () [@fox]) ~targets (Value.cast logits Bfloat16)
-  | false -> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits
+  let logits =
+    match config.online_loss with
+    | true -> raw
+    | false -> (cap [@fox]) raw
+  in
+  match prediction with
+  | None ->
+    (match config.online_loss with
+     | true ->
+       (Fox_loss.Sparse.online_cross_entropy ~soft_cap:15. () [@fox]) ~targets logits
+     | false -> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits)
+  | Some schedule ->
+    let ~labels, ~weights = (Prediction.align [@fox]) ~inputs ~targets ~schedule in
+    let soft_cap = Option.some_if config.online_loss 15. in
+    (Fox_loss.Sparse.weighted_cross_entropy
+       ~online:config.online_loss
+       ?soft_cap
+       () [@fox])
+      ~targets:labels
+      ~weights
+      logits
 ;;

@@ -1,4 +1,5 @@
 open! Core
+open! Ox
 open! Fox_core
 open! Expect_test_helpers_core
 
@@ -61,5 +62,55 @@ let%expect_test "mean squared error is reduced over every element" =
     {|
     ((loss (Tensor 2.5 Float))
      (gradient (Tensor (-1 2) (dims (2)) (type_ Float))))
+    |}]
+;;
+
+let%expect_test "the online loss soft cap stays bounded past Float32 square overflow" =
+  let x =
+    [ -1e30; -20.; 0.; 20.; 1e30 ]
+    |> List.map ~f:Bfloat16.of_float
+    |> Tensor.of_list Bfloat16
+    |> Value.of_tensor
+  in
+  let%fox cap (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    Value.For_backend.soft_cap x ~limit:15. ~part:`Value
+  in
+  let%fox total (x : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+    Value.cast ((cap [@fox]) x) Float32 |> Value.sum
+  in
+  let%fox slopes (x : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+    Value.cast ((Fox.grad total [@fox]) x) Float32 |> Value.sum
+  in
+  let show y = print_s [%sexp (Value.to_tensor_exn y : Tensor.t)] in
+  show (Fox.jit ~result:`Host cap x);
+  [%expect {| (-15 -12 0 12 15) |}];
+  show (Fox.jit ~result:`Host (Fox.grad total) x);
+  [%expect {| (0 0.215820312 1 0.215820312 0) |}];
+  show (Fox.jit ~result:`Host (Fox.grad slopes) x);
+  [%expect {| (0 0.0207519531 -0 -0.0207519531 -0) |}]
+;;
+
+let%expect_test "weighted labels can repeat within a row and need not sum to one" =
+  let targets =
+    Tensor.indices [: 0; 2; 0; 1; 1; 2 :]
+    |> Tensor.reshape ~dims:[: 2; 3 :]
+    |> Value.of_tensor
+  in
+  let weights =
+    Tensor.of_list2_exn Float32 [ [ 1.s; 0.5s; 0.25s ]; [ 1.s; 0.5s; 0.s ] ]
+    |> Value.of_tensor
+  in
+  let%fox objective (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+    (Fox_loss.Sparse.weighted_cross_entropy () [@fox]) ~targets ~weights x
+  in
+  let x = Tensor.init Float32 ~dims:[: 2; 3 :] ~f:(fun _ -> 0.s) |> Value.of_tensor in
+  let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) x in
+  print_s [%sexp (Value.to_float_exn value : float)];
+  [%expect {| 1.7852450609207153 |}];
+  print_s [%sexp (Value.to_tensor_exn gradient : Tensor.t)];
+  [%expect
+    {|
+    ((-0.333333343 0.291666657 0.0416666493)
+     (0.249999985  -0.5        0.249999985))
     |}]
 ;;

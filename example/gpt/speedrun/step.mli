@@ -59,9 +59,12 @@ module Batch : sig
   type t [@@deriving fox]
 
   (** Prepare [count; batch; time + 1] windows for a scan. When [classes] is supplied,
-      draw a separate set for each slice and replica. [first_microbatch] starts at 1. *)
+      draw a separate set for each slice and replica. [first_microbatch] counts from 1
+      across all updates. Prediction weights depend on the optimizer update [step]. *)
   val stack
-    :  vocabulary:int
+    :  step:int
+    -> mtp_schedule_steps:int option
+    -> vocabulary:int
     -> classes:int option
     -> replica:int
     -> replicas:int

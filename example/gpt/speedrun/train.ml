@@ -36,6 +36,7 @@ let run
   ~context
   ~steps
   ~schedule_steps
+  ~mtp_schedule_steps
   ~gap
   ~validation
   ~seed
@@ -85,6 +86,8 @@ let run
       ~sampled_updates
       ~stages:sampled_stages
   in
+  Option.iter mtp_schedule_steps ~f:(fun n ->
+    if n <= 0 then invalid_arg "Expected positive -mtp-schedule-steps");
   let gap = choose gap ~small:2 ~reference:250 in
   let validation =
     Option.value_or_thunk validation ~default:(fun () ->
@@ -190,6 +193,8 @@ let run
     optimizer_name
     record_rates
     bias;
+  Option.iter mtp_schedule_steps ~f:(fun steps ->
+    printf "mtp_schedule_steps=%d\n%!" steps);
   let state =
     let params = Model.create ~config ~seed ~bias in
     let parameters =
@@ -273,6 +278,8 @@ let run
               |> Value.to_tensor_exn
               |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
               |> Step.Batch.stack
+                   ~step
+                   ~mtp_schedule_steps
                    ~replica
                    ~replicas:devices
                    ~vocabulary:config.vocabulary
@@ -375,6 +382,11 @@ let command =
      and steps = flag "-steps" (optional int) ~doc:"N Number of updates"
      and schedule_steps =
        flag "-schedule-steps" (optional int) ~doc:"N Total updates for rate decay"
+     and mtp_schedule_steps =
+       flag
+         "-mtp-schedule-steps"
+         (optional int)
+         ~doc:"N Enable early multi-token prediction over an N-update schedule"
      and gap = flag "-gap" (optional int) ~doc:"N Updates per validation"
      and validation =
        flag "-validation" (optional int) ~doc:"N Global microbatches to score"
@@ -402,6 +414,7 @@ let command =
          ~context
          ~steps
          ~schedule_steps
+         ~mtp_schedule_steps
          ~gap
          ~validation
          ~seed

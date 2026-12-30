@@ -189,27 +189,41 @@ module Batch = struct
 
   type t =
     { windows : Value.t [@shape [ batch; window ]]
+    ; prediction :
+        (Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Const 3 ])])
     ; candidates :
         (Candidate_set.t option
         [@fox.spec Fox.Spec.option (Fox.Spec.tree (module Candidate_set))])
     }
   [@@deriving fox]
 
-  let stack ~vocabulary ~classes ~replica ~replicas ~first_microbatch windows =
+  let stack
+    ~step
+    ~mtp_schedule_steps
+    ~vocabulary
+    ~classes
+    ~replica
+    ~replicas
+    ~first_microbatch
+    windows
+    =
+    let count = (Tensor.dims windows).:(0) in
+    let prediction =
+      Option.map mtp_schedule_steps ~f:(fun steps ->
+        Prediction.schedule ~step ~steps ~count)
+    in
     let candidates =
       Option.map classes ~f:(fun classes ->
         let slices =
-          Iarray.init
-            (Tensor.dims windows).:(0)
-            ~f:(fun i ->
-              let rows = Tensor.left_slice windows ~indices:[: i :] |> Value.of_tensor in
-              Candidate_set.create
-                ~vocabulary
-                ~classes
-                ~replica
-                ~replicas
-                ~step:(first_microbatch + i)
-                rows)
+          Iarray.init count ~f:(fun i ->
+            let rows = Tensor.left_slice windows ~indices:[: i :] |> Value.of_tensor in
+            Candidate_set.create
+              ~vocabulary
+              ~classes
+              ~replica
+              ~replicas
+              ~step:(first_microbatch + i)
+              rows)
         in
         let stack f =
           Iarray.map slices ~f:(fun s -> Value.to_tensor_exn (f s))
@@ -220,7 +234,7 @@ module Batch = struct
         ; targets = stack (fun s -> s.targets)
         })
     in
-    { windows = Value.of_tensor windows; candidates }
+    { windows = Value.of_tensor windows; candidates; prediction }
   ;;
 end
 
@@ -232,11 +246,18 @@ let%fox accumulate
   : carry:State.t * output:unit
   =
   let%fox objective (params : Model.t) : (Value.t[@shape []]) =
-    (match input.candidates with
-     | None -> (evaluate ~config [@fox]) params input.windows
-     | Some { ids = classes; targets } ->
-       let ~ids:inputs, ~targets:_ = (Gpt.Gpt_inputs.tokens [@fox]) input.windows in
-       (Model.loss ~config [@fox]) ~classes params ~inputs ~targets)
+    let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) input.windows in
+    let ~classes, ~targets =
+      match input.candidates with
+      | None -> ~classes:None, ~targets
+      | Some { ids; targets } -> ~classes:(Some ids), ~targets
+    in
+    (Model.loss ~config [@fox])
+      ?classes
+      ?prediction:input.prediction
+      params
+      ~inputs
+      ~targets
     |> fun x -> Value.scale x (1. /. Float.of_int count)
   in
   let ~value, ~gradient = (Fox.grad_and_value objective [@fox]) carry.params in
