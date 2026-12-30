@@ -1,0 +1,22 @@
+(executable
+ (name worker)
+ (modules worker)
+ (libraries core fox fox_core fox_jit openxla ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(library
+ (name distributed_test)
+ (modules distributed_test)
+ (inline_tests
+  (enabled_if
+   (= %{env:FOX_TEST_MULTI_GPU=0} 1))
+  (deps
+   worker.exe
+   (env_var OPENXLA_LIBRARY)
+   (env_var OPENXLA_GPU_PLUGIN)
+   (env_var CUDA_VISIBLE_DEVICES)
+   (env_var FOX_TEST_MULTI_GPU)))
+ (libraries core unix ox)
+ (preprocess
+  (pps ppx_jane)))

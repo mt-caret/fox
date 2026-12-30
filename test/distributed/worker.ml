@@ -1,0 +1,41 @@
+open! Core
+open! Ox
+open! Fox_core
+module Client = Openxla.Client
+
+let%fox gather ~(table : (Value.t[@shape [ rows ]])) ~(indices : (Value.t[@shape [ n ]]))
+  : (Value.t[@shape [ n ]])
+  =
+  Value.gather table ~dim:0 ~indices |> Fox.Parallel.psum
+;;
+
+let () =
+  let client = Client.distributed_gpus_from_env ~devices:[: 0 :] () in
+  let rank = Client.process_index client in
+  let run =
+    Fox.pmap ~client ~result:`Host ~donate:(fun (~table, ~indices:_) -> [ table ]) gather
+  in
+  let table () =
+    let x = Float.of_int rank in
+    Tensor.of_list Float [ 10. +. x; 20. +. x ]
+    |> Value.of_tensor
+    |> Fox_jit.device_put ~client
+  in
+  let first = table () in
+  (* Only rank one has a bad index. Both workers need to observe it in the same call, then
+     enter the next collective together. *)
+  let invalid =
+    Or_error.try_with (fun () ->
+      run [: ~table:first, ~indices:(Value.indices [: 2 * rank :]) :])
+  in
+  let first_owner = Or_error.try_with (fun () -> Fox_jit.block_until_ready first) in
+  let recovered = run [: ~table:(table ()), ~indices:(Value.indices [: rank :]) :] in
+  Client.shutdown client;
+  [%message
+    (rank : int)
+      (invalid : Value.t iarray Or_error.t)
+      (first_owner : unit Or_error.t)
+      (recovered : Value.t iarray)]
+  |> Sexp.to_string
+  |> print_endline
+;;
