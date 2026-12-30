@@ -213,6 +213,18 @@ module Typed = struct
       t
     ;;
 
+    let[@inline always] init_rows ~rows ~columns ~f =
+      let t = create_uninitialized S.type_ [| rows; columns |] in
+      let flat = S.flat t in
+      for row = 0 to rows - 1 do
+        let at = f ~row in
+        for column = 0 to columns - 1 do
+          S.set flat ((row * columns) + column) (at ~column)
+        done
+      done;
+      t
+    ;;
+
     let of_iarray (a : elt iarray) =
       init_flat ~dims:[: Iarray.length a :] ~f:(fun i -> a.:(i))
     ;;

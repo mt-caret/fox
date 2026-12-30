@@ -82,18 +82,24 @@ let batch ?(replicas = 1) ?(replica = 0) t ~split ~batch_size ~context ~seed ~st
   for _ = 1 to replica * local_size do
     ignore (draw () : int)
   done;
-  let starts = Iarray.init local_size ~f:(fun _ -> draw ()) in
   let data = tokens t split in
   let width = context + 1 in
-  Tensor.Typed.I64.init_flat ~dims:[: local_size; width :] ~f:(fun i ->
-    let pos = starts.:(i / width) + (i % width) in
-    let id = Bigstring.get_uint16_le data ~pos:(2 * pos) in
-    if id > 50_256
-    then
-      raise_s
-        [%message
-          "Invalid GPT-2 token" (split : [ `Train | `Validation ]) (pos : int) (id : int)];
-    I64.of_int id)
+  (* Fill contiguous rows directly so that decoding a token needs no division or
+     remainder. *)
+  Tensor.Typed.I64.init_rows ~rows:local_size ~columns:width ~f:(fun ~row:_ ->
+    let start = draw () in
+    fun ~column ->
+      let pos = start + column in
+      let id = Bigstring.get_uint16_le data ~pos:(2 * pos) in
+      if id > 50_256
+      then
+        raise_s
+          [%message
+            "Invalid GPT-2 token"
+              (split : [ `Train | `Validation ])
+              (pos : int)
+              (id : int)];
+      I64.of_int id)
   |> Value.of_typed_tensor
 ;;
 
@@ -215,6 +221,40 @@ module%test _ = struct
       |}];
     print_s [%message (window `Validation : Value.t)];
     [%expect {| ("window `Validation" (Tensor ((1 256)) (dims (1 2)) (type_ Int64))) |}]
+  ;;
+
+  let%expect_test "later shards preserve the draw order and include every row's target" =
+    let tokens first =
+      let data = Bigstring.create 64 in
+      for i = 0 to 31 do
+        Bigstring.set_uint16_le_exn data ~pos:(2 * i) (first + i)
+      done;
+      Bigstring.to_string data
+    in
+    let t = with_tokens ~train:(tokens 256) ~validation:(tokens 4096) ~f:load_tokens in
+    let sample split =
+      batch t ~replicas:4 ~replica:3 ~split ~batch_size:12 ~context:3 ~seed:1337 ~step:41
+    in
+    print_s [%sexp (sample `Train : Value.t)];
+    [%expect
+      {|
+      (Tensor
+        ((273 274 275 276)
+         (271 272 273 274)
+         (269 270 271 272))
+        (dims (3 4))
+        (type_ Int64))
+      |}];
+    print_s [%sexp (sample `Validation : Value.t)];
+    [%expect
+      {|
+      (Tensor
+        ((4120 4121 4122 4123)
+         (4115 4116 4117 4118)
+         (4109 4110 4111 4112))
+        (dims (3 4))
+        (type_ Int64))
+      |}]
   ;;
 
   let%expect_test "reject incomplete tokens at load and padding IDs when sampled" =

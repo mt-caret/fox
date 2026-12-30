@@ -62,10 +62,9 @@ let generation_input t text =
 let batch_size = 8
 
 let batch t ~start =
-  let offsets = Iarray.init batch_size ~f:start in
-  let width = Model.context + 1 in
-  Tensor.Typed.I64.init_flat ~dims:[: batch_size; width :] ~f:(fun i ->
-    I64.of_int t.ids.(offsets.:(i / width) + (i % width)))
+  Tensor.Typed.I64.init_rows ~rows:batch_size ~columns:(Model.context + 1) ~f:(fun ~row ->
+    let offset = start row in
+    fun ~column -> I64.of_int t.ids.(offset + column))
   |> Value.of_typed_tensor
 ;;
 
