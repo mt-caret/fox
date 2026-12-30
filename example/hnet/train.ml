@@ -264,7 +264,7 @@ let command =
     flag
       "-model"
       (optional_with_default "hnet" string)
-      ~doc:"NAME hnet, transformer-outer or flat"
+      ~doc:"NAME hnet, transformer-outer, flat or flat-narrow"
   and layers =
     flag "-layers" (optional int) ~doc:"N Override main Transformer layer count"
   and context = flag "-context" (optional_with_default 128 int) ~doc:"N Bytes per row"
@@ -317,11 +317,18 @@ let command =
       | "large" -> large
       | _ -> invalid_arg "Unknown -profile"
     in
-    let architecture =
+    let config =
       match model with
-      | "hnet" -> Hnet
-      | "transformer-outer" -> Transformer_outer
-      | "flat" -> Flat
+      | "hnet" -> config
+      | "transformer-outer" -> { config with architecture = Transformer_outer }
+      | "flat" -> { config with architecture = Flat }
+      | "flat-narrow" ->
+        (* Use the same width and head depth as the optional outer Transformer. *)
+        { config with
+          architecture = Flat
+        ; width = config.outer_width
+        ; heads = config.outer_width / config.depth
+        }
       | _ -> invalid_arg "Unknown -model"
     in
     let products : Layers.products =
@@ -332,14 +339,12 @@ let command =
     in
     if fused_attention && not (cuda && (bf16 || bf16_products))
     then invalid_arg "-fused-attention requires -cuda and either -bf16 or -bf16-products";
-    (match architecture with
+    (match config.architecture with
      | Flat when bucket <> 0 || capacity <> 0 ->
        invalid_arg "A flat model has no chunk buckets"
      | _ -> ());
     let layers = Option.value layers ~default:config.layers in
-    let config =
-      { config with architecture; layers; target; products; fused_attention }
-    in
+    let config = { config with layers; target; products; fused_attention } in
     train
       ~config
       ~cuda

@@ -40,9 +40,15 @@ opam exec -- dune exec example/hnet/train.exe -- \
   -learning-rate 0.0006 -seed 1337 -capacity 160
 ```
 
-Replace `-capacity 160` with `-model flat -layers 11` for the 19.67M
-parameter Transformer. Both predict the same 256 classes. Training
-samples windows with replacement from the first 90% of the file.
+For a flat Transformer, replace `-capacity 160` with one of the following.
+
+| Arguments | Layers | Width | Heads | Parameters | Match |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `-model flat -layers 11` | 11 | 384 | 6 | 19.67M | Parameter count |
+| `-model flat-narrow` | 10 | 256 | 4 | 8.04M | Approximate matrix arithmetic |
+
+All three models predict the same 256 classes. Training samples windows
+with replacement from the first 90% of the file.
 Validation uses fixed, evenly spaced windows with disjoint targets in
 the final 10%. The split is by byte and can fall inside a document.
 
@@ -54,6 +60,29 @@ per chunk (default 6). AdamW uses global gradient clipping at 1,
 10% warmup and cosine decay to 10% of the peak rate. The outer stages
 use the learning-rate multiplier from Appendix C. These short runs
 use a different schedule and corpus from the paper.
+
+### Estimating matrix arithmetic
+
+The [paper's Table 1](https://arxiv.org/pdf/2507.07955#page=11)
+uses narrower byte baselines to match compute. At context 512 the
+narrow model uses about 55.7M matrix multiply/add FLOPs per byte
+including training, compared with 130.4M for the wider flat model.
+H-Net uses about 55.6M if 6% of updates need the full 512 slots and
+the rest fit in 160. The actual fraction depends on the data and
+learned boundaries.
+
+For a Transformer layer with width `d`, hidden width `h` and sequence
+length `s`, count `4*d² + 3*d*h + d*(s+1)` multiply-adds per position.
+This covers attention projections, the gated MLP and ideal causal
+attention. Count two FLOPs per multiply-add and three products for a
+differentiated matrix multiply. Include the byte classifier.
+
+For medium H-Net, multiply the ten inner layers' cost by `s/512`.
+The four Mamba-2 layers, router, skip projection and classifier add
+2,320,128 multiply-adds per byte before differentiation. Planning adds
+another 1,159,936 in the forward pass only. These estimates exclude
+elementwise work, sorting, optimizer updates, recomputation within
+kernels and transfers. Use the measured times to compare GPU cost.
 
 ## Dense product precision
 
