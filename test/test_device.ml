@@ -815,6 +815,50 @@ let%expect_test "proved sort, top-k and argmax ranges avoid scalar downloads" =
   [%expect {| ((downloads 0) (result (Tensor (3) (dims (1)) (type_ Float)))) |}]
 ;;
 
+let%expect_test "gathered indices can inherit the range of a common source" =
+  let%fox lookup ~(positions : (Value.t[@shape [ 2 ]])) (table : (Value.t[@shape [ 3 ]]))
+    : (Value.t[@shape [ 4 ]])
+    =
+    let first =
+      Value.slice table ~dim:0 ~start:0 ~stop:1 |> Value.broadcast ~dims:[: 2 :]
+    in
+    let selected = Value.gather table ~dim:0 ~indices:positions in
+    let indices = Value.concat [ first; selected ] ~dim:0 in
+    Value.gather (vector [ 10.; 20. ]) ~dim:0 ~indices
+  in
+  let transfers = Transfers.create () in
+  let run = Fox.jit ~transfers lookup in
+  let show ~table ~positions =
+    let before = Transfers.downloads transfers in
+    let result = run ~positions:(Value.indices positions) (Value.indices table) in
+    let checks = Transfers.downloads transfers - before in
+    print_s [%message (checks : int) (result : Value.t)];
+    Fox_jit.release result
+  in
+  show ~table:[: 1; 0; 1 :] ~positions:[: 1; 0 :];
+  [%expect {| ((checks 0) (result (Tensor (20 20 10 20) (dims (4)) (type_ Float)))) |}];
+  (* The third row is out of range, but no selected entry reads it. *)
+  show ~table:[: 1; 0; 2 :] ~positions:[: 1; 0 :];
+  [%expect {| ((checks 1) (result (Tensor (20 20 10 20) (dims (4)) (type_ Float)))) |}];
+  require_does_raise (fun () -> show ~table:[: 1; 0; 2 :] ~positions:[: 1; 2 :]);
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  show ~table:[: 0; 1; 1 :] ~positions:[: 0; 2 :];
+  [%expect {| ((checks 0) (result (Tensor (10 10 10 20) (dims (4)) (type_ Float)))) |}]
+;;
+
+let%expect_test "concatenating a second source cannot inherit the first one's range" =
+  let%fox lookup ~(left : (Value.t[@shape [ 1 ]])) ~(right : (Value.t[@shape [ 1 ]]))
+    : (Value.t[@shape [ 2 ]])
+    =
+    let indices = Value.concat [ left; right ] ~dim:0 in
+    Value.gather (vector [ 10.; 20. ]) ~dim:0 ~indices
+  in
+  let run = Fox.jit ~result:`Host lookup in
+  require_does_raise (fun () ->
+    run ~left:(Value.indices [: 0 :]) ~right:(Value.indices [: 9 :]));
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}]
+;;
+
 let%expect_test "a smaller consumer axis still checks computed indices on cache hits" =
   let table = vector [ 10.; 20. ] in
   let check_range indices =
