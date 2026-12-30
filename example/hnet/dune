@@ -1,7 +1,16 @@
 (library
  (name hnet)
- (modules chunking layers mamba2 ssd test_chunking test_ssd)
- (libraries core expect_test_helpers_core fox fox_core fox_nn ox)
+ (modules
+  chunking
+  layers
+  mamba2
+  ssd
+  network
+  transformer
+  test_chunking
+  test_ssd
+  test_network)
+ (libraries core expect_test_helpers_core fox fox_core fox_nn fox_loss ox)
  (inline_tests)
  (preprocess
   (pps ppx_jane ppx_fox)))

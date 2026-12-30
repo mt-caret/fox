@@ -1,0 +1,79 @@
+open! Core
+open! Ox
+open! Fox_core
+
+let config = Network.Config.tiny
+let model = Network.create ~config ~seed:123
+
+let window =
+  Tensor.indices
+    [: 1; 10; 3; 9; 5; 4; 3; 1; 9; 9; 5; 3; 4; 3; 9; 1; 10; 3; 5; 5; 4; 9; 4; 5 :]
+  |> Tensor.reshape ~dims:[: 2; 12 :]
+  |> Value.of_tensor
+;;
+
+let slice x ~start ~stop = eval ~f:(fun () -> Value.slice x ~dim:1 ~start ~stop)
+let tokens = slice window ~start:0 ~stop:11
+let targets = slice window ~start:1 ~stop:12
+let plan = Fox.jit ~result:`Host (Network.plan ~config)
+let rounded x = Float.round_decimal x ~decimal_digits:5
+
+let norm model =
+  let squares = ref 0. in
+  Network.tree_of_t model
+  |> Value_tree.flatten
+  |> List.iter ~f:(fun x ->
+    Tensor.Typed.iter (Value.to_typed_tensor_exn Float32 x) ~f:(fun x ->
+      let x = Float32.to_float x in
+      squares := !squares +. (x *. x)));
+  Float.sqrt !squares |> rounded
+;;
+
+(* The reference values use a separate serial torch.autograd recurrence and separate
+   ragged inner sequences. The optimized path uses seven slots for eleven input bytes,
+   spanning two state-space blocks per row. *)
+let%expect_test "a compact byte model and its end-to-end gradient" =
+  let ~boundaries, ~required = plan model.outer tokens in
+  let slots = Value.to_i64_exn required |> I64.to_int_exn in
+  print_s [%message (boundaries : Value.t) (slots : int)];
+  [%expect
+    {|
+    ((boundaries
+      (Tensor
+       ((true false false true true false true true true false true)
+        (true true true true false false true false false true true))
+       (dims (2 11)) (type_ Bool)))
+     (slots 7))
+    |}];
+  let%fox objective (weights : Network.t) : (Value.t[@shape []]) =
+    let ~logits, ~ratio, ~fraction:_ =
+      (Network.forward ~config ~slots [@fox]) ~boundaries weights tokens
+    in
+    let loss = (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits in
+    Value.add loss (Value.scale ratio 0.03)
+  in
+  let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) model in
+  let loss = Value.to_float_exn value |> rounded in
+  print_s [%message (loss : float) ~gradient_norm:(norm gradient : float)];
+  [%expect {| ((loss 5.58591) (gradient_norm 2.95117)) |}]
+;;
+
+let%expect_test "changing the future and the slot count preserves prefix logits" =
+  let ~boundaries, ~required = plan model.outer tokens in
+  let slots = Value.to_i64_exn required |> I64.to_int_exn in
+  let compact = Fox.jit ~result:`Host (Network.forward ~config ~slots) in
+  let ~logits, ~ratio:_, ~fraction:_ = compact ~boundaries model tokens in
+  let compare bytes =
+    let padded = Fox.jit ~result:`Host (Network.forward ~config ~slots:bytes) in
+    let prefix x = slice x ~start:0 ~stop:bytes in
+    let ~logits:expected, ~ratio:_, ~fraction:_ = padded model (prefix tokens) in
+    let same =
+      Tensor.allclose (Value.to_tensor_exn (prefix logits)) (Value.to_tensor_exn expected)
+    in
+    print_s [%message (bytes : int) (same : bool)]
+  in
+  compare 11;
+  [%expect {| ((bytes 11) (same true)) |}];
+  compare 5;
+  [%expect {| ((bytes 5) (same true)) |}]
+;;

@@ -34,3 +34,25 @@ let%fox norm
   =
   (Fox_nn.rms_norm ~eps:1e-5 () [@fox]) ~weight x
 ;;
+
+module Stack (Block : Treeable.S) = struct
+  module T = struct
+    type t = Block.t iarray
+
+    let tree_of_t blocks =
+      Iarray.mapi blocks ~f:(fun i block -> Int.to_string i, Block.tree_of_t block)
+      |> Iarray.to_list
+      |> String.Map.of_alist_exn
+      |> Value_tree.node
+    ;;
+
+    let t_of_tree tree =
+      Iarray.init (Value_tree.num_children_exn tree) ~f:(fun i ->
+        Value_tree.get_exn tree (Int.to_string i) |> Block.t_of_tree)
+    ;;
+  end
+
+  include T
+
+  let fox_spec = Fox.Spec.tree (module T)
+end

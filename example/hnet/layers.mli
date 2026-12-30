@@ -19,3 +19,10 @@ val%fox norm
   :  weight:(Value.t[@shape [ width ]])
   -> (Value.t[@shape prefix @ [ width ]])
   -> (Value.t[@shape prefix @ [ width ]])
+
+(** Parameter tree for a variable number of layers, stored in execution order. *)
+module Stack (Block : Treeable.S) : sig
+  include Treeable.S with type t = Block.t iarray
+
+  val fox_spec : t Fox.Spec.t
+end
