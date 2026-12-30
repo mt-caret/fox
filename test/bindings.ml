@@ -386,8 +386,17 @@ let half_precision client =
   let x = Op.parameter builder ~index:0 (Shape.create BF16 [| 2 |]) in
   let doubled = Op.add x (Op.constant_bf16_bits builder bits) in
   let half = Op.convert doubled F16 in
-  let program = Computation.tuple [| doubled; half; Op.convert half F32 |] in
-  let result = Executable.run (Executable.compile client program) [| input |] in
+  (* XLA's default CUDA optimizations can elide a narrowing conversion followed
+     immediately by a widening conversion. Exercise halfway cases. *)
+  let y = Op.parameter builder ~index:1 (Shape.create_iarray F32 [: 2 :]) in
+  let rounded = Op.convert (Op.convert y BF16) F32 in
+  let program =
+    Computation.tuple_iarray [: doubled; half; Op.convert half F32; rounded :]
+  in
+  let halfway = Buffer.of_bigarray client (f32 [| 1.00390625; 1.01171875 |]) in
+  let result =
+    Executable.run_iarray (Executable.compile client program) [: input; halfway :]
+  in
   assert (Poly.equal (Shape.element_type (Buffer.shape result.(1))) F16);
   let host = Buffer.to_bigarray result.(1) ~kind:float16 in
   let input16 = Buffer.of_bigarray client host in
@@ -399,6 +408,7 @@ let half_precision client =
   close f16.{0} 4.;
   close f16.{1} (-10.);
   check32 result.(2) [| 2.; -5. |];
+  check32 result.(3) [| 1.; 1.015625 |];
   let bits = array1_of_genarray (Buffer.to_bf16_bits result.(0)) in
   assert (bits.{0} = 0x4000 && bits.{1} = 0xc0a0);
   expect_error (fun () -> ignore (Buffer.to_bigarray result.(0) ~kind:int16_unsigned));

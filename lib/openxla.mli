@@ -585,6 +585,8 @@ module Op : sig
       computes log probabilities directly. *)
   val log_softmax : ?axis:int -> t -> t
 
+  (** Convert each element to the given type. Converting to a narrower floating-point type
+      and back preserves the intermediate rounding. *)
   val convert : t -> Element_type.t -> t
 
   (** Reinterpret each element as a value of the same bit width, preserving its bits. *)

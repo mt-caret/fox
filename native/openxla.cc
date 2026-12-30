@@ -1404,6 +1404,9 @@ int Compile(void* client, void* computation, int replicated, void** out) {
     const auto* program = static_cast<Computation*>(computation);
     TRY(shape, program->value.GetProgramShape());
     xla::CompileOptions options;
+    // Preserve explicit rounding when a value is widened again. With excess
+    // precision XLA can replace f32 -> bf16 -> f32 by the original f32.
+    options.env_option_overrides.emplace_back("xla_allow_excess_precision", false);
     // cuDNN handles only some ragged products. In particular the weight
     // gradient would expand to a dense [groups, rows, width] intermediate
     // on our CUDA toolchain. Allow Triton for these programs alone.
