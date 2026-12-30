@@ -19,6 +19,8 @@ let mean_and_release values =
 
 let run
   ~architecture
+  ~compact_mlps
+  ~compact_factor
   ~width
   ~tiny
   ~bias
@@ -85,6 +87,15 @@ let run
     | "seven" -> Model.Config.seven base
     | "mixed" -> Model.Config.mixed base
     | _ -> invalid_arg "Expected default, dense11, seven or mixed"
+  in
+  let config =
+    match compact_mlps, compact_factor with
+    | [], None -> config
+    | [], Some _ -> invalid_arg "Select a -compact-mlp before setting -compact-factor"
+    | _, _ ->
+      let positions = Iarray.of_list compact_mlps in
+      let factor = Option.value compact_factor ~default:1 in
+      { config with compact = Some { positions; factor } }
   in
   let batch = choose batch ~small:2 ~reference:64 in
   let count =
@@ -277,6 +288,11 @@ let run
       parameters
       width
       (width / config.depth);
+    Option.iter config.compact ~f:(fun { positions; factor } ->
+      printf
+        "compact_mlps=%s hidden=%d\n%!"
+        (Iarray.to_list positions |> List.map ~f:Int.to_string |> String.concat ~sep:",")
+        (factor * width));
     let init =
       Fox.pmap ~client (State.create ~optimizer ~lagged:(lagged && fp8_updates > 0))
     in
@@ -403,6 +419,18 @@ let command =
          "-architecture"
          (optional_with_default "default" string)
          ~doc:"NAME default, dense11, seven or mixed"
+     and compact_mlps =
+       flag
+         "-compact-mlp"
+         (listed int)
+         ~doc:
+           "I Use a smaller bias-free MLP at zero-based index I, repeat in increasing \
+            order"
+     and compact_factor =
+       flag
+         "-compact-factor"
+         (optional int)
+         ~doc:"N Hidden width of compact MLPs in multiples of residual width (1, 2 or 3)"
      and width =
        flag
          "-width"
@@ -415,14 +443,14 @@ let command =
        flag
          "-bias"
          no_arg
-         ~doc:" Train biases for all linear layers, including the output"
+         ~doc:" Train biases for attention, ordinary MLPs and the classifier"
      and fp8_head =
        flag "-fp8-head" (optional string) ~doc:"MODE ste or full for the classifier"
      and fp8_mlp =
        flag
          "-fp8-mlp"
          (optional string)
-         ~doc:"MODE ste or full for the feed-forward projections"
+         ~doc:"MODE ste or full for ordinary MLP projections"
      and fp8_updates =
        flag
          "-fp8-updates"
@@ -434,7 +462,7 @@ let command =
        flag
          "-fp8-lagged"
          no_arg
-         ~doc:" Scale each squared ReLU with the preceding optimizer update's peak"
+         ~doc:" Scale ordinary MLPs with the preceding optimizer update's peaks"
      and unbounded_down =
        flag
          "-fp8-unbounded-down"
@@ -506,6 +534,8 @@ let command =
      fun () ->
        run
          ~architecture
+         ~compact_mlps
+         ~compact_factor
          ~width
          ~tiny
          ~bias

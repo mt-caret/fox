@@ -365,3 +365,33 @@ For example, try `-architecture mixed -width 512` for four heads and
 This flag keeps Fox's optimizer and schedule unchanged. Compare validation
 loss on the same tokens at a fixed time budget. A smaller model can train
 on more tokens in that time and may need more updates to reach a given loss.
+
+## Compact feed-forward blocks
+
+Use repeated `-compact-mlp` flags to reduce the hidden width of selected
+MLPs. For example, this uses 512 hidden units in five MLPs and 2,048 in
+the other six. To try 1,024 units on the same five layers, set
+`-compact-factor 2`.
+
+```sh
+dune exec --profile release example/gpt/speedrun/train.exe -- \
+  -cuda -architecture mixed -width 512 -optimizer normuon12 -record-rates \
+  -compact-mlp 1 -compact-mlp 3 -compact-mlp 5 -compact-mlp 6 -compact-mlp 8 \
+  -compact-factor 1 -batch 16 -accumulation 2 -steps 400 -shards 1 \
+  -validation 4 -gap 25 -validation-f32
+```
+
+MLP indices are zero-based and must be in increasing order. The compact
+factor is a multiple of the residual width, either 1 (default), 2 or 3.
+Every token uses the same two projections in a block. Both matrices share
+one optimizer bank in `[hidden; width]` orientation. At the same seed, a
+compact expansion takes the first rows of its ordinary counterpart.
+Initialization of the other layers stays fixed.
+
+Compact blocks use squared ReLU and bias-free Bfloat16 products on the
+full model. The `-bias` and `-fp8-mlp` flags still apply to ordinary MLPs.
+The five positions follow the
+[modded-nanoGPT expert experiment](https://github.com/KellerJordan/modded-nanogpt/pull/393).
+That model routes tokens to one of eight 1,024-unit experts at residual
+width 768. Here a single dense MLP tests the cost of reducing active width
+without introducing routing.

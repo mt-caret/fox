@@ -109,6 +109,10 @@ module Variance = struct
     { attention : Value.t [@shape [ attention_projections; width ]]
     ; narrow :
         (Narrow.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Narrow))])
+    ; compact :
+        (Value.t option
+        [@fox.spec
+          Fox.Spec.option (Fox.Spec.tensor [ Var "compact_matrices"; Var "hidden" ])])
     ; up : Value.t [@shape [ layers; 4 * width ]]
     ; down : Value.t [@shape [ layers; 4 * width ]]
     }
@@ -126,6 +130,7 @@ module Variance = struct
     in
     { attention = init params.attention
     ; narrow
+    ; compact = Option.map params.compact ~f:init
     ; up = init params.up
     ; down = init params.down
     }
@@ -367,7 +372,9 @@ let%fox accumulate
   in
   let one = Value.of_float ~type_:Float32 1. in
   let zero =
-    Value.broadcast (Value.of_float ~type_:Float32 0.) ~dims:[: config.layers :]
+    Value.broadcast
+      (Value.of_float ~type_:Float32 0.)
+      ~dims:[: Model.Config.ordinary_count config :]
   in
   let ~value:(~loss:value, ~peaks), ~cotangent:gradient =
     (Fox.vjp objective [@fox]) carry.params ~cotangents:(~loss:one, ~peaks:zero)
@@ -407,6 +414,13 @@ let%fox matrices
   let ~weights:attention, ~velocity:attention_v = update (fun t -> t.attention) in
   let ~weights:up, ~velocity:up_v = update (fun t -> t.up) in
   let ~weights:down, ~velocity:down_v = update (fun t -> t.down) in
+  let ~weights:compact, ~velocity:compact_v =
+    match params.compact with
+    | None -> ~weights:None, ~velocity:None
+    | Some _ ->
+      let ~weights, ~velocity = update (fun t -> Option.value_exn t.compact) in
+      ~weights:(Some weights), ~velocity:(Some velocity)
+  in
   let ~weights:narrow, ~velocity:narrow_v =
     match params.narrow with
     | None -> ~weights:None, ~velocity:None
@@ -417,8 +431,13 @@ let%fox matrices
       ( ~weights:(Some { Matrices.Narrow.qkv; project })
       , ~velocity:(Some { Matrices.Narrow.qkv = qkv_v; project = project_v }) )
   in
-  ( ~params:{ attention; narrow; up; down }
-  , ~velocity:{ attention = attention_v; narrow = narrow_v; up = up_v; down = down_v } )
+  ( ~params:{ attention; narrow; compact; up; down }
+  , ~velocity:{ attention = attention_v
+              ; narrow = narrow_v
+              ; compact = compact_v
+              ; up = up_v
+              ; down = down_v
+              } )
 ;;
 
 let%fox normuon
@@ -455,6 +474,17 @@ let%fox normuon
   let ~weights:down, ~velocity:down_v, ~second_moment:down_s =
     update (fun t -> t.down) ~second_moment:variance.down
   in
+  let ~weights:compact, ~velocity:compact_v, ~second_moment:compact_s =
+    match variance.compact with
+    | None -> ~weights:None, ~velocity:None, ~second_moment:None
+    | Some second_moment ->
+      let ~weights, ~velocity, ~second_moment =
+        update (fun t -> Option.value_exn t.compact) ~second_moment
+      in
+      ( ~weights:(Some weights)
+      , ~velocity:(Some velocity)
+      , ~second_moment:(Some second_moment) )
+  in
   let ~weights:narrow, ~velocity:narrow_v, ~second_moment:narrow_s =
     match params.narrow with
     | None -> ~weights:None, ~velocity:None, ~second_moment:None
@@ -471,9 +501,19 @@ let%fox normuon
       , ~velocity:(Some { Matrices.Narrow.qkv = qkv_v; project = project_v })
       , ~second_moment:(Some { Variance.Narrow.qkv = qkv_s; project = project_s }) )
   in
-  ( ~params:{ attention; narrow; up; down }
-  , ~velocity:{ attention = attention_v; narrow = narrow_v; up = up_v; down = down_v }
-  , ~variance:{ attention = attention_s; narrow = narrow_s; up = up_s; down = down_s } )
+  ( ~params:{ attention; narrow; compact; up; down }
+  , ~velocity:{ attention = attention_v
+              ; narrow = narrow_v
+              ; compact = compact_v
+              ; up = up_v
+              ; down = down_v
+              }
+  , ~variance:{ attention = attention_s
+              ; narrow = narrow_s
+              ; compact = compact_s
+              ; up = up_s
+              ; down = down_s
+              } )
 ;;
 
 let%fox auxiliary
