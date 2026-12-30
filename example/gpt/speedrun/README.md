@@ -519,3 +519,27 @@ The inclusion correction therefore cancels in the ratio of gate and
 target probabilities. Compute that ratio from the two bounded scores,
 leaving the CUDA loss free to fuse the correction with normalization
 over the sampled vocabulary.
+
+## Evaluating an average of late weights
+
+Add `-tail-window 250` to a complete run to evaluate a second set of
+weights after the final update. The `validation` lines always use the
+current model. The extra `averaged` line includes the cost of preparing
+the alternative weights in training time and of evaluating both models
+in elapsed time. With `-score-suffix` the alternative also reports
+`averaged_suffix`. A prefix run that stops before `-schedule-steps` does
+not evaluate the average.
+
+The first update of the window seeds an independent snapshot on each
+device. Every fourth update thereafter moves this snapshot 4/53 of the
+way toward the current projections, token embeddings and output table.
+At the end, use the averaged projections and mix 65% of each averaged
+vocabulary table with 35% of its current value. Restore each tensor's
+Frobenius norm to its current norm. If the mean cancels exactly, retain
+the current tensor. Gains, biases and the copy predictor stay unchanged.
+
+This adapts [ANVIL2's late weight averages](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/tail_average.py)
+to a single cadence and one accumulator per projection bank or table.
+The moving average uses Float32 and occupies roughly one extra copy of
+the decoder. Its value depends on the learning rate schedule. Measure
+the final loss and runtime together before adopting it.

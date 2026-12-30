@@ -31,6 +31,70 @@ module Fp8_mode = struct
   let describe = Option.value_map ~default:"off" ~f:to_string
 end
 
+module Tail = struct
+  type t =
+    { first : int
+    ; mutable weights : Tail_average.t iarray option
+    ; sample :
+        previous:Tail_average.t iarray option
+        -> current:Tail_average.t iarray
+        -> Tail_average.t iarray
+    }
+
+  let create ~client ~first =
+    let snapshot = Fox.pmap ~client Tail_average.snapshot in
+    let update =
+      Fox.pmap
+        ~client
+        ~donate:(fun (~previous, ~current:_) -> Tail_average.leaves previous)
+        Tail_average.update
+    in
+    let sample ~previous ~current =
+      match previous with
+      | None -> snapshot current
+      | Some previous ->
+        Iarray.map2_exn previous current ~f:(fun previous current -> ~previous, ~current)
+        |> update
+    in
+    { first; weights = None; sample }
+  ;;
+
+  let projections state = State.params state |> Tail_average.of_model
+
+  let observe t states ~step =
+    if step >= t.first && (step - t.first) % 4 = 0
+    then (
+      let current = Iarray.map states ~f:projections in
+      t.weights <- Some (t.sample ~previous:t.weights ~current))
+  ;;
+
+  let release weights =
+    Iarray.iter weights ~f:(fun x -> List.iter (Tail_average.leaves x) ~f:Fox_jit.release)
+  ;;
+
+  let with_final t ~client states ~f =
+    Option.iter t.weights ~f:(fun average ->
+      let inputs =
+        Iarray.map2_exn average states ~f:(fun average state ->
+          ~average, ~current:(projections state))
+      in
+      let finish =
+        Fox.pmap
+          ~client
+          ~donate:(fun (~average, ~current:_) -> Tail_average.leaves average)
+          Tail_average.finish
+      in
+      let weights = finish inputs in
+      t.weights <- None;
+      Exn.protect
+        ~finally:(fun () -> release weights)
+        ~f:(fun () ->
+          Iarray.map2_exn states weights ~f:(fun state weights ->
+            Tail_average.replace (State.params state) weights)
+          |> f))
+  ;;
+end
+
 let run
   ~architecture
   ~compact_mlps
@@ -53,6 +117,7 @@ let run
   ~validation_f32
   ~sampling
   ~score_suffix
+  ~tail_window
   ~sampled_classes
   ~sampled_updates
   ~sampled_stages
@@ -166,6 +231,9 @@ let run
   let global_batch = product batch devices in
   let microbatch = product global_batch time in
   let plan = Batch_schedule.create ~initial_count:count ~steps ~schedule_steps stages in
+  Option.iter tail_window ~f:(fun n ->
+    if n <= 0 || n > schedule_steps
+    then invalid_arg "-tail-window must fit within the training schedule");
   let last = Iarray.last_exn plan in
   let train_tokens = product microbatch (last.first_microbatch + last.count) in
   if lagged && Option.is_none fp8_mlp then invalid_arg "-fp8-lagged requires -fp8-mlp";
@@ -397,14 +465,18 @@ let run
       ~donate:(fun (state, _) -> State.leaves state)
       (Step.finish ~optimizer ~record_rates)
   in
+  let tail =
+    Option.map tail_window ~f:(fun n ->
+      Tail.create ~client ~first:(schedule_steps - n + 1))
+  in
   let training = ref 0. in
-  let validate state ~step =
+  let validate params ~step ~averaged =
     let total = ref 0. in
     let blended = ref 0. in
     for i = 0 to validation - 1 do
       let inputs =
-        Iarray.mapi state ~f:(fun replica (s : State.t) ->
-          State.params s, windows ~index:i ~replica ~split:`Validation)
+        Iarray.mapi params ~f:(fun replica params ->
+          params, windows ~index:i ~replica ~split:`Validation)
       in
       let ~model, ~mixture = evaluate ~index:i inputs in
       total := !total +. model;
@@ -415,11 +487,16 @@ let run
       let loss = !blended /. Float.of_int validation in
       if not (Float.is_finite loss)
       then raise_s [%message "Nonfinite suffix score" (step : int)];
-      printf "suffix step=%d val=%.8f\n%!" step loss);
+      printf
+        "%ssuffix step=%d val=%.8f\n%!"
+        (if averaged then "averaged_" else "")
+        step
+        loss);
     let loss = !total /. Float.of_int validation in
     if not (Float.is_finite loss) then raise_s [%message "Nonfinite loss" (step : int)];
     printf
-      "validation step=%d val=%.8f elapsed_s=%.6f training_s=%.6f\n%!"
+      "%s step=%d val=%.8f elapsed_s=%.6f training_s=%.6f\n%!"
+      (if averaged then "averaged" else "validation")
       step
       loss
       (now () -. started)
@@ -430,9 +507,10 @@ let run
   let previous_tokens = ref 0 in
   Exn.protect
     ~finally:(fun () ->
+      Option.iter tail ~f:(fun t -> Option.iter t.weights ~f:Tail.release);
       Iarray.iter !state ~f:(fun s -> List.iter (State.leaves s) ~f:Fox_jit.release))
     ~f:(fun () ->
-      validate !state ~step:0;
+      validate (Iarray.map !state ~f:State.params) ~step:0 ~averaged:false;
       for step = 1 to steps do
         let before = now () in
         let index = step - 1 in
@@ -470,6 +548,7 @@ let run
         in
         if not (Float.is_finite loss)
         then raise_s [%message "Nonfinite training loss" (step : int)];
+        Option.iter tail ~f:(fun t -> Tail.observe t !state ~step);
         training := !training +. (now () -. before);
         let report = step % gap = 0 || step = steps in
         if report || step = 1 || step % 25 = 0
@@ -491,8 +570,15 @@ let run
             !training;
           previous_tokens := tokens;
           last_log := !training);
-        if report then validate !state ~step
-      done)
+        if report then validate (Iarray.map !state ~f:State.params) ~step ~averaged:false
+      done;
+      if steps = schedule_steps
+      then
+        Option.iter tail ~f:(fun t ->
+          let before = now () in
+          Tail.with_final t ~client !state ~f:(fun params ->
+            training := !training +. (now () -. before);
+            validate params ~step:steps ~averaged:true)))
 ;;
 
 let command =
@@ -586,6 +672,11 @@ let command =
          "-score-suffix"
          no_arg
          ~doc:" Also score document suffixes during Float32 validation"
+     and tail_window =
+       flag
+         "-tail-window"
+         (optional int)
+         ~doc:"N Also evaluate averaged projections over the final N updates"
      and validation_f32 =
        flag "-validation-f32" no_arg ~doc:" Score bounded logits in Float32"
      and sampling =
@@ -658,6 +749,7 @@ let command =
          ~validation_f32
          ~sampling
          ~score_suffix
+         ~tail_window
          ~sampled_classes
          ~sampled_updates
          ~sampled_stages

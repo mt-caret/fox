@@ -304,3 +304,16 @@ of training targets.
   tokens 540
   suffix 9 2.9287
   validation 9 2.9287
+
+Track the late projection average on both replicas. Replacing the donated
+accumulator three times must leave the ordinary validation path intact.
+
+  $ ./train.exe -tiny -copy-head -bias -devices 2 -steps 9 -gap 3 -context 18 \
+  >   -batch 2 -score-suffix -tail-window 9 -validation-f32 -accumulation 2 >average.log
+  $ awk -F'[ =]' '/^(validation|averaged|averaged_suffix) / {printf "%s %d %.4f\n", $1,$3,$5}' average.log
+  validation 0 3.4965
+  validation 3 3.3080
+  validation 6 3.1487
+  validation 9 3.0812
+  averaged_suffix 9 3.0924
+  averaged 9 3.0924
