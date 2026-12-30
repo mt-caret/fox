@@ -3,8 +3,11 @@ Use a context that does not divide the vocabulary so overlapping rows change
 the synthetic sequence. Compare losses after updating both optimizers.
 
   $ train () {
-  >   ./train.exe -tiny -devices "$1" -batch "$2" -context 11 -accumulation 2 \
-  >     -steps 10 -gap 5 >training.log &&
+  >   devices=$1
+  >   batch=$2
+  >   shift 2
+  >   ./train.exe -tiny -devices "$devices" -batch "$batch" -context 11 -accumulation 2 \
+  >     -steps 10 -gap 5 "$@" >training.log &&
   >   awk -F'[ =]' '/^validation / { printf "%d %.4f\n", $3, $5 }' training.log
   > }
 
@@ -17,3 +20,16 @@ the synthetic sequence. Compare losses after updating both optimizers.
   0 3.4657
   5 3.1596
   10 3.0098
+
+Both NorMuon variants update the hidden projections. Select the auxiliary
+rates independently of the matrix optimizer.
+
+  $ train 1 4 -optimizer normuon
+  0 3.4657
+  5 3.1595
+  10 3.0099
+
+  $ train 2 2 -optimizer normuon12 -record-rates
+  0 3.4657
+  5 3.2267
+  10 3.1132

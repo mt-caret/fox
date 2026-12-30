@@ -48,7 +48,47 @@ head and a smooth bound of 15 precede cross entropy.
 This Fox variant omits biases. It keeps Float32 master weights and optimizer
 state, accumulates **mean** gradients, and reads consecutive tokens across
 shards. CUDA uses Bfloat16 activations and an online loss over Bfloat16
-logits. Hidden matrices use five iterations of the Polar Express approximation
+logits. By default, hidden matrices use five iterations of the Polar Express approximation
 in Muon. Embeddings, classifier and normalization gains use AdamW. These
 choices affect the learning curve. Compare against a rerun of this recipe
 when measuring an optimization.
+
+## NorMuon
+
+`-optimizer normuon` uses the decoder's five Polar Express iterations. It tracks
+one second moment per row of a tall or square matrix and per column of a wide
+matrix. Rescaling those rows or columns redistributes the update while preserving
+the Frobenius norm of each matrix. At width 768 and depth 12 this adds 110,592
+Float32 values (432 KiB) per replica.
+
+`-optimizer normuon12` instead uses the twelve Newton–Schulz iterations of
+[record 10 in modded-nanoGPT’s optimization track](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_3_optimization/results/20260503_normuon/e0d0185f-ccb8-426d-8265-a4e762ec69f6.txt#L163-L234).
+Both versions use momentum 0.95, second-moment decay 0.95, peak learning rate
+0.035 and weight decay 0.025 on hidden matrices. The default remains Muon.
+
+`-record-rates` separately selects the record's AdamW settings for the remaining
+parameters. Embeddings use 0.3, output weights use 0.003125 and normalization
+gains use 0.01, all without weight decay.
+
+For a smoke test on two virtual CPU replicas, run
+
+```sh
+dune exec example/gpt/speedrun/train.exe -- -tiny -devices 2 -optimizer normuon12 -record-rates
+```
+
+For numerical checks against eager PyTorch, set
+`XLA_FLAGS=--xla_allow_excess_precision=false`. The default XLA configuration
+can retain additional precision between Bfloat16 operations.
+
+For the 3,300-step learning-rate horizon of the optimization track, measure
+validation every 125 updates including step 3,250. With one CUDA device and
+smaller microbatches, preserve the training and validation token counts with
+
+```sh
+dune exec --profile release example/gpt/speedrun/train.exe -- \
+  -cuda -batch 16 -accumulation 32 -validation 640 -gap 125 \
+  -steps 3300 -optimizer normuon12 -record-rates
+```
+
+To compare just the first 125 updates, add `-schedule-steps 3300` and change
+`-steps` to `125`. Use the same validation prefix for both runs.
