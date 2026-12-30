@@ -15,6 +15,11 @@ val load_shakespeare : unit -> t
     including nanoGPT's padding for the output projection. *)
 val load_tokens : directory:string -> t
 
+(** Download and map the first [shards] training shards and the validation shard of
+    FineWeb 10B. The files remain in the [fox_datasets] cache. Windows can cross training
+    shard boundaries. *)
+val load_fineweb : shards:int -> t
+
 val vocabulary : t -> int
 val length : t -> split:[ `Train | `Validation ] -> int
 

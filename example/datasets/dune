@@ -1,5 +1,6 @@
 (library
  (name fox_datasets)
+ (private_modules fineweb_hashes)
  (inline_tests)
  (libraries core expect_test_helpers_core core_unix)
  (preprocess
