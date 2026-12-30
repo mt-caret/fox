@@ -57,7 +57,13 @@ The distributed trainer relies on these checks to skip a second synchronization
 per microbatch. If you replace the sampler, keep index checks enabled in
 [`train.ml`](run/train.ml) unless the replacement enforces the same bounds.
 
-All processes need the same corpus and, when resuming, the same checkpoint.
+Before the first validation, workers compare the model and precision flags,
+batch and accumulation sizes, token counts, sampling seed, saved step and
+training schedule. A mismatch stops the job and names the differing field.
+This runs once per multi-process launch. Use the same binary, the same
+corpus and, when resuming, the same checkpoint on every worker. The check
+does not compare file contents, local paths or environment variables.
+
 Only process zero reports progress and writes checkpoints. Sampling preserves
 the original global windows. Dropout uses separate streams per replica.
 Keep the replica count, batch size and accumulation settings fixed to reproduce
