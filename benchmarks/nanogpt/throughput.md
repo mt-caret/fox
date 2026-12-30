@@ -106,6 +106,71 @@ The effect depends on the model and GPU. A single GPT-2 run at batch 12
 reached 994,047 tokens/s with this flag. A separate Shakespeare run with
 `--xla_gpu_autotune_level=0` reached 615,129 tokens/s.
 
+### Startup and the tuning cache
+
+On the B300 the biggest change came **before the second update**.
+Here are the times for the three trials above, in seconds. Each process
+started with fresh caches. The initial evaluation includes setup and
+compilation of the evaluation graph. The first update compiles the
+training graph.
+
+| XLA GEMMs | Trial | Through initial evaluation | First update | Sum |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 1 | 15.301 | 15.856 | 31.157 |
+| Default | 2 | 15.122 | 15.810 | 30.933 |
+| Default | 3 | 15.320 | 15.912 | 31.232 |
+| Triton off | 1 | 11.298 | 4.985 | 16.283 |
+| Triton off | 2 | 11.469 | 4.799 | 16.268 |
+| Triton off | 3 | 11.516 | 4.831 | 16.347 |
+
+The median sum fell by 14.87 seconds. At the measured warm rates,
+1,749 subsequent updates save about 0.09 seconds. For comparison,
+switching off Triton GEMMs on the [earlier trainer](results.md)
+reduced warm throughput by 11.3% on another B300.
+
+XLA can generate and time several matrix multiplication kernels before
+choosing one. The flag limits those choices. In separate optimized HLO
+dumps of the Shakespeare update on an RTX 4090, all 75 matrix products
+changed from Triton GEMM fusions to cuBLASLt calls. Both graphs retained
+the same 26 explicit Triton normalization calls and 12 cuDNN attention
+calls.
+
+For repeated jobs with the same shapes, try [XLA's persisted autotuning
+cache](https://openxla.org/xla/persisted_autotuning). It retains kernel
+choices across processes. The new process still compiles its program.
+Keep the cache private and use a fresh directory for each XLA build and
+GPU model.
+
+We ran [three pairs per setting](autotune.csv) on the RTX 4090. Each
+process had fresh CUDA and Triton caches. Only the second process in
+each pair could reuse XLA's tuning decisions. These shorter runs used
+three evaluation batches per split and 500 updates. The table reports
+medians. Warm rates cover updates 101–500.
+
+| XLA GEMMs | Tuning cache | Initial evaluation + first update | Warm tokens/s |
+| --- | --- | ---: | ---: |
+| Default | Empty | 20.70 s | 1,207,013 |
+| Default | Reused | 6.39 s | 1,205,172 |
+| Triton off | Empty | 5.34 s | 1,167,037 |
+| Triton off | Reused | 4.70 s | 1,164,508 |
+
+To repeat a pair with the shell variables from [Reproduce](#reproduce),
+run the following loop.
+
+```bash
+for extra in '' --xla_gpu_enable_triton_gemm=false
+do
+  cache=$(mktemp -d "$work/tuning.XXXXXXXX")
+  for mode in empty reused
+  do
+    fresh_run
+    XLA_FLAGS="--xla_autotune_cache_dir=$cache $extra" \
+      "${fox[@]}" -eval-iters 3 -steps 500 -eval-interval 100 -log-interval 10 \
+      > "$run/$mode.log"
+  done
+done
+```
+
 ## Where the time went
 
 The earlier Fox implementation delivered 3,172,443 tokens/s on Shakespeare
