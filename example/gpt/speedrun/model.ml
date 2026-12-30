@@ -9,11 +9,18 @@ module Config = struct
     | Round_gradients of { scale : float }
   [@@deriving sexp_of]
 
+  type compact =
+    { positions : int iarray
+    ; factor : int
+    }
+  [@@deriving sexp_of]
+
   type t =
     { width : int
     ; depth : int
     ; vocabulary : int
     ; layers : int
+    ; compact : compact option
     ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
     ; fused : bool
     ; bf16 : bool
@@ -31,6 +38,7 @@ module Config = struct
     ; depth = 128
     ; vocabulary = 50_304
     ; layers = 12
+    ; compact = None
     ; attention_layers = `All
     ; fused = true
     ; bf16 = true
@@ -48,6 +56,7 @@ module Config = struct
     ; depth = 8
     ; vocabulary = 32
     ; layers = 2
+    ; compact = None
     ; attention_layers = `All
     ; fused = false
     ; bf16 = false
@@ -100,6 +109,11 @@ module Config = struct
         | _, `Wide -> false)
   ;;
 
+  let ordinary_count t =
+    t.layers
+    - Option.value_map t.compact ~default:0 ~f:(fun c -> Iarray.length c.positions)
+  ;;
+
   let wide_count t = attention_count t - narrow_count t
 
   let enabled = function
@@ -112,6 +126,7 @@ module Config = struct
      ; depth
      ; vocabulary
      ; layers
+     ; compact
      ; attention_layers
      ; fused
      ; bf16
@@ -136,6 +151,12 @@ module Config = struct
             || List.exists [ fp8_head; fp8_qkv; fp8_project; fp8_mlp ] ~f:enabled)
            && not bf16)
     then raise_s [%message "Invalid speedrun architecture" (t : t)];
+    Option.iter compact ~f:(fun { positions; factor } ->
+      if Iarray.is_empty positions || factor < 1 || factor >= 4
+      then raise_s [%message "Expected compact layers and a factor of 1, 2 or 3" (t : t)];
+      Iarray.iteri positions ~f:(fun i layer ->
+        if layer < 0 || layer >= layers || (i > 0 && layer <= positions.:(i - 1))
+        then raise_s [%message "Invalid compact layer order" (t : t)]));
     match attention_layers with
     | `All -> ()
     | `At indices ->
@@ -160,9 +181,17 @@ module Config = struct
        in
        Iarray.iteri wide ~f:(fun slot i -> slots.(i) <- Some (`Wide slot));
        Iarray.iteri narrow ~f:(fun slot i -> slots.(i) <- Some (`Narrow slot)));
+    let compact = Array.create ~len:t.layers None in
+    Option.iter t.compact ~f:(fun { positions; factor = _ } ->
+      Iarray.iteri positions ~f:(fun slot i -> compact.(i) <- Some slot));
+    let _, mlps =
+      Array.fold_map compact ~init:0 ~f:(fun ordinary -> function
+        | Some slot -> ordinary, `Compact slot
+        | None -> ordinary + 1, `Mlp ordinary)
+    in
     List.concat_mapi (Array.to_list slots) ~f:(fun layer -> function
-      | Some slot -> [ slot; `Mlp layer ]
-      | None -> [ `Mlp layer ])
+      | Some slot -> [ slot; mlps.(layer) ]
+      | None -> [ mlps.(layer) ])
   ;;
 end
 
@@ -179,6 +208,11 @@ module Matrices = struct
     { attention : Value.t [@shape [ attention_projections; width; width ]]
     ; narrow :
         (Narrow.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Narrow))])
+    ; compact :
+        (Value.t option
+        [@fox.spec
+          Fox.Spec.option
+            (Fox.Spec.tensor [ Var "compact_matrices"; Var "hidden"; Var "width" ])])
     ; up : Value.t [@shape [ layers; 4 * width; width ]]
     ; down : Value.t [@shape [ layers; width; 4 * width ]]
     }
@@ -231,6 +265,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
       ; depth = _
       ; vocabulary
       ; layers
+      ; compact
       ; attention_layers = _
       ; fused = _
       ; bf16 = _
@@ -272,8 +307,27 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
         ; project = fill [: narrow_layers; width; channels :] 0.s
         }
   in
-  let up = sample ~std ~dims:[: layers; 4 * width; width :] 2 in
-  let down = fill [: layers; width; 4 * width :] 0.s in
+  (* Pair initializations across experiments. Keep every untouched expansion unchanged,
+     and take the first [hidden] rows of each compact expansion. *)
+  let ordinary = Config.ordinary_count config in
+  let expansion = sample ~std ~dims:[: layers; 4 * width; width :] 2 in
+  let ~up, ~compact =
+    match compact with
+    | None -> ~up:expansion, ~compact:None
+    | Some { positions; factor } ->
+      let other =
+        Iarray.init layers ~f:Fn.id
+        |> Iarray.filter ~f:(fun i -> not (Iarray.mem positions i ~equal:Int.equal))
+      in
+      let hidden = factor * width in
+      let zeros = fill [: Iarray.length positions; hidden; width :] 0.s in
+      eval ~f:(fun () ->
+        let select rows = Value.gather expansion ~dim:0 ~indices:(Value.indices rows) in
+        let short = Value.slice (select positions) ~dim:1 ~start:0 ~stop:hidden in
+        let bank = Value.concat [ short; zeros ] ~dim:0 in
+        ~up:(select other), ~compact:(Some bank))
+  in
+  let down = fill [: ordinary; width; 4 * width :] 0.s in
   let embedding = sample ~std:1. ~dims:[: vocabulary; width :] 3 in
   let head = fill [: vocabulary; width :] 0.s in
   let gains = fill [: layers + attention_layers + narrow_layers + 2; width :] 1.s in
@@ -288,12 +342,12 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
               { Bias.Narrow.qkv = fill [: 3 * narrow_layers; channels :] 0.s
               ; project = fill [: narrow_layers; width :] 0.s
               })
-        ; up = fill [: layers; 4 * width :] 0.s
-        ; down = fill [: layers; width :] 0.s
+        ; up = fill [: ordinary; 4 * width :] 0.s
+        ; down = fill [: ordinary; width :] 0.s
         ; head = fill [: vocabulary :] 0.s
         }
   in
-  { matrices = { attention; narrow; up; down }
+  { matrices = { attention; narrow; compact; up; down }
   ; auxiliary = { embedding; head; gains; bias; pointer }
   }
 ;;
@@ -348,6 +402,20 @@ let%fox linear
         ()
   in
   (layer [@fox]) ?bias ~weight (round x)
+;;
+
+(* Keep both compact projections in the same [hidden; width] orientation for the
+   optimizer. The second projection therefore needs a transpose on read. *)
+let%fox compact_layer
+  ~(bf16 : (bool[@static]))
+  ~(up : (Value.t[@shape [ hidden; width ]]))
+  ~(down : (Value.t[@shape [ hidden; width ]]))
+  (x : (Value.t[@shape [ batch; time; width ]]))
+  : (Value.t[@shape [ batch; time; width ]])
+  =
+  let project = linear ~bf16 () [@fox] in
+  let h = project ~weight:up x |> (Fox_nn.relu [@fox]) in
+  project ~weight:(Value.transpose down) (Value.mul h h)
 ;;
 
 (* The contraction rounds squared ReLU outputs to E4M3FN. At a multiplier of two, a
@@ -407,6 +475,7 @@ let%fox attention
   let { Config.depth
       ; width
       ; layers = _
+      ; compact = _
       ; attention_layers = _
       ; vocabulary = _
       ; fused
@@ -514,7 +583,7 @@ let%fox lagged_contraction
 let%fox features_and_peaks
   ~(config : (Config.t[@static]))
   ?(post_steps : (Value.t[@shape [ layers ]]) option)
-  ({ matrices = { attention = projections; narrow; up; down }
+  ({ matrices = { attention = projections; narrow; compact; up; down }
    ; auxiliary = { embedding; head = _; gains; bias; pointer = _ }
    } :
     t)
@@ -526,6 +595,7 @@ let%fox features_and_peaks
       ; depth
       ; vocabulary = _
       ; layers = _
+      ; compact = _
       ; attention_layers = _
       ; fused = _
       ; bf16
@@ -620,6 +690,15 @@ let%fox features_and_peaks
       let peak = (post_peak [@fox]) squared |> Value.reshape ~dims:[: 1 :] in
       ~delta, ~peak:(Some peak)
   in
+  let compact_mlp i x =
+    let bank = Option.value_exn compact in
+    let dims = Value.dims bank in
+    let projection start = slice bank ~start ~dims:[: dims.:(1); width :] in
+    (compact_layer ~bf16 [@fox])
+      ~up:(projection i)
+      ~down:(projection (i + (dims.:(0) / 2)))
+      x
+  in
   let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> norm 0 in
   let x, peaks =
     List.foldi schedule ~init:(initial, []) ~f:(fun i (x, peaks) stage ->
@@ -628,6 +707,7 @@ let%fox features_and_peaks
         match stage with
         | `Wide slot -> attend slot normalized, peaks
         | `Narrow slot -> attend_narrow slot normalized, peaks
+        | `Compact slot -> compact_mlp slot normalized, peaks
         | `Mlp layer ->
           let ~delta, ~peak = mlp layer normalized in
           delta, Option.fold peak ~init:peaks ~f:(fun peaks peak -> peak :: peaks)
@@ -636,7 +716,7 @@ let%fox features_and_peaks
   in
   let peaks =
     match List.rev peaks with
-    | [] -> fill [: config.layers :] 0.s
+    | [] -> fill [: Config.ordinary_count config :] 0.s
     | p :: ps -> Value.concat (p :: ps) ~dim:0
   in
   ~hidden:(norm (List.length schedule + 1) x), ~peaks
