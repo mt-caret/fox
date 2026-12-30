@@ -74,6 +74,47 @@ let ids xs =
   Tensor.indices xs |> Tensor.reshape ~dims:[: 1; Iarray.length xs :] |> Value.of_tensor
 ;;
 
+let%expect_test "cached projections track the Float32 SGD update" =
+  let tensors state =
+    Model.Training.tree_of_t state
+    |> Value_tree.flatten
+    |> List.map ~f:Value.to_tensor_exn
+  in
+  let prepare ~cache_experts = Fox.jit ~result:`Host (Model.prepare ~cache_experts) in
+  let cache = prepare ~cache_experts:true in
+  let plain = prepare ~cache_experts:false weights in
+  let cached = cache weights in
+  let masters = List.length (tensors plain) in
+  let projections =
+    List.count (tensors cached) ~f:(fun t ->
+      Type.Packed.equal (Tensor.type_ t) (T Bfloat16))
+  in
+  print_s [%message (masters : int) (projections : int)];
+  [%expect {| ((masters 27) (projections 4)) |}];
+  let step =
+    Fox.jit ~result:`Host (Model.train_step ~config ~routing:(Tiled 3) ~learning_rate:0.1)
+  in
+  let check ~plain ~cached batch =
+    let ~state:plain, ~loss = step plain batch in
+    let ~state:cached, ~loss:cached_loss = step cached batch in
+    let refreshed = cache ((Model.masters [@fox]) plain) in
+    let matched =
+      List.count
+        (List.zip_exn (tensors cached) (tensors refreshed))
+        ~f:(fun (a, b) -> Tensor.allclose a b)
+    in
+    let same_loss =
+      Tensor.allclose (Value.to_tensor_exn loss) (Value.to_tensor_exn cached_loss)
+    in
+    print_s [%message (same_loss : bool) (matched : int)];
+    ~plain, ~cached
+  in
+  let ~plain, ~cached = check ~plain ~cached (ids [: 1; 2; 0; 2; 2 :]) in
+  [%expect {| ((same_loss true) (matched 31)) |}];
+  let ~plain:_, ~cached:_ = check ~plain ~cached (ids [: 2; 0; 1; 0; 2 :]) in
+  [%expect {| ((same_loss true) (matched 31)) |}]
+;;
+
 let%expect_test "later tokens can change routing without affecting earlier predictions" =
   let forward = Model.forward ~config ~routing:(Model.Routing.Tiled 3) ~bf16:false in
   let predict = Fox.jit ~result:`Host forward in

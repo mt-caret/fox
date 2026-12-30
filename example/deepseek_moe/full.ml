@@ -2,27 +2,23 @@ open! Core
 open! Ox
 open! Fox_core
 open! Deepseek_moe
-module Optim = Fox_optim.Make (Model)
 module Transfers = Fox_jit.Transfers
 
-let leaves params = Model.tree_of_t params |> Value_tree.flatten
+let leaves state = Model.Training.tree_of_t state |> Value_tree.flatten
 
-let%fox update
-  ~(config : (Model.Config.t[@static]))
-  ~(learning_rate : (float[@static]))
-  (params : Model.t)
-  (windows : (Value.t[@shape [ 1; columns ]]))
-  : params:Model.t * loss:(Value.t[@shape []])
-  =
-  let ~ids, ~targets = (Model.split ~time:config.context [@fox]) windows in
-  let%fox objective (model : Model.t) : (Value.t[@shape []]) =
-    (Model.loss ~config ~routing:Ragged ~bf16:true [@fox]) ~targets model ids
+let initialize ~client ~config ~seed ~cache_experts =
+  let prepare = Model.prepare ~cache_experts in
+  let inputs params = Model.tree_of_t params |> Value_tree.flatten in
+  let initialize =
+    match cache_experts with
+    | true -> Fox.jit ~client ~donate:inputs prepare
+    | false -> prepare [@fox]
   in
-  let ~gradient, ~value:loss = (Fox.grad_and_value objective [@fox]) params in
-  let gradients = (Optim.clip_by_global_norm ~max_norm:1. [@fox]) gradient in
-  let learning_rate = Value.of_float ~type_:Float32 learning_rate in
-  let params = (Optim.sgd [@fox]) ~learning_rate ~gradients params in
-  ~params, ~loss
+  let model = Model.create_on_device ~client ~config ~seed in
+  try initialize model with
+  | exn ->
+    List.iter (inputs model) ~f:Fox_jit.release;
+    raise exn
 ;;
 
 let now () =
@@ -47,6 +43,7 @@ let train
   ~memory_fraction
   ~learning_rate
   ~checkpoint
+  ~cache_experts
   =
   let wall_start = now () in
   let reference = Model.Config.deepseek_moe_16b in
@@ -72,7 +69,9 @@ let train
   in
   let client = Openxla.Client.gpu ~memory_fraction ~preallocate:true () in
   printf
-    "DeepSeekMoE %s layers=%d time=%d total=%d active=%d seed=%d lr=%g checkpoint=%b\n%!"
+    "DeepSeekMoE %s layers=%d time=%d total=%d active=%d seed=%d lr=%g checkpoint=%b \
+     cache_experts=%b\n\
+     %!"
     (Openxla.Client.device_kind client)
     layers
     time
@@ -80,23 +79,24 @@ let train
     active
     seed
     learning_rate
-    checkpoint;
+    checkpoint
+    cache_experts;
   let transfers = Transfers.create () in
   let update =
     Fox.jit
       ~client
       ~transfers
-      ~donate:(fun (params, _) -> leaves params)
-      (update ~config ~learning_rate)
+      ~donate:(fun (state, _) -> leaves state)
+      (Model.train_step ~config ~learning_rate ~routing:Ragged)
   in
   let start = now () in
-  let params = ref (Model.create_on_device ~client ~config ~seed) in
+  let state = ref (initialize ~client ~config ~seed ~cache_experts) in
   let training_s = ref 0. in
   let steady_s = ref 0. in
   let run ~step batch =
     let start = now () in
-    let ~params:next, ~loss = update !params batch in
-    params := next;
+    let ~state:next, ~loss = update !state batch in
+    state := next;
     let objective =
       Exn.protect
         ~finally:(fun () -> Fox_jit.release loss)
@@ -120,7 +120,7 @@ let train
     objective
   in
   Exn.protect
-    ~finally:(fun () -> List.iter (leaves !params) ~f:Fox_jit.release)
+    ~finally:(fun () -> List.iter (leaves !state) ~f:Fox_jit.release)
     ~f:(fun () ->
       printf "init_s=%.3f resident_gib=%s\n%!" (now () -. start) (resident client);
       match schedule with
@@ -147,7 +147,9 @@ let train
         let score ~step =
           let sum =
             Iarray.fold validation ~init:0. ~f:(fun acc batch ->
-              let ~cross_entropy, ~balance:_ = evaluate !params batch in
+              let ~cross_entropy, ~balance:_ =
+                evaluate ((Model.working [@fox]) !state) batch
+              in
               acc +. Value.to_float_exn cross_entropy)
           in
           let ce = sum /. Float.of_int count in
@@ -198,6 +200,8 @@ let command =
       ~doc:"N Updates between validation passes with -epoch"
   and keep_activations =
     flag "-keep-activations" no_arg ~doc:" Save sparse intermediates for backpropagation"
+  and cache_experts =
+    flag "-cache-experts" no_arg ~doc:" Refresh Bfloat16 expert weights during SGD"
   and memory_fraction =
     flag
       "-memory-fraction"
@@ -218,6 +222,7 @@ let command =
       ~memory_fraction
       ~learning_rate
       ~checkpoint:(not keep_activations)
+      ~cache_experts
 ;;
 
 let () = Command_unix.run command
