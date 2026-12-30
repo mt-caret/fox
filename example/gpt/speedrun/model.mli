@@ -23,6 +23,8 @@ module Config : sig
     ; online_loss : bool
     ; fp8_head : fp8
     ; fp8_mlp : fp8
+    ; saturated_down_gradient : [ `Zero | `Straight_through ]
+    (** The FP8 contraction stops the input gradient at saturation by default. *)
     }
   [@@deriving sexp_of]
 

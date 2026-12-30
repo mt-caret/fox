@@ -138,3 +138,23 @@ accumulation, multiply the per-token gradient scale by the number of tokens
 per replica per update. The classifier uses 256 per token. Feed-forward
 projections use `-fp8-dscale` (default 64). Large values can saturate at
 448 and small values can round to zero before rescaling.
+
+Both FP8 MLP modes stop the input derivative when a squared ReLU exceeds
+224, the largest value the contraction can represent at its fixed scale.
+For example, a ReLU output of 100 contributes 224 to the projection after
+squaring and rounding. The earlier straight-through rule still multiplied
+its incoming gradient by 200. This could send validation loss sharply
+upward after several hundred apparently healthy FineWeb updates.
+
+For a comparison with that earlier behavior, use the following command.
+Omit `-fp8-unbounded-down` for the default rule. Both runs use the same
+forward rounding, classifier and optimizer.
+
+```sh
+XLA_FLAGS=--xla_gpu_enable_triton_gemm=false \
+dune exec --profile release example/gpt/speedrun/train.exe -- \
+  -cuda -shards 1 -batch 8 -accumulation 8 -context 1024 \
+  -steps 500 -schedule-steps 3300 -gap 25 -validation 8 -seed 1337 \
+  -optimizer normuon12 -record-rates -bias \
+  -fp8-head full -fp8-mlp full -fp8-unbounded-down
+```
