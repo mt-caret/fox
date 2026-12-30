@@ -188,6 +188,7 @@ let pmap
   (type a b)
   ~client
   ?print_hlo
+  ?pack_scalars
   ?check_indices
   ?dispatch
   ?result
@@ -200,6 +201,7 @@ let pmap
     (Spec.treeable fn.output)
     ~client
     ?print_hlo
+    ?pack_scalars
     ?check_indices
     ?dispatch
     ?result

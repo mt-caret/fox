@@ -730,11 +730,19 @@ module Scalar_inputs = struct
     Iarray.is_empty shape.dims && Type.Packed.equal type_ shape.type_
   ;;
 
-  let candidates parameters =
-    List.filter
-      Type.Packed.[ T Float32; T Float; T Bfloat16 ]
-      ~f:(fun type_ ->
-        List.count parameters ~f:(fun var -> matches type_ (Expr.Var.shape var)) >= 2)
+  let candidates ~pack_scalars parameters =
+    match pack_scalars with
+    | false -> []
+    | true ->
+      List.filter
+        Type.Packed.[ T Float32; T Float; T Bfloat16 ]
+        ~f:(fun type_ ->
+          List.count parameters ~f:(fun var -> matches type_ (Expr.Var.shape var)) >= 2)
+  ;;
+
+  let group type_ = function
+    | [] | [ _ ] -> None
+    | positions -> Some { type_; positions }
   ;;
 
   (* Leave resident scalars and donors at their own physical positions. *)
@@ -748,9 +756,25 @@ module Scalar_inputs = struct
              && not (List.mem donors i ~equal:Int.equal))
             i)
       in
-      match positions with
-      | [] | [ _ ] -> None
-      | _ -> Some { type_; positions })
+      group type_ positions)
+  ;;
+
+  (* All replicas share the same parameter layout. A scalar on any local device keeps its
+     column out of the host vectors on every replica. *)
+  let select_replicated candidates inputs ~donors =
+    let packed = select candidates inputs.:(0) ~donors in
+    if List.is_empty packed || Iarray.length inputs = 1
+    then packed
+    else (
+      let other_rows =
+        Iarray.init
+          (Iarray.length inputs - 1)
+          ~f:(fun i -> Iarray.of_list inputs.:(i + 1))
+      in
+      List.filter_map packed ~f:(fun { type_; positions } ->
+        List.filter positions ~f:(fun i ->
+          Iarray.for_all other_rows ~f:(fun row -> not (is_device row.:(i))))
+        |> group type_))
   ;;
 
   let vector type_ indices inputs =
@@ -1058,6 +1082,15 @@ module Cache_key = struct
     ; packed_scalars : Scalar_inputs.group list
     }
   [@@deriving compare, hash, sexp_of]
+
+  (* Host/device placements have exponentially many subsets. Once a trace has eight
+     executables, share the unpacked path for any new scalar layouts. *)
+  let create cache ~donors ~device_index_checks ~packed_scalars =
+    let key = { donor_positions = donors; device_index_checks; packed_scalars } in
+    if List.is_empty packed_scalars || Hashtbl.length cache < 8 || Hashtbl.mem cache key
+    then key
+    else { key with packed_scalars = [] }
+  ;;
 end
 
 (* [Stdlib.Hashtbl.Make] accepts [phys_equal] directly, so we can hash the opaque ID
@@ -1129,11 +1162,7 @@ let specialize
     if retrace then expr else embed_small_captures expr |> snapshot ?client ~transfers
   in
   let consts = Map.data expr.consts in
-  let candidates =
-    match pack_scalars with
-    | false -> []
-    | true -> Scalar_inputs.candidates expr.parameters
-  in
+  let candidates = Scalar_inputs.candidates ~pack_scalars expr.parameters in
   fun ~donors inputs ->
     let inputs, device_index_checks =
       if Map.is_empty after_captures
@@ -1145,17 +1174,8 @@ let specialize
         in
         inputs, not (Map.is_empty !remaining))
     in
-    let packed = Scalar_inputs.select candidates inputs ~donors in
-    let key : Cache_key.t =
-      { donor_positions = donors; device_index_checks; packed_scalars = packed }
-    in
-    (* Host/device placements have exponentially many subsets. Once a trace has eight
-       executables, share the unpacked path for any new scalar layouts. *)
-    let key =
-      if List.is_empty packed || Hashtbl.length cache < 8 || Hashtbl.mem cache key
-      then key
-      else { key with packed_scalars = [] }
-    in
+    let packed_scalars = Scalar_inputs.select candidates inputs ~donors in
+    let key = Cache_key.create cache ~donors ~device_index_checks ~packed_scalars in
     let callable =
       Hashtbl.find_or_add cache key ~default:(fun () ->
         let bounds =
@@ -1274,6 +1294,7 @@ let pmap
   (module Out : Treeable_intf.S with type t = out)
   ~client
   ?print_hlo
+  ?(pack_scalars = false)
   ?(check_indices = true)
   ?(dispatch = `Blocking)
   ?(result = `Device)
@@ -1300,40 +1321,44 @@ let pmap
     let prepare =
       replica_checks ~all_local:(local_devices = replicas) expr ~bounds ~consts
     in
-    let module Key = struct
-      type t =
-        { donors : int list
-        ; checked : bool
-        }
-      [@@deriving hash, compare, sexp_of]
-    end
-    in
-    let cache = Hashtbl.create (module Key) in
-    let compile ({ donors; checked } : Key.t) =
+    let candidates = Scalar_inputs.candidates ~pack_scalars expr.parameters in
+    let cache = Hashtbl.create (module Cache_key) in
+    let compile (key : Cache_key.t) =
+      let checked = key.device_index_checks in
       let bounds = if checked then bounds else Expr.Var.Map.empty in
-      let ~computation, ~out_shapes, ~donors, ~pack:_ =
+      let ~computation, ~out_shapes, ~donors, ~pack =
         build_computation
           ~client
           ?print_hlo
           ~donate_captures:false
+          ~packed:key.packed_scalars
           ~replicas
-          ~donors
+          ~donors:key.donor_positions
           ~bounds
           expr
       in
-      Runtime.compile_replicated
-        ~client
-        ~dispatch
-        ~out_shapes
-        ~checked
-        ~donors
-        computation
+      let run =
+        Runtime.compile_replicated
+          ~client
+          ~dispatch
+          ~out_shapes
+          ~checked
+          ~donors
+          computation
+      in
+      let pack_inputs =
+        match key.packed_scalars with
+        | [] -> Fn.id
+        | _ :: _ -> Iarray.map ~f:pack
+      in
+      fun inputs -> run ~transfers ~result ~inputs:(pack_inputs inputs) ~consts
     in
     fun ~donors inputs ->
-      let inputs, checked = prepare inputs in
-      let key : Key.t = { donors; checked } in
+      let inputs, device_index_checks = prepare inputs in
+      let packed_scalars = Scalar_inputs.select_replicated candidates inputs ~donors in
+      let key = Cache_key.create cache ~donors ~device_index_checks ~packed_scalars in
       let run = Hashtbl.find_or_add cache key ~default:(fun () -> compile key) in
-      let outputs = run ~transfers ~result ~inputs ~consts in
+      let outputs = run inputs in
       unpack_replicas (module Out) ~def:expr.out_tree_def outputs
   in
   Staged.stage (fun shards ->

@@ -86,6 +86,55 @@ let%fox average (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
   Fox.Parallel.pmean x
 ;;
 
+let%expect_test "packing skips donated scalars and scalars resident on any replica" =
+  let%fox adjust
+    ~(gain : (Value.t[@shape []]))
+    ~(target : (Value.t[@shape []]))
+    ~(state : (Value.t[@shape []]))
+    ~(prediction : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+    =
+    Value.O.(state + (gain * (target - prediction)))
+  in
+  let transfers = Transfers.create () in
+  let donate (~gain:_, ~target:_, ~state, ~prediction:_) = [ state ] in
+  let run = Fox.pmap ~client ~transfers ~donate ~pack_scalars:true ~result:`Host adjust in
+  let update prediction =
+    let row ~device ~gain ~target ~initial ~prediction =
+      let state = Fox_jit.device_put ~client ~device (Value.of_float initial) in
+      ~gain:(Value.of_float gain), ~target:(Value.of_float target), ~state, ~prediction
+    in
+    let before = Transfers.uploads transfers in
+    let results =
+      run
+        [: row ~device:0 ~gain:2. ~target:4. ~initial:10. ~prediction:(Value.of_float 1.)
+         ; row ~device:1 ~gain:3. ~target:5. ~initial:20. ~prediction
+        :]
+    in
+    let uploads = Transfers.uploads transfers - before in
+    print_s [%message (results : Value.t iarray) (uploads : int)]
+  in
+  update (Value.of_float 2.);
+  [%expect
+    {|
+    ((results (
+       (Tensor 16 Float)
+       (Tensor 29 Float)))
+     (uploads 2))
+    |}];
+  (* Only the second replica has a resident prediction. Neither replica may pack it. *)
+  let prediction = Fox_jit.device_put ~client ~device:1 (Value.of_float 6.) in
+  update prediction;
+  Fox_jit.release prediction;
+  [%expect
+    {|
+    ((results (
+       (Tensor 16 Float)
+       (Tensor 17 Float)))
+     (uploads 3))
+    |}]
+;;
+
 let%expect_test "one trace for two replicas, fresh inputs and asynchronous feedback" =
   let transfers = Transfers.create () in
   let traces = ref 0 in

@@ -105,8 +105,10 @@ If your function needs to read a reference on every call, use
 By default, feeding a floating-point scalar result back into a loop reuses
 the same executable when only the scalar moves to the device. For inputs that
 stay on the host, `Fox.jit ~pack_scalars:true` can combine floating-point
-scalars of the same type into one upload. Changing which scalars stay on
-the host can then require another compilation.
+scalars of the same type into one upload. `Fox.pmap ~pack_scalars:true`
+does this per device for scalars on the host across all local replicas.
+All processes must agree on scalar placement at each call. Changing which
+scalars stay on the host can then require another compilation.
 
 ### Compiled loops and branches
 

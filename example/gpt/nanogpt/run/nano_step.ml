@@ -277,7 +277,8 @@ let compile ?transfers ?donate ?check_indices ?(pack_scalars = false) ~client fn
         fn
     in
     fun shards -> [: run shards.:(0) :])
-  else Fox.pmap ?transfers ?donate ?check_indices ~client ~dispatch:`Async fn
+  else
+    Fox.pmap ?transfers ?donate ?check_indices ~client ~dispatch:`Async ~pack_scalars fn
 ;;
 
 let map_replicas ~client states ~f =

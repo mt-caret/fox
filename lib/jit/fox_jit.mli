@@ -143,6 +143,12 @@ val jit
     on every local device completes before any owner is consumed. Once submitted, a failed
     replicated execution is never retried.
 
+    As with [jit], [~pack_scalars:true] lets two or more host floating-point scalars of
+    the same type share an upload on each device. A position is eligible only if it is
+    undonated and on the host for every local replica. All processes must use the same
+    option and matching scalar placement on every call so that they compile the same
+    parameter layout.
+
     Checked indexing reports an error on every process if any replica is out of bounds.
     With one process, if the bounds can be proven on all replicas from input snapshots or
     uploads, Fox caches an executable without that check. The fallback executable waits
@@ -153,6 +159,7 @@ val pmap
   -> (module Treeable.S with type t = 'b)
   -> client:Openxla.Client.t
   -> ?print_hlo:bool
+  -> ?pack_scalars:bool
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]

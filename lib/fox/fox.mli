@@ -170,11 +170,14 @@ val jit_uncurried
     computations in the same order.
 
     Device results can be passed directly to the next step. The donation selector is
-    applied to each packed input and must choose the same positions. See [Fox_jit.pmap]
-    for placement, capture and index checking rules. *)
+    applied to each packed input and must choose the same positions. [~pack_scalars:true]
+    packs host scalars per device as in [jit], using the same layout for all replicas. All
+    processes must then agree on scalar placement at each call. See [Fox_jit.pmap] for
+    placement, capture and index checking rules. *)
 val pmap
   :  client:Openxla.Client.t
   -> ?print_hlo:bool
+  -> ?pack_scalars:bool
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
