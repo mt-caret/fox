@@ -1,0 +1,3 @@
+precision,requested_block_products,cudnn_block_products,cublas_key_value_forward,cublas_hadamard,cublas_total,fusions,default_bytes,collective_bytes
+Bfloat16,0,0,0,0,467,1381,40294189264,129203220632
+Quartet,522,464,58,638,699,9252,40294320336,133082656672
