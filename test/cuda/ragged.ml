@@ -78,7 +78,7 @@ let check client ~bf16 ~experts ~inputs ~outputs =
     compare "JVP" ~expected:t ~actual:tangent
   in
   (* Runs of 1, 32 and 38 cross both sides of a row tile boundary. Reuse the executable
-     with all rows in the final expert, leaving every earlier run empty. *)
+     with all rows in expert 2, leaving empty groups on either side. *)
   run
     (Iarray.init rows ~f:(fun i -> if i < 1 then 0 else if i < 33 then 2 else experts - 1));
   run (Iarray.init rows ~f:(fun _ -> 2))
