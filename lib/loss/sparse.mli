@@ -24,11 +24,33 @@ val%fox cross_entropy
     of those probabilities. The gradient can reuse a matrix product's temporary buffer
     when only this loss consumes the logits. Input buffers remain subject to the caller's
     usual donation policy. Logits may span more than 2^31 elements. The row count and the
-    class count rounded up to a multiple of 4096 must each fit in a signed 32-bit integer. *)
+    class count rounded up to a multiple of 4096 must each fit in a signed 32-bit integer.
+
+    [~soft_cap:c] replaces each unmasked logit [x] with [x c / sqrt(x² + c²)] before
+    normalization. It uses Float32 intermediates, then rounds to Bfloat16. The bound [c]
+    must lie in the positive normal Bfloat16 range. The slope at zero is one. *)
 val%fox online_cross_entropy
-  :  ?ignore_index:(int[@static])
+  :  ?soft_cap:(float[@static])
+  -> ?ignore_index:(int[@static])
   -> (unit[@static])
   -> targets:(Value.t[@shape rows])
+  -> (Value.t[@shape rows @ [ classes ]])
+  -> (Value.t[@shape []])
+
+(** Average over rows of the weighted sum of negative log probabilities. Targets are Int64
+    class indices. Repeated indices contribute all their weights. Weights are not
+    normalized. For an absent target, supply a valid index and weight zero.
+
+    By default weights and logits have the same precision. [~online:true] requires a CUDA
+    jit and Bfloat16 logits and uses Float32 weights and result. With the [soft_cap] of
+    [online_cross_entropy] between [2^-63] and [20], the online CUDA pullback can fuse up
+    to four choices per row. *)
+val%fox weighted_cross_entropy
+  :  ?online:(bool[@static])
+  -> ?soft_cap:(float[@static])
+  -> (unit[@static])
+  -> targets:(Value.t[@shape rows @ [ choices ]])
+  -> weights:(Value.t[@shape rows @ [ choices ]])
   -> (Value.t[@shape rows @ [ classes ]])
   -> (Value.t[@shape []])
 

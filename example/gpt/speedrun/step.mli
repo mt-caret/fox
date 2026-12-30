@@ -5,11 +5,33 @@ open! Core
 open! Ox
 open! Fox_core
 
+(** Select the training vocabulary on the host. The first stage starts at update one.
+    Check every stage against [schedule_steps] even for a shorter prefix run. *)
+module Candidate_schedule : sig
+  type stage
+  type t
+
+  (** Parse [STEP,CLASSES] or [STEP,full]. Each start is inclusive. *)
+  val stage_of_string : string -> stage
+
+  val create
+    :  vocabulary:int
+    -> schedule_steps:int
+    -> sampled_classes:int option
+    -> sampled_updates:int option
+    -> stages:stage list
+    -> t
+
+  (** [None] uses the full classifier without sampling. *)
+  val classes : t -> step:int -> int option
+end
+
 module Schedule : sig
   type t [@@deriving fox]
 
-  (** Keep the full rate for 30% of the run, then decay linearly. [step] starts at 1. *)
-  val create : step:int -> steps:int -> t
+  (** Keep the full rate for 30% of the run, then decay linearly. [step] starts at 1.
+      Multiply the resulting rate by [rate_scale]. *)
+  val create : step:int -> steps:int -> rate_scale:float -> t
 end
 
 (** Both NorMuon variants use the same rates. Choose the matrix orthogonalization
@@ -38,13 +60,31 @@ val%fox evaluate
   -> (Value.t[@shape [ batch; window ]])
   -> (Value.t[@shape []])
 
+module Batch : sig
+  type t [@@deriving fox]
+
+  (** Prepare [count; batch; time + 1] windows for a scan. When [classes] is supplied,
+      draw a separate set for each slice and replica. [first_microbatch] counts from 1
+      across all updates. Prediction weights depend on the optimizer update [step]. *)
+  val stack
+    :  step:int
+    -> mtp_schedule_steps:int option
+    -> vocabulary:int
+    -> classes:int option
+    -> replica:int
+    -> replicas:int
+    -> first_microbatch:int
+    -> Tensor.t
+    -> t
+end
+
 (** Add one of [count] equally sized microbatches. Each window has one more token than the
     number of next-token predictions. *)
 val%fox accumulate
   :  config:(Model.Config.t[@static])
   -> count:(int[@static])
   -> carry:State.t
-  -> input:(Value.t[@shape [ batch; window ]])
+  -> input:Batch.t
   -> carry:State.t * output:unit
 
 (** Average gradients across replicas, update the projection banks and auxiliary

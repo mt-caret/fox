@@ -1,6 +1,7 @@
 (** Host-side data for nanoGPT. *)
 
 open! Core
+open! Ox
 open! Fox_core
 
 type t
@@ -29,6 +30,15 @@ val length : t -> split:[ `Train | `Validation ] -> int
     tokens. Count targets across all replicas and microbatches. Validation data is
     unchanged. *)
 val training_shard : t -> targets_per_update:int -> update:int -> t * int
+
+(** Plan whole updates when the accumulation count changes. Each result gives the training
+    shard and zero-based first microbatch for that update. A tail that cannot fit the
+    entire next update is skipped. [targets_per_microbatch] includes all replicas. *)
+val training_plan
+  :  t
+  -> targets_per_microbatch:int
+  -> counts:int iarray
+  -> (data:t * step:int) iarray
 
 (** Draw [batch_size] independent windows with replacement. The returned Int64 tensor has
     shape [[batch_size / replicas; context + 1]]. Consecutive columns provide the inputs

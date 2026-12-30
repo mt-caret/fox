@@ -81,3 +81,96 @@ same prefix. The second changes to Bfloat16 after five FP8 updates.
   0 3.4657
   5 3.2233
   10 3.1096
+
+For six updates train on 24 classes per microbatch. The first training loss
+is log 24. Validation scores all 32 classes even before the switch.
+
+  $ train 2 2 -bias -sampled-classes 24 -sampled-updates 6
+  0 3.4657
+  5 3.1611
+  10 3.0115
+  $ awk -F'[ =]' '/^update step=1 / { printf "%.5f\n", $5 }' training.log
+  3.17805
+
+Selecting every row in a different order recovers the original training curve.
+
+  $ train 2 2 -bias -sampled-classes 32 -sampled-updates 6
+  0 3.4657
+  5 3.1546
+  10 3.0053
+  $ train 2 2 -bias
+  0 3.4657
+  5 3.1546
+  10 3.0053
+
+Grow the sampled classifier twice. The final stage sees all 32 classes.
+
+  $ train 2 2 -bias -sampled-stage 1,22 -sampled-stage 4,26 -sampled-stage 7,full
+  0 3.4657
+  5 3.1616
+  10 3.0125
+
+Change the accumulation count and rate on the same updates with one or
+two replicas. Each row of the report shows the cumulative token count.
+
+  $ growing () {
+  >   ./train.exe -tiny -devices "$1" -batch "$2" -context 11 -accumulation 1 \
+  >     -stage 3,2,1.5 -stage 5,4 -steps 6 -gap 2 >training.log &&
+  >   awk -F'[ =]' '
+  >     /^update / {print $3, $7, $9, $11}
+  >     /^validation / {printf "loss %.4f\n", $5}
+  >   ' training.log
+  > }
+
+  $ growing 1 4
+  loss 3.4657
+  1 44 1 1
+  2 88 1 1
+  loss 3.3494
+  4 264 2 1.5
+  loss 3.1948
+  6 616 4 1
+  loss 3.1451
+
+  $ growing 2 2
+  loss 3.4657
+  1 44 1 1
+  2 88 1 1
+  loss 3.3494
+  4 264 2 1.5
+  loss 3.1948
+  6 616 4 1
+  loss 3.1451
+
+Eleven feed-forward blocks share the sequence with seven attention sublayers.
+
+  $ train 1 4 -architecture seven -optimizer normuon12 -record-rates -bias
+  0 3.4657
+  5 3.2257
+  10 3.1120
+
+Narrow attention in five of the blocks, keeping the same feed-forward widths.
+
+  $ train 1 4 -architecture mixed -optimizer normuon12 -record-rates -bias
+  0 3.4657
+  5 3.2257
+  10 3.1118
+
+  $ train 1 4 -architecture mixed
+  0 3.4657
+  5 3.1605
+  10 3.0112
+
+Supervise three horizons during early training. The initial validation
+still measures ordinary next-token cross entropy. Each replica receives
+the same weights at every step.
+
+  $ train 1 4 -mtp-schedule-steps 10
+  0 3.4657
+  5 3.1845
+  10 3.0272
+
+  $ train 2 2 -mtp-schedule-steps 10
+  0 3.4657
+  5 3.1845
+  10 3.0272

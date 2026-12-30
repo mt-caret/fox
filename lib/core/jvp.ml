@@ -171,6 +171,27 @@ let handle t ~f =
       | Psum_scatter { value; replicas = _ } ->
         Option.map value.tangent ~f:Value.Parallel.psum_scatter
       | Fp8_pullback _ -> Operators_intf.Fp8.unsupported ()
+      | Soft_cap { input; limit; part } ->
+        Option.map input.tangent ~f:(fun dx ->
+          let dx = Value.cast dx Float32 in
+          let x = input.primal in
+          match part with
+          | `Value ->
+            let weight = Value.For_backend.soft_cap x ~limit ~part:`Slope in
+            Value.cast (Value.mul weight dx) Bfloat16
+          | `Slope ->
+            let x = Value.cast x Float32 in
+            let bound =
+              Value.scalar_like x limit |> Value.broadcast ~dims:(Value.dims x)
+            in
+            (* The slope is (c / hypot(c, x))^3. Divide both terms by their maximum before
+               squaring so that large finite logits stay finite. *)
+            let scale = Value.maximum bound (Value.maximum x (Value.neg x)) in
+            let a = Value.div x scale in
+            let b = Value.div bound scale in
+            let denominator = Value.add (Value.mul a a) (Value.mul b b) in
+            let factor = Value.div (Value.mul primal a) denominator in
+            Value.mul dx (Value.scale (Value.div factor scale) (-3.)))
       | Online_log_softmax input ->
         Option.map input.tangent ~f:(fun dx ->
           let dx = Value.cast dx Float32 in

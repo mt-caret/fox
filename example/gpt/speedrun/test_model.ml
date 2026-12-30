@@ -15,6 +15,31 @@ let%fox loss (params : Model.t) : (Value.t[@shape []]) =
   (Model.loss ~config [@fox]) params ~inputs ~targets
 ;;
 
+let%expect_test "the sampled bias gradient goes back to the original token IDs" =
+  let params = Model.create ~config ~seed:42 ~bias:true in
+  let classes = Tensor.indices [: 5; 0; 3; 2 :] |> Value.of_tensor in
+  let targets = tokens [: 0; 0; 2; 1; 0; 0; 1; 0; 2; 2; 0; 1 :] in
+  let%fox objective (params : Model.t) : (Value.t[@shape []]) =
+    (Model.loss ~config [@fox]) ~classes params ~inputs ~targets
+  in
+  let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) params in
+  let loss = Value.to_float_exn value |> Float.round_decimal ~decimal_digits:5 in
+  print_s [%message (loss : float)];
+  [%expect {| (loss 1.38629) |}];
+  let { Model.Bias.head; attention = _; up = _; down = _; narrow = _ } =
+    Option.value_exn gradient.auxiliary.bias
+  in
+  let bias = Value.to_tensor_exn head in
+  let nonzero =
+    List.filter_map (List.range 0 config.vocabulary) ~f:(fun token ->
+      let g = Tensor.get_exn Float32 bias [: token :] |> Float32.to_float in
+      let g = Float.round_decimal g ~decimal_digits:5 in
+      if Float.equal g 0. then None else Some (token, g))
+  in
+  print_s [%sexp (nonzero : (int * float) list)];
+  [%expect {| ((2 0.25) (5 -0.25)) |}]
+;;
+
 let%expect_test "the zero classifier starts uniform, then gradients reach all six banks" =
   let run = Fox.jit ~result:`Host (Fox.grad_and_value loss) in
   let show p =
@@ -24,7 +49,7 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
       |> Value.to_float_exn
       |> Float.round_decimal ~decimal_digits:4
     in
-    let { Model.matrices = { attention; up; down }
+    let { Model.matrices = { attention; narrow = _; up; down }
         ; auxiliary = { embedding; head; gains; bias = _ }
         }
       =
@@ -63,11 +88,96 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
     |> Model.t_of_tree
   in
   let gains = Tensor.Typed.F32.create ~dims:[: 6; 16 :] #1.1s |> Value.of_typed_tensor in
-  show { params with auxiliary = { params.auxiliary with gains } };
+  let params = { params with auxiliary = { params.auxiliary with gains } } in
+  show params;
   [%expect
     {|
     ((loss 3.70143) (attention 0.8524) (up 1.1649) (down 1.0207)
      (embedding 1.5527) (head 1.2933) (gains 0.3433))
+    |}];
+  (* Lookahead targets supervise the same causal logits. Change every token after the
+     third and compare the distributions at the first three positions. *)
+  let altered = tokens [: 1; 0; 4; 1; 2; 3; 9; 10; 7; 1; 2; 3 :] in
+  let run = Fox.jit ~result:`Host (Model.forward ~config) in
+  let original = run params inputs in
+  let changed = run params altered in
+  let error =
+    eval ~f:(fun () ->
+      let delta = Value.sub original changed |> Value.slice ~dim:1 ~start:0 ~stop:3 in
+      Value.mul delta delta |> Value.sum)
+  in
+  print_s [%message "" ~prefix_squared_error:(Value.to_float_exn error : float)];
+  [%expect {| (prefix_squared_error 0) |}]
+;;
+
+(* Ensure the backward pass reaches the initially zero classifier and projections. *)
+let perturb params =
+  Model.tree_of_t params
+  |> Value_tree.map ~f:(fun x ->
+    let dims = Value.dims x in
+    let n = Iarray.fold dims ~init:1 ~f:Int.( * ) in
+    let offset =
+      Tensor.Typed.F32.init_flat ~dims ~f:(fun i ->
+        let value = 0.05 *. Float.sin (Float.of_int (i + n)) in
+        F32.of_f64 (F64.unbox value))
+      |> Value.of_typed_tensor
+    in
+    eval ~f:(fun () -> Value.add x offset))
+  |> Model.t_of_tree
+;;
+
+let%expect_test "an eleven-block model with seven attention sublayers has no unused slots"
+  =
+  let gradient config =
+    let params = Model.create ~config ~seed:42 ~bias:true |> perturb in
+    let%fox objective (params : Model.t) : (Value.t[@shape []]) =
+      (Model.loss ~config [@fox]) params ~inputs ~targets
+    in
+    Fox.jit ~result:`Host (Fox.grad objective) params
+  in
+  let summarize name leaf =
+    let dims = Value.dims leaf in
+    let slots = dims.:(0) in
+    let active = Array.create ~len:slots false in
+    Value.to_typed_tensor_exn Float32 leaf
+    |> Tensor.Typed.iteri ~f:(fun index value ->
+      if Float32.is_finite value && Float32.(value <> 0.s)
+      then active.(index.:(0)) <- true);
+    let receiving_gradients = Array.count active ~f:Fn.id in
+    print_s [%message (name : string) (dims : int iarray) (receiving_gradients : int)]
+  in
+  let full = gradient (Model.Config.seven config) in
+  summarize "attention" full.matrices.attention;
+  summarize "attention bias" (Option.value_exn full.auxiliary.bias).attention;
+  summarize "feed-forward up" full.matrices.up;
+  summarize "feed-forward down" full.matrices.down;
+  summarize "gains" full.auxiliary.gains;
+  [%expect
+    {|
+    ((name attention) (dims (28 16 16)) (receiving_gradients 28))
+    ((name "attention bias") (dims (28 16)) (receiving_gradients 28))
+    ((name "feed-forward up") (dims (11 64 16)) (receiving_gradients 11))
+    ((name "feed-forward down") (dims (11 16 64)) (receiving_gradients 11))
+    ((name gains) (dims (20 16)) (receiving_gradients 20))
+    |}];
+  let mixed = gradient (Model.Config.mixed config) in
+  let narrow = Option.value_exn mixed.matrices.narrow in
+  let bias = Option.value_exn mixed.auxiliary.bias in
+  let narrow_bias = Option.value_exn bias.narrow in
+  summarize "wide attention" mixed.matrices.attention;
+  summarize "wide bias" bias.attention;
+  summarize "narrow QKV" narrow.qkv;
+  summarize "narrow projection" narrow.project;
+  summarize "narrow QKV bias" narrow_bias.qkv;
+  summarize "narrow projection bias" narrow_bias.project;
+  [%expect
+    {|
+    ((name "wide attention") (dims (8 16 16)) (receiving_gradients 8))
+    ((name "wide bias") (dims (8 16)) (receiving_gradients 8))
+    ((name "narrow QKV") (dims (15 8 16)) (receiving_gradients 15))
+    ((name "narrow projection") (dims (5 16 8)) (receiving_gradients 5))
+    ((name "narrow QKV bias") (dims (15 8)) (receiving_gradients 15))
+    ((name "narrow projection bias") (dims (5 16)) (receiving_gradients 5))
     |}]
 ;;
 
@@ -87,27 +197,13 @@ let%expect_test "zero biases preserve features and all projections learn a bias"
   in
   print_s [%message (difference : Value.t)];
   [%expect {| (difference (Tensor 0 Float32)) |}];
-  (* Give every weight and bias a deterministic nonzero perturbation so the backward pass
-     reaches all the projections. Compared with PyTorch Float32. *)
-  let params =
-    Model.tree_of_t params
-    |> Value_tree.map ~f:(fun x ->
-      let dims = Value.dims x in
-      let n = Iarray.fold dims ~init:1 ~f:Int.( * ) in
-      let offset =
-        Tensor.Typed.F32.init_flat ~dims ~f:(fun i ->
-          let value = 0.05 *. Float.sin (Float.of_int (i + n)) in
-          F32.of_f64 (F64.unbox value))
-        |> Value.of_typed_tensor
-      in
-      eval ~f:(fun () -> Value.add x offset))
-    |> Model.t_of_tree
-  in
+  (* Compared with PyTorch Float32. *)
+  let params = perturb params in
   let%fox objective (params : Model.t) : (Value.t[@shape []]) =
     (Model.loss ~config [@fox]) params ~inputs ~targets
   in
   let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) params in
-  let { Model.Bias.attention; up; down; head } =
+  let { Model.Bias.attention; narrow = _; up; down; head } =
     Option.value_exn gradient.auxiliary.bias
   in
   let norm x =
@@ -187,4 +283,70 @@ let%expect_test "training keeps QKV packed around CUDA attention when the depth 
     ((Attention Forward ((dims (2 6 2 96)) (type_ Bfloat16)))
      (Attention Backward ((dims (2 6 3 2 96)) (type_ Bfloat16))))
     |}]
+;;
+
+let%expect_test "candidate stages include their first update and leave early prefixes \
+                 unchanged"
+  =
+  let module Candidates = Step.Candidate_schedule in
+  let stages = List.map [ "1,22"; "4,26"; "7,full" ] ~f:Candidates.stage_of_string in
+  let schedule =
+    Candidates.create
+      ~vocabulary:config.vocabulary
+      ~schedule_steps:10
+      ~sampled_classes:None
+      ~sampled_updates:None
+      ~stages
+  in
+  let show steps =
+    let selected = List.map steps ~f:(fun step -> Candidates.classes schedule ~step) in
+    print_s [%message (steps : int list) (selected : int option list)]
+  in
+  show [ 1; 2; 3 ];
+  [%expect {| ((steps (1 2 3)) (selected ((22) (22) (22)))) |}];
+  show [ 4; 6; 7; 10 ];
+  [%expect {| ((steps (4 6 7 10)) (selected ((26) (26) () ()))) |}]
+;;
+
+let%expect_test "three horizons taper to ordinary next-token prediction" =
+  let show step =
+    let weights = Prediction.schedule ~count:1 ~step ~steps:1122 in
+    print_s [%sexp (Value.to_tensor_exn weights : Tensor.t)]
+  in
+  show 1;
+  [%expect {| ((1 0.5 0.25)) |}];
+  show 321;
+  [%expect {| ((1 0.5 0)) |}];
+  show 682;
+  [%expect {| ((1 0 0)) |}]
+;;
+
+let%expect_test "prediction masks respect document starts and sequence ends" =
+  let schedule = Value.of_tensor (Tensor.of_list Float32 [ 1.s; 0.5s; 0.25s ]) in
+  let show ~inputs ~targets =
+    let ids rows = Tensor.of_list2_exn Int64 rows |> Value.of_tensor in
+    let ~labels, ~weights =
+      eval ~f:(fun () ->
+        (Prediction.align [@fox]) ~inputs:(ids inputs) ~targets:(ids targets) ~schedule)
+    in
+    print_s
+      [%message
+        ""
+          ~labels:(Value.to_tensor_exn labels : Tensor.t)
+          ~weights:(Value.to_tensor_exn weights : Tensor.t)]
+  in
+  (* Token 50256 maps to candidate index 0. Index 0 can also be a valid label. *)
+  show
+    ~inputs:[ [ 4L; 5L; 50256L; 8L ]; [ 50256L; 6L; 7L; 8L ] ]
+    ~targets:[ [ 2L; 0L; 3L; 1L ]; [ 4L; 5L; 3L; 0L ] ];
+  [%expect
+    {|
+    ((labels
+      (((2 0 3) (0 3 1) (3 1 0) (1 0 0)) ((4 5 3) (5 3 0) (3 0 0) (0 0 0))))
+     (weights
+      (((1 0.5 0) (1 0 0) (1 0.5 0) (1 0 0))
+       ((1 0.5 0.25) (1 0.5 0.25) (1 0.5 0) (1 0 0)))))
+    |}];
+  show ~inputs:[ [ 1L ] ] ~targets:[ [ 0L ] ];
+  [%expect {| ((labels (((0 0 0)))) (weights (((1 0 0))))) |}]
 ;;

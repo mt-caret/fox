@@ -51,6 +51,11 @@ type 'value t =
       { value : 'value
       ; scale : float
       }
+  | Soft_cap of
+      { input : 'value
+      ; limit : float
+      ; part : [ `Value | `Slope ]
+      }
   | Online_log_softmax of 'value
   | Fused_qkv of
       { qkv : 'value
