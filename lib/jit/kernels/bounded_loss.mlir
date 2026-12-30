@@ -4,11 +4,13 @@
 !ptrs = tensor<$BLOCKx!tt.ptr<bf16>>
 !logits = tensor<$BLOCKxbf16>
 !values = tensor<$BLOCKxf32>
+!offset_ptrs = tensor<$BLOCKx!tt.ptr<f32>>
 !mask = tensor<$BLOCKxi1>
 module {
   tt.func public @sparse_loss(
       %input: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
       %targets: !tt.ptr<i64>, %cotangents: !tt.ptr<f32>,
+      $EXTRA_PARAMETERS
       %losses: !tt.ptr<f32>, %grad: !tt.ptr<bf16> {tt.divisibility = 16 : i32}) {
     // 2^63 is safe to square in Float32. For a bound at most 20, a larger
     // magnitude already rounds to the signed limit with a zero slope.
@@ -37,6 +39,7 @@ module {
     %base = tt.addptr %input, %offset : !tt.ptr<bf16>, i64
     %bases = tt.splat %base : !tt.ptr<bf16> -> !ptrs
     %lane = tt.make_range {start = 0 : i32, end = $BLOCK : i32} : !columns
+    $SETUP
     %partials = scf.for %i = %begin to %steps step %step
         iter_args(%s = %zero) -> (!values) : i32 {
       %j = arith.subi %tail, %i : i32
@@ -57,7 +60,8 @@ module {
       %rounded = arith.truncf %bounded : !values to !logits
       %guarded = arith.select %valid, %rounded, %pad : !mask, !logits
       %z = arith.extf %guarded : !logits to !values
-      %probability = math.exp %z : !values
+      $ADJUST_TILE
+      %probability = math.exp $SCORE : !values
       %next_s = arith.addf %s, %probability : !values
       scf.yield %next_s : !values
     }
@@ -95,7 +99,8 @@ module {
       %target_bound = arith.mulf %target_num, %target_inv : f32
       %target_round = arith.truncf %target_bound : f32 to bf16
       %y = arith.extf %target_round : bf16 to f32
-      %loss = arith.subf %y, %log : f32
+      $ADJUST_LABEL
+      %loss = arith.subf $LABEL_SCORE, %log : f32
       %out = tt.addptr %losses, %index : !tt.ptr<f32>, i64
       tt.store %out, %loss : !tt.ptr<f32>
 
@@ -130,7 +135,8 @@ module {
       %rounded = arith.truncf %bounded : !values to !logits
       %guarded = arith.select %valid, %rounded, %pad : !mask, !logits
       %z = arith.extf %guarded : !logits to !values
-      %exp = math.exp %z : !values
+      $ADJUST_TILE
+      %exp = math.exp $SCORE : !values
       %p = arith.mulf %exp, %norm : !values
       %scaled = arith.mulf %p, %neg : !values
       // Sum repeated classes in Float32 before rounding their common gradient.
