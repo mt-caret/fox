@@ -176,9 +176,12 @@ val%fox loss
 (** Training with per-layer dequantization steps from the preceding update. [peaks]
     contains the largest squared ReLU value per ordinary MLP. Only [loss] has derivatives.
     Omitting [post_steps] keeps the usual FP8 or Bfloat16 projections and returns zeros
-    for [peaks]. *)
+    for [peaks]. [first_order:true] lets the online loss share one sparse pullback between
+    the observed token and the copy gate. This freezes the posterior split during
+    differentiation, so use [first_order:false] for higher derivatives. *)
 val%fox loss_and_peaks
   :  config:(Config.t[@static])
+  -> first_order:(bool[@static])
   -> ?post_steps:(Value.t[@shape [ layers ]])
   -> ?classes:(Value.t[@shape [ selected ]])
   -> ?log_inverse:(Value.t[@shape [ selected ]])

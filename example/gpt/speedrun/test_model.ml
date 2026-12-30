@@ -40,6 +40,66 @@ let%expect_test "the sampled bias gradient goes back to the original token IDs" 
   [%expect {| ((2 0.25) (5 -0.25)) |}]
 ;;
 
+let%expect_test "the training copy pullback agrees with the differentiable loss" =
+  let config = { config with vocabulary = 4; bf16 = true } in
+  let params = Model.create ~config ~bias:true ~copy_head:true ~seed:42 in
+  let bias = Option.value_exn params.auxiliary.bias in
+  let row =
+    Tensor.indices [: 0 :] |> Tensor.reshape ~dims:[: 1; 1 :] |> Value.of_tensor
+  in
+  (* Include every class with unit inclusion probability. This exercises the BF16 training
+     correction on CPU while retaining the ordinary validation formula. *)
+  let classes = Value.indices [: 0; 1; 2; 3 :] in
+  let log_inverse = Tensor.Typed.F32.create ~dims:[: 4 :] #0.s |> Value.of_typed_tensor in
+  let%fox objective ~(training : (bool[@static])) (head : (Value.t[@shape [ 4 ]]))
+    : (Value.t[@shape []])
+    =
+    let auxiliary = { params.auxiliary with bias = Some { bias with head } } in
+    let params = { params with auxiliary } in
+    match training with
+    | false -> (Model.loss ~config [@fox]) params ~inputs:row ~targets:row
+    | true ->
+      let config = { config with online_loss = true } in
+      let ~loss, ~peaks:_ =
+        (Model.loss_and_peaks ~config ~first_order:true [@fox])
+          ~classes
+          ~log_inverse
+          params
+          ~inputs:row
+          ~targets:row
+      in
+      loss
+  in
+  (* The only visible token matches. At zero logits the correct token and the copy gate
+     each supply half its probability. *)
+  let show ~training =
+    let ~value, ~gradient =
+      Fox.jit ~result:`Host (Fox.grad_and_value (objective ~training)) bias.head
+    in
+    let loss = Value.to_float_exn value |> Float.round_decimal ~decimal_digits:5 in
+    print_s [%message (loss : float) (gradient : Value.t)]
+  in
+  show ~training:false;
+  [%expect
+    {|
+    ((loss 0.69315)
+     (gradient (Tensor (-0.25 0.25 0.25 -0.25) (dims (4)) (type_ Float32))))
+    |}];
+  show ~training:true;
+  [%expect
+    {|
+    ((loss 0.69315)
+     (gradient (Tensor (-0.25 0.25 0.25 -0.25) (dims (4)) (type_ Float32))))
+    |}];
+  (* Along the target logit the normalizer contributes 3/16 to the curvature.
+     Differentiating the posterior subtracts 1/4, leaving -1/16. *)
+  let tangents = Tensor.of_list Float32 [ 1.s; 0.s; 0.s; 0.s ] |> Value.of_tensor in
+  let push = Fox.jit ~result:`Host (Fox.jvp (Fox.grad (objective ~training:false))) in
+  let ~value:_, ~tangent = push bias.head ~tangents in
+  print_s [%sexp (tangent : Value.t)];
+  [%expect {| (Tensor (-0.0625 -0.0625 -0.0625 0.1875) (dims (4)) (type_ Float32)) |}]
+;;
+
 let%expect_test "the zero classifier starts uniform, then gradients reach all six banks" =
   let run = Fox.jit ~result:`Host (Fox.grad_and_value loss) in
   let show p =
