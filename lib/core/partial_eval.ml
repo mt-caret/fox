@@ -19,6 +19,7 @@ module Checkpoint = struct
   type t =
     { id : Id.t
     ; recipes : Value.t Int.Table.t
+    ; policy : [ `Recompute | `Save_products ]
     }
 
   module Recipe = struct
@@ -36,7 +37,7 @@ module Checkpoint = struct
     ;;
   end
 
-  let create () = { id = Id.create (); recipes = Int.Table.create () }
+  let create ~policy = { id = Id.create (); recipes = Int.Table.create (); policy }
   let key (Value.T { id; value = _; type_id = _; shape = _ }) = (id :> int)
   let residual t value = Hashtbl.find t.recipes (key value) |> Option.value ~default:value
 
@@ -51,7 +52,12 @@ module Checkpoint = struct
   let record t op result =
     (* Retain a needed collective result. Replaying it on demand during a pullback would
        introduce an extra rendezvous between replicas. *)
-    if not (Op.is_collective op)
+    let keep_product =
+      match t.policy, op with
+      | `Save_products, (Op.Matmul _ | Ragged_dot _ | Fused_attention _) -> true
+      | _ -> false
+    in
+    if not (Op.is_collective op || keep_product)
     then save t result (Primitive (Op.map op ~f:(residual t)))
   ;;
 
@@ -113,14 +119,17 @@ module Tracer = struct
      under all surrounding effect handlers, including JVP and staging. *)
   type _ Effect.t += Current : t Effect.t
 
-  let remat ~f x =
+  let remat ~policy ~f x =
     match Effect.perform Current with
     | exception Effect.Unhandled Current -> f x
     | t ->
       (match !(t.checkpoint) with
        | Some _ -> f x
        | None ->
-         Ref.set_temporarily t.checkpoint (Some (Checkpoint.create ())) ~f:(fun () -> f x))
+         Ref.set_temporarily
+           t.checkpoint
+           (Some (Checkpoint.create ~policy))
+           ~f:(fun () -> f x))
   ;;
 
   let fresh_var t ~shape =
@@ -140,11 +149,11 @@ module Tracer = struct
     |> Option.value ~default:(Partial_value.Known value)
   ;;
 
-  let value_to_atom t = function
+  let value_to_atom ~checkpoint = function
     | Partial_value.Unknown var -> Expr.Atom.Var var
     | Known value ->
       let residual =
-        match !(t.checkpoint) with
+        match checkpoint with
         | None -> value
         | Some checkpoint -> Checkpoint.residual checkpoint value
       in
@@ -191,10 +200,20 @@ module Tracer = struct
         | None ->
           let shape = Op.map op ~f:Partial_value.shape |> Op.infer_shape_exn in
           let binder = fresh_var t ~shape in
-          Option.iter !(t.checkpoint) ~f:(fun { id; recipes = _ } ->
+          (* Fused attention reconstructs its forward call from QKV and the dropout seed
+             when lowering the backward call. Replay barriers on those inputs would
+             prevent XLA from sharing the forward result and its statistics. *)
+          let checkpoint =
+            match !(t.checkpoint), op with
+            | Some { policy = `Save_products; id = _; recipes = _ }, Fused_attention _ ->
+              None
+            | checkpoint, _ -> checkpoint
+          in
+          Option.iter checkpoint ~f:(fun { id; recipes = _; policy = _ } ->
             t.blocks <- Map.set t.blocks ~key:binder ~data:(id :> int));
           t.equations
-          <- { var = binder; op = Op.map op ~f:(value_to_atom t) } :: t.equations;
+          <- { var = binder; op = Op.map op ~f:(value_to_atom ~checkpoint) }
+             :: t.equations;
           Unknown binder
       in
       to_value t result)
