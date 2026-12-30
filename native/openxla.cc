@@ -10,17 +10,20 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/time/time.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/literal.h"
 #include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
+#include "xla/pjrt/distributed/distributed.h"
 #include "xla/pjrt/pjrt_api.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -33,11 +36,48 @@
 
 namespace {
 thread_local char last_error[4096];
+struct Distributed {
+  // Destroy the runtime client before the service on process zero.
+  std::unique_ptr<xla::DistributedRuntimeService> coordinator;
+  std::shared_ptr<xla::DistributedRuntimeClient> runtime;
+  absl::Duration timeout;
+  std::shared_ptr<std::atomic<bool>> failed = std::make_shared<std::atomic<bool>>(false);
+  std::shared_mutex mutex;
+  bool closed = false;
+};
+
 struct ClientState {
   explicit ClientState(std::unique_ptr<xla::PjRtClient> c) : value(std::move(c)) {}
+  std::unique_ptr<Distributed> distributed;
   std::unique_ptr<xla::PjRtClient> value;
   std::mutex mutex;
   std::vector<xla::Future<>> pending;
+
+  // Shutdown excludes new submissions, including those from another OCaml
+  // domain. Local clients need no extra synchronization.
+  absl::StatusOr<std::shared_lock<std::shared_mutex>> Begin() const {
+    if (!distributed) return std::shared_lock<std::shared_mutex>();
+    std::shared_lock lock(distributed->mutex);
+    if (distributed->closed)
+      return absl::FailedPreconditionError("Distributed client has shut down");
+    if (*distributed->failed)
+      return absl::UnavailableError("Lost connection to the distributed coordinator");
+    return lock;
+  }
+  absl::Status Shutdown() {
+    if (!distributed) return absl::OkStatus();
+    std::unique_lock lock(distributed->mutex);
+    if (distributed->closed) return absl::OkStatus();
+    distributed->closed = true;
+    absl::Status status;
+    for (const auto& done : pending) status.Update(done.Await());
+    pending.clear();
+    status.Update(distributed->runtime->WaitAtBarrier(
+        "openxla/shutdown", distributed->timeout, std::nullopt));
+    status.Update(distributed->runtime->Shutdown());
+    distributed->coordinator.reset();
+    return status;
+  }
 
   // PJRT keeps device memory and executable code alive after submission. The
   // client owns the worker threads themselves. Drain outstanding executions
@@ -219,8 +259,40 @@ int ClientCreate(int count, void** out) {
     return absl::OkStatus();
   });
 }
+absl::StatusOr<std::unique_ptr<Distributed>> Connect(const ox_distributed& options) {
+  const auto timeout = absl::Seconds(options.timeout_seconds);
+  auto session = std::make_unique<Distributed>();
+  session->timeout = timeout;
+  if (options.process_id == 0) {
+    xla::CoordinationServiceImpl::Options server;
+    server.num_nodes = options.num_processes;
+    server.cluster_register_timeout = timeout;
+    server.shutdown_timeout = timeout;
+    server.heartbeat_timeout = timeout;
+    TRY(coordinator, xla::GetDistributedRuntimeService(options.coordinator_address, server));
+    session->coordinator = std::move(coordinator);
+  }
+  xla::DistributedRuntimeClient::Options client;
+  client.node_id = options.process_id;
+  client.init_timeout = timeout;
+  client.shutdown_timeout = timeout;
+  client.heartbeat_timeout = timeout;
+  // XLA uses this option to suppress its implicit shutdown barrier in
+  // both Shutdown and the destructor. Rendezvous explicitly in Shutdown
+  // so a failed constructor or an OCaml finalizer never waits for peers.
+  client.shutdown_on_destruction = false;
+  // The upstream default callback terminates the process. Let the OCaml
+  // caller observe the failure on the next submission instead.
+  client.missed_heartbeat_callback = [failed = session->failed](absl::Status) {
+    *failed = true;
+  };
+  session->runtime = xla::GetDistributedRuntimeClient(options.coordinator_address, client);
+  CHECK_STATUS(session->runtime->Connect());
+  return session;
+}
 absl::Status GpuClient(const char* plugin, const int64_t* devices, int count,
-                       float fraction, int preallocate, void** out) {
+                       float fraction, int preallocate, const ox_distributed* distributed,
+                       void** out) {
   // The PJRT plugin registry is process-wide and is not thread safe. Keep
   // registration, initialization and client creation under the same lock.
   static std::mutex mutex;
@@ -238,9 +310,19 @@ absl::Status GpuClient(const char* plugin, const int64_t* devices, int count,
     CHECK_STATUS(pjrt::InitializePjrtPlugin("cuda"));
     initialized = true;
   }
-  TRY(client, xla::GetCApiClient("cuda", {
+  absl::flat_hash_map<std::string, xla::PjRtValueType> options = {
       {"visible_devices", std::vector<int64_t>(devices, devices + count)},
-      {"preallocate", preallocate != 0}, {"memory_fraction", fraction}}));
+      {"preallocate", preallocate != 0}, {"memory_fraction", fraction}};
+  std::unique_ptr<Distributed> session;
+  std::shared_ptr<xla::KeyValueStoreInterface> store;
+  if (distributed) {
+    TRY(connected, Connect(*distributed));
+    session = std::move(connected);
+    store = xla::GetDistributedKeyValueStore(session->runtime, "openxla/cuda/");
+    options["node_id"] = int64_t{distributed->process_id};
+    options["num_nodes"] = int64_t{distributed->num_processes};
+  }
+  TRY(client, xla::GetCApiClient("cuda", options, std::move(store)));
   if (client->platform_name() != "cuda" && client->platform_name() != "CUDA")
     return Invalid("The PJRT plugin did not create a CUDA client");
   if (client->addressable_device_count() != count)
@@ -249,14 +331,29 @@ absl::Status GpuClient(const char* plugin, const int64_t* devices, int count,
     if (client->addressable_devices()[i]->local_hardware_id().value() != devices[i])
       return Invalid("CUDA device assignment does not match the requested ordinals");
   }
-  *out = new Client(std::make_shared<ClientState>(std::move(client)));
+  if (distributed) {
+    if (client->process_index() != distributed->process_id ||
+        client->device_count() != int64_t{count} * distributed->num_processes)
+      return Invalid("Expected the same number of CUDA devices on every process");
+    for (auto* device : client->devices()) {
+      if (device->process_index() != device->global_device_id().value() / count)
+        return Invalid("Expected global CUDA devices in process order");
+    }
+  }
+  auto state = std::make_shared<ClientState>(std::move(client));
+  state->distributed = std::move(session);
+  *out = new Client(std::move(state));
   return absl::OkStatus();
 }
 int GpuCreate(const char* plugin, const int64_t* devices, int count,
-              float fraction, int preallocate, void** out) {
+              float fraction, int preallocate, const ox_distributed* distributed,
+              void** out) {
   return Guard([&]() {
-    return GpuClient(plugin, devices, count, fraction, preallocate, out);
+    return GpuClient(plugin, devices, count, fraction, preallocate, distributed, out);
   });
+}
+int ClientShutdown(void* client) {
+  return Guard([&]() { return (*static_cast<Client*>(client))->Shutdown(); });
 }
 int ClientInfo(void* client, char* platform, char* device, size_t size) {
   return Guard([&]() -> absl::Status {
@@ -271,6 +368,12 @@ int ClientDeviceCount(void* client, int local, int* out) {
   return Guard([&]() -> absl::Status {
     const auto& c = *static_cast<Client*>(client);
     *out = local ? c->value->addressable_device_count() : c->value->device_count();
+    return absl::OkStatus();
+  });
+}
+int ClientProcessIndex(void* client, int* out) {
+  return Guard([&]() -> absl::Status {
+    *out = (*static_cast<Client*>(client))->value->process_index();
     return absl::OkStatus();
   });
 }
@@ -323,6 +426,7 @@ int BufferCreate(void* client, int device, const ox_shape* s, const void* data,
     if (bytes != static_cast<size_t>(xla::ShapeUtil::ByteSizeOf(shape)))
       return Invalid("Host data size does not match its shape");
     const auto& c = *static_cast<Client*>(client);
+    TRY(submission, c->Begin());
     if (device < 0 || device >= c->value->addressable_device_count())
       return Invalid("Local device index out of range");
     TRY(memory, c->value->addressable_devices()[device]->default_memory_space());
@@ -1048,6 +1152,7 @@ int HloText(void* computation, const char** out) {
 int Compile(void* client, void* computation, int replicated, void** out) {
   return Guard([&]() -> absl::Status {
     const auto& c = *static_cast<Client*>(client);
+    TRY(submission, c->Begin());
     const auto* program = static_cast<Computation*>(computation);
     TRY(shape, program->value.GetProgramShape());
     xla::CompileOptions options;
@@ -1096,6 +1201,7 @@ int Execute(void* executable, const ox_argument* arguments, int replicas,
             int count, int asynchronous, void** outputs) {
   return Guard([&]() -> absl::Status {
     auto* e = static_cast<Executable*>(executable);
+    TRY(submission, e->client->Begin());
     if (count != e->shape.parameters_size()) return Invalid("Incorrect number of executable arguments");
     auto devices = e->value->addressable_devices();
     if (devices.size() != static_cast<size_t>(replicas))
@@ -1189,7 +1295,8 @@ int Execute(void* executable, const ox_argument* arguments, int replicas,
 }
 
 const ox_api api = {
-    sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientInfo, ClientDeviceCount,
+    sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientShutdown, ClientInfo,
+    ClientDeviceCount, ClientProcessIndex,
     ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
     BufferDonatedParameter, BufferDevice, BufferShape, BufferAwaitReady, BufferCopy, BuilderCreate,
     Parameter, Constant, Binary, Dot, Unary, OptimizationBarrierMany, Select, Slice,

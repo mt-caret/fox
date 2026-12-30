@@ -6,6 +6,14 @@ open! Base
 open! Ox_kernel
 
 type client : value mod contended portable
+
+type distributed =
+  { coordinator_address : string
+  ; process_id : int
+  ; num_processes : int
+  ; timeout_seconds : int
+  }
+
 type buffer_handle : value mod contended portable
 type buffer = { handle : buffer_handle @@ aliased } [@@unboxed]
 
@@ -27,9 +35,19 @@ type ('a, 'b) host = ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t
 
 val load : string -> unit
 val client : int -> client
-val gpu : string -> int iarray @ local -> float -> bool -> client
+
+val gpu
+  :  string
+  -> int iarray @ local
+  -> float
+  -> bool
+  -> distributed:distributed option
+  -> client
+
+val shutdown : client -> unit
 val client_info : client -> string * string
 val device_count : client -> local_only:bool -> int
+val process_index : client -> int
 val element_type : ('a, 'b) Bigarray.kind -> int
 val bytes_in_use : client -> int64
 val buffer : client -> device:int -> ('a, 'b) host @ local -> bool -> buffer_handle
