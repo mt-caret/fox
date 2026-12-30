@@ -4,7 +4,7 @@ open! Fox_core
 module X = Openxla.Op
 module Shape = Openxla.Shape
 
-let source template ~width ~height ~eps ~skip ~bf16 =
+let source template ~name ~width ~height ~eps ~skip ~bf16 ~center =
   let f32 x = Printf.sprintf "%.9e" (Float32.to_float (Float32.of_float x)) in
   (* The normalization itself uses Float32 for both input formats. Round dx before adding
      an existing residual derivative, as with an explicit cast. *)
@@ -19,18 +19,20 @@ let source template ~width ~height ~eps ~skip ~bf16 =
       , ~delta:"%rounded" )
   in
   let bindings =
-    [ "$LOAD", Layer_norm_sources.load
+    [ "$NAME", name
+    ; "$LOAD", Layer_norm_sources.load
     ; "$TYPE", dtype
     ; "$RAW", raw
     ; "$EXTEND", extend
     ; "$NARROW", narrow
     ; "$DELTA", delta
     ; "$R", Int.to_string height
-    ; "$C", Int.to_string (Int.ceil_pow2 width)
     ; "$W", Int.to_string width
     ; "$SCALE", f32 (1. /. Float.of_int width)
     ; "$EPS", f32 eps
     ; "$SKIP", Bool.to_string skip
+    ; "$CENTER", Bool.to_string center
+    ; "$C", Int.to_string (Int.ceil_pow2 width)
     ]
   in
   List.fold
@@ -41,7 +43,7 @@ let source template ~width ~height ~eps ~skip ~bf16 =
 
 (* Forward mode can use ordinary XLA operations. Its transpose is implemented by the
    backward kernel below. *)
-let tangent builder ~input ~weight ~mean ~stdev ~dx ~dw ~rows ~width =
+let tangent builder ~center ~input ~weight ~mean ~stdev ~dx ~dw ~rows ~width =
   let dims = [: rows; width :] in
   let expand v ~axis = X.broadcast_in_dim_iarray v ~dims ~axes:[: axis :] in
   let scale =
@@ -56,13 +58,22 @@ let tangent builder ~input ~weight ~mean ~stdev ~dx ~dw ~rows ~width =
   let stdev = expand stdev ~axis:0 in
   let z = X.div (X.sub (X.reshape_iarray input dims) (expand mean ~axis:0)) stdev in
   let dx = X.reshape_iarray dx dims in
-  let dc = X.sub dx (avg dx) in
+  let dc =
+    match center with
+    | true -> X.sub dx (avg dx)
+    | false -> dx
+  in
   let dz = X.div (X.sub dc (X.mul z (avg (X.mul z dc)))) stdev in
   let result = X.add (X.mul dz (expand weight ~axis:1)) (X.mul z (expand dw ~axis:1)) in
   X.reshape_iarray (X.convert result BF16) (Shape.dims_iarray (X.shape input))
 ;;
 
-let lower builder input ~weight ~eps ~(pass : X.t Operators_intf.Layer_norm.pass) =
+let lower builder input ~kind ~weight ~eps ~(pass : X.t Operators_intf.Layer_norm.pass) =
+  let center =
+    match (kind : Operators_intf.Layer_norm.kind) with
+    | Layer -> true
+    | Rms -> false
+  in
   let shape = X.shape input in
   let bf16 =
     match Shape.element_type shape with
@@ -72,16 +83,21 @@ let lower builder input ~weight ~eps ~(pass : X.t Operators_intf.Layer_norm.pass
   let dims = Shape.dims_iarray shape in
   let width = Iarray.last_exn dims in
   let rows = Shape.num_elements shape / width in
-  (* Op.infer_shape checks signed 32-bit offsets and alignment. One warp owns two complete
-     rows, or one when the row count is odd. Keeping each reduction within a warp avoids
-     synchronization through shared memory. *)
-  let height = if rows % 2 = 0 then 2 else 1 in
-  let call ~name ~template ~skip ~results operands =
+  (* Each warp owns two complete rows. For RMSNorm, grouping four warps per program also
+     reduces the number of partial gain gradients by a factor of four. Smaller tiles
+     handle row counts that do not divide evenly. *)
+  let ~height, ~num_warps =
+    match kind with
+    | Rms when rows % 8 = 0 -> ~height:8, ~num_warps:4
+    | Layer | Rms -> ~height:(if rows % 2 = 0 then 2 else 1), ~num_warps:1
+  in
+  let call ~suffix ~template ~skip ~results operands =
+    let name = [%string "%{Operators_intf.Layer_norm.name kind}_%{suffix}"] in
     X.unsafe_triton_call
       ~name
-      ~ir:(source template ~width ~height ~eps ~skip ~bf16)
+      ~ir:(source template ~name ~width ~height ~eps ~skip ~bf16 ~center)
       ~grid:(~x:(rows / height), ~y:1, ~z:1)
-      ~num_warps:1
+      ~num_warps
       ~num_stages:1
       ~results
       operands
@@ -92,7 +108,7 @@ let lower builder input ~weight ~eps ~(pass : X.t Operators_intf.Layer_norm.pass
     let stat = Shape.create_iarray F32 [: rows :] in
     match
       call
-        ~name:"layer_norm_forward"
+        ~suffix:"forward"
         ~template:Layer_norm_sources.forward
         ~skip:false
         ~results:[: Shape.create_iarray BF16 dims; stat; stat :]
@@ -104,7 +120,7 @@ let lower builder input ~weight ~eps ~(pass : X.t Operators_intf.Layer_norm.pass
   match pass with
   | Forward -> output
   | Tangent { input = dx; weight = dw } ->
-    tangent builder ~input ~weight ~mean ~stdev ~dx ~dw ~rows ~width
+    tangent builder ~center ~input ~weight ~mean ~stdev ~dx ~dw ~rows ~width
   | Backward { cotangent; skip; wrt } ->
     let partial = Shape.create_iarray F32 [: rows / height; width :] in
     (* Without a residual the skip load is statically masked off. Reuse an existing
@@ -112,7 +128,7 @@ let lower builder input ~weight ~eps ~(pass : X.t Operators_intf.Layer_norm.pass
     let residual = Option.value skip ~default:input in
     (match
        call
-         ~name:"layer_norm_backward"
+         ~suffix:"backward"
          ~template:Layer_norm_sources.backward
          ~skip:(Option.is_some skip)
          ~results:[: shape; partial :]

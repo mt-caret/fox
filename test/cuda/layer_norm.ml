@@ -2,6 +2,7 @@ open! Core
 open! Fox_core
 
 let%fox normalize
+  ~(kind : (Operators_intf.Layer_norm.kind[@static]))
   ~(fused : (bool[@static]))
   ~(residual : (bool[@static]))
   ~(weight : (Value.t[@shape [ width ]]))
@@ -10,12 +11,17 @@ let%fox normalize
   =
   let eps = 1e-4 in
   let y =
-    match fused with
-    | false ->
+    match kind, fused with
+    | Layer, false ->
       Value.cast
         ((Fox_nn.layer_norm ~eps () [@fox]) ~weight (Value.cast x Float32))
         Bfloat16
-    | true -> (Fox_nn.fused_layer_norm ~eps () [@fox]) ~weight x
+    | Layer, true -> (Fox_nn.fused_layer_norm ~eps () [@fox]) ~weight x
+    | Rms, false ->
+      Value.cast
+        ((Fox_nn.rms_norm ~eps () [@fox]) ~weight (Value.cast x Float32))
+        Bfloat16
+    | Rms, true -> (Fox_nn.fused_rms_norm ~eps () [@fox]) ~weight x
   in
   match residual with
   | false -> y
@@ -46,7 +52,7 @@ let compare_result name ~expected ~actual =
             (actual : Float32.t)])
 ;;
 
-let check client ~width ~rows ~residual ~bf16 =
+let check client ~kind ~width ~rows ~residual ~bf16 =
   let init dims f =
     Tensor.init Float32 ~dims ~f:(fun i -> Float32.of_float (f i)) |> Value.of_tensor
   in
@@ -70,7 +76,7 @@ let check client ~width ~rows ~residual ~bf16 =
   and direction = narrow direction in
   let cotangents = eval ~f:(fun () -> Value.cast direction Bfloat16) in
   let run ~fused =
-    let f = normalize ~fused ~residual in
+    let f = normalize ~kind ~fused ~residual in
     let ~value, ~cotangent:(~weight:dw, dx) =
       match fused, bf16 with
       | false, true ->
@@ -99,11 +105,15 @@ let check client ~width ~rows ~residual ~bf16 =
 let run client =
   (* Include a single row, masked columns, both nanoGPT widths and residual accumulation.
      The full batch uses the same per-program tiling. *)
-  List.iter [ false; true ] ~f:(fun bf16 ->
-    let check = check ~bf16 in
-    check client ~width:8 ~rows:1 ~residual:false;
-    check client ~width:24 ~rows:3 ~residual:true;
-    check client ~width:384 ~rows:8 ~residual:true;
-    check client ~width:768 ~rows:16 ~residual:false;
-    check client ~width:1024 ~rows:4 ~residual:true)
+  List.iter [ Operators_intf.Layer_norm.Layer; Rms ] ~f:(fun kind ->
+    List.iter [ false; true ] ~f:(fun bf16 ->
+      let check = check ~kind ~bf16 in
+      check client ~width:8 ~rows:1 ~residual:false;
+      check client ~width:24 ~rows:3 ~residual:true;
+      check client ~width:128 ~rows:24 ~residual:true;
+      check client ~width:384 ~rows:8 ~residual:true;
+      check client ~width:768 ~rows:16 ~residual:false;
+      check client ~width:768 ~rows:8 ~residual:true;
+      check client ~width:1024 ~rows:4 ~residual:true;
+      check client ~width:1024 ~rows:8 ~residual:true))
 ;;

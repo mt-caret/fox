@@ -1,6 +1,20 @@
 open! Core
 
 module Layer_norm = struct
+  type kind =
+    | Layer
+    | Rms
+  [@@deriving sexp_of, compare, hash, quickcheck]
+
+  let name = function
+    | Layer -> "layer_norm"
+    | Rms -> "rms_norm"
+  ;;
+
+  let requires_cuda kind =
+    invalid_arg [%string "Fox.fused_%{name kind}: requires a CUDA jit"]
+  ;;
+
   type 'a pass =
     | Forward
     | Tangent of
@@ -77,7 +91,13 @@ module type S = sig
       -> pass:[ `Forward | `Tangent of t | `Backward of t ]
       -> t
 
-    val fused_layer_norm : t -> weight:t -> eps:float -> pass:t Layer_norm.pass -> t
+    val fused_layer_norm
+      :  t
+      -> kind:Layer_norm.kind
+      -> weight:t
+      -> eps:float
+      -> pass:t Layer_norm.pass
+      -> t
   end
 
   (** [random_bits ~dims key] draws an Int64 tensor from SplitMix64, starting at the

@@ -57,6 +57,7 @@ type 'value t =
       { input : 'value
       ; weight : 'value
       ; eps : float
+      ; kind : Operators_intf.Layer_norm.kind
       ; pass : 'value Operators_intf.Layer_norm.pass
       }
   | Random_bits of
