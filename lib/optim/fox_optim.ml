@@ -117,6 +117,115 @@ let%fox adamw_leaf
   w - (expand ~like:w learning_rate * direction)
 ;;
 
+module Shard = struct
+  let length dims = Iarray.fold dims ~init:1 ~f:( * )
+
+  let width ~replicas dims =
+    Int.round_up (length dims) ~to_multiple_of:replicas / replicas
+  ;;
+
+  (* Split in row-major order. A leaf may be scalar, smaller than the replica count or
+     unevenly divisible, so the final slots can be padding. *)
+  let%fox part
+    ~(width : (int[@static]))
+    ~(mean : (bool[@static]))
+    (x : (Value.t[@shape dims]))
+    : (Value.t[@shape [ width ]])
+    =
+    let replicas = Fox.Parallel.axis_size () in
+    let size = length (Value.dims x) in
+    let flat = Value.reshape x ~dims:[: size :] in
+    let padded =
+      match (width * replicas) - size with
+      | 0 -> flat
+      | n ->
+        let zeros = Tensor.zeros_of_shape { dims = [: n :]; type_ = Value.type_ x } in
+        Value.concat [ flat; Value.of_tensor zeros ] ~dim:0
+    in
+    let rows = Value.reshape padded ~dims:[: replicas; width :] in
+    match mean with
+    | false -> Value.gather rows ~dim:0 ~indices:(Fox.Parallel.axis_index ())
+    | true ->
+      let type_ = Type.Packed.float_exn (Value.type_ x) in
+      let n = Value.of_float ~type_ (Float.of_int replicas) in
+      let sum = Fox.Parallel.psum_scatter rows in
+      Value.div sum (expand ~like:sum n)
+  ;;
+
+  let%fox gather ~(like : (Value.t[@shape dims])) (part : (Value.t[@shape [ width ]]))
+    : (Value.t[@shape dims])
+    =
+    let dims = Value.dims like in
+    let replicas = Fox.Parallel.axis_size () in
+    let width = width ~replicas dims in
+    let flat =
+      Value.reshape (Fox.Parallel.all_gather part) ~dims:[: replicas * width :]
+    in
+    Value.slice flat ~dim:0 ~start:0 ~stop:(length dims) |> Value.reshape ~dims
+  ;;
+
+  let host_part ~replica ~replicas value =
+    let tensor = Value.to_tensor_exn value in
+    let size = Tensor.length tensor in
+    let width = width ~replicas (Tensor.dims tensor) in
+    let pos = Int.min size (replica * width) in
+    let len = Int.min width (size - pos) in
+    let flat = Tensor.reshape tensor ~dims:[: size :] in
+    let part = Tensor.sub_left flat ~pos ~len in
+    let padded =
+      if len = width
+      then part
+      else (
+        let zeros =
+          Tensor.zeros_of_shape { dims = [: width - len :]; type_ = Value.type_ value }
+        in
+        Tensor.concat [ part; zeros ] ~dim:0)
+    in
+    Value.of_tensor padded
+  ;;
+
+  let%fox collect ~(replicas : (int[@static])) (x : (Value.t[@shape [ width ]]))
+    : (Value.t[@shape [ replicas; width ]])
+    =
+    Fox.Parallel.all_gather x
+  ;;
+
+  (* Read one leaf at a time. A local client can assemble the pieces entirely on the host.
+     With multiple processes, all workers participate in every collective, even if an
+     earlier copy to the coordinator's host failed. *)
+  let reader ~client =
+    let replicas = Openxla.Client.device_count client in
+    if replicas = Openxla.Client.local_device_count client
+    then
+      fun shards ->
+      List.map shards ~f:Value.to_tensor_exn
+      |> Nonempty_list.of_list_exn
+      |> Tensor.concat ~dim:0
+      |> Or_error.return
+      |> Option.some
+    else (
+      let run = Fox.pmap ~client (collect ~replicas) in
+      fun shards ->
+        let outputs = run (Iarray.of_list shards) in
+        Exn.protect
+          ~finally:(fun () -> Iarray.iter outputs ~f:Fox_jit.release)
+          ~f:(fun () ->
+            if Openxla.Client.process_index client = 0
+            then Some (Or_error.try_with (fun () -> Value.to_tensor_exn outputs.:(0)))
+            else None))
+  ;;
+
+  let restore ~replicas ~like tensor =
+    let dims = Value.dims like in
+    let size = length dims in
+    let padded = replicas * width ~replicas dims in
+    Tensor.reshape tensor ~dims:[: padded :]
+    |> Tensor.sub_left ~pos:0 ~len:size
+    |> Tensor.reshape ~dims
+    |> Value.of_tensor
+  ;;
+end
+
 module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
   let corrections ?(type_ = Type.Precision.Float) ~step () =
     if step < 1 then invalid_arg "Fox_optim.corrections: steps start at one";
@@ -189,7 +298,8 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     ~params, ~first_moment:(zeros ()), ~second_moment:(zeros ())
   ;;
 
-  let%fox clip_by_global_norm
+  let%fox clip
+    ~(sharded : (bool[@static]))
     ~(max_norm : (float[@static]))
     (gradients : (Params.t[@fox.spec params_spec]))
     : (Params.t[@fox.spec params_spec])
@@ -203,12 +313,15 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
        values are normal. Rescale the normalized gradients instead. *)
     let scale =
       List.fold leaves ~init:zero ~f:(fun scale -> (update_scale [@fox]) ~scale)
+      |> (fun scale ->
+           if sharded then Value.max (Fox.Parallel.all_gather scale) else scale)
       |> nonzero
     in
     let normalized = List.map leaves ~f:((normalize [@fox]) ~scale) in
     let norm =
       List.map normalized ~f:(squared_norm [@fox])
       |> List.reduce_exn ~f:Value.add
+      |> (fun sum -> if sharded then Fox.Parallel.psum sum else sum)
       |> Value.sqrt
     in
     let limit = Value.div max_norm (nonzero norm) in
@@ -219,6 +332,14 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     List.map2_exn normalized leaves ~f:(fun normalized ->
       (clip_gradient [@fox]) ~within_limit ~limit ~normalized)
     |> unflatten def
+  ;;
+
+  let%fox clip_by_global_norm
+    ~(max_norm : (float[@static]))
+    (gradients : (Params.t[@fox.spec params_spec]))
+    : (Params.t[@fox.spec params_spec])
+    =
+    (clip ~sharded:false ~max_norm [@fox]) gradients
   ;;
 
   let%fox sgd
@@ -234,7 +355,9 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     |> unflatten def
   ;;
 
-  let%fox adamw
+  let%fox update
+    ~(sharded : (bool[@static]))
+    ?(max_norm : (float option[@static]))
     ?(decay_if : (Shape.t -> bool[@static]) = fun _ -> true)
     ?(eps : (float[@static]) = 1e-8)
     ~(weight_decay : (float[@static]))
@@ -256,13 +379,34 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
       then None
       else Some (positive ~type_ ~name:"weight_decay" weight_decay)
     in
-    let gradients = matching_leaves def gradients in
+    let moment_def, gradients =
+      let values = matching_leaves def gradients in
+      if not sharded
+      then def, values
+      else (
+        let replicas = Fox.Parallel.axis_size () in
+        let local =
+          Params.tree_of_t gradients
+          |> Value_tree.map ~f:(fun x ->
+            let width = Shard.width ~replicas (Value.dims x) in
+            (Shard.part ~width ~mean:true [@fox]) x)
+          |> Params.t_of_tree
+        in
+        let local =
+          match max_norm with
+          | None -> local
+          | Some max_norm -> (clip ~sharded:true ~max_norm [@fox]) local
+        in
+        let def, _, values = flatten local in
+        def, values)
+    in
     let scalar x = Value.of_float ~type_ x in
     let moment old beta ~square =
       let decay = scalar beta in
       let gain = scalar (1. -. beta) in
       let update = (update_moment ~square [@fox]) ~decay ~gain in
-      List.map2_exn (matching_leaves def old) gradients ~f:(fun moment -> update ~moment)
+      List.map2_exn (matching_leaves moment_def old) gradients ~f:(fun moment ->
+        update ~moment)
     in
     let m = moment m B.beta1 ~square:false in
     let v = moment v B.beta2 ~square:true in
@@ -270,11 +414,36 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     let weights =
       List.map3_exn weights m v ~f:(fun w first_moment second_moment ->
         let decay = if decay_if (Value.shape w) then decay else None in
-        update ?decay ~first_moment ~second_moment w)
+        let update = update ?decay ~first_moment ~second_moment in
+        match sharded with
+        | false -> update w
+        | true ->
+          let width = Shard.width ~replicas:(Fox.Parallel.axis_size ()) (Value.dims w) in
+          (Shard.part ~width ~mean:false [@fox]) w
+          |> update
+          |> (Shard.gather [@fox]) ~like:w)
     in
     ( ~params:(unflatten def weights)
-    , ~first_moment:(unflatten def m)
-    , ~second_moment:(unflatten def v) )
+    , ~first_moment:(unflatten moment_def m)
+    , ~second_moment:(unflatten moment_def v) )
+  ;;
+
+  let%fox adamw
+    ?(decay_if : ((Shape.t -> bool) option[@static]))
+    ?(eps : (float option[@static]))
+    ~(weight_decay : (float[@static]))
+    (() : (unit[@static]))
+    ~(learning_rate : (Value.t[@shape []]))
+    ~(corrections : first_moment:(Value.t[@shape []]) * second_moment:(Value.t[@shape []]))
+    ~(gradients : (Params.t[@fox.spec params_spec]))
+    (state : (State.t[@fox.spec state_spec]))
+    : (State.t[@fox.spec state_spec])
+    =
+    (update ~sharded:false ?decay_if ?eps ~weight_decay () [@fox])
+      ~learning_rate
+      ~corrections
+      ~gradients
+      state
   ;;
 
   let%fox adam
@@ -288,6 +457,72 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     =
     (adamw ~eps ~weight_decay:0. () [@fox]) ~learning_rate ~corrections ~gradients state
   ;;
+
+  module Sharded = struct
+    let of_state ~replica ~replicas ((~params, ~first_moment, ~second_moment) : State.t) =
+      if replica < 0 || replica >= replicas
+      then invalid_arg "Fox_optim.Sharded.of_state: expected 0 <= replica < replicas";
+      let def, _, _ = flatten params in
+      let split moments =
+        ignore (matching_leaves def moments : Value.t list);
+        Params.tree_of_t moments
+        |> Value_tree.map ~f:(Shard.host_part ~replica ~replicas)
+        |> Params.t_of_tree
+      in
+      ~params, ~first_moment:(split first_moment), ~second_moment:(split second_moment)
+    ;;
+
+    let gather ~client =
+      let read = Shard.reader ~client in
+      fun (states : State.t iarray) ->
+        if Iarray.length states <> Openxla.Client.local_device_count client
+        then invalid_arg "Fox_optim.Sharded.gather: expected one state per local device";
+        let collect get =
+          Iarray.to_list states
+          |> List.map ~f:(fun state ->
+            get state |> Params.tree_of_t |> Value_tree.flatten)
+          |> List.transpose_exn
+          |> List.map ~f:read
+          |> Option.all
+        in
+        let first = collect (fun (~first_moment, ..) -> first_moment) in
+        let second = collect (fun (~second_moment, ..) -> second_moment) in
+        Option.map2 first second ~f:(fun first second ->
+          let params =
+            Params.tree_of_t (State.params states.:(0))
+            |> Value_tree.map ~f:(fun x -> Value.of_tensor (Value.to_tensor_exn x))
+            |> Params.t_of_tree
+          in
+          let def, _, weights = flatten params in
+          let replicas = Openxla.Client.device_count client in
+          let restore parts =
+            List.map2_exn weights parts ~f:(fun like part ->
+              Shard.restore ~replicas ~like (Or_error.ok_exn part))
+            |> unflatten def
+          in
+          ~params, ~first_moment:(restore first), ~second_moment:(restore second))
+    ;;
+
+    let%fox adamw
+      ?(max_norm : (float option[@static]))
+      ?(decay_if : ((Shape.t -> bool) option[@static]))
+      ?(eps : (float option[@static]))
+      ~(weight_decay : (float[@static]))
+      (() : (unit[@static]))
+      ~(learning_rate : (Value.t[@shape []]))
+      ~(corrections :
+          first_moment:(Value.t[@shape []]) * second_moment:(Value.t[@shape []]))
+      ~(gradients : (Params.t[@fox.spec params_spec]))
+      (state : (State.t[@fox.spec state_spec]))
+      : (State.t[@fox.spec state_spec])
+      =
+      (update ~sharded:true ?max_norm ?decay_if ?eps ~weight_decay () [@fox])
+        ~learning_rate
+        ~corrections
+        ~gradients
+        state
+    ;;
+  end
 end
 
 module Default_betas = struct

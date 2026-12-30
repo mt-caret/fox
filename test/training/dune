@@ -15,6 +15,7 @@
   fox_nn
   fox_optim
   fox_random
+  openxla
   ox
   unboxed.float32)
  (preprocess
