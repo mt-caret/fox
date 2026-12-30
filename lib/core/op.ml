@@ -53,6 +53,14 @@ type 'value t =
       ; scale : float
       }
   | Online_log_softmax of 'value
+  | Fused_qkv of
+      { qkv : 'value
+      ; cos : 'value
+      ; sin : 'value
+      ; eps : float
+      ; query_scale : float
+      ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
+      }
   | Fused_attention of
       { qkv : 'value
       ; seed : 'value
@@ -164,6 +172,14 @@ let map t ~f =
   | Online_log_softmax x -> Online_log_softmax (f x)
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
+  | Fused_qkv { qkv; cos; sin; eps; query_scale; pass } ->
+    let pass =
+      match pass with
+      | `Forward -> `Forward
+      | `Tangent x -> `Tangent (f x)
+      | `Backward x -> `Backward (f x)
+    in
+    Fused_qkv { qkv = f qkv; cos = f cos; sin = f sin; eps; query_scale; pass }
   | Fused_attention { qkv; seed; rate; pass } ->
     let pass =
       match pass with
@@ -212,6 +228,10 @@ let to_list = function
   | Psum_scatter { value = a; replicas = _ }
   | Psum a
   | Pmean a -> [ a ]
+  | Fused_qkv { qkv; cos; sin; eps = _; query_scale = _; pass } ->
+    (match pass with
+     | `Forward -> [ qkv; cos; sin ]
+     | `Tangent x | `Backward x -> [ qkv; cos; sin; x ])
   | Fused_attention { qkv; seed; rate = _; pass } ->
     (match pass with
      | `Forward -> [ qkv; seed ]
@@ -301,6 +321,8 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Lt -> M.lt
     in
     f a b
+  | Fused_qkv { qkv; cos; sin; eps; query_scale; pass } ->
+    M.For_backend.fused_qkv qkv ~cos ~sin ~eps ~query_scale ~pass
   | Fused_attention { qkv; seed; rate; pass } ->
     M.For_backend.fused_attention qkv ~seed ~rate ~pass
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
@@ -334,6 +356,16 @@ let to_string t ~f =
     Iarray.to_list values |> List.map ~f:Int.to_string |> String.concat ~sep:", "
   in
   match t with
+  | Fused_qkv { qkv; cos; sin; eps; query_scale; pass } ->
+    let pass =
+      match pass with
+      | `Forward -> ""
+      | `Tangent x -> [%string " tangent=%{f x}"]
+      | `Backward x -> [%string " cotangent=%{f x}"]
+    in
+    [%string
+      "fused_qkv %{f qkv} cos=%{f cos} sin=%{f sin} eps=%{eps#Float} \
+       query_scale=%{query_scale#Float}%{pass}"]
   | Fused_attention { qkv; seed; rate; pass } ->
     let pass =
       match pass with
@@ -459,6 +491,7 @@ let index_bound t ~dims =
   | Psum_scatter _
   | Fp8_pullback _
   | Online_log_softmax _
+  | Fused_qkv _
   | Fused_attention _
   | Fused_layer_norm _
   | Random_bits _
@@ -592,6 +625,35 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
            "online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit row and \
             column counts"
              ~op:(t : Shape.t t)])
+  | Fused_qkv { qkv; cos; sin; eps; query_scale; pass } ->
+    let invalid message =
+      Or_error.error_s [%message [%string "fused_qkv: %{message}"] ~op:(t : Shape.t t)]
+    in
+    (* The kernel uses signed 32-bit offsets. No masked lanes or padding. *)
+    let elements =
+      Iarray.fold qkv.dims ~init:1 ~f:(fun n dim ->
+        if dim <= 0 || n > 0x7fff_ffff / dim then 0 else n * dim)
+    in
+    let f32 x = Float32.to_float (Float32.of_float x) in
+    (match qkv.type_, qkv.dims with
+     | T Bfloat16, [: _; time; 3; _; depth :]
+       when elements > 0 && depth >= 8 && depth <= 256 && Int.is_pow2 depth ->
+       let table = { Shape.dims = [: time; depth / 2 :]; type_ = T Float32 } in
+       if not (Shape.equal cos table && Shape.equal sin table)
+       then invalid "expected Float32 sine and cosine tables of shape [time, depth / 2]"
+       else if not (Float.is_finite (f32 eps) && Float.(f32 eps > 0.))
+       then invalid "eps must be finite and positive in Float32"
+       else if not (Float.is_finite (f32 query_scale))
+       then invalid "query_scale must be finite in Float32"
+       else (
+         match pass with
+         | `Forward -> Ok qkv
+         | (`Tangent dx | `Backward dx) when Shape.equal dx qkv -> Ok qkv
+         | `Tangent _ | `Backward _ -> invalid "direction shape or type mismatch")
+     | _ ->
+       invalid
+         "expected nonempty BF16 [batch, time, 3, heads, depth] with at most 2^31 - 1 \
+          elements and power-of-two depth from 8 through 256")
   | Fused_attention { qkv; seed; rate; pass } ->
     let invalid message =
       Or_error.error_s
@@ -1086,6 +1148,10 @@ module Make_operators (M : sig
 
     let fp8_pullback value ~scale = eval (Fp8_pullback { value; scale })
     let online_log_softmax x = eval (Online_log_softmax x)
+
+    let fused_qkv qkv ~cos ~sin ~eps ~query_scale ~pass =
+      eval (Fused_qkv { qkv; cos; sin; eps; query_scale; pass })
+    ;;
 
     let fused_attention qkv ~seed ~rate ~pass =
       eval (Fused_attention { qkv; seed; rate; pass })
