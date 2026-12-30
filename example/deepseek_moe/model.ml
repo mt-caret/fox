@@ -37,7 +37,7 @@ module Config = struct
     ; dense_baseline : [ `Active | `Total | `Uniform ] option
     ; init_std : float
     ; fused_attention : bool
-    ; checkpoint : bool
+    ; checkpoint : [ `Recompute | `Save_products ] option
     }
   [@@deriving sexp_of]
 
@@ -55,7 +55,7 @@ module Config = struct
     ; dense_baseline = None
     ; init_std = 0.006
     ; fused_attention = false
-    ; checkpoint = false
+    ; checkpoint = None
     }
   ;;
 
@@ -626,8 +626,8 @@ let%fox forward
   let first = (layer [@fox]) ~positions { attention; dense } x in
   let layer =
     match config.checkpoint with
-    | true -> Fox.remat layer
-    | false -> layer
+    | Some policy -> Fox.remat ~policy layer
+    | None -> layer
   in
   let output =
     Iarray.fold dense_layers ~init:first ~f:(fun x params ->
@@ -636,8 +636,8 @@ let%fox forward
   let block = Sparse.forward ~config ~routing ~bf16 in
   let block =
     match config.checkpoint with
-    | true -> Fox.remat block
-    | false -> block
+    | Some policy -> Fox.remat ~policy block
+    | None -> block
   in
   let block = (block [@fox]) ~positions in
   let ~output, ~balance =
@@ -718,9 +718,7 @@ let%fox train_step
 ;;
 
 let%expect_test "trace gradients at all 28 layers without allocating the matrices" =
-  let config =
-    { Config.deepseek_moe_16b with fused_attention = true; checkpoint = true }
-  in
+  let config = { Config.deepseek_moe_16b with fused_attention = true } in
   let type_id = Type_equal.Id.create ~name:"weight shape" [%sexp_of: unit] in
   let normal ~dims _ =
     Value.create ~type_id ~value:() ~shape:{ Shape.dims; type_ = T Float32 }
@@ -732,18 +730,38 @@ let%expect_test "trace gradients at all 28 layers without allocating the matrice
     Tensor.Typed.create Int64 ~dims:[: 1; config.context + 1 :] 0L
     |> Value.of_typed_tensor
   in
-  let%fox objective (params : t) : (Value.t[@shape []]) =
-    let ~ids, ~targets = (split ~time:config.context [@fox]) tokens in
-    (loss ~config ~routing:Ragged ~bf16:true [@fox]) ~targets params ids
+  let show policy =
+    let config = { config with checkpoint = Some policy } in
+    let%fox objective (params : t) : (Value.t[@shape []]) =
+      let ~ids, ~targets = (split ~time:config.context [@fox]) tokens in
+      (loss ~config ~routing:Ragged ~bf16:true [@fox]) ~targets params ids
+    in
+    let expr = Fox.Fn.trace ~in_tree_def (Fox.grad objective) in
+    let gradients = Value_tree.Def.flatten expr.out_tree_def in
+    let elements =
+      List.sum (module Int) gradients ~f:(fun shape ->
+        Iarray.fold shape.Shape.dims ~init:1 ~f:( * ))
+    in
+    let expert_projections =
+      List.count expr.equations ~f:(fun eq ->
+        match eq.op with
+        | Ragged_dot { lhs = _; rhs = _; ids = _; groups = _; mode = `Matmul } -> true
+        | _ -> false)
+    in
+    let gradients = List.length gradients in
+    (* Saving attention splits each block's replay into two runs. *)
+    let replays = Map.length (Expr.replay_inputs expr) in
+    print_s
+      [%message
+        (gradients : int) (elements : int) (replays : int) (expert_projections : int)]
   in
-  let expr = Fox.Fn.trace ~in_tree_def (Fox.grad objective) in
-  let gradients = Value_tree.Def.flatten expr.out_tree_def in
-  let elements =
-    List.sum (module Int) gradients ~f:(fun shape ->
-      Iarray.fold shape.Shape.dims ~init:1 ~f:( * ))
-  in
-  let checkpoints = Map.length (Expr.replay_inputs expr) in
-  let gradients = List.length gradients in
-  print_s [%message (gradients : int) (elements : int) (checkpoints : int)];
-  [%expect {| ((gradients 252) (elements 16375728128) (checkpoints 27)) |}]
+  show `Recompute;
+  [%expect
+    {|
+    ((gradients 252) (elements 16375728128) (replays 27)
+     (expert_projections 108))
+    |}];
+  show `Save_products;
+  [%expect
+    {| ((gradients 252) (elements 16375728128) (replays 54) (expert_projections 54)) |}]
 ;;
