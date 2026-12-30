@@ -1,0 +1,18 @@
+--- a/xla/pjrt/distributed/service.cc
++++ b/xla/pjrt/distributed/service.cc
+@@ -75,2 +75,5 @@
+   coord_rpc_service_->Shutdown();
++  // A failed listener has no RPC thread. Drain the shutdown alarm here.
++  // Shutdown suppresses registration of new RPCs on the absent server.
++  if (!coord_rpc_thread_) coord_rpc_service_->HandleRPCsLoop();
+ }
+@@ -89,2 +92,4 @@
+   ::grpc::ServerBuilder builder;
++  // Independent coordinators must never share a listening port.
++  builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
+   builder.AddListeningPort(address, credentials);
+@@ -106,3 +111,3 @@
+   server_ = builder->BuildAndStart();
+-  coord_impl_->StartRpcThread();
++  if (server_) coord_impl_->StartRpcThread();
+ }

@@ -6,6 +6,7 @@
   pins.json
   build-flags.json
   BUILD.bazel
+  coordinator.patch
   openxla.cc
   openxla.h
   (source_tree ../vendor/openxla)

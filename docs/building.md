@@ -19,7 +19,7 @@ The snapshot matters because the `oxcaml` metapackage uses the version name
 
 ## Native build
 
-Use Linux x86-64, Git, Python 3.9+, tar, curl, a C compiler and Bubblewrap.
+Use Linux x86-64, Git, Python 3.9+, tar, curl, GNU patch, a C compiler and Bubblewrap.
 The checkout, Dune build directory and optional Bazel cache must be outside
 `/tmp`. Bubblewrap must be allowed to create a network namespace.
 
@@ -43,6 +43,10 @@ lockfile in `prepared/bundle.tar` and copies Bazel to `prepared/bazel`.
 The submodule remains a direct Dune dependency. Keep the preparation
 workspace for retries, or set `--work-dir` to a dedicated path outside the
 checkout. The default is `~/.cache/ocaml-openxla/<xla-commit>/cpu`.
+
+The adapter build applies a [coordinator patch](../native/coordinator.patch)
+in its private copy of XLA. It prevents independent jobs sharing a port
+and reports a failed gRPC bind as an error to the calling process.
 
 Allow space for the workspace, the roughly 16 GB CPU bundle, sandbox
 copies, compiler outputs, and any optional cache. The native action uses
