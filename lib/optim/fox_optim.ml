@@ -609,6 +609,97 @@ module Muon = struct
     Value.cast (orient x) Float32
   ;;
 
+  type orthogonalization =
+    | Polar_express
+    | Newton_schulz
+
+  let%fox rounded_norm (x : (Value.t[@shape [ matrices; rows; columns ]]))
+    : (Value.t[@shape [ matrices; 1; 1 ]])
+    =
+    let x = Value.cast x Float32 in
+    Value.mul x x
+    |> Value.sum ~dims:(`Just [ 1; 2 ]) ~keep_dims:true
+    |> Value.sqrt
+    |> fun x -> Value.cast x Bfloat16
+  ;;
+
+  (* The optimization track uses twelve Newton–Schulz iterations with conservative
+     coefficients, even when a shorter polynomial would give higher throughput. *)
+  let%fox newton_schulz (x : (Value.t[@shape [ matrices; rows; columns ]]))
+    : (Value.t[@shape [ matrices; rows; columns ]])
+    =
+    let dims = Value.dims x in
+    let orient x = if dims.:(1) > dims.:(2) then Value.transpose x else x in
+    let x = orient (Value.cast x Bfloat16) in
+    let norm = (rounded_norm [@fox]) x in
+    let eps = Value.broadcast (Value.scalar_like norm 1e-7) ~dims:(Value.dims norm) in
+    let x = Value.div x (Value.broadcast (Value.add norm eps) ~dims:(Value.dims x)) in
+    let x =
+      Fn.apply_n_times
+        ~n:12
+        (fun x ->
+          let gram = Value.matmul x (Value.transpose x) in
+          let b =
+            Value.add (Value.scale gram (-1.5)) (Value.matmul (Value.scale gram 0.5) gram)
+          in
+          Value.add (Value.scale x 2.) (Value.matmul b x))
+        x
+    in
+    Value.cast (orient x) Float32
+  ;;
+
+  let require_float32 x =
+    match Value.type_ x with
+    | T Float32 -> ()
+    | _ -> invalid_arg "Fox_optim.Muon: expected Float32 inputs"
+  ;;
+
+  let%fox direction
+    ~(orthogonalization : (orthogonalization[@static]))
+    ~(momentum : (float[@static]))
+    ~(velocity : (Value.t[@shape [ matrices; outputs; inputs ]]))
+    ~(gradients : (Value.t[@shape [ matrices; outputs; inputs ]]))
+    : direction:(Value.t[@shape [ matrices; outputs; inputs ]])
+      * velocity:(Value.t[@shape [ matrices; outputs; inputs ]])
+    =
+    if not Float.(0. <= momentum && momentum < 1.)
+    then invalid_arg "Fox_optim.Muon: momentum must be in [0, 1)";
+    require_float32 velocity;
+    require_float32 gradients;
+    let dims = Value.dims gradients in
+    let outputs = dims.:(1) in
+    let inputs = dims.:(2) in
+    if inputs = 0 || outputs = 0
+    then invalid_arg "Fox_optim.Muon: expected nonempty matrices";
+    let gain = Float.sqrt (Float.max 1. (Float.of_int outputs /. Float.of_int inputs)) in
+    let step = Value.scale gradients (1. -. momentum) in
+    let velocity = Value.add (Value.scale velocity momentum) step in
+    let direction = Value.add (Value.scale velocity momentum) step in
+    let orthogonalize =
+      match orthogonalization with
+      | Polar_express -> polar_express [@fox]
+      | Newton_schulz -> newton_schulz [@fox]
+    in
+    ~direction:(Value.scale (orthogonalize direction) gain), ~velocity
+  ;;
+
+  let%fox apply
+    ~(weight_decay : (float[@static]))
+    ~(learning_rate : (Value.t[@shape []]))
+    ~(weights : (Value.t[@shape [ matrices; outputs; inputs ]]))
+    ~(direction : (Value.t[@shape [ matrices; outputs; inputs ]]))
+    : (Value.t[@shape [ matrices; outputs; inputs ]])
+    =
+    if not (Float.is_finite weight_decay && Float.(weight_decay >= 0.))
+    then invalid_arg "Fox_optim.Muon: expected finite nonnegative weight decay";
+    require_float32 weights;
+    require_float32 learning_rate;
+    let direction = Value.add direction (Value.scale weights weight_decay) in
+    Value.sub
+      weights
+      (Value.mul (Value.broadcast learning_rate ~dims:(Value.dims weights)) direction)
+  ;;
+
   let%fox update
     ~(momentum : (float[@static]))
     ~(weight_decay : (float[@static]))
@@ -619,31 +710,71 @@ module Muon = struct
     : weights:(Value.t[@shape [ matrices; outputs; inputs ]])
       * velocity:(Value.t[@shape [ matrices; outputs; inputs ]])
     =
-    if not Float.(0. <= momentum && momentum < 1.)
-    then invalid_arg "Fox_optim.Muon: momentum must be in [0, 1)";
-    if not (Float.is_finite weight_decay && Float.(weight_decay >= 0.))
-    then invalid_arg "Fox_optim.Muon: expected finite nonnegative weight decay";
-    List.iter [ weights; velocity; gradients; learning_rate ] ~f:(fun x ->
-      match Value.type_ x with
-      | T Float32 -> ()
-      | _ -> invalid_arg "Fox_optim.Muon: expected Float32 inputs");
-    let dims = Value.dims weights in
-    let outputs = dims.:(1) in
-    let inputs = dims.:(2) in
-    if inputs = 0 || outputs = 0
-    then invalid_arg "Fox_optim.Muon: expected nonempty matrices";
-    let gain = Float.sqrt (Float.max 1. (Float.of_int outputs /. Float.of_int inputs)) in
-    let step = Value.scale gradients (1. -. momentum) in
-    let velocity = Value.add (Value.scale velocity momentum) step in
-    let direction = Value.add (Value.scale velocity momentum) step in
-    let direction =
-      Value.add
-        (Value.scale ((polar_express [@fox]) direction) gain)
-        (Value.scale weights weight_decay)
+    let ~direction, ~velocity =
+      (direction ~orthogonalization:Polar_express ~momentum [@fox]) ~velocity ~gradients
     in
-    let weights =
-      Value.sub weights (Value.mul (Value.broadcast learning_rate ~dims) direction)
-    in
+    let weights = (apply ~weight_decay [@fox]) ~learning_rate ~weights ~direction in
     ~weights, ~velocity
+  ;;
+
+  (* NorMuon, modded-nanogpt optimization track, record 10.
+     https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_3_optimization/results/20260503_normuon/e0d0185f-ccb8-426d-8265-a4e762ec69f6.txt#L218-L234 *)
+  let%fox normuon
+    ~(orthogonalization : (orthogonalization[@static]))
+    ~(momentum : (float[@static]))
+    ~(beta2 : (float[@static]))
+    ~(weight_decay : (float[@static]))
+    ~(learning_rate : (Value.t[@shape []]))
+    ~(weights : (Value.t[@shape [ matrices; outputs; inputs ]]))
+    ~(velocity : (Value.t[@shape [ matrices; outputs; inputs ]]))
+    ~(gradients : (Value.t[@shape [ matrices; outputs; inputs ]]))
+    ~(second_moment : (Value.t[@shape [ matrices; neurons ]]))
+    : weights:(Value.t[@shape [ matrices; outputs; inputs ]])
+      * velocity:(Value.t[@shape [ matrices; outputs; inputs ]])
+      * second_moment:(Value.t[@shape [ matrices; neurons ]])
+    =
+    let ~direction, ~velocity =
+      (direction ~orthogonalization ~momentum [@fox]) ~velocity ~gradients
+    in
+    if not Float.(0. <= beta2 && beta2 < 1.)
+    then invalid_arg "Fox_optim.Muon.normuon: beta2 must be in [0, 1)";
+    let dims = Value.dims direction in
+    let state_dims = Value.dims second_moment in
+    if state_dims.:(1) <> Int.max dims.:(1) dims.:(2)
+    then invalid_arg "Fox_optim.Muon.normuon: expected one moment per neuron";
+    require_float32 second_moment;
+    let direction = Value.cast direction Bfloat16 in
+    let norm = rounded_norm [@fox] in
+    let before = norm direction in
+    let axis = if dims.:(1) >= dims.:(2) then 2 else 1 in
+    let mean_square =
+      Value.mul direction direction
+      |> Value.mean ~dims:(`Just [ axis ]) ~keep_dims:true
+      |> fun x -> Value.cast x Float32
+    in
+    let second_moment =
+      Value.add
+        (Value.scale second_moment beta2)
+        (Value.scale (Value.reshape mean_square ~dims:state_dims) (1. -. beta2))
+    in
+    let clamp x =
+      Value.maximum x (Value.broadcast (Value.scalar_like x 1e-10) ~dims:(Value.dims x))
+    in
+    let scale =
+      Value.div
+        (Value.broadcast (Value.scalar_like second_moment 1.) ~dims:state_dims)
+        (Value.sqrt (clamp second_moment))
+      |> fun x -> Value.cast x Bfloat16 |> Value.reshape ~dims:(Value.dims mean_square)
+    in
+    let direction = Value.mul direction (Value.broadcast scale ~dims) in
+    let restore = Value.div before (clamp (norm direction)) in
+    let direction = Value.mul direction (Value.broadcast restore ~dims) in
+    let weights =
+      (apply ~weight_decay [@fox])
+        ~learning_rate
+        ~weights
+        ~direction:(Value.cast direction Float32)
+    in
+    ~weights, ~velocity, ~second_moment
   ;;
 end
