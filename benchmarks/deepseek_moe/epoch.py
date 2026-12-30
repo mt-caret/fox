@@ -89,22 +89,29 @@ def parse(path):
     intervals = (8, 24) if batch == 8 else (12,)
     if not any(windows == list(range(0, WINDOWS + 1, i)) for i in intervals):
         raise ValueError(f"Unexpected validation schedule in {path}")
-    previous = (-1.0, -1.0, -1.0)
+    last_steady = last_training = last_wall = -1.0
     for point in scores:
         step = int(point["step"])
         target_count = step * batch * WINDOW
-        clocks = tuple(float(point[k]) for k in ("steady_s", "training_s", "wall_s"))
+        steady = float(point["steady_s"])
+        training = float(point["training_s"])
+        wall = float(point["wall_s"])
+        # With eight windows per update we can score after step one, which
+        # still contributes no steady time because it includes compilation.
+        steady_ok = steady == 0 if step <= 1 else steady > last_steady
         if (
             int(point["tokens"]) != target_count
             or not math.isfinite(float(point["validation_ce"]))
-            or not 0 <= clocks[0] <= clocks[1] <= clocks[2] < math.inf
-            or not all(t > last for t, last in zip(clocks, previous))
+            or not 0 <= steady <= training <= wall < math.inf
+            or not steady_ok
+            or training <= last_training
+            or wall <= last_wall
         ):
             raise ValueError(f"Invalid validation at step {step} in {path}")
-        previous = clocks
+        last_steady, last_training, last_wall = steady, training, wall
         speed = ""
         if step * batch == WINDOWS:
-            speed = round((target_count - batch * WINDOW) / float(point["steady_s"]))
+            speed = round((target_count - batch * WINDOW) / steady)
         yield [
             path.parent.name,
             path.stem,
