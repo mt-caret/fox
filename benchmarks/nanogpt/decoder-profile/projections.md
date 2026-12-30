@@ -1,31 +1,43 @@
 # FP8 attention projections on a B300
 
-Rounding both attention projections to FP8 increased training throughput
-by **4.9%** on one NVIDIA B300 SXM6. The packed query, key and value
-projection alone accounted for most of the gain. The short run with both
-options took slightly longer overall because it spent more time outside
-the measured training interval.
+Using FP8 for the packed query, key and value (QKV) projection raised
+median training throughput by **4.1%** on one NVIDIA B300 SXM6.
+Using FP8 for the attention output projection as well raised the gain
+to **4.6%**. QKV alone delivered most of the speedup.
+
+Each column shows the median of three fresh processes. We ran all
+three configurations with each of seeds 1337, 1338 and 1339. We rotated
+the order to put each configuration first, second and last once.
 
 | Run | Tokens/s | Update ms | Elapsed s | Val nats | GEMMs | Packed QKV | SDPA | Other |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Base | 1,053,981 | 497.44 | 60.37 | 5.45786 | 19.91 | 5.29 | 7.23 | 24.46 |
-| QKV | 1,093,532 | 479.44 | 58.34 | 5.46585 | 17.32 | 5.20 | 7.09 | 25.27 |
-| Both | 1,105,928 | 474.07 | 60.78 | 5.46036 | 16.37 | 5.15 | 7.04 | 25.83 |
+| Base | 1,057,074 | 495.98 | 59.36 | 5.48408 | 19.80 | 5.28 | 7.21 | 24.37 |
+| QKV | 1,100,874 | 476.25 | 58.34 | 5.46585 | 17.28 | 5.20 | 7.09 | 25.27 |
+| Both | 1,105,928 | 474.07 | 57.18 | 5.46314 | 16.37 | 5.15 | 7.04 | 25.84 |
 
-The [measurements](projections.csv) come from one process per row in
-table order with seed 1337. The first run had a lower median GPU clock
-in the measured interval, 1,882 MHz versus 1,935 MHz for the others.
-The exact gain may depend on clock speed and run order. These early
-losses say little about eventual training quality.
+In the [paired measurements](projections.csv), QKV beat Base by
+3.8–4.8% across seeds. Adding the output projection to QKV changed
+throughput by +1.13%, +0.53% and −0.43% in seed order. Its incremental
+benefit is less certain. With seed 1337, the run with both options
+took 0.40 seconds longer end to end than Base. The loss differences
+changed sign between seeds. These short runs cannot
+establish which configuration reaches a target loss fastest.
+
+At the median rates, Base, QKV and Both took 0.946, 0.908 and 0.904 GPU
+seconds per million training targets. The nine processes used 0.151
+GPU-hours including startup and exit. GPU clocks varied with the
+workload. The medians of the per-run median clocks in the timed
+interval were 1,882, 1,920 and 1,935 MHz, respectively, from
+one-second device samples.
 
 ## What changed
 
-All three runs use the same [12-block decoder](../../../example/gpt/speedrun)
+All runs use the same [12-block decoder](../../../example/gpt/speedrun)
 with a 50,304-class output vocabulary and 162,354,816 parameters.
-All train the full classifier and both feed-forward matrices in FP8.
+They train the full classifier and both feed-forward matrices in FP8.
 Base uses Bfloat16 attention projections. QKV adds `-fp8-qkv full`. Both
 also adds `-fp8-attention-output full`. The attention operation itself
-uses the same cuDNN implementation in all three runs.
+uses the same cuDNN implementation in all runs.
 
 Each FP8 projection rounds activations, weights and the incoming gradient
 to E4M3FN. Its forward product and both backward products can then use
@@ -54,9 +66,11 @@ evaluation kernels and do not include host time.
 - **Other** includes FP8 conversions, layout changes, normalization outside
   attention, the loss and remaining kernels.
 
-With both options the matrix products saved 3.54 ms per microbatch.
-Other kernels in the last column took 1.37 ms more. The trace attributes
-time to whole kernels, so work fused into a conversion cannot be timed
+With both options the median time in matrix products fell by 3.43 ms
+per microbatch, while the kernels grouped under Other took 1.47 ms
+more. Enabling just the output projection on top of QKV saved 0.91 ms
+in products but added 0.57 ms under Other. The trace attributes time
+to whole kernels, so work fused into a conversion cannot be timed
 separately.
 
 ## Reproduce
@@ -64,7 +78,9 @@ separately.
 The runs used Fox `af4b29a`, the same release executable in every process
 (SHA-256 prefix `38b66236c2dd`), OpenXLA adapter `089b752e0b37` and CUDA
 plugin `bdfafddd8906`. We used 16 CPU cores and one GPU with a 1,100 W
-power limit. To display the recorded results use Python 3.10 or newer.
+power limit. Each process preallocated 84% of device memory. The FineWeb
+data were cached across processes. Each process used its own fresh CUDA
+driver cache. Use Python 3.10 or newer to display the recorded results.
 
 ```sh
 python3 -B benchmarks/nanogpt/decoder-profile/projections.py
@@ -87,6 +103,7 @@ export XLA_FLAGS="--xla_gpu_enable_triton_gemm=false --xla_gpu_shard_autotuning=
 export OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 OCAMLRUNPARAM=b,s=1M
 measure () {
   local dir="$work/$1" seed=$2
+  runs+=("$dir")
   shift 2
   mkdir -p "$dir/cache"
   CUDA_VISIBLE_DEVICES=0 CUDA_CACHE_PATH="$dir/cache" \
@@ -97,14 +114,25 @@ measure () {
       -record-rates -bias -optimizer normuon12 -shard-local \
       -fp8-head full -fp8-mlp full -fp8-dscale 64 "$@" > "$dir/run.log"
 }
-measure base 1337
-measure qkv 1337 -fp8-qkv full
-measure both 1337 -fp8-qkv full -fp8-attention-output full
-python3 -B "$profile/projections.py" --capture "$work"/{base,qkv,both}
+run_set () {
+  local seed=$1 mode
+  shift
+  for mode in "$@"; do
+    case "$mode" in
+      base) measure "$seed-$mode" "$seed" ;;
+      qkv) measure "$seed-$mode" "$seed" -fp8-qkv full ;;
+      both) measure "$seed-$mode" "$seed" -fp8-qkv full -fp8-attention-output full ;;
+    esac
+  done
+}
+runs=()
+run_set 1337 base qkv both
+run_set 1338 qkv both base
+run_set 1339 both base qkv
+python3 -B "$profile/projections.py" --capture "${runs[@]}"
 ```
 
-Add `--csv` to write one row per run. For multiple seeds, supply all
-three configurations per seed. The report takes medians over runs of
-each configuration. The collector uses the B300 kernel names observed
-in this build and checks the counts in each interval. The parser may
-need updating on other GPU generations or cuBLAS versions.
+Add `--csv` to write one row per run. Each seed needs all three
+configurations. The collector uses the B300 kernel names observed in
+this build and checks the counts in each interval. The parser may need
+updating on other GPU generations or cuBLAS versions.
