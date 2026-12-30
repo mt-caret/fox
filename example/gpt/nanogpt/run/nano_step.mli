@@ -35,7 +35,9 @@ module State : sig
     -> t option
 end
 
-val init : Network.t -> State.t
+(** [muon_lr] selects the mixed optimizer. Pass the same peak matrix learning rate to
+    [with_update] or [make_updates]. AdamW remains the default. *)
+val init : ?muon_lr:float -> Network.t -> State.t
 
 (** Check the same fixed list of settings on every worker before any model collective.
     Single-process jobs skip the check. *)
@@ -84,7 +86,8 @@ val make_evaluate
     [State.for_checkpoint]. [check_indices] defaults to true and has the same precondition
     as in [make_evaluate]. *)
 val with_update
-  :  ?shard_optimizer:bool
+  :  ?muon_lr:float
+  -> ?shard_optimizer:bool
   -> ?transfers:Fox_jit.Transfers.t
   -> ?check_indices:bool
   -> preset:Preset.t
@@ -104,7 +107,8 @@ val with_update
     the call returns, as in [make_evaluate]. Disable index checks only when the sampler
     validates every token. *)
 val make_updates
-  :  ?transfers:Fox_jit.Transfers.t
+  :  ?muon_lr:float
+  -> ?transfers:Fox_jit.Transfers.t
   -> ?check_indices:bool
   -> shard_optimizer:bool
   -> preset:Preset.t

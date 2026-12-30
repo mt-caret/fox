@@ -3,44 +3,93 @@ open! Ox
 open! Fox_core
 open! Nano_model
 
-module Opt =
-  Fox_optim.Make_with_betas
-    (Network)
-    (struct
-      let beta1 = 0.9
-      let beta2 = 0.99
-    end)
+module Shakespeare_betas = struct
+  let beta1 = 0.9
+  let beta2 = 0.99
+end
 
-module Gpt2_opt =
-  Fox_optim.Make_with_betas
-    (Network)
-    (struct
-      let beta1 = 0.9
-      let beta2 = 0.95
-    end)
+module Gpt2_betas = struct
+  let beta1 = 0.9
+  let beta2 = 0.95
+end
+
+module Opt = Fox_optim.Make_with_betas (Network) (Shakespeare_betas)
+module Gpt2_opt = Fox_optim.Make_with_betas (Network) (Gpt2_betas)
+module Shakespeare_muon = Muon_model.Make (Shakespeare_betas)
+module Gpt2_muon = Muon_model.Make (Gpt2_betas)
 
 module State = struct
-  include Opt.State
+  module Tree = struct
+    type t =
+      | Adamw of Opt.State.t
+      | Muon of Muon_model.t
+
+    (* Preserve the existing three-field AdamW checkpoint. Wrap the mixed optimizer in a
+       distinct node so a checkpoint cannot change algorithms. *)
+    let tree_of_t = function
+      | Adamw state -> Opt.State.tree_of_t state
+      | Muon state ->
+        Value_tree.node (String.Map.singleton "muon" (Muon_model.tree_of_t state))
+    ;;
+
+    let t_of_tree tree =
+      match Value_tree.num_children_exn tree with
+      | 1 -> Muon (Muon_model.t_of_tree (Value_tree.get_exn tree "muon"))
+      | _ -> Adamw (Opt.State.t_of_tree tree)
+    ;;
+  end
+
+  include Tree
+
+  let params = function
+    | Adamw state -> Opt.State.params state
+    | Muon state -> Muon_model.params state
+  ;;
+
+  let with_params state ~params =
+    match state with
+    | Adamw (~params:_, ~first_moment, ~second_moment) ->
+      Adamw (~params, ~first_moment, ~second_moment)
+    | Muon state -> Muon (Muon_model.with_params state ~params)
+  ;;
+
+  let shardable_exn = function
+    | Adamw state -> state
+    | Muon _ -> invalid_arg "Muon requires whole matrices, incompatible with flat shards"
+  ;;
 
   let upload ~client ~shard_optimizer state =
     if shard_optimizer
     then (
+      let state = shardable_exn state in
       let replicas = Openxla.Client.device_count client in
       Fox_jit.device_put_sharded (module Opt.State) ~client (fun ~replica ->
-        Opt.Sharded.of_state state ~replica ~replicas))
-    else Fox_jit.device_put_replicated (module Opt.State) ~client state
+        Opt.Sharded.of_state state ~replica ~replicas)
+      |> Iarray.map ~f:(fun state -> Adamw state))
+    else Fox_jit.device_put_replicated (module Tree) ~client state
   ;;
 
   let for_checkpoint ~client ~shard_optimizer =
     if shard_optimizer
-    then Opt.Sharded.gather ~client
+    then (
+      let gather = Opt.Sharded.gather ~client in
+      fun states ->
+        Iarray.map states ~f:shardable_exn |> gather |> Option.map ~f:(fun s -> Adamw s))
     else
       fun states ->
       if Openxla.Client.process_index client = 0 then Some states.:(0) else None
   ;;
 end
 
-let init = Opt.init
+let init ?muon_lr params =
+  match muon_lr with
+  | None -> State.Adamw (Opt.init params)
+  | Some peak ->
+    if not (Float.is_finite peak && Float.(peak > 0.))
+    then invalid_arg "-muon-lr must be finite and positive";
+    State.Muon (Muon_model.init params)
+;;
+
 let state_spec = Fox.Spec.tree (module State)
 
 module Preset = struct
@@ -121,20 +170,26 @@ end
 module Schedule = struct
   type t =
     { learning_rate : Value.t [@shape []]
+    ; matrix_rate : (Value.t option[@fox.spec Fox.Spec.option Fox.Spec.scalar])
     ; first_moment : Value.t [@shape []]
     ; second_moment : Value.t [@shape []]
     }
   [@@deriving fox]
 
-  let create ~preset ~step =
-    let learning_rate = Value.of_float ~type_:Float32 (Preset.rate preset ~step) in
+  let create ?muon_lr preset ~step =
+    let rate = Preset.rate preset ~step in
+    let learning_rate = Value.of_float ~type_:Float32 rate in
+    let matrix_rate =
+      Option.map muon_lr ~f:(fun peak ->
+        Value.of_float ~type_:Float32 (rate *. peak /. Preset.peak preset))
+    in
     let corrections =
       match preset with
       | Shakespeare -> Opt.corrections
       | Gpt2 | Gpt2_short _ -> Gpt2_opt.corrections
     in
     let ~first_moment, ~second_moment = corrections ~type_:Float32 ~step () in
-    { learning_rate; first_moment; second_moment }
+    { learning_rate; matrix_rate; first_moment; second_moment }
   ;;
 end
 
@@ -219,7 +274,7 @@ let%fox apply
   ~(preset : (Preset.t[@static]))
   (state : (State.t[@fox.spec state_spec]))
   (gradients : Network.t)
-  ({ learning_rate; first_moment; second_moment } : Schedule.t)
+  ({ learning_rate; matrix_rate; first_moment; second_moment } : Schedule.t)
   : (State.t[@fox.spec state_spec])
   =
   let gradients =
@@ -227,20 +282,33 @@ let%fox apply
     then gradients
     else (Opt.clip_by_global_norm ~max_norm:1. [@fox]) gradients
   in
-  let decay_if (shape : Shape.t) = Iarray.length shape.dims >= 2 in
   let corrections = ~first_moment, ~second_moment in
-  let adamw =
-    match preset, shard_optimizer with
-    | Shakespeare, false -> Opt.adamw
-    | (Gpt2 | Gpt2_short _), false -> Gpt2_opt.adamw
-    | Shakespeare, true -> Opt.Sharded.adamw ~max_norm:1.
-    | (Gpt2 | Gpt2_short _), true -> Gpt2_opt.Sharded.adamw ~max_norm:1.
-  in
-  (adamw ~decay_if ~weight_decay:0.1 () [@fox])
-    ~learning_rate
-    ~corrections
-    ~gradients
-    state
+  match state, matrix_rate with
+  | State.Adamw state, None ->
+    let decay_if (shape : Shape.t) = Iarray.length shape.dims >= 2 in
+    let adamw =
+      match preset, shard_optimizer with
+      | Shakespeare, false -> Opt.adamw
+      | (Gpt2 | Gpt2_short _), false -> Gpt2_opt.adamw
+      | Shakespeare, true -> Opt.Sharded.adamw ~max_norm:1.
+      | (Gpt2 | Gpt2_short _), true -> Gpt2_opt.Sharded.adamw ~max_norm:1.
+    in
+    let state =
+      (adamw ~decay_if ~weight_decay:0.1 () [@fox])
+        ~learning_rate
+        ~corrections
+        ~gradients
+        state
+    in
+    State.Adamw state
+  | State.Muon state, Some matrix_rate ->
+    let update =
+      match preset with
+      | Shakespeare -> Shakespeare_muon.update
+      | Gpt2 | Gpt2_short _ -> Gpt2_muon.update
+    in
+    State.Muon ((update [@fox]) ~matrix_rate ~learning_rate ~corrections ~gradients state)
+  | _ -> invalid_arg "nanoGPT: the optimizer and schedule must both use the same -muon-lr"
 ;;
 
 let%fox update
@@ -248,11 +316,12 @@ let%fox update
   ~(preset : (Preset.t[@static]))
   ~(config : (Network.Config.t[@static]))
   ~(bf16 : (bool[@static]))
-  ((~params:weights, ..) as state : (State.t[@fox.spec state_spec]))
+  (state : (State.t[@fox.spec state_spec]))
   (batch : Batch.t)
   (schedule : Schedule.t)
   : state:(State.t[@fox.spec state_spec]) * loss:(Value.t[@shape []])
   =
+  let weights = State.params state in
   let { Accumulator.loss; gradients } =
     (differentiate ~config ~bf16 ~microbatches:1 [@fox]) weights batch
     |> (Accumulator.synchronize ~shard_optimizer [@fox])
@@ -400,6 +469,7 @@ let make_evaluate ~client ~config ~bf16 ~check_indices =
 module Inputs = Treeable.Tuple2 (Batch) (Schedule)
 
 let make_updates
+  ?muon_lr
   ?transfers
   ?check_indices
   ~shard_optimizer
@@ -426,7 +496,8 @@ let make_updates
   fun states ~first_step ~count ->
     if count < 1 then invalid_arg "Expected a positive update count";
     let schedules =
-      Iarray.init count ~f:(fun i -> Schedule.create ~preset ~step:(first_step + i))
+      Iarray.init count ~f:(fun i ->
+        Schedule.create ?muon_lr preset ~step:(first_step + i))
     in
     let outputs =
       map_replicas ~client states ~f:(fun init ~device:_ ~replica ->
@@ -449,6 +520,7 @@ let make_updates
 ;;
 
 let with_update
+  ?muon_lr
   ?(shard_optimizer = false)
   ?transfers
   ?check_indices
@@ -484,7 +556,7 @@ let with_update
         (update ~shard_optimizer ~preset ~config ~bf16)
     in
     f ~update:(fun states ~step ->
-      let schedule = Schedule.create ~preset ~step in
+      let schedule = Schedule.create ?muon_lr preset ~step in
       let outputs =
         map_replicas ~client states ~f:(fun state ~device:_ ~replica ->
           state, inputs ~step ~replica, schedule)
@@ -523,7 +595,7 @@ let with_update
     in
     let update states ~step =
       (* Reject the entire range before the sampler or accumulator sees any of it. *)
-      let schedule = Schedule.create ~preset ~step in
+      let schedule = Schedule.create ?muon_lr preset ~step in
       if step > Int.max_value / microbatches
       then invalid_arg "nanoGPT: microbatch number exceeds Int.max_value";
       let first = ((step - 1) * microbatches) + 1 in
@@ -544,11 +616,8 @@ let with_update
           Iarray.map2_exn
             states
             accumulated
-            ~f:
-              (fun
-                (~params:_, ~first_moment, ~second_moment)
-                (~carry:(~weights:params, ~sums), ~outputs:())
-              -> (~params, ~first_moment, ~second_moment), sums, schedule)
+            ~f:(fun state (~carry:(~weights:params, ~sums), ~outputs:()) ->
+              State.with_params state ~params, sums, schedule)
           |> apply
         with
         | outputs -> outputs
@@ -679,7 +748,7 @@ module%test _ = struct
       run
         state
         (Batch.create ~dropout:config.dropout ~seed ~step:1 ~replica:0 ~windows)
-        (Schedule.create ~preset:Shakespeare ~step:1)
+        (Schedule.create Shakespeare ~step:1)
     in
     let evaluate = Fox.jit ~result:`Host (objective ~config ~bf16:false) in
     let after = evaluate ?key:None (State.params state) windows in
@@ -688,6 +757,49 @@ module%test _ = struct
     let after = rounded after in
     print_s [%message (before : float) (after : float)];
     [%expect {| ((before 1.12423) (after 1.12408)) |}]
+  ;;
+
+  let%expect_test "mixed optimizer on a repeated window across replicas and microbatches" =
+    let ~config, ~seed, ~state, ~windows = fixed_window () in
+    let muon_lr = 0.025 in
+    let initial = init ~muon_lr (State.params state) in
+    let elements state =
+      leaves state
+      |> List.sum (module Int) ~f:(fun x -> Tensor.length (Value.to_tensor_exn x))
+    in
+    print_s
+      [%message
+        "state elements" ~adamw:(elements state : int) ~mixed:(elements initial : int)];
+    [%expect {| ("state elements" (adamw 2544) (mixed 1776)) |}];
+    let run ~replicas ~microbatches =
+      let client = Openxla.Client.cpus ~count:replicas in
+      let initial = State.upload ~client ~shard_optimizer:false initial in
+      let final, losses =
+        with_update
+          ~muon_lr
+          ~preset:(Gpt2_short { steps = 4; warmup_steps = 1; peak = 6e-4 })
+          ~client
+          ~config
+          ~bf16:false
+          ~microbatches
+          ~seed
+          ~batch:(fun ~step:_ ~replica:_ -> windows)
+          ~initial
+          ~f:(fun ~update ->
+            List.fold_map [ 1; 2; 3 ] ~init:initial ~f:(fun state step ->
+              let ~state, ~loss = update state ~step in
+              let value = Value.to_float_exn loss in
+              Fox_jit.release loss;
+              state, Float.round_decimal ~decimal_digits:5 value))
+          ()
+      in
+      Iarray.iter final ~f:(fun state -> List.iter (leaves state) ~f:Fox_jit.release);
+      print_s [%message (replicas : int) (microbatches : int) (losses : float list)]
+    in
+    run ~replicas:1 ~microbatches:1;
+    [%expect {| ((replicas 1) (microbatches 1) (losses (1.12423 1.11289 1.09434))) |}];
+    run ~replicas:2 ~microbatches:2;
+    [%expect {| ((replicas 2) (microbatches 2) (losses (1.12423 1.11289 1.09434))) |}]
   ;;
 
   let%expect_test "a single device needs exactly one local state" =
@@ -919,8 +1031,8 @@ let%expect_test "accumulated updates agree with full batches including both Adam
 
 let%expect_test "GPT-2 warmup, peak, midpoint and final scheduled rate" =
   let show update =
-    let { Schedule.learning_rate; first_moment; second_moment } =
-      Schedule.create ~preset:Gpt2 ~step:update
+    let { Schedule.learning_rate; matrix_rate = _; first_moment; second_moment } =
+      Schedule.create Gpt2 ~step:update
     in
     let rounded x =
       Float.round_significant ~significant_digits:6 (Value.to_float_exn x)

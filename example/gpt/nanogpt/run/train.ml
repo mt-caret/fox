@@ -34,6 +34,7 @@ let train
   ~schedule_steps
   ~warmup_steps
   ~peak_lr
+  ~muon_lr
   ~fused_attention
   ~fused_layer_norm
   ~bf16_residual
@@ -52,6 +53,8 @@ let train
   ~resume
   ~eval_only
   =
+  if shard_optimizer && Option.is_some muon_lr
+  then invalid_arg "-muon-lr requires full matrices and cannot use -shard-optimizer";
   let preset =
     match openwebtext, fineweb_shards with
     | None, None -> Preset.Shakespeare
@@ -193,7 +196,7 @@ let train
     |> Value_tree.flatten
     |> List.sum (module Int) ~f:(fun x -> Tensor.length (Value.to_tensor_exn x))
   in
-  let initial = init params in
+  let initial = init ?muon_lr params in
   let ~step:start, ~seed, ~state =
     match resume with
     | None -> ~step:0, ~seed, ~state:initial
@@ -207,7 +210,8 @@ let train
     let flag b = int (Bool.to_int b) in
     check_worker_settings
       ~client
-      [: "version", 2L
+      [: "version", 3L
+       ; "muon_lr", Int64.bits_of_float (Option.value muon_lr ~default:0.)
        ; ( "preset"
          , match preset with
            | Shakespeare -> 0L
@@ -253,6 +257,7 @@ let train
       [%message
         "nanoGPT"
           (preset : Preset.t)
+          (muon_lr : (float option[@sexp.option]))
           (config : Network.Config.t)
           (sequential : bool)
           (fineweb_shards : (int option[@sexp.option]))
@@ -444,6 +449,7 @@ let train
         if updates_per_call = 1
         then
           with_update
+            ?muon_lr
             ~check_indices
             ~shard_optimizer
             ~preset
@@ -460,6 +466,7 @@ let train
         else
           train
             (make_updates
+               ?muon_lr
                ~check_indices
                ~shard_optimizer
                ~preset
@@ -535,6 +542,11 @@ let command =
          "-peak-lr"
          (optional float)
          ~doc:"R Peak GPT-2 learning rate for the short schedule (default 0.0006)"
+     and muon_lr =
+       flag
+         "-muon-lr"
+         (optional float)
+         ~doc:"R Optimize hidden matrices with Muon at peak rate R"
      and log_interval =
        flag "-log-interval" (optional int) ~doc:"N Updates between training reports"
      and steps =
@@ -590,6 +602,7 @@ let command =
          ~schedule_steps
          ~warmup_steps
          ~peak_lr
+         ~muon_lr
          ~log_interval
          ~fused_attention
          ~fused_layer_norm

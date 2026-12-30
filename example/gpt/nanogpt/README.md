@@ -320,3 +320,28 @@ warmup defaults to 2% of the updates rounded down. AdamW reaches its
 peak rate (default 0.0006) on the next update. Cosine decay reaches
 one tenth of the peak at the final update. Use the same schedule flags
 when resuming. Set `-steps` separately to stop partway through.
+
+## Try Muon on hidden matrices
+
+Append `-muon-lr 0.025` to the short GPT-2 command to try a separate
+peak learning rate for the hidden matrices. Repeat the same experiment
+without this flag for an AdamW control. Keep the seed, data order, token
+count and validation windows fixed. Compare validation loss at the same
+update and elapsed time to the same loss. A more expensive optimizer
+needs to save enough updates to offset its cost.
+
+Each layer contributes six matrices. The optimizer splits Q, K and V
+and applies [Muon](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_3_optimization/train_gpt_simple.py#L163-L188)
+to each of them, the output projection and both MLP projections.
+It uses Nesterov momentum 0.95, decoupled weight decay 0.05 and five
+[Polar Express iterations](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_1_short/2025-09-29_PolarExpress/0e3f0af5-ad08-47a6-813d-0c709b50d422.txt#L376-L416).
+The iterations use Bfloat16 products even with `-float32`. Master weights,
+velocity, norm calculation and the final update stay in Float32.
+
+AdamW still trains the tied token embedding and output head, positions
+and normalization gains. Both optimizers use the same warmup and cosine
+schedule relative to their own peaks. All gradients are averaged across
+replicas and clipped together before either update. Each replica needs
+whole matrices for Muon, so omit `-shard-optimizer`. A Muon checkpoint
+stores its own velocity and the AdamW moments for the remaining weights.
+Use the same `-muon-lr` when resuming.
