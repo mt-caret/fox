@@ -20,6 +20,7 @@
    test_eval_backends
    test_float32
    test_integer_tensors
+   test_moe_torch
    test_numeric_torch
    test_runtime_indices))
  (inline_tests)
@@ -42,6 +43,7 @@
   test_eval_backends
   test_float32
   test_integer_tensors
+  test_moe_torch
   test_numeric_torch
   test_runtime_indices)
  (inline_tests)
@@ -51,6 +53,7 @@
   fox
   fox_core
   fox_jit
+  fox_nn
   fox_torch
   openxla
   ox

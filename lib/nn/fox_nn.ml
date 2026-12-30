@@ -1,5 +1,6 @@
 open! Core
 open! Fox_core
+module Moe = Moe
 
 let affine x param ~f =
   match param with

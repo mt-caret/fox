@@ -6,6 +6,9 @@
 open! Core
 open! Fox_core
 
+(** Sparse routing, grouped expert projections and weighted recombination. *)
+module Moe = Moe
+
 (** Project the last axis using a matrix of shape [input_width, output_width] and
     optionally add a vector of length [output_width]. The projection shares one matrix
     across all leading axes. [out_type] and [precision] are forwarded to [Value.matmul].
