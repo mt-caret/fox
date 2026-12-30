@@ -20,7 +20,29 @@ module Config : sig
   [@@deriving sexp_of]
 end
 
-type t [@@deriving fox]
+module Block : sig
+  type t =
+    { attention_gain : Value.t [@shape [ width ]]
+    ; qkv : Value.t [@shape [ width; 3 * width ]]
+    ; project : Value.t [@shape [ width; width ]]
+    ; mlp_gain : Value.t [@shape [ width ]]
+    ; expand : Value.t [@shape [ width; 4 * width ]]
+    ; contract : Value.t [@shape [ 4 * width; width ]]
+    }
+  [@@deriving fox]
+end
+
+module Blocks : Treeable.S with type t = Block.t iarray
+
+val blocks_spec : Blocks.t Fox.Spec.t
+
+type t =
+  { tokens : Value.t [@shape [ vocabulary; width ]]
+  ; positions : Value.t [@shape [ context; width ]]
+  ; blocks : (Blocks.t[@fox.spec blocks_spec])
+  ; final_gain : Value.t [@shape [ width ]]
+  }
+[@@deriving fox]
 
 (** Initialize Float32 parameters with scaled residual projections. *)
 val create : config:Config.t -> seed:int -> t

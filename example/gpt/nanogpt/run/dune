@@ -1,6 +1,6 @@
 (library
  (name nano_step)
- (modules nano_step)
+ (modules nano_step muon_model)
  (libraries
   core
   expect_test_helpers_core
