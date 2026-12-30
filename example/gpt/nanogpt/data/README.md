@@ -18,6 +18,11 @@ as little-endian uint16 arrays. Keep them unchanged during use. Each
 sampled ID must fit the GPT-2 vocabulary (0 through 50,256). The model
 pads the projection to 50,304 columns.
 
+Point all comparison scripts at the original headerless files. The llm.c
+runner prepends its own 1 KiB header to a separate copy. Using that copy
+as raw input shifts the sampling window by 512 tokens and changes the
+split lengths. Fox and the runner check for this header on load.
+
 For the full training run, reuse the files from
 [nanoGPT's OpenWebText preparation](https://github.com/karpathy/nanoGPT/blob/3adf61e154c3fe3fca428ad6bc3818b27a3b8291/data/openwebtext/prepare.py).
 That recipe holds out 0.05% of documents with seed 2357, tokenizes with

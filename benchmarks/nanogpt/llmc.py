@@ -37,9 +37,18 @@ def prepare(corpus, destination):
         size = path.stat().st_size
         if not size or size % 2:
             raise ValueError(f"Expected a nonempty uint16 file at {path}")
-        with path.open("rb") as src, (destination / split).open("xb") as dst:
-            dst.write(struct.pack("<iii", 20240520, 1, size // 2).ljust(1024, b"\0"))
-            shutil.copyfileobj(src, dst)
+        if size // 2 >= 2**31:
+            raise ValueError(f"Use a smaller shard at {path} for llm.c's int32 token count")
+        with path.open("rb") as src:
+            header = struct.pack("<iii", 20240520, 1, (size - 1024) // 2)
+            if size >= 1024 and src.read(len(header)) == header:
+                raise ValueError(
+                    f"Found an llm.c header at {path}. Use the original nanoGPT tokens"
+                )
+            src.seek(0)
+            with (destination / split).open("xb") as dst:
+                dst.write(struct.pack("<iii", 20240520, 1, size // 2).ljust(1024, b"\0"))
+                shutil.copyfileobj(src, dst)
 
 
 def command(args, variant, batch, tokens):
