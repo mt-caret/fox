@@ -26,6 +26,7 @@ module Config : sig
     ; experts_per_token : int
     ; init_std : float
     ; fused_attention : bool
+    ; checkpoint : bool
     }
   [@@deriving sexp_of]
 
@@ -51,11 +52,18 @@ val create : config:Config.t -> seed:int -> t
     different draws. The caller owns every leaf. *)
 val create_on_device : client:Openxla.Client.t -> config:Config.t -> seed:int -> t
 
+(** Split a batch of consecutive token IDs into inputs and next-token targets. *)
+val%fox split
+  :  time:(int[@static])
+  -> (Value.t[@shape [ batch; time + 1 ]])
+  -> ids:(Value.t[@shape [ batch; time ]]) * targets:(Value.t[@shape [ batch; time ]])
+
 (** [Tiled n] packs [n] rows per routed matrix. [Ragged] uses unpadded, contiguous
     projections on CUDA. [bf16] rounds projection operands and products to Bfloat16.
     [config.fused_attention] also runs CUDA causal attention in Bfloat16 after Float32
-    RoPE. Router scores, residuals, normalization and outputs stay Float32. [balance] sums
-    the per-sequence auxiliary losses across sparse layers, before weighting. *)
+    RoPE. [config.checkpoint] recomputes sparse layers during backpropagation. Router
+    scores, residuals, normalization and outputs stay Float32. [balance] sums the
+    per-sequence auxiliary losses across sparse layers, before weighting. *)
 val%fox forward
   :  config:(Config.t[@static])
   -> routing:(Routing.t[@static])

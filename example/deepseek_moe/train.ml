@@ -26,14 +26,6 @@ module Batch = struct
   [@@deriving fox]
 end
 
-let%fox split ~(time : (int[@static])) (windows : (Value.t[@shape [ batch; time + 1 ]]))
-  : ids:(Value.t[@shape [ batch; time ]]) * targets:(Value.t[@shape [ batch; time ]])
-  =
-  let ids = Value.slice windows ~dim:1 ~start:0 ~stop:time in
-  let targets = Value.slice windows ~dim:1 ~start:1 ~stop:(time + 1) in
-  ~ids, ~targets
-;;
-
 let%fox update
   ~(config : (Model.Config.t[@static]))
   ~(bf16 : (bool[@static]))
@@ -42,7 +34,7 @@ let%fox update
   ({ windows; learning_rate; first_moment; second_moment } : Batch.t)
   : state:(State.t[@fox.spec state_spec]) * loss:(Value.t[@shape []])
   =
-  let ~ids, ~targets = (split ~time:config.context [@fox]) windows in
+  let ~ids, ~targets = (Model.split ~time:config.context [@fox]) windows in
   let%fox objective (model : Model.t) : (Value.t[@shape []]) =
     (Model.loss ~config ~routing ~bf16 [@fox]) ~targets model ids
   in
@@ -63,7 +55,7 @@ let%fox evaluate
   (windows : (Value.t[@shape [ batch; columns ]]))
   : cross_entropy:(Value.t[@shape []]) * balance:(Value.t[@shape []])
   =
-  let ~ids, ~targets = (split ~time:config.context [@fox]) windows in
+  let ~ids, ~targets = (Model.split ~time:config.context [@fox]) windows in
   let ~logits, ~balance = (Model.forward ~config ~routing ~bf16 [@fox]) params ids in
   let cross_entropy = (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits in
   ~cross_entropy, ~balance:(Value.scale balance (1. /. Float.of_int (config.layers - 1)))

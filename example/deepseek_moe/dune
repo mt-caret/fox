@@ -40,6 +40,23 @@
  (action
   (run %{exe:train.exe} -steps 64 -eval-iters 2 -check)))
 
+(executable
+ (name full)
+ (modules full)
+ (libraries
+  core
+  core_unix
+  core_unix.command_unix
+  deepseek_moe
+  fox
+  fox_core
+  fox_jit
+  fox_optim
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
 (rule
  (alias runtest-gpu)
  (action

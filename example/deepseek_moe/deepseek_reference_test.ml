@@ -163,6 +163,7 @@ let%test_unit "the decoder and all its parameter gradients agree with dense PyTo
   let ~logits:actual, ~balance:aux = Fox.jit ~result:`Host forward model ids in
   check [ "logits" ] ~expected:logits ~actual;
   check [ "balance" ] ~expected:balance ~actual:aux;
+  let config = { config with checkpoint = true } in
   let%fox objective (weights : Model.t) : (Value.t[@shape []]) =
     (Model.loss ~config ~routing:(Model.Routing.Tiled 3) ~bf16:false [@fox])
       ~targets
