@@ -16,10 +16,12 @@ let () =
     Fox.pmap ~client ~result:`Host ~donate:(fun (~table, ~indices:_) -> [ table ]) gather
   in
   let table () =
-    let x = Float.of_int rank in
-    Tensor.of_list Float [ 10. +. x; 20. +. x ]
-    |> Value.of_tensor
-    |> Fox_jit.device_put ~client
+    let shards =
+      Fox_jit.device_put_sharded (module Value) ~client (fun ~replica ->
+        let x = Float.of_int replica in
+        Value.of_tensor (Tensor.of_list Float [ 10. +. x; 20. +. x ]))
+    in
+    shards.:(0)
   in
   let first = table () in
   (* Only rank one has a bad index. Both workers need to observe it in the same call, then

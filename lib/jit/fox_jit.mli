@@ -52,6 +52,16 @@ val device_put_replicated
   -> 'a
   -> 'a iarray
 
+(** Build one host tree per local device, passing the global replica index to
+    [make_shard]. Upload each tree to its device and return the copies in local device
+    order. If construction or upload raises, release any copies already made. *)
+val device_put_sharded
+  :  (module Treeable.S with type t = 'a)
+  -> client:Openxla.Client.t
+  -> ?transfers:Transfers.t
+  -> (replica:int -> 'a)
+  -> 'a iarray
+
 (** Tests storage location, including released or donated device values. *)
 val is_device : Value.t -> bool
 
