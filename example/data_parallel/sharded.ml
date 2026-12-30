@@ -128,8 +128,7 @@ let () =
   Command.basic
     ~summary:"Compare replicated and sharded AdamW"
     (let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Use two GPUs"
-     and distributed =
-       flag "-distributed" no_arg ~doc:" Use the GPUs assigned to each openxla-run worker"
+     and distributed = Training_launch.distributed
      and width = flag "-width" (optional_with_default 17 int) ~doc:"N Parameter count"
      and steps = flag "-steps" (optional_with_default 16 int) ~doc:"N AdamW updates" in
      fun () -> run ~cuda ~distributed ~width ~steps)

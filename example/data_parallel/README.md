@@ -30,6 +30,9 @@ and `cuda_work` is its CUDA preparation directory.
   openxla-run --devices 0,1 --timeout-seconds 120 -- "$train" -distributed
 ```
 
+Pass `-distributed` after the executable name. The examples reject a worker
+launched without that flag so that all workers train the same model.
+
 All three modes should report coefficients close to `(3 -2)` for both
 `expected` and `actual`. Each mode uses the same shape contracts. For more
 on the training step, see [how to use pmap](../../lib/jit/parallel.md).

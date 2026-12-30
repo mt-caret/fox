@@ -413,11 +413,7 @@ let command =
          "-devices"
          (optional (Arg_type.comma_separated int))
          ~doc:"IDS Local GPUs, e.g. 0,1 (all assigned GPUs with -distributed)"
-     and distributed =
-       flag
-         "-distributed"
-         no_arg
-         ~doc:" Join the other GPU workers started by openxla-run"
+     and distributed = Training_launch.distributed
      and shard_optimizer =
        flag "-shard-optimizer" no_arg ~doc:" Divide AdamW moments across replicas"
      and fused_attention =

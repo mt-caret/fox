@@ -94,9 +94,7 @@ let command =
     ~summary:"Compare data-parallel training with a single global batch"
     (let%map_open.Command cuda =
        flag "-cuda" no_arg ~doc:" Use the first two visible GPUs"
-     and distributed =
-       flag "-distributed" no_arg ~doc:" Use the GPUs assigned to each openxla-run worker"
-     in
+     and distributed = Training_launch.distributed in
      fun () ->
        let client =
          match cuda, distributed with
