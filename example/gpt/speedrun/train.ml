@@ -24,6 +24,8 @@ let run
   ~record_rates
   ~shard_local
   ~validation_f32
+  ~sampled_classes
+  ~sampled_updates
   ~cuda
   ~devices
   ~batch
@@ -64,6 +66,16 @@ let run
   let time = choose context ~small:8 ~reference:1024 in
   let steps = choose steps ~small:10 ~reference:3250 in
   let schedule_steps = Option.value schedule_steps ~default:steps in
+  (match sampled_classes with
+   | None when sampled_updates = 0 -> ()
+   | Some n
+     when n > 0
+          && n <= config.vocabulary
+          && sampled_updates > 0
+          && sampled_updates <= schedule_steps -> ()
+   | _ ->
+     invalid_arg
+       "Set both -sampled-classes and -sampled-updates within the vocabulary and schedule");
   let gap = choose gap ~small:2 ~reference:250 in
   let validation =
     Option.value_or_thunk validation ~default:(fun () ->
@@ -210,13 +222,19 @@ let run
       for step = 1 to steps do
         let before = now () in
         let schedule = Step.Schedule.create ~step ~steps:schedule_steps in
+        let classes = if step <= sampled_updates then sampled_classes else None in
         let inputs =
           Iarray.mapi !state ~f:(fun replica init ->
             let inputs =
               windows ~step:((step - 1) * count) ~replica ~count ~split:`Train
               |> Value.to_tensor_exn
               |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
-              |> Value.of_tensor
+              |> Step.Batch.stack
+                   ~replica
+                   ~replicas:devices
+                   ~vocabulary:config.vocabulary
+                   ~classes
+                   ~first_microbatch:(((step - 1) * count) + 1)
             in
             ~init, ~inputs)
         in
@@ -274,6 +292,16 @@ let command =
        flag "-shard-local" no_arg ~doc:" Skip shard tails like modded-nanoGPT"
      and validation_f32 =
        flag "-validation-f32" no_arg ~doc:" Score bounded logits in Float32"
+     and sampled_classes =
+       flag
+         "-sampled-classes"
+         (optional int)
+         ~doc:"N Candidate classes per training microbatch"
+     and sampled_updates =
+       flag
+         "-sampled-updates"
+         (optional_with_default 0 int)
+         ~doc:"N First updates with a reduced classifier"
      and cuda = flag "-cuda" no_arg ~doc:" Use CUDA"
      and devices =
        flag "-devices" (optional_with_default 1 int) ~doc:"N Local device count"
@@ -299,6 +327,8 @@ let command =
          ~record_rates
          ~shard_local
          ~validation_f32
+         ~sampled_classes
+         ~sampled_updates
          ~cuda
          ~devices
          ~batch

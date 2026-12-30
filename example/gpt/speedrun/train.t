@@ -40,3 +40,24 @@ Train biases for all projections, including the classifier.
   0 3.4657
   5 3.2230
   10 3.1096
+
+For six updates train on 24 classes per microbatch. The first training loss
+is log 24. Validation scores all 32 classes even before the switch.
+
+  $ train 2 2 -bias -sampled-classes 24 -sampled-updates 6
+  0 3.4657
+  5 3.1611
+  10 3.0115
+  $ awk -F'[ =]' '/^update step=1 / { printf "%.5f\n", $5 }' training.log
+  3.17805
+
+Selecting every row in a different order recovers the original training curve.
+
+  $ train 2 2 -bias -sampled-classes 32 -sampled-updates 6
+  0 3.4657
+  5 3.1546
+  10 3.0053
+  $ train 2 2 -bias
+  0 3.4657
+  5 3.1546
+  10 3.0053
