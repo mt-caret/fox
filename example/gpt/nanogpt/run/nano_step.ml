@@ -119,20 +119,15 @@ module Accumulator = struct
   (* Average the whole update once, before clipping and computing Adam's moments. The
      collective is the identity on a single device. *)
   let%fox global_mean (t : t) : t =
-    let tree = tree_of_t t in
-    Value_tree.flatten tree
-    |> List.map ~f:Fox.Parallel.pmean
-    |> Value_tree.unflatten ~def:(Value_tree.to_def tree)
-    |> t_of_tree
+    tree_of_t t |> Value_tree.map ~f:Fox.Parallel.pmean |> t_of_tree
   ;;
 
   let%fox zeros (weights : Network.t) : t =
     let tree = Network.tree_of_t weights in
     let zero = Value.of_float ~type_:Float32 0. in
     let gradients =
-      Value_tree.flatten tree
-      |> List.map ~f:(fun weight -> Value.broadcast zero ~dims:(Value.dims weight))
-      |> Value_tree.unflatten ~def:(Value_tree.to_def tree)
+      Value_tree.map tree ~f:(fun weight ->
+        Value.broadcast zero ~dims:(Value.dims weight))
       |> Network.t_of_tree
     in
     { loss = zero; gradients }

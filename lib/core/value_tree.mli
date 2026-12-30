@@ -32,5 +32,13 @@ module Def : sig
 end
 
 val to_def : t -> Def.t
+
+(** Apply [f] to each tensor, retaining the node names and tree structure. *)
+val map : t -> f:(Value0.t -> Value0.t) -> t
+
+(** Visit leaves in depth-first order, sorting siblings by name. *)
 val flatten : t -> Value0.t list
+
+(** Rebuild a tree from the order used by [flatten], checking the shape and type of every
+    tensor. *)
 val unflatten : Value0.t list -> def:Def.t -> t
