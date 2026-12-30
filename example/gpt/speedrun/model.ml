@@ -897,7 +897,8 @@ let%fox loss_and_peaks
              let weights = Value.broadcast (Value.scalar_like probability 1.) ~dims in
              ~labels, ~weights
          in
-         (Copy_head.joint_loss ~online [@fox]) ~probability ~labels ~weights logits
+         let raw = Option.map log_inverse ~f:(fun _ -> raw) in
+         (Copy_head.joint_loss ~online [@fox]) ?raw ~probability ~labels ~weights logits
        | false, _ | true, (Disabled | Straight_through) ->
          let bonus = (Copy_head.bonus ~online [@fox]) ~targets ~probability logits in
          let bonus =
