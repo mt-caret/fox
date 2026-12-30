@@ -14,7 +14,7 @@ TARGET = 1.4697
 
 
 def read_fox(log):
-    first_update = None
+    first_call = None
     rows = []
     text = log.read_text(errors="replace")
     config = {k: int(v) for k, v in re.findall(r"\((\w+)\s+(-?\d+)\)", text)}
@@ -25,19 +25,31 @@ def read_fox(log):
     config["gpt2"] = bool(preset and preset[1] == "Gpt2")
     flags = dict(re.findall(r"\((\w+)\s+(true|false)\)", text))
     config["dtype"] = "bfloat16" if flags.pop("bf16") == "true" else "float32"
+    group = config.get("updates_per_call", 1)
+    first_steps = min(group, config.get("log_interval", group), config["eval_interval"])
+    if first_steps < 1:
+        raise ValueError("Expected positive update and reporting intervals")
+    config["first_call_updates"] = first_steps
     # Log calls drain pending losses, so their positions affect throughput.
     config["settings"] = (
+        config.get("replicas", 1),
+        config.get("local_replicas"),
+        group,
         frozenset(k for k, v in flags.items() if v == "true"),
         tuple(re.findall(r"^update step=(\d+) ", text, re.M)),
     )
     device = re.search(r'\(device\s+("[^"]+"|[^()\s]+)\)', text)
     config["device"] = device[1].strip('"') if device else None
     for line in text.splitlines():
-        if not line.startswith(("update step=1 ", "validation ")):
+        if not line.startswith(("update ", "validation ")):
+            continue
+        if line.startswith("update ") and first_call is not None:
             continue
         fields = dict(item.split("=") for item in line.split()[1:])
-        if line.startswith("update step=1 "):
-            first_update = float(fields["training_s"])
+        if line.startswith("update "):
+            if int(fields["step"]) != first_steps:
+                raise ValueError(f"Expected first training report at step {first_steps}")
+            first_call = float(fields["training_s"])
         else:
             rows.append(
                 {
@@ -48,9 +60,9 @@ def read_fox(log):
                     "train_seconds": float(fields["training_s"]),
                 }
             )
-    if first_update is None:
-        raise ValueError(f"Missing first update in {log}")
-    return first_update, rows, config
+    if first_call is None:
+        raise ValueError(f"Missing first training report in {log}")
+    return first_call, rows, config
 
 
 def read_reference(directory):
@@ -169,7 +181,7 @@ def main():
             first, rows, config = read(path)
             current, result = summarize(rows, config)
             if not 0 < first <= rows[1]["train_seconds"]:
-                raise ValueError("Invalid first update time")
+                raise ValueError("Invalid first training call time")
         except (KeyError, OSError, TypeError, ValueError) as exc:
             parser.error(f"{path}: {exc}")
         if workload is not None and current != workload:
@@ -186,9 +198,12 @@ def main():
         variants.add(
             (engine, config["device"], config["batch_size"], config["settings"])
         )
-        results.append(
-            dict(run=str(path), engine=engine, first_update_seconds=first, **result)
-        )
+        first_steps = config.get("first_call_updates", 1)
+        if first_steps == 1:
+            result["first_update_seconds"] = first
+        else:
+            result.update(first_call_updates=first_steps, first_call_seconds=first)
+        results.append(dict(run=str(path), engine=engine, **result))
     for result in results:
         print(json.dumps(result))
     if len(variants) > 1:

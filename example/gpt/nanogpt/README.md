@@ -31,6 +31,31 @@ Triton kernels directly from [source](../../../lib/jit/kernels). The formulas
 are the same, but parallel sums can round differently. Reuse the flag when
 evaluating a saved model.
 
+## Run several updates per call
+
+With one microbatch per optimizer update, try `-updates-per-call 10`.
+This is useful when the host spends much of its time launching a small
+model. For example, on two GPUs run
+
+```sh
+train=_build/default/example/gpt/nanogpt/run/train.exe
+opam exec -- openxla-run --devices 0,1 -- "$train" -distributed \
+  -fused-attention -fused-layer-norm -updates-per-call 10
+```
+
+The host prepares ten batches with their own dropout keys and learning
+rates. [Fox.pmap_scan](../../../lib/jit/parallel.md) runs all ten updates
+on the device, including gradient averaging, clipping and AdamW at every
+step. Each worker reads one vector of losses and checks every entry.
+A larger group delays error reporting and needs more input storage.
+Training defaults to one update per call.
+
+The trainer shortens a group at a log, evaluation or stopping point. Each
+distinct length can trigger compilation, so choose a length that divides
+the reporting intervals. Checkpoints use the same step numbers and file
+format. The first timing line includes compilation and the entire first
+group. For GPT-2 with gradient accumulation, leave the group size at one.
+
 ## Train on several GPUs
 
 Use the [NCCL-enabled CUDA build](../../data_parallel/README.md) and choose

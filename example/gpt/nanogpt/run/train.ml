@@ -11,13 +11,14 @@ let now () =
   Int63.to_float (time Monotonic) /. 1e9
 ;;
 
-let read_loss loss =
+let read_loss loss ~f =
   Exn.protect
     ~finally:(fun () -> Fox_jit.release loss)
     ~f:(fun () ->
-      let value = Value.to_float_exn loss in
-      if not (Float.is_finite value) then failwith "Non-finite cross entropy";
-      value)
+      Tensor.Typed.iter (Value.to_typed_tensor_exn Float32 loss) ~f:(fun value ->
+        let value = Float32.to_float value in
+        if not (Float.is_finite value) then failwith "Non-finite cross entropy";
+        f value))
 ;;
 
 let train
@@ -36,6 +37,7 @@ let train
   ~log_interval
   ~batch_size
   ~microbatches
+  ~updates_per_call
   ~eval_iters
   ~eval_interval
   ~seed
@@ -62,9 +64,18 @@ let train
   let eval_interval = choose eval_interval ~shakespeare:250 ~gpt2:1000 in
   let log_interval = choose log_interval ~shakespeare:50 ~gpt2:10 in
   if List.exists
-       [ steps; batch_size; microbatches; eval_iters; eval_interval; log_interval ]
+       [ steps
+       ; batch_size
+       ; microbatches
+       ; updates_per_call
+       ; eval_iters
+       ; eval_interval
+       ; log_interval
+       ]
        ~f:(fun x -> x <= 0)
   then invalid_arg "Step, batch, logging and evaluation counts must be positive";
+  if updates_per_call > 1 && microbatches <> 1
+  then invalid_arg "-updates-per-call requires one microbatch per update";
   if eval_only && Option.is_none resume then invalid_arg "-eval-only requires -resume";
   if eval_only && Option.is_some checkpoint
   then invalid_arg "-eval-only cannot save a checkpoint";
@@ -183,6 +194,7 @@ let train
        ; "eval_only", flag eval_only
        ; "eval_interval", int eval_interval
        ; "eval_iters", int eval_iters
+       ; "updates_per_call", int updates_per_call
        ; "log_interval", int log_interval
       :]);
   if primary
@@ -198,13 +210,17 @@ let train
           (seed : int)
           ~device:(Openxla.Client.device_kind client : string)
           (replicas : int)
+          ~local_replicas:(Openxla.Client.local_device_count client : int)
+          (distributed : bool)
           (shard_optimizer : bool)
           (bf16 : bool)
           (batch_size : int)
           (microbatches : int)
+          (updates_per_call : int)
           (tokens_per_update : int)
           (start : int)
           (steps : int)
+          (log_interval : int)
           (eval_interval : int)
           (eval_iters : int)];
   let state = ref (State.upload ~client ~shard_optimizer state) in
@@ -227,11 +243,11 @@ let train
   let pending = Queue.create () in
   let submit loss ~f =
     Queue.enqueue pending loss;
-    if Queue.length pending >= 2 then f (read_loss (Queue.dequeue_exn pending))
+    if Queue.length pending >= 2 then read_loss (Queue.dequeue_exn pending) ~f
   in
   let drain ~f =
     while not (Queue.is_empty pending) do
-      f (read_loss (Queue.dequeue_exn pending))
+      read_loss (Queue.dequeue_exn pending) ~f
     done
   in
   let estimate split ~round =
@@ -313,46 +329,76 @@ let train
       validate ~step:start;
       let origin = ref (now ()) in
       if start < steps
-      then
-        with_update
-          ~check_indices
-          ~shard_optimizer
-          ~preset
-          ~client
-          ~config
-          ~bf16
-          ~microbatches
-          ~seed
-          ~batch:(batch ~seed ~split:`Train)
-          ~initial:!state
-          ~f:(fun ~update ->
-            let previous = ref start in
-            let last = ref 0. in
-            let record loss = last := loss in
-            for step = start + 1 to steps do
-              let ~state:next, ~loss = update !state ~step in
-              state := next;
-              submit loss ~f:record;
-              let report = step % eval_interval = 0 || step = steps in
-              if step = start + 1 || step % log_interval = 0 || report
-              then (
-                drain ~f:record;
-                let seconds = now () -. !origin in
-                training_s := !training_s +. seconds;
-                let tokens = (step - !previous) * tokens_per_update in
-                if primary
-                then
-                  printf
-                    "update step=%d loss=%.6f tokens_per_s=%.1f training_s=%.6f\n%!"
-                    step
-                    !last
-                    (Float.of_int tokens /. seconds)
-                    !training_s;
-                previous := step;
-                if report then validate ~step;
-                origin := now ())
-            done)
-          ();
+      then (
+        let train_batch = batch ~seed ~split:`Train in
+        let train update =
+          let previous = ref start in
+          let last = ref 0. in
+          let record loss = last := loss in
+          let completed = ref start in
+          while !completed < steps do
+            let before interval = interval - (!completed % interval) in
+            let count =
+              Int.min
+                (steps - !completed)
+                (Int.min
+                   updates_per_call
+                   (Int.min (before log_interval) (before eval_interval)))
+            in
+            let first_step = !completed + 1 in
+            let step = !completed + count in
+            let ~state:next, ~loss = update !state ~first_step ~count in
+            completed := step;
+            state := next;
+            submit loss ~f:record;
+            let report = step % eval_interval = 0 || step = steps in
+            if first_step = start + 1 || step % log_interval = 0 || report
+            then (
+              drain ~f:record;
+              let seconds = now () -. !origin in
+              training_s := !training_s +. seconds;
+              let tokens = (step - !previous) * tokens_per_update in
+              if primary
+              then
+                printf
+                  "update step=%d loss=%.6f tokens_per_s=%.1f training_s=%.6f\n%!"
+                  step
+                  !last
+                  (Float.of_int tokens /. seconds)
+                  !training_s;
+              previous := step;
+              if report then validate ~step;
+              origin := now ())
+          done
+        in
+        if updates_per_call = 1
+        then
+          with_update
+            ~check_indices
+            ~shard_optimizer
+            ~preset
+            ~client
+            ~config
+            ~bf16
+            ~microbatches
+            ~seed
+            ~batch:train_batch
+            ~initial:!state
+            ~f:(fun ~update ->
+              train (fun states ~first_step ~count:_ -> update states ~step:first_step))
+            ()
+        else
+          train
+            (make_updates
+               ~check_indices
+               ~shard_optimizer
+               ~preset
+               ~client
+               ~config
+               ~bf16
+               ~seed
+               ~batch:train_batch
+               ()));
       if primary
       then printf "best_validation=%.8f elapsed_s=%.6f\n%!" !best (now () -. started));
   Openxla.Client.shutdown client
@@ -404,6 +450,11 @@ let command =
          "-gradient-accumulation-steps"
          (optional int)
          ~doc:"N Microbatches per optimizer update"
+     and updates_per_call =
+       flag
+         "-updates-per-call"
+         (optional_with_default 1 int)
+         ~doc:"N Run up to N optimizer updates in one device loop"
      and eval_interval =
        flag "-eval-interval" (optional int) ~doc:"N Steps between evaluations"
      and eval_iters =
@@ -438,6 +489,7 @@ let command =
          ~steps
          ~batch_size
          ~microbatches
+         ~updates_per_call
          ~eval_iters
          ~eval_interval
          ~seed
