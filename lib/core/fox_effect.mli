@@ -10,18 +10,19 @@ val handle : f:(unit -> 'a) -> handle:(Value0.t Op.t -> Value0.t) -> 'a
 
 module Private : sig
   (** Attach a linearization to a composite unary function. Ordinary handlers evaluate
-      [primal] with their usual primitive operations. [tangent] must be linear in the
-      input tangent so the existing transpose rules can compute the pullback. *)
+      [primal] with their usual primitive operations. [tangent] receives both the original
+      input and the computed primal. It must be linear in the input tangent so the
+      existing transpose rules can compute the pullback. *)
   val custom_jvp
     :  primal:(Value0.t -> Value0.t)
-    -> tangent:(primal:Value0.t -> Value0.t -> Value0.t)
+    -> tangent:(input:Value0.t -> primal:Value0.t -> Value0.t -> Value0.t)
     -> Value0.t
     -> Value0.t
 
   module Unary_rule : sig
     type t =
       { primal : Value0.t -> Value0.t
-      ; tangent : primal:Value0.t -> Value0.t -> Value0.t
+      ; tangent : input:Value0.t -> primal:Value0.t -> Value0.t -> Value0.t
       }
   end
 

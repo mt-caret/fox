@@ -186,4 +186,44 @@ let%fox gelu
     Value.mul x (Value.sigmoid (Value.scale z (Float.sqrt (8. /. Float.pi))))
 ;;
 
+let%fox gelu_tanh (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =
+  let k = Float.sqrt (2. /. Float.pi) in
+  let primal x =
+    let one = Value.broadcast (Value.scalar_like x 1.) ~dims:(Value.dims x) in
+    let cube = Value.O.(x * (x * x)) in
+    let z = Value.add x (Value.scale cube 0.044715) in
+    let t = Value.tanh (Value.scale z k) in
+    Value.mul x (Value.scale (Value.add one t) 0.5)
+  in
+  (* Keeping only the preactivation lets XLA emit cuBLASLt's GELU_AUX epilogue. With z = k
+     x (1 + c x²) and t = tanh z, the derivative is (1+t)/2 * (1 + (1-t) x z'). Recompute
+     t in the accumulator precision. *)
+  let tangent ~input ~primal:_ dx =
+    let widen x =
+      match Value.type_ x with
+      | T Bfloat16 -> Value.cast x Float32
+      | _ -> x
+    in
+    let x = widen input in
+    let fill a = Value.broadcast (Value.scalar_like x a) ~dims:(Value.dims x) in
+    (* At ±16, tanh has already rounded to ±1 even in Float64. Bound just its derivative
+       calculation to avoid 0 × infinity from the cubic term. Ordered comparisons leave
+       NaNs alone. *)
+    let low = fill (-16.) in
+    let high = fill 16. in
+    let x = Value.select ~mask:(Value.lt x low) ~on_true:low ~on_false:x in
+    let x = Value.select ~mask:(Value.gt x high) ~on_true:high ~on_false:x in
+    let one = fill 1. in
+    let quad = Value.scale Value.O.(x * x) 0.044715 in
+    let scaled = Value.scale x k in
+    let t = Value.tanh Value.O.(scaled * (one + quad)) in
+    let cdf = Value.scale Value.O.(one + t) 0.5 in
+    let x_dz = Value.mul scaled (Value.add one (Value.scale quad 3.)) in
+    let derivative = Value.O.(cdf * (one + ((one - t) * x_dz))) in
+    let (T dtype) = Value.type_ dx in
+    Value.cast (Value.mul derivative (widen dx)) dtype
+  in
+  Fox_effect.Private.custom_jvp ~primal ~tangent x
+;;
+
 let%fox silu (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) = Value.silu x

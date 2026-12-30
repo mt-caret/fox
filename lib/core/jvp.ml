@@ -129,7 +129,7 @@ let handle t ~f =
   let custom ({ primal; tangent } : Fox_effect.Private.Unary_rule.t) x =
     let x = lift_value t ~operand:true x in
     let primal = primal x.primal in
-    let tangent = Option.map x.tangent ~f:(tangent ~primal) in
+    let tangent = Option.map x.tangent ~f:(tangent ~input:x.primal ~primal) in
     Some (dual_number t ~primal ~tangent |> Dual_number.to_value)
   in
   Fox_effect.Private.handle_jvp ~f ~custom ~handle:(fun op ->

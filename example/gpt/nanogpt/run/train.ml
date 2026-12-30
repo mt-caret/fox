@@ -28,6 +28,7 @@ let train
   ~openwebtext
   ~fused_attention
   ~fused_layer_norm
+  ~tanh_gelu
   ~online_loss
   ~steps
   ~log_interval
@@ -110,6 +111,7 @@ let train
       ; dropout = 0.
       ; fused_attention
       ; fused_layer_norm
+      ; tanh_gelu
       ; online_loss
       ; vocabulary
       }
@@ -121,6 +123,7 @@ let train
       ; dropout = 0.2
       ; fused_attention
       ; fused_layer_norm
+      ; tanh_gelu
       ; online_loss
       ; vocabulary
       }
@@ -162,6 +165,7 @@ let train
        ; "bf16", flag bf16
        ; "fused_attention", flag fused_attention
        ; "fused_layer_norm", flag fused_layer_norm
+       ; "tanh_gelu", flag tanh_gelu
        ; "online_loss", flag online_loss
        ; "batch_size", int batch_size
        ; "microbatches", int microbatches
@@ -328,6 +332,8 @@ let command =
        flag "-fused-attention" no_arg ~doc:" Use fused causal attention on CUDA"
      and fused_layer_norm =
        flag "-fused-layer-norm" no_arg ~doc:" Use fused layer normalization on CUDA"
+     and tanh_gelu =
+       flag "-tanh-gelu" no_arg ~doc:" Use the tanh approximation to GELU in the MLP"
      and online_loss =
        flag "-online-loss" no_arg ~doc:" Normalize large vocabularies online on CUDA"
      and float32 = flag "-float32" no_arg ~doc:" Use Float32 products"
@@ -377,6 +383,7 @@ let command =
          ~log_interval
          ~fused_attention
          ~fused_layer_norm
+         ~tanh_gelu
          ~online_loss
          ~steps
          ~batch_size

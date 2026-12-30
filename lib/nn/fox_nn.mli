@@ -100,4 +100,11 @@ val%fox gelu
   -> (Value.t[@shape dims])
   -> (Value.t[@shape dims])
 
+(** Evaluate the GELU approximation directly with [tanh]. This gives XLA the option of
+    fusing it with a preceding matrix product on CUDA. The derivative uses the
+    preactivation, widening Bfloat16 values to Float32 for the calculation. The derivative
+    saturates to zero at negative infinity and one at positive infinity and propagates
+    NaNs. [gelu ()] uses the equivalent sigmoid expression. The two can round differently,
+    especially for large negative inputs. *)
+val%fox gelu_tanh : (Value.t[@shape dims]) -> (Value.t[@shape dims])
 val%fox silu : (Value.t[@shape dims]) -> (Value.t[@shape dims])

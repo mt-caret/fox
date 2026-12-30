@@ -152,7 +152,7 @@ let normalize ~logarithmic ~dim x =
   else
     (* The maximum shifts every logit by the same amount. Its derivative cancels,
        including at ties. Only the weighted mean of the incoming tangent is needed. *)
-    Fox_effect.Private.custom_jvp ~primal x ~tangent:(fun ~primal dx ->
+    Fox_effect.Private.custom_jvp ~primal x ~tangent:(fun ~input:_ ~primal dx ->
       let probabilities =
         match logarithmic with
         | true -> exp primal

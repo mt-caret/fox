@@ -8,7 +8,7 @@ module Private = struct
   module Unary_rule = struct
     type t =
       { primal : Value0.t -> Value0.t
-      ; tangent : primal:Value0.t -> Value0.t -> Value0.t
+      ; tangent : input:Value0.t -> primal:Value0.t -> Value0.t -> Value0.t
       }
   end
 
