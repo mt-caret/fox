@@ -214,6 +214,61 @@ let%expect_test "linear and both attention products preserve their requested pre
   [%expect {| (High Highest Highest) |}]
 ;;
 
+let%expect_test "direct tanh GELU and its derivative agree with the sigmoid formula" =
+  let x = vector [ -2.; 0.; 2. ] in
+  let tangents = vector [ 1.; 1.; 1. ] in
+  let run f = Fox.jit ~result:`Host (Fox.jvp f) x ~tangents in
+  let ~value:expected, ~tangent:derivative = run (Fox_nn.gelu ()) in
+  let ~value, ~tangent = run Fox_nn.gelu_tanh in
+  let show x =
+    Value.to_typed_tensor_exn Float x
+    |> Tensor.Typed.map Float ~f:(Float.round_decimal ~decimal_digits:6)
+    |> Tensor.of_typed
+    |> fun x -> print_s [%sexp (x : Tensor.t)]
+  in
+  check value expected;
+  show value;
+  [%expect {| (-0.045402 0 1.954598) |}];
+  check tangent derivative;
+  show tangent;
+  [%expect {| (-0.086099 0.5 1.086099) |}]
+;;
+
+let%expect_test "tanh GELU derivatives saturate before the cubic term overflows" =
+  let push = Fox.jit ~result:`Host (Fox.jvp (Fox.grad Fox_nn.gelu_tanh)) in
+  let show x =
+    let ~value, ~tangent = push (Value.of_float x) ~tangents:(Value.of_float 1.) in
+    (* Compare zero derivatives independent of their sign bit. *)
+    let scalar x = Value.to_float_exn x +. 0. in
+    print_s [%message "" ~d1:(scalar value : float) ~d2:(scalar tangent : float)]
+  in
+  show (-1e200);
+  [%expect {|
+    ((d1 0)
+     (d2 0))
+    |}];
+  show 1e200;
+  [%expect {|
+    ((d1 1)
+     (d2 0))
+    |}];
+  show Float.neg_infinity;
+  [%expect {|
+    ((d1 0)
+     (d2 0))
+    |}];
+  show Float.infinity;
+  [%expect {|
+    ((d1 1)
+     (d2 0))
+    |}];
+  show Float.nan;
+  [%expect {|
+    ((d1 NAN)
+     (d2 NAN))
+    |}]
+;;
+
 let%expect_test "exact and approximate GELU and SiLU" =
   let x = Value.of_float 2. in
   let show activation =

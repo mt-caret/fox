@@ -11,6 +11,7 @@ module Config = struct
     ; dropout : float
     ; fused_attention : bool
     ; fused_layer_norm : bool
+    ; tanh_gelu : bool
     ; online_loss : bool
     }
   [@@deriving sexp_of]
@@ -24,6 +25,7 @@ module Config = struct
      ; dropout
      ; fused_attention = _
      ; fused_layer_norm = _
+     ; tanh_gelu = _
      ; online_loss = _
      } as config)
     =
@@ -156,9 +158,14 @@ module Block = struct
     in
     let residual x = Value.cast x Float32 in
     let x = Value.add x (residual attended) in
+    let activation =
+      match config.tanh_gelu with
+      | true -> Fox_nn.gelu_tanh
+      | false -> Fox_nn.gelu ~approximate:false ()
+    in
     norm ~weight:mlp_gain x
     |> linear ~weight:expand
-    |> (Fox_nn.gelu ~approximate:false () [@fox])
+    |> (activation [@fox])
     |> linear ~weight:contract
     |> drop 2
     |> residual

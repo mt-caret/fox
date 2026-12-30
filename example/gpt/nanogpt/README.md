@@ -75,6 +75,17 @@ Rebuild the CUDA plugin at the pinned revision. An older plugin can fail
 when two attention layers need the same deterministic backward graph.
 The flag can change kernel selection and throughput.
 
+## GELU approximation
+
+The default MLP uses the reference model’s erf GELU. Pass `-tanh-gelu`
+to approximate it with tanh for both training and evaluation. This changes
+the activation and its gradient, so report these runs separately and reuse
+the flag when loading a checkpoint. With `XLA_FLAGS=--xla_gpu_enable_triton_gemm=false`,
+XLA can fuse the first projection and activation into a cuBLASLt kernel.
+During training that kernel also saves the preactivation for the gradient.
+This XLA flag affects all matrix products. Keep it fixed when comparing
+the two activation functions.
+
 ## Tiny Shakespeare
 
 The reference reports a best validation cross entropy of 1.4697 nats per
