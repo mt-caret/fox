@@ -1,0 +1,366 @@
+open! Core
+open! Fox_core
+module Moe = Fox_nn.Moe
+module Rotary = Fox_nn.Rotary
+
+module Config = struct
+  type t =
+    { vocabulary : int
+    ; context : int
+    ; layers : int
+    ; width : int
+    ; heads : int
+    ; dense_width : int
+    ; expert_width : int
+    ; shared_experts : int
+    ; routed_experts : int
+    ; experts_per_token : int
+    ; init_std : float
+    }
+  [@@deriving sexp_of]
+
+  let deepseek_moe_16b =
+    { vocabulary = 102_400
+    ; context = 4096
+    ; layers = 28
+    ; width = 2048
+    ; heads = 16
+    ; dense_width = 10_944
+    ; expert_width = 1408
+    ; shared_experts = 2
+    ; routed_experts = 64
+    ; experts_per_token = 6
+    ; init_std = 0.006
+    }
+  ;;
+
+  let tiny ~vocabulary =
+    { deepseek_moe_16b with
+      vocabulary
+    ; context = 32
+    ; layers = 3
+    ; width = 64
+    ; heads = 4
+    ; dense_width = 352
+    ; expert_width = 48
+    ; init_std = 0.02
+    }
+  ;;
+
+  let validate t =
+    if t.vocabulary <= 0
+       || t.context <= 0
+       || t.layers < 2
+       || t.width <= 0
+       || t.heads <= 0
+       || t.width % t.heads <> 0
+       || t.width / t.heads % 2 <> 0
+       || t.dense_width <= 0
+       || t.expert_width <= 0
+       || t.shared_experts <= 0
+       || t.experts_per_token <= 0
+       || t.experts_per_token > t.routed_experts
+       || not (Float.is_finite t.init_std && Float.(t.init_std > 0.))
+    then raise_s [%message "Invalid DeepSeekMoE configuration" (t : t)]
+  ;;
+
+  let parameter_counts t =
+    validate t;
+    let common =
+      (2 * t.vocabulary * t.width)
+      + (((2 * t.layers) + 1) * t.width)
+      + (4 * t.width * t.width * t.layers)
+      + (3 * t.width * t.dense_width)
+    in
+    let count routed =
+      let router = t.width * t.routed_experts in
+      let experts = 3 * t.width * t.expert_width * (t.shared_experts + routed) in
+      common + ((t.layers - 1) * (router + experts))
+    in
+    ~total:(count t.routed_experts), ~active:(count t.experts_per_token)
+  ;;
+end
+
+let weight (config : Config.t) key id ~dims =
+  Fox_random.normal ~type_:Float32 ~std:config.init_std ~dims (Fox_random.fold_in key id)
+;;
+
+let gain width =
+  Tensor.Typed.create Float32 ~dims:[: width :] 1.0s |> Value.of_typed_tensor
+;;
+
+let%fox project
+  ~(bf16 : (bool[@static]))
+  ~(weight : (Value.t[@shape [ inputs; outputs ]]))
+  (x : (Value.t[@shape [ batch; time; inputs ]]))
+  : (Value.t[@shape [ batch; time; outputs ]])
+  =
+  let linear = Fox_nn.linear ~precision:`Highest () [@fox] in
+  match bf16 with
+  | false -> linear ~weight x
+  | true ->
+    linear ~weight:(Value.cast weight Bfloat16) (Value.cast x Bfloat16)
+    |> fun y -> Value.cast y Float32
+;;
+
+module Attention = struct
+  type t =
+    { gain : Value.t [@shape [ width ]]
+    ; qkv : Value.t [@shape [ width; 3 * width ]]
+    ; out : Value.t [@shape [ width; width ]]
+    ; ffn_gain : Value.t [@shape [ width ]]
+    }
+  [@@deriving fox]
+
+  let create (config : Config.t) key =
+    let w = config.width in
+    { gain = gain w
+    ; qkv = weight config key 0 ~dims:[: w; 3 * w :]
+    ; out = weight config key 1 ~dims:[: w; w :]
+    ; ffn_gain = gain w
+    }
+  ;;
+
+  let%fox forward
+    ~(heads : (int[@static]))
+    ~(bf16 : (bool[@static]))
+    ~(positions : Rotary.t)
+    ({ gain; qkv; out; ffn_gain } : t)
+    (x : (Value.t[@shape [ batch; time; width ]]))
+    : residual:(Value.t[@shape [ batch; time; width ]])
+      * normalized:(Value.t[@shape [ batch; time; width ]])
+    =
+    let dims = Value.dims x in
+    let width = dims.:(2) in
+    let shape = [: dims.:(0); dims.:(1); heads; width / heads :] in
+    let linear = project ~bf16 [@fox] in
+    let norm = Fox_nn.rms_norm () [@fox] in
+    let rotate = (Rotary.apply ~layout:`Split_half [@fox]) positions in
+    let qkv = norm ~weight:gain x |> linear ~weight:qkv in
+    let split i =
+      Value.slice qkv ~dim:2 ~start:(i * width) ~stop:((i + 1) * width)
+      |> Value.reshape ~dims:shape
+      |> Value.permute ~axes:[: 0; 2; 1; 3 :]
+    in
+    let residual =
+      (Fox_nn.scaled_dot_product_attention ~precision:`Highest ~causal:true () [@fox])
+        ~query:(rotate (split 0))
+        ~key:(rotate (split 1))
+        ~value:(split 2)
+      |> Value.permute ~axes:[: 0; 2; 1; 3 :]
+      |> Value.reshape ~dims
+      |> linear ~weight:out
+      |> Value.add x
+    in
+    ~residual, ~normalized:(norm ~weight:ffn_gain residual)
+  ;;
+end
+
+let%fox swiglu
+  ~(middle : (int[@static]))
+  (x : (Value.t[@shape [ batch; time; 2 * middle ]]))
+  : (Value.t[@shape [ batch; time; middle ]])
+  =
+  let gate = Value.slice x ~dim:2 ~start:0 ~stop:middle in
+  let up = Value.slice x ~dim:2 ~start:middle ~stop:(2 * middle) in
+  Value.mul (Value.silu gate) up
+;;
+
+module Dense = struct
+  type t =
+    { down : Value.t [@shape [ middle; width ]]
+    ; gate_up : Value.t [@shape [ width; 2 * middle ]]
+    }
+  [@@deriving fox]
+
+  let create (config : Config.t) key ~middle =
+    { gate_up = weight config key 0 ~dims:[: config.width; 2 * middle :]
+    ; down = weight config key 1 ~dims:[: middle; config.width :]
+    }
+  ;;
+
+  let%fox forward
+    ~(bf16 : (bool[@static]))
+    ({ gate_up; down } : t)
+    (x : (Value.t[@shape [ batch; time; width ]]))
+    : (Value.t[@shape [ batch; time; width ]])
+    =
+    let linear = project ~bf16 [@fox] in
+    let middle = (Value.dims down).:(0) in
+    linear ~weight:gate_up x |> (swiglu ~middle [@fox]) |> linear ~weight:down
+  ;;
+end
+
+let%fox project_experts
+  ~(bf16 : (bool[@static]))
+  ~(expert_ids : (Value.t[@shape [ blocks ]]))
+  ~(weight : (Value.t[@shape [ experts; inputs; outputs ]]))
+  (x : (Value.t[@shape [ blocks; rows; inputs ]]))
+  : (Value.t[@shape [ blocks; rows; outputs ]])
+  =
+  let linear = (Moe.linear [@fox]) ~expert_ids in
+  match bf16 with
+  | false -> linear ~weight x
+  | true ->
+    linear ~weight:(Value.cast weight Bfloat16) (Value.cast x Bfloat16)
+    |> fun y -> Value.cast y Float32
+;;
+
+module Sparse = struct
+  type t =
+    { attention : Attention.t
+    ; shared : Dense.t
+    ; router : Value.t [@shape [ width; experts ]]
+    ; down : Value.t [@shape [ experts; expert_width; width ]]
+    ; gate_up : Value.t [@shape [ experts; width; 2 * expert_width ]]
+    }
+  [@@deriving fox]
+
+  let create (config : Config.t) key =
+    let w = config.width in
+    let e = config.routed_experts in
+    let d = config.expert_width in
+    { attention = Attention.create config (Fox_random.fold_in key 0)
+    ; shared =
+        Dense.create config (Fox_random.fold_in key 1) ~middle:(config.shared_experts * d)
+    ; router = weight config key 2 ~dims:[: w; e :]
+    ; gate_up = weight config key 3 ~dims:[: e; w; 2 * d :]
+    ; down = weight config key 4 ~dims:[: e; d; w :]
+    }
+  ;;
+
+  let%fox forward
+    ~(config : (Config.t[@static]))
+    ~(block_size : (int[@static]))
+    ~(bf16 : (bool[@static]))
+    ~(positions : Rotary.t)
+    ({ attention; shared; router; gate_up; down } : t)
+    (x : (Value.t[@shape [ batch; time; width ]]))
+    : output:(Value.t[@shape [ batch; time; width ]]) * balance:(Value.t[@shape []])
+    =
+    let ~residual, ~normalized =
+      (Attention.forward ~heads:config.heads ~bf16 [@fox]) ~positions attention x
+    in
+    (* Concatenating the two shared SwiGLU hidden axes makes their sum one dense FFN. *)
+    let shared = (Dense.forward ~bf16 [@fox]) shared normalized in
+    let ~weights, ~indices, ~balance =
+      (project ~bf16:false [@fox]) ~weight:router normalized
+      |> (Moe.top_k ~k:config.experts_per_token [@fox])
+    in
+    let ~blocks, ~expert_ids, ~order =
+      (Moe.dispatch ~experts:config.routed_experts ~block_size [@fox]) ~indices normalized
+    in
+    let linear = (project_experts ~bf16 [@fox]) ~expert_ids in
+    let routed =
+      linear ~weight:gate_up blocks
+      |> (swiglu ~middle:config.expert_width [@fox])
+      |> linear ~weight:down
+      |> (Moe.combine [@fox]) ~weights ~order
+    in
+    ~output:(Value.add residual (Value.add shared routed)), ~balance
+  ;;
+end
+
+module Blocks = struct
+  type t = Sparse.t iarray
+
+  let tree_of_t blocks =
+    Iarray.mapi blocks ~f:(fun i b -> Int.to_string i, Sparse.tree_of_t b)
+    |> Iarray.to_list
+    |> String.Map.of_alist_exn
+    |> Value_tree.node
+  ;;
+
+  let t_of_tree tree =
+    Iarray.init (Value_tree.num_children_exn tree) ~f:(fun i ->
+      Value_tree.get_exn tree (Int.to_string i) |> Sparse.t_of_tree)
+  ;;
+end
+
+let blocks_spec = Fox.Spec.tree (module Blocks)
+
+type t =
+  { tokens : Value.t [@shape [ vocabulary; width ]]
+  ; attention : Attention.t
+  ; dense : Dense.t
+  ; blocks : (Blocks.t[@fox.spec blocks_spec])
+  ; final_gain : Value.t [@shape [ width ]]
+  ; head : Value.t [@shape [ width; vocabulary ]]
+  }
+[@@deriving fox]
+
+let create ~config ~seed =
+  Config.validate config;
+  let key = Fox_random.key seed in
+  let key i = Fox_random.fold_in key i in
+  let w = config.width in
+  { tokens = weight config (key 0) 0 ~dims:[: config.vocabulary; w :]
+  ; attention = Attention.create config (key 1)
+  ; dense = Dense.create config (key 2) ~middle:config.dense_width
+  ; blocks =
+      Iarray.init (config.layers - 1) ~f:(fun i -> Sparse.create config (key (i + 4)))
+  ; final_gain = gain w
+  ; head = weight config (key 3) 0 ~dims:[: w; config.vocabulary :]
+  }
+;;
+
+let%fox forward
+  ~(config : (Config.t[@static]))
+  ~(block_size : (int[@static]))
+  ~(bf16 : (bool[@static]))
+  ({ tokens; attention; dense; blocks; final_gain; head } : t)
+  (ids : (Value.t[@shape [ batch; time ]]))
+  : logits:(Value.t[@shape [ batch; time; vocabulary ]]) * balance:(Value.t[@shape []])
+  =
+  Config.validate config;
+  let dims = Value.dims ids in
+  let time = dims.:(1) in
+  if dims.:(0) = 0 || time = 0 || time > config.context
+  then invalid_arg "DeepSeekMoE: expected nonempty sequences within the context length";
+  if Iarray.length blocks <> config.layers - 1
+     || (not
+           (Iarray.equal
+              Int.equal
+              (Value.dims tokens)
+              [: config.vocabulary; config.width :]))
+     || (Value.dims dense.down).:(0) <> config.dense_width
+     || Iarray.exists blocks ~f:(fun block ->
+       (Value.dims block.router).:(1) <> config.routed_experts
+       || (Value.dims block.shared.down).:(0)
+          <> config.shared_experts * config.expert_width)
+  then invalid_arg "DeepSeekMoE: configuration and parameter shapes disagree";
+  let positions = Rotary.create ~time ~depth:(config.width / config.heads) () in
+  let x = (Fox_nn.embedding [@fox]) ~weight:tokens ids in
+  let ~residual, ~normalized =
+    (Attention.forward ~heads:config.heads ~bf16 [@fox]) ~positions attention x
+  in
+  let output = Value.add residual ((Dense.forward ~bf16 [@fox]) dense normalized) in
+  let block = (Sparse.forward ~config ~block_size ~bf16 [@fox]) ~positions in
+  let ~output, ~balance =
+    Iarray.fold
+      blocks
+      ~init:(~output, ~balance:(Value.scalar_like x 0.))
+      ~f:(fun (~output, ~balance) params ->
+        let ~output, ~balance:aux = block params output in
+        ~output, ~balance:(Value.add balance aux))
+  in
+  let logits =
+    (Fox_nn.rms_norm () [@fox]) ~weight:final_gain output
+    |> (project ~bf16 [@fox]) ~weight:head
+  in
+  ~logits, ~balance
+;;
+
+let%fox loss
+  ~(config : (Config.t[@static]))
+  ~(block_size : (int[@static]))
+  ~(bf16 : (bool[@static]))
+  ~(targets : (Value.t[@shape [ batch; time ]]))
+  (model : t)
+  (ids : (Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape []])
+  =
+  let ~logits, ~balance = (forward ~config ~block_size ~bf16 [@fox]) model ids in
+  let language = (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits in
+  Value.add language (Value.scale balance 0.001)
+;;

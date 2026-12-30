@@ -1,0 +1,16 @@
+(library
+ (name deepseek_moe)
+ (modules model test_model)
+ (inline_tests)
+ (libraries core fox fox_core fox_nn fox_random fox_loss ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(library
+ (name deepseek_reference_test)
+ (modules deepseek_reference_test)
+ (optional)
+ (inline_tests)
+ (libraries core deepseek_moe fox fox_core fox_torch torch)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
