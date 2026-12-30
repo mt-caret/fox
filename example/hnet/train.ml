@@ -17,17 +17,23 @@ let parameter_count model =
 
 let leaves state = State.tree_of_t state |> Value_tree.flatten
 
-let read_metrics ({ nats; ratio; fraction } as metrics : Metrics.t) =
+let read_metrics ({ nats; ratio; fraction } : Metrics.t) =
+  let read x =
+    let x = Value.to_float_exn x in
+    if not (Float.is_finite x) then failwith "Nonfinite H-Net training metric";
+    x
+  in
+  ~bpb:(read nats /. Float.log 2.), ~fraction:(read fraction), ~ratio:(read ratio)
+;;
+
+let release_metrics metrics =
+  Metrics.tree_of_t metrics |> Value_tree.flatten |> List.iter ~f:Fox_jit.release
+;;
+
+let consume metrics =
   Exn.protect
-    ~finally:(fun () ->
-      Metrics.tree_of_t metrics |> Value_tree.flatten |> List.iter ~f:Fox_jit.release)
-    ~f:(fun () ->
-      let read x =
-        let x = Value.to_float_exn x in
-        if not (Float.is_finite x) then failwith "Nonfinite H-Net training metric";
-        x
-      in
-      ~bpb:(read nats /. Float.log 2.), ~fraction:(read fraction), ~ratio:(read ratio))
+    ~finally:(fun () -> release_metrics metrics)
+    ~f:(fun () -> read_metrics metrics)
 ;;
 
 let with_plan ~client ~config ~context ~bucket ~capacity =
@@ -135,7 +141,7 @@ let train
     let bpb = ref 0. in
     let retained = ref 0. in
     Iarray.iter validation ~f:(fun window ->
-      let ~bpb:loss, ~fraction, ~ratio:_ = read_metrics (evaluate weights window) in
+      let ~bpb:loss, ~fraction, ~ratio:_ = consume (evaluate weights window) in
       bpb := !bpb +. loss;
       retained := !retained +. fraction);
     let count = Float.of_int eval_batches in
@@ -160,8 +166,6 @@ let train
       ~donate:(fun (~boundaries:_, state, _, _) -> leaves state)
       (Training.step ~config ~slots)
   in
-  let train_bpb = ref 0. in
-  let retained = ref 0. in
   let allocated = ref 0 in
   let full_steps = ref 0 in
   let update step =
@@ -189,16 +193,20 @@ let train
           state := next;
           ~slots, ~cached, ~metrics)
     in
-    let ~bpb, ~fraction, ~ratio = read_metrics metrics in
+    let log = (not cached) || step % log_every = 0 || step = steps in
+    let sample =
+      if log
+      then Some (consume metrics)
+      else (
+        release_metrics metrics;
+        None)
+    in
     let duration = now () -. before in
     training_s := !training_s +. duration;
     if cached then cached_s := !cached_s +. duration;
-    train_bpb := !train_bpb +. bpb;
-    retained := !retained +. fraction;
     allocated := !allocated + slots;
     if slots = context then Int.incr full_steps;
-    if (not cached) || step % log_every = 0 || step = steps
-    then
+    Option.iter sample ~f:(fun (~bpb, ~fraction, ~ratio) ->
       printf
         "step=%d train_bpb=%.4f ratio=%.4f retained=%.3f slots=%d first_use=%b \
          step_ms=%.3f\n\
@@ -209,7 +217,7 @@ let train
         fraction
         slots
         (not cached)
-        (duration *. 1e3)
+        (duration *. 1e3))
   in
   Exn.protect
     ~finally:(fun () -> List.iter (leaves !state) ~f:Fox_jit.release)
@@ -220,6 +228,9 @@ let train
         update step;
         if step % eval_every = 0 || step = steps then report step
       done;
+      let ~bpb:train_bpb, ~fraction:retained, ~ratio:_ =
+        read_metrics (State.totals !state)
+      in
       let wall_s = now () -. started in
       let n = Float.of_int steps in
       let specialized = Hashtbl.length updates in
@@ -239,8 +250,8 @@ let train
         (bytes_per_s steps !training_s)
         (bytes_per_s (steps - specialized) !cached_s)
         specialized
-        (!train_bpb /. n)
-        (n /. !retained)
+        (train_bpb /. n)
+        (n /. retained)
         (Float.of_int !allocated /. (n *. Float.of_int context))
         (steps * batch * context)
         (bytes_per_s steps wall_s)

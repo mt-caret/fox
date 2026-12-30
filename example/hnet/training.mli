@@ -4,20 +4,6 @@ open! Core
 open! Ox
 open! Fox_core
 
-module State : sig
-  type t [@@deriving fox]
-
-  val create : Network.t -> t
-  val weights : t -> Network.t
-end
-
-module Schedule : sig
-  type t [@@deriving fox]
-
-  (** [step] starts at one. Learning rates and bias corrections are runtime scalars. *)
-  val create : step:int -> learning_rate:float -> t
-end
-
 module Metrics : sig
   type t =
     { nats : Value.t [@shape []]
@@ -25,6 +11,23 @@ module Metrics : sig
     ; fraction : Value.t [@shape []]
     }
   [@@deriving fox]
+end
+
+module State : sig
+  type t [@@deriving fox]
+
+  val create : Network.t -> t
+  val weights : t -> Network.t
+
+  (** Running sums of training metrics, in Float64. Their lifetime follows the state. *)
+  val totals : t -> Metrics.t
+end
+
+module Schedule : sig
+  type t [@@deriving fox]
+
+  (** [step] starts at one. Learning rates and bias corrections are runtime scalars. *)
+  val create : step:int -> learning_rate:float -> t
 end
 
 (** Plans read only input bytes. In particular, the extra target at the end of each row

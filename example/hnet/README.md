@@ -174,7 +174,12 @@ full length. The extra encoder pass, synchronization and compilation
 can outweigh the savings. `wall_s` includes setup and evaluation.
 `train_s` includes sampling, planning, compilation, updates and metric
 reads. `cached_bytes_per_s` excludes the first update at each new shape,
-including its execution time. These are **bytes** per second. Token
+including its execution time. The device accumulates loss and boundary
+counts across all updates. Only logged samples and the final totals
+are copied back. A nonfinite value between logs can therefore surface
+at the summary. Use `-log-every 1` to check each step immediately.
+
+These are **bytes** per second. Token
 counts from a model with a different vocabulary are not comparable.
 
 The `large` profile follows the [released one-stage Large configuration](https://github.com/goombalab/hnet/blob/3673fe1217ebeb0d1438c7c71d58d32bdd190ec2/configs/hnet_1stage_L.json)

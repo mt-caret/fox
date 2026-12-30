@@ -56,16 +56,35 @@ let%expect_test "the target byte stays out of planning, compact and full AdamW a
     |}];
   let slots = Value.to_i64_exn required |> I64.to_int_exn in
   let state = State.create model in
-  let schedule = Schedule.create ~step:1 ~learning_rate:0.0003 in
-  let run ~slots ?boundaries () =
-    let update = Fox.jit ~result:`Host (Training.step ~config ~slots) in
-    let ~state, ~metrics = update ?boundaries state schedule window in
-    let leaves tree = Value_tree.flatten tree |> List.map ~f:Value.to_tensor_exn in
-    leaves (State.tree_of_t state) @ leaves (Metrics.tree_of_t metrics)
+  let schedule step = Schedule.create ~step ~learning_rate:0.0003 in
+  let run ~slots = Fox.jit ~result:`Host (Training.step ~config ~slots) in
+  let full = run ~slots:11 in
+  let compact = run ~slots in
+  let leaves (~state, ~metrics) =
+    let tensors tree = Value_tree.flatten tree |> List.map ~f:Value.to_tensor_exn in
+    tensors (State.tree_of_t state) @ tensors (Metrics.tree_of_t metrics)
   in
-  let full = run ~slots:11 () in
-  let compact = run ~slots ~boundaries () in
-  let agree = List.for_all2_exn full compact ~f:(fun a b -> Tensor.allclose a b) in
+  let first = compact ~boundaries state (schedule 1) window in
+  let padded = full state (schedule 1) window in
+  let agree =
+    List.for_all2_exn (leaves first) (leaves padded) ~f:(fun a b -> Tensor.allclose a b)
+  in
   print_s [%message (slots : int) (agree : bool)];
-  [%expect {| ((slots 7) (agree true)) |}]
+  [%expect {| ((slots 7) (agree true)) |}];
+  (* Switching between compact and full executables preserves every running sum. *)
+  let ~state, ~metrics:m1 = first in
+  let ~state, ~metrics:m2 = full state (schedule 2) window in
+  let show ({ nats; ratio; fraction } : Metrics.t) =
+    let read t = Value.to_float_exn t |> Float.round_decimal ~decimal_digits:4 in
+    let nats = read nats in
+    let ratio = read ratio in
+    let fraction = read fraction in
+    print_s [%message (nats : float) (ratio : float) (fraction : float)]
+  in
+  show m1;
+  [%expect {| ((nats 5.5147) (ratio 2.2705) (fraction 0.6364)) |}];
+  show m2;
+  [%expect {| ((nats 5.4338) (ratio 2.0747) (fraction 0.6364)) |}];
+  show (State.totals state);
+  [%expect {| ((nats 10.9485) (ratio 4.3452) (fraction 1.2727)) |}]
 ;;

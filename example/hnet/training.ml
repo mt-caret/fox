@@ -11,18 +11,43 @@ module Outer = Fox_optim.Make_with_betas (Network.Outer) (Betas)
 module Inner = Fox_optim.Make_with_betas (Network.Inner) (Betas)
 module Full = Fox_optim.Make (Network)
 
+module Metrics = struct
+  type t =
+    { nats : Value.t [@shape []]
+    ; ratio : Value.t [@shape []]
+    ; fraction : Value.t [@shape []]
+    }
+  [@@deriving fox]
+
+  let zero () =
+    { nats = Value.of_float 0.; fraction = Value.of_float 0.; ratio = Value.of_float 0. }
+  ;;
+
+  (* Accumulate the same Float32 samples at the precision used by host reporting. *)
+  let%fox accumulate ~(total : t) ~(sample : t) : t =
+    let add ~sum ~sample = Value.add sum (Value.cast sample Float) in
+    { nats = add ~sum:total.nats ~sample:sample.nats
+    ; ratio = add ~sum:total.ratio ~sample:sample.ratio
+    ; fraction = add ~sum:total.fraction ~sample:sample.fraction
+    }
+  ;;
+end
+
 module State = struct
   type t =
     { outer : (Outer.State.t[@fox.spec Fox.Spec.tree (module Outer.State)])
     ; inner : (Inner.State.t[@fox.spec Fox.Spec.tree (module Inner.State)])
+    ; totals : Metrics.t
     }
   [@@deriving fox]
 
   let create ({ outer; inner } : Network.t) =
-    { outer = Outer.init outer; inner = Inner.init inner }
+    { outer = Outer.init outer; inner = Inner.init inner; totals = Metrics.zero () }
   ;;
 
-  let weights { outer; inner } : Network.t =
+  let totals state = state.totals
+
+  let weights { outer; inner; totals = _ } : Network.t =
     { outer = Outer.State.params outer; inner = Inner.State.params inner }
   ;;
 end
@@ -42,15 +67,6 @@ module Schedule = struct
     ; second_moment
     }
   ;;
-end
-
-module Metrics = struct
-  type t =
-    { nats : Value.t [@shape []]
-    ; ratio : Value.t [@shape []]
-    ; fraction : Value.t [@shape []]
-    }
-  [@@deriving fox]
 end
 
 let%fox inputs (window : (Value.t[@shape [ batch; length ]]))
@@ -141,5 +157,6 @@ let%fox step
       ~gradients:gradient.inner
       state.inner
   in
-  ~state:{ State.outer; inner }, ~metrics
+  let totals = (Metrics.accumulate [@fox]) ~total:state.totals ~sample:metrics in
+  ~state:{ State.outer; inner; totals }, ~metrics
 ;;
