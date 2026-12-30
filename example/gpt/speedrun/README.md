@@ -48,10 +48,11 @@ and the time of that evaluation, alongside throughput after the first update.
 ## Model
 
 The starting point is the [modded-nanoGPT optimization track](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_3_optimization/train_gpt_simple.py).
-The decoder has 12 layers, width 768 and six heads. RMS normalization precedes
-each sublayer and also normalizes queries and keys. Half the head dimensions
-rotate. Feed-forward blocks square their ReLU outputs. A separate zero-initialized
-head and a smooth bound of 15 precede cross entropy.
+By default the decoder has 12 layers, width 768 and six heads. RMS
+normalization precedes each sublayer and also normalizes queries and keys.
+Half the head dimensions rotate. Feed-forward blocks square their ReLU
+outputs. A separate zero-initialized head and a smooth bound of 15 precede
+cross entropy.
 
 The online loss applies this bound inside the CUDA kernel when it can
 also compute the gradient in the same kernel. This avoids
@@ -334,19 +335,33 @@ Use `-architecture dense11` to drop one of twelve blocks. Then use
 `-architecture seven` to keep all eleven feed-forward sublayers and place
 attention only before sublayers 0, 1, 2, 3, 5, 7 and 9. This is the
 [ANVIL2 depth schedule](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_1_short/2026-08-30_ANVIL2/README.md#L286-L294)
-after renumbering the remaining blocks from zero. Here each attention
-sublayer still uses six 128-dimensional heads, the same rotary angles and
-the same score scale as the default decoder. Only active projections,
-biases and gains occupy parameter and optimizer slots.
+after renumbering the remaining blocks from zero. At the default width
+each attention sublayer keeps six 128-dimensional heads, the same rotary
+angles and the same score scale as the default decoder. Only active
+projections, biases and gains occupy parameter and optimizer slots.
 
 Compare the three architectures with a common seed, optimizer, schedule,
 tokens per update and validation prefix. Check validation loss at equal
 elapsed time as well as equal training tokens.
 
 `-architecture mixed` keeps full 128-dimensional heads in blocks 3 and 9.
-Blocks 0, 1, 2, 5 and 7 use six 64-dimensional heads, full rotary coverage
-and a score scale of 0.13. Both configurations keep the 768-wide residual
-stream. This tests a variant of ANVIL2 within the packed cuDNN interface,
+Blocks 0, 1, 2, 5 and 7 use 64-dimensional heads, full rotary coverage
+and a score scale of 0.13. The default residual width remains 768.
+This tests a variant of ANVIL2 within the packed cuDNN interface,
 where Q, K and V share a head dimension. ANVIL2 retains 128-dimensional
 values in blocks 0, 2 and 5. Fox stores each geometry in its own bank and
 keeps the output projections in their optimizer orientation.
+
+## Varying residual width
+
+Use `-width` to vary the number of attention heads and the feed-forward
+width together. The default width is 768. Each set of 128 channels adds one
+head and 512 hidden units per feed-forward sublayer. In `-architecture mixed`
+the five narrow blocks keep the same head count and halve the head depth.
+With `-tiny`, the default is 16 channels and each head takes eight channels.
+
+For example, try `-architecture mixed -width 512` for four heads and
+2,048 hidden units, as in the [512-wide speedrun experiment](https://github.com/kimmichtank/modded-nanogpt/blob/a332fe7f98ec0903b6bf989d6ff06e5a7a615ff5/train_gpt.py#L212-L214).
+This flag keeps Fox's optimizer and schedule unchanged. Compare validation
+loss on the same tokens at a fixed time budget. A smaller model can train
+on more tokens in that time and may need more updates to reach a given loss.
