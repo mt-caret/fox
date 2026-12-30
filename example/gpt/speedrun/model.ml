@@ -278,9 +278,48 @@ let%fox features
 let%fox cap (logits : (Value.t[@shape [ batch; time; classes ]]))
   : (Value.t[@shape [ batch; time; classes ]])
   =
-  let x = Value.cast logits Float32 in
-  let base = Value.scalar_like x 225. |> Value.broadcast ~dims:(Value.dims x) in
-  Value.div (Value.scale x 15.) (Value.sqrt (Value.add base (Value.mul x x)))
+  let denominator x =
+    let base = Value.scalar_like x 225. |> Value.broadcast ~dims:(Value.dims x) in
+    Value.sqrt (Value.add base (Value.mul x x))
+  in
+  (* For f(x) = 15x / sqrt(225 + x²), f'(x) = (15 / sqrt(225 + x²))³. This gives a single
+     path from each output cotangent to its logit. The quotient rule otherwise builds two
+     terms over the whole vocabulary. *)
+  Fox_effect.Private.custom_jvp
+    (Value.cast logits Float32)
+    ~primal:(fun x -> Value.div (Value.scale x 15.) (denominator x))
+    ~tangent:(fun ~input ~primal:_ dx ->
+      let limit =
+        Value.scalar_like input 15. |> Value.broadcast ~dims:(Value.dims input)
+      in
+      let scale = Value.div limit (denominator input) in
+      Value.mul (Value.mul (Value.mul scale scale) scale) dx)
+;;
+
+let%expect_test "the slope of the smooth bound falls symmetrically away from zero" =
+  let%fox objective (x : (Value.t[@shape [ batch; time; classes ]]))
+    : (Value.t[@shape []])
+    =
+    Value.sum ((cap [@fox]) x)
+  in
+  let input =
+    Tensor.of_list Float32 [ -20.s; 0.s; 20.s ]
+    |> Tensor.reshape ~dims:[: 1; 1; 3 :]
+    |> Value.of_tensor
+  in
+  let show x =
+    let t = Value.to_tensor_exn x in
+    List.init 3 ~f:(fun i ->
+      Tensor.get_exn Float32 t [: 0; 0; i :]
+      |> Float32.to_float
+      |> Float.round_significant ~significant_digits:4)
+    |> [%sexp_of: float list]
+    |> print_s
+  in
+  show (Fox.jit ~result:`Host cap input);
+  [%expect {| (-12 0 12) |}];
+  show (Fox.jit ~result:`Host (Fox.grad objective) input);
+  [%expect {| (0.216 1 0.216) |}]
 ;;
 
 let%fox forward
