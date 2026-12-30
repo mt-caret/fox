@@ -61,6 +61,8 @@ let%expect_test "DeepSeekMoE configurations include one dense layer and untied e
   [%expect {| ((total 1350208) (active 281152)) |}];
   show (Model.Config.medium ~vocabulary:65);
   [%expect {| ((total 78852608) (active 16134656)) |}];
+  show (Model.Config.wider (Model.Config.medium ~vocabulary:65));
+  [%expect {| ((total 78951936) (active 78951936)) |}];
   show config;
   [%expect {| ((total 2376) (active 1992)) |}];
   let actual =
@@ -77,10 +79,8 @@ let ids xs =
 ;;
 
 let%expect_test "dense controls replace the routed layers at matched parameter budgets" =
-  let report budget =
-    let config =
-      { (Model.Config.tiny ~vocabulary:65) with dense_baseline = Some budget }
-    in
+  let tiny = Model.Config.tiny ~vocabulary:65 in
+  let report config =
     let middle = Option.value_exn (Model.Config.baseline_width config) in
     let ~total, ~active = Model.Config.parameter_counts config in
     let params = Model.create ~config ~seed:415 in
@@ -97,12 +97,15 @@ let%expect_test "dense controls replace the routed layers at matched parameter b
       [%message
         (middle : int) (total : int) (active : int) (stored : int) (balance : float)]
   in
-  report `Active;
+  report { tiny with dense_baseline = Some `Active };
   [%expect
     {| ((middle 400) (total 279104) (active 279104) (stored 279104) (balance 0)) |}];
-  report `Total;
+  report { tiny with dense_baseline = Some `Total };
   [%expect
-    {| ((middle 3184) (total 1348160) (active 1348160) (stored 1348160) (balance 0)) |}]
+    {| ((middle 3184) (total 1348160) (active 1348160) (stored 1348160) (balance 0)) |}];
+  report (Model.Config.wider tiny);
+  [%expect
+    {| ((middle 512) (total 1353408) (active 1353408) (stored 1353408) (balance 0)) |}]
 ;;
 
 let%expect_test "cached projections track the Float32 SGD update" =

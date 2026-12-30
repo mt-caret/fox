@@ -79,6 +79,11 @@ in both budgets. Rounding hidden widths to multiples of 16 gives 279,104
 and 1,348,160 parameters in the tiny models. The embeddings, first
 layer, attention, optimizer, seed and validation batches stay the same.
 
+`-dense wide` instead spends part of the total budget on attention.
+It triples the model width and head count, keeps the head dimension and
+depth fixed, and gives each SwiGLU the same hidden width. Initial weight
+standard deviation scales by the inverse square root of the width ratio.
+
 ```sh
 opam exec -- dune build example/deepseek_moe/train.exe
 trainer=_build/default/example/deepseek_moe/train.exe
@@ -88,6 +93,7 @@ set -- -cuda -bf16 -fused-attention -shakespeare -steps 3000 -seed 42 \
 "$trainer" "$@" -ragged
 "$trainer" "$@" -dense active
 "$trainer" "$@" -dense total
+"$trainer" "$@" -dense wide
 ```
 
 For each run, find the first evaluation whose `validation_ce` reaches
@@ -104,7 +110,7 @@ This keeps three layers and the same expert counts, scales the hidden
 width to 512 and each expert to 352 units, and uses 128 characters per
 sequence. Each attention head has 128 features, as in the full model.
 There are 78,852,608 parameters, with 16,134,656 active per token. The
-peak learning rate defaults to 0.0006 for all three medium models.
+peak learning rate defaults to 0.0006 for all four medium models.
 These commands train on 3,072,000 characters, the same count as above.
 
 ```sh
@@ -113,6 +119,7 @@ set -- -size medium -cuda -bf16 -fused-attention -shakespeare -steps 1000 \
 "$trainer" "$@" -ragged
 "$trainer" "$@" -dense active
 "$trainer" "$@" -dense total
+"$trainer" "$@" -dense wide
 ```
 
 Compare within one size. Changing the sequence length changes both

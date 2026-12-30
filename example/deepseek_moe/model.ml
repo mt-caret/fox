@@ -34,7 +34,7 @@ module Config = struct
     ; shared_experts : int
     ; routed_experts : int
     ; experts_per_token : int
-    ; dense_baseline : [ `Active | `Total ] option
+    ; dense_baseline : [ `Active | `Total | `Uniform ] option
     ; init_std : float
     ; fused_attention : bool
     ; checkpoint : bool
@@ -103,7 +103,10 @@ module Config = struct
   ;;
 
   let baseline_width t =
-    Option.map t.dense_baseline ~f:(fun budget ->
+    match t.dense_baseline with
+    | None -> None
+    | Some `Uniform -> Some t.dense_width
+    | Some ((`Active | `Total) as budget) ->
       let routed =
         match budget with
         | `Active -> t.experts_per_token
@@ -114,16 +117,19 @@ module Config = struct
       let per_feature =
         (3 * t.expert_width * (t.shared_experts + routed)) + t.routed_experts
       in
-      Int.max 1 ((per_feature + 24) / 48) * 16)
+      Some (Int.max 1 ((per_feature + 24) / 48) * 16)
+  ;;
+
+  let embeddings_norms_and_attention t ~width =
+    (2 * t.vocabulary * width)
+    + (((2 * t.layers) + 1) * width)
+    + (4 * width * width * t.layers)
   ;;
 
   let parameter_counts t =
     validate t;
     let common =
-      (2 * t.vocabulary * t.width)
-      + (((2 * t.layers) + 1) * t.width)
-      + (4 * t.width * t.width * t.layers)
-      + (3 * t.width * t.dense_width)
+      embeddings_norms_and_attention t ~width:t.width + (3 * t.width * t.dense_width)
     in
     let count routed =
       let feed_forward =
@@ -137,6 +143,25 @@ module Config = struct
       common + ((t.layers - 1) * feed_forward)
     in
     ~total:(count t.routed_experts), ~active:(count t.experts_per_token)
+  ;;
+
+  let wider t =
+    let ~total, ~active:_ = parameter_counts t in
+    let width = 3 * t.width in
+    let heads = 3 * t.heads in
+    let fixed = embeddings_norms_and_attention t ~width in
+    let unit_cost = 16 * 3 * width * t.layers in
+    let groups = (total - fixed + (unit_cost / 2)) / unit_cost in
+    if groups < 1 then invalid_arg "Not enough parameters for this model width";
+    (* Preserve the initialization variance of projections that consume the wider
+       residual. *)
+    { t with
+      width
+    ; heads
+    ; dense_width = groups * 16
+    ; init_std = t.init_std /. Float.sqrt 3.
+    ; dense_baseline = Some `Uniform
+    }
   ;;
 end
 

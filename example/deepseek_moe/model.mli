@@ -24,7 +24,7 @@ module Config : sig
     ; shared_experts : int
     ; routed_experts : int
     ; experts_per_token : int
-    ; dense_baseline : [ `Active | `Total ] option
+    ; dense_baseline : [ `Active | `Total | `Uniform ] option
     ; init_std : float
     ; fused_attention : bool
     ; checkpoint : bool
@@ -43,9 +43,14 @@ module Config : sig
   val medium : vocabulary:int -> t
 
   (** With [dense_baseline], replace each sparse layer's entire feed-forward path with one
-      dense SwiGLU. Match either the selected or all experts including the router, rounded
-      to the nearest 16 hidden units. *)
+      dense SwiGLU. [`Active] and [`Total] match the selected or all experts, including
+      the router, rounded to the nearest 16 hidden units. [`Uniform] repeats the first
+      layer's feed-forward width. *)
   val baseline_width : t -> int option
+
+  (** Triple the width and number of heads, then match the parameter budget by giving all
+      feed-forward layers the same hidden width. *)
+  val wider : t -> t
 
   (** Include both untied embedding matrices in both counts. Only the selected routed
       experts contribute to [active]. This does not count padding or temporary buffers. *)
