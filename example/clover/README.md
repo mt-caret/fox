@@ -37,7 +37,8 @@ dune exec example/clover/run/train.exe
 dune exec example/clover/run/train.exe -- -preset reference -describe
 ```
 
-For a quick GPU run on real tokens, use the directory described below.
+For a quick GPU run on real tokens, [prepare the sample](data/README.md)
+or convert the authors' pretokenized streams.
 
 ```sh
 dune exec example/clover/run/train.exe -- -preset probe -data /path/to/climbmix \
@@ -46,7 +47,10 @@ dune exec example/clover/run/train.exe -- -preset probe -data /path/to/climbmix 
 
 To exercise the full layer count and context length on a smaller GPU, use
 `-preset scaled` and omit both batch-size flags. This runs 200 updates of 8,192
-tokens each at width 512.
+tokens each at width 512. On an RTX 4090, fixed-batch validation loss on
+the small ClimbMix sample fell from 10.54 to 7.87 nats over those updates.
+This checks the 29-layer training loop on 1,638,400 sampled tokens. It does
+not predict the final loss of the 4B model.
 
 The trainer averages gradients across microbatches and replicas. It uses Adam
 with betas 0.9 and 0.95, epsilon 0.000001, zero weight decay and no clipping.
