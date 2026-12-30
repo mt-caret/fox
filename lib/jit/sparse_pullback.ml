@@ -20,7 +20,7 @@ type t =
 (* A Triton alias requires a shared buffer. XLA would have to copy a borrowed argument or
    a live intermediate first. Restrict reuse to a private projection and the single-use
    views and conversions between it and the normalizer. *)
-let private_projection (expr : Value.t Expr.t) ~get ~capped logits =
+let private_projection (expr : Value.t Expr.t) ~get ~capped ~update logits =
   let uses = Hashtbl.create (module Var) in
   let count (atom : Value.t Expr.Atom.t) =
     match atom with
@@ -53,9 +53,72 @@ let private_projection (expr : Value.t Expr.t) ~get ~capped logits =
          projection 1 x
        | _ -> false)
   in
+  (* A copy gate may read a target or gate column to compute the incoming cotangent. A
+     single-use column passed through a cap cannot alias an exported view. Follow the
+     cotangent's dependencies so that a later read still prevents reuse. *)
+  let prior_columns raw =
+    let dims = Var.dims raw in
+    let axis = Iarray.length dims - 1 in
+    let live = Hashtbl.create (module Var) in
+    let mark (atom : Value.t Expr.Atom.t) =
+      match atom with
+      | Var input -> Hashtbl.incr live input
+      | Value _ -> ()
+    in
+    let column var =
+      match Hashtbl.find live var, get var with
+      | ( Some 1
+        , Some
+            ( Op.Slice { value = Var source; dim; start = _; stop = _ }
+            | Take_along_axis { value = Var source; dim; indices = _ } ) ) ->
+        axis >= 0
+        && Var.equal raw source
+        && dim = axis
+        && dims.:(axis) > 1
+        && Iarray.equal Int.equal (Var.dims var) (Iarray.set dims axis 1)
+      | _ -> false
+    in
+    let needed = Hash_set.create (module Var) in
+    let require (atom : Value.t Expr.Atom.t) =
+      match atom with
+      | Var input -> Hash_set.add needed input
+      | Value _ -> ()
+    in
+    let capped = Hash_set.create (module Var) in
+    require update;
+    mark update;
+    Nonempty_list.iter expr.return_vals ~f:mark;
+    List.iter (List.rev expr.equations) ~f:(fun { var; op } ->
+      (* A stopped derivative can leave an unused cap slope. Only prune dead arithmetic,
+         keeping every index check, collective and replay live. *)
+      let arithmetic =
+        match op with
+        | Soft_cap _ | Unary _ | Binary _ | Cast _ | Reshape _ -> true
+        | _ -> false
+      in
+      let inputs = Op.to_list op in
+      if (not arithmetic) || Hashtbl.mem live var || Map.mem expr.replay_blocks var
+      then List.iter inputs ~f:mark;
+      if Hash_set.mem needed var
+      then (
+        List.iter inputs ~f:require;
+        match op with
+        | Soft_cap { input = Var x; part = `Value; limit = _ } -> Hash_set.add capped x
+        | _ -> ()));
+    Hash_set.count capped ~f:column
+  in
   (* The cap and its derivative each read the raw projection once. Both consumers
      disappear in the fused call. *)
-  projection (if capped then 2 else 1) logits
+  match logits, capped with
+  | Expr.Atom.Var raw, true ->
+    let expected =
+      match Hashtbl.find uses raw with
+      | Some n when n > 2 -> 2 + prior_columns raw
+      | _ -> 2
+    in
+    projection expected logits
+  | Value _, true -> false
+  | _, false -> projection 1 logits
 ;;
 
 (* Recognize log_softmax (float32 (soft_cap logits) + broadcast offsets). In particular
@@ -266,7 +329,7 @@ let find (expr : Value.t Expr.t) =
          short list without a second scan of the vocabulary. *)
       let%map () = Option.some_if (labels = 1 || Option.is_some cap) () in
       let reuse_logits =
-        private_projection expr ~get ~capped:(Option.is_some cap) logits
+        private_projection expr ~get ~capped:(Option.is_some cap) ~update logits
       in
       ( { logits; offsets; indices; update; selected; gradient; reuse_logits; cap }
       , internal )
@@ -641,6 +704,72 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
   [%expect {| separate |}];
   show `Input ~classes:65_537 ~labels:1 ~f:scaled;
   [%expect {| separate |}]
+;;
+
+let%expect_test "classifier columns used to construct the incoming cotangent" =
+  let show usage =
+    let in_tree_def =
+      Value_tree.Def.leaf_of_shape { dims = [: 2; 8 :]; type_ = T Bfloat16 }
+    in
+    let indices = Value.of_tensor (Tensor.of_list2_exn Int64 [ [ 0L ]; [ 7L ] ]) in
+    let cap x = Value.For_backend.soft_cap x ~limit:15. ~part:`Value in
+    let loss x =
+      cap x
+      |> Value.For_backend.online_log_softmax
+      |> Value.take_along_axis ~dim:1 ~indices
+      |> Value.sum
+    in
+    let expr =
+      build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun x ->
+        let left = Value.broadcast (Value.scalar_like x 1.) ~dims:[: 2; 2 :] in
+        let raw = Value.matmul left x in
+        let gate = Value.slice raw ~dim:1 ~start:7 ~stop:8 in
+        let target = Value.take_along_axis raw ~dim:1 ~indices in
+        let slope = Value.For_backend.soft_cap gate ~limit:15. ~part:`Slope in
+        let tangent =
+          Value.mul slope (Value.broadcast (Value.scalar_like slope 0.) ~dims:[: 2; 1 :])
+        in
+        let incoming =
+          Value.sum (Value.cast (Value.sub (cap gate) (cap target)) Float32)
+        in
+        let value, pullback = vjp' ~primal:raw ~f:loss in
+        let gradient = pullback incoming in
+        let value =
+          match usage with
+          | `Private -> value
+          | `Return -> raw
+          | `View -> Value.reshape raw ~dims:[: 16 :]
+          | `Column -> Value.reshape gate ~dims:[: 2 :]
+          | `Tangent -> tangent
+          | `Read_later -> Value.add raw gradient
+          | `Other_column -> cap (Value.slice raw ~dim:1 ~start:0 ~stop:1)
+          | `Replay ->
+            let layer y = Value.sin (Value.add y raw) in
+            grad' ~x ~f:(fun y -> Value.sum (remat ~f:layer y))
+        in
+        ~value, ~gradient)
+    in
+    match plan expr with
+    | None -> print_endline "separate"
+    | Some (~before:_, ~call, ~after:_) ->
+      print_s [%message "fused" ~reuse_logits:(call.reuse_logits : bool)]
+  in
+  show `Private;
+  [%expect {| (fused (reuse_logits true)) |}];
+  show `Return;
+  [%expect {| (fused (reuse_logits false)) |}];
+  show `View;
+  [%expect {| (fused (reuse_logits false)) |}];
+  show `Column;
+  [%expect {| (fused (reuse_logits false)) |}];
+  show `Tangent;
+  [%expect {| (fused (reuse_logits false)) |}];
+  show `Read_later;
+  [%expect {| (fused (reuse_logits false)) |}];
+  show `Other_column;
+  [%expect {| (fused (reuse_logits false)) |}];
+  show `Replay;
+  [%expect {| (fused (reuse_logits false)) |}]
 ;;
 
 let%expect_test "fusing the loss preserves the order of replica collectives" =
