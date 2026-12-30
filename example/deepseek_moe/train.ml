@@ -93,16 +93,20 @@ let train
   ~batch_size
   ~block_size
   ~ragged
+  ~dense_baseline
   ~peak
   ~eval_interval
   ~eval_iters
   ~seed
   ~check
   =
+  let wall_start = now () in
   if Option.is_some (Sys.getenv "OPENXLA_NUM_PROCESSES")
   then invalid_arg "This trainer uses a single device. Run directly without openxla-run";
   if fused_attention && not (cuda && bf16)
   then invalid_arg "-fused-attention requires -cuda and -bf16";
+  if Option.is_some dense_baseline && (ragged || Option.is_some block_size)
+  then invalid_arg "-dense does not use -ragged or -block-size";
   let routing = Model.Routing.of_flags ~cuda ~ragged ~block_size ~default:16 in
   let block_size = Model.Routing.block_size routing in
   if List.exists [ steps; batch_size; block_size; eval_interval; eval_iters ] ~f:(fun i ->
@@ -118,13 +122,18 @@ let train
           Nano_data.batch data ~batch_size ~seed ~context ~split ~step )
     | false -> 32, patterns ~vocabulary:32 ~batch_size ~seed
   in
-  let config = { (Model.Config.tiny ~vocabulary) with fused_attention } in
+  let config = { (Model.Config.tiny ~vocabulary) with fused_attention; dense_baseline } in
   let windows = windows ~context:config.context in
   let client = if cuda then Openxla.Client.gpu () else Openxla.Client.cpu () in
   let ~total, ~active = Model.Config.parameter_counts config in
+  let architecture =
+    match Model.Config.baseline_width config with
+    | None -> sprintf "moe block=%d ragged=%b" block_size ragged
+    | Some width -> sprintf "dense middle=%d" width
+  in
   printf
-    "DeepSeekMoE tiny  %s  %s  total=%d active=%d batch=%d context=%d block=%d ragged=%b \
-     seed=%d bf16=%b fused_attention=%b\n\
+    "DeepSeekMoE tiny  %s  %s  total=%d active=%d batch=%d context=%d %s seed=%d bf16=%b \
+     fused_attention=%b\n\
      %!"
     (Openxla.Client.device_kind client)
     (if shakespeare then "Shakespeare" else "patterns")
@@ -132,8 +141,7 @@ let train
     active
     batch_size
     config.context
-    block_size
-    ragged
+    architecture
     seed
     bf16
     fused_attention;
@@ -166,7 +174,12 @@ let train
     ~finally:(fun () -> List.iter (leaves !state) ~f:Fox_jit.release)
     ~f:(fun () ->
       let ~ce:initial, ~balance = validate (State.params !state) in
-      printf "step=0 validation_ce=%.5f mean_balance=%.5f\n%!" initial balance;
+      printf
+        "step=0 validation_ce=%.5f mean_balance=%.5f wall_s=%.4f\n%!"
+        initial
+        balance
+        (now () -. wall_start);
+      let training = ref 0. in
       let elapsed = ref 0. in
       let measured = ref 0 in
       for step = 1 to steps do
@@ -185,19 +198,27 @@ let train
         let objective =
           Exn.protect ~finally:(fun () -> Fox_jit.release loss) ~f:(fun () -> scalar loss)
         in
+        let duration = now () -. start in
+        training := !training +. duration;
         if step > 1
         then (
-          elapsed := !elapsed +. (now () -. start);
+          elapsed := !elapsed +. duration;
           Int.incr measured);
         if step = steps || step % eval_interval = 0
         then (
           let ~ce, ~balance = validate (State.params !state) in
           printf
-            "step=%d training_objective=%.5f validation_ce=%.5f mean_balance=%.5f\n%!"
+            "step=%d training_objective=%.5f validation_ce=%.5f mean_balance=%.5f \
+             tokens=%d training_s=%.4f steady_s=%.4f wall_s=%.4f\n\
+             %!"
             step
             objective
             ce
-            balance;
+            balance
+            (step * batch_size * config.context)
+            !training
+            !elapsed
+            (now () -. wall_start);
           if check && step = steps && Float.(ce >= initial)
           then
             raise_s
@@ -224,6 +245,17 @@ let command =
   and fused_attention =
     flag "-fused-attention" no_arg ~doc:" Use packed BF16 causal attention on CUDA"
   and ragged = flag "-ragged" no_arg ~doc:" Use unpadded CUDA grouped products"
+  and dense_baseline =
+    let budget =
+      Arg_type.create (function
+        | "active" -> `Active
+        | "total" -> `Total
+        | _ -> invalid_arg "Expected active or total")
+    in
+    flag
+      "-dense"
+      (optional budget)
+      ~doc:"active|total Match the MoE parameter count with dense layers"
   and block_size =
     flag "-block-size" (optional int) ~doc:"N Routed rows per matrix (default 16)"
   and eval_interval =
@@ -250,6 +282,7 @@ let command =
       ~batch_size
       ~block_size
       ~ragged
+      ~dense_baseline
       ~peak
       ~eval_interval
       ~eval_iters
