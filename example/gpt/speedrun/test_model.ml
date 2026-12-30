@@ -129,3 +129,62 @@ let%expect_test "zero biases preserve features and all projections learn a bias"
      (head 1.74646))
     |}]
 ;;
+
+let%expect_test "training keeps QKV packed around CUDA attention when the depth permits" =
+  let trace ~depth =
+    let config =
+      { Model.Config.reference with
+        width = 2 * depth
+      ; depth
+      ; vocabulary = 32
+      ; layers = 1
+      }
+    in
+    let in_tree_def =
+      Model.create ~config ~seed:109 ~bias:true |> Model.tree_of_t |> Value_tree.to_def
+    in
+    let%fox objective (params : Model.t) : (Value.t[@shape []]) =
+      (Model.loss ~config [@fox]) params ~inputs ~targets
+    in
+    let expr =
+      build_expr (module Model) (module Model) ~in_tree_def ~f:(fun params ->
+        (Fox.grad objective [@fox]) params)
+    in
+    let stage name pass var =
+      let direction =
+        match pass with
+        | `Forward -> `Forward
+        | `Tangent _ -> `Tangent
+        | `Backward _ -> `Backward
+      in
+      [%sexp
+        (name : string)
+        , (direction : [ `Forward | `Tangent | `Backward ])
+        , (Expr.Var.shape var : Shape.t)]
+    in
+    let stages =
+      List.filter_map expr.equations ~f:(fun { var; op } ->
+        match op with
+        | Fused_qkv { qkv = _; cos = _; sin = _; eps = _; query_scale = _; pass } ->
+          Some (stage "Rotary" pass var)
+        | Fused_attention { qkv = _; seed = _; rate = _; pass } ->
+          Some (stage "Attention" pass var)
+        | _ -> None)
+    in
+    print_s [%sexp (stages : Sexp.t list)]
+  in
+  trace ~depth:128;
+  [%expect
+    {|
+    ((Rotary Forward ((dims (2 6 3 2 128)) (type_ Bfloat16)))
+     (Attention Forward ((dims (2 6 2 128)) (type_ Bfloat16)))
+     (Attention Backward ((dims (2 6 3 2 128)) (type_ Bfloat16)))
+     (Rotary Backward ((dims (2 6 3 2 128)) (type_ Bfloat16))))
+    |}];
+  trace ~depth:96;
+  [%expect
+    {|
+    ((Attention Forward ((dims (2 6 2 96)) (type_ Bfloat16)))
+     (Attention Backward ((dims (2 6 3 2 96)) (type_ Bfloat16))))
+    |}]
+;;
