@@ -54,12 +54,15 @@ let parse () =
   ~devices, ~command, ~port:!port, ~timeout:!timeout
 ;;
 
-let free_port () =
+let coordinator_port requested =
   let socket = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   Exn.protect
     ~finally:(fun () -> Unix.close socket)
     ~f:(fun () ->
-      Unix.bind socket (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+      (* Check explicit ports before any worker can contact another job's coordinator. *)
+      (try Unix.bind socket (Unix.ADDR_INET (Unix.inet_addr_loopback, requested)) with
+       | Unix.Unix_error (EADDRINUSE, _, _) ->
+         invalid_arg "Coordinator port is already in use");
       match Unix.getsockname socket with
       | ADDR_INET (_, port) -> port
       | ADDR_UNIX _ -> assert false)
@@ -108,9 +111,7 @@ let kill pid =
 ;;
 
 let run (~devices, ~command, ~port, ~timeout) =
-  let coordinator =
-    "127.0.0.1:" ^ Int.to_string (if port = 0 then free_port () else port)
-  in
+  let coordinator = "127.0.0.1:" ^ Int.to_string (coordinator_port port) in
   let workers = Hashtbl.create (module Int) in
   let interrupted = Atomic.make 0 in
   let signals =

@@ -96,3 +96,22 @@ let%expect_test "the launcher remaps visible GPUs and propagates worker failures
   launch {|--devices 0 -- sh -c 'kill -HUP "$PPID"; sleep 2; echo escaped'|};
   [%expect {| (status 1) |}]
 ;;
+
+let%expect_test "an occupied coordinator port prevents all workers from starting" =
+  let socket = Process.socket PF_INET SOCK_STREAM 0 in
+  Exn.protect
+    ~finally:(fun () -> Process.close socket)
+    ~f:(fun () ->
+      Process.bind socket (ADDR_INET (Process.inet_addr_loopback, 0));
+      Process.listen socket 1;
+      match Process.getsockname socket with
+      | ADDR_INET (_, port) ->
+        launch [%string "--devices 0,1 --port %{port#Int} -- echo started"]
+      | ADDR_UNIX _ -> assert false);
+  [%expect
+    {|
+    openxla-run: Coordinator port is already in use
+    openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    (status 2)
+    |}]
+;;

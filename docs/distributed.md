@@ -19,7 +19,10 @@ the current `CUDA_VISIBLE_DEVICES`. For example, with
 worker and GPU 7 to the second. The selected device IDs must be distinct.
 Each worker sees a single GPU as device zero. Process zero hosts XLA's
 coordinator on a loopback port selected at startup. Use `--port 12345`
-to choose a specific port.
+to choose a specific port. The launcher checks that the port is free
+before starting any worker. It releases the port before process zero
+binds it, so simultaneous launches can still race. Give concurrent jobs
+distinct ports, including jobs started with other launchers.
 
 ```ocaml
 open Openxla
