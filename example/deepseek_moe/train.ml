@@ -129,7 +129,13 @@ let train
           Nano_data.batch data ~batch_size ~seed ~context ~split ~step )
     | false -> 32, patterns ~vocabulary:32 ~batch_size ~seed
   in
-  let config = { (create ~vocabulary) with fused_attention; dense_baseline } in
+  let config = { (create ~vocabulary) with fused_attention } in
+  let config =
+    match dense_baseline with
+    | Some `Wide -> Model.Config.wider config
+    | None -> config
+    | Some ((`Active | `Total) as budget) -> { config with dense_baseline = Some budget }
+  in
   let windows = windows ~context:config.context in
   let client = if cuda then Openxla.Client.gpu () else Openxla.Client.cpu () in
   let ~total, ~active = Model.Config.parameter_counts config in
@@ -139,8 +145,8 @@ let train
     | Some width -> sprintf "dense middle=%d" width
   in
   printf
-    "DeepSeekMoE %s  %s  %s  total=%d active=%d batch=%d context=%d %s seed=%d bf16=%b \
-     fused_attention=%b lr=%g\n\
+    "DeepSeekMoE %s  %s  %s  total=%d active=%d batch=%d context=%d width=%d heads=%d %s \
+     seed=%d bf16=%b fused_attention=%b lr=%g\n\
      %!"
     name
     (Openxla.Client.device_kind client)
@@ -149,6 +155,8 @@ let train
     active
     batch_size
     config.context
+    config.width
+    config.heads
     architecture
     seed
     bf16
@@ -270,12 +278,13 @@ let command =
       Arg_type.create (function
         | "active" -> `Active
         | "total" -> `Total
-        | _ -> invalid_arg "Expected active or total")
+        | "wide" -> `Wide
+        | _ -> invalid_arg "Expected active, total or wide")
     in
     flag
       "-dense"
       (optional budget)
-      ~doc:"active|total Match the MoE parameter count with dense layers"
+      ~doc:"active|total|wide Match the MoE parameter count with dense layers"
   and block_size =
     flag "-block-size" (optional int) ~doc:"N Routed rows per matrix (default 16)"
   and eval_interval =
