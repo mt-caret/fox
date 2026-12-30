@@ -105,6 +105,15 @@ module type S = sig
 
     val online_log_softmax : t -> t
 
+    val fused_qkv
+      :  t
+      -> cos:t
+      -> sin:t
+      -> eps:float
+      -> query_scale:float
+      -> pass:[ `Forward | `Tangent of t | `Backward of t ]
+      -> t
+
     val fused_attention
       :  t
       -> seed:t

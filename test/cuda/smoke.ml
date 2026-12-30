@@ -287,6 +287,7 @@ let () =
   Attention.run client;
   Gelu.run client;
   Layer_norm.run client;
+  Qkv.run client;
   Online_loss.run client;
   check_e4m3fn client;
   check_collectives client;
