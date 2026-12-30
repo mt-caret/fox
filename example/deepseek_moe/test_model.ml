@@ -15,6 +15,40 @@ let config =
 
 let weights = Model.create ~config ~seed:415
 
+let%expect_test "device initialization shares samplers without repeating a matrix" =
+  let client = Openxla.Client.cpu () in
+  let sample () =
+    let leaves =
+      Model.create_on_device ~client ~config ~seed:415
+      |> Model.tree_of_t
+      |> Value_tree.flatten
+    in
+    Exn.protect
+      ~finally:(fun () -> List.iter leaves ~f:Fox_jit.release)
+      ~f:(fun () ->
+        let resident = List.count leaves ~f:Fox_jit.is_device in
+        let matrices =
+          List.filter_map leaves ~f:(fun x ->
+            if Iarray.length (Value.dims x) > 1
+            then Some (Value.to_tensor_exn x)
+            else None)
+        in
+        ~resident, ~matrices)
+  in
+  let ~resident, ~matrices = sample () in
+  let duplicates =
+    List.cartesian_product matrices matrices
+    |> List.count ~f:(fun (x, y) -> (not (phys_equal x y)) && Tensor.allclose x y)
+  in
+  print_s
+    [%message (resident : int) ~matrices:(List.length matrices : int) (duplicates : int)];
+  [%expect {| ((resident 27) (matrices 20) (duplicates 0)) |}];
+  let ~resident:_, ~matrices:again = sample () in
+  let repeats = List.for_all2_exn matrices again ~f:Tensor.allclose in
+  print_s [%message (repeats : bool)];
+  [%expect {| (repeats true) |}]
+;;
+
 let%expect_test "DeepSeekMoE configurations include one dense layer and untied embeddings"
   =
   let show config =

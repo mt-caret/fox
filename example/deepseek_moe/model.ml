@@ -102,13 +102,23 @@ module Config = struct
   ;;
 end
 
-let weight (config : Config.t) key id ~dims =
-  Fox_random.normal ~type_:Float32 ~std:config.init_std ~dims (Fox_random.fold_in key id)
-;;
-
 let gain width =
   Tensor.Typed.create Float32 ~dims:[: width :] 1.0s |> Value.of_typed_tensor
 ;;
+
+type init =
+  { normal : dims:int iarray -> Fox_random.t -> Value.t
+  ; gain : int -> Value.t
+  }
+
+let host (config : Config.t) =
+  { normal =
+      (fun ~dims key -> Fox_random.normal ~type_:Float32 ~std:config.init_std ~dims key)
+  ; gain
+  }
+;;
+
+let weight init key id ~dims = init.normal ~dims (Fox_random.fold_in key id)
 
 let%fox project
   ~(bf16 : (bool[@static]))
@@ -133,12 +143,12 @@ module Attention = struct
     }
   [@@deriving fox]
 
-  let create (config : Config.t) key =
+  let create ~(init : init) (config : Config.t) key =
     let w = config.width in
-    { gain = gain w
-    ; qkv = weight config key 0 ~dims:[: w; 3 * w :]
-    ; out = weight config key 1 ~dims:[: w; w :]
-    ; ffn_gain = gain w
+    { gain = init.gain w
+    ; qkv = weight init key 0 ~dims:[: w; 3 * w :]
+    ; out = weight init key 1 ~dims:[: w; w :]
+    ; ffn_gain = init.gain w
     }
   ;;
 
@@ -206,9 +216,9 @@ module Dense = struct
     }
   [@@deriving fox]
 
-  let create (config : Config.t) key ~middle =
-    { gate_up = weight config key 0 ~dims:[: config.width; 2 * middle :]
-    ; down = weight config key 1 ~dims:[: middle; config.width :]
+  let create ~init (config : Config.t) key ~middle =
+    { gate_up = weight init key 0 ~dims:[: config.width; 2 * middle :]
+    ; down = weight init key 1 ~dims:[: middle; config.width :]
     }
   ;;
 
@@ -283,18 +293,24 @@ module Sparse = struct
     }
   [@@deriving fox]
 
-  let create (config : Config.t) key =
+  let create_with ~init (config : Config.t) key =
     let w = config.width in
     let e = config.routed_experts in
     let d = config.expert_width in
-    { attention = Attention.create config (Fox_random.fold_in key 0)
+    { attention = Attention.create ~init config (Fox_random.fold_in key 0)
     ; shared =
-        Dense.create config (Fox_random.fold_in key 1) ~middle:(config.shared_experts * d)
-    ; router = weight config key 2 ~dims:[: w; e :]
-    ; gate_up = weight config key 3 ~dims:[: e; w; 2 * d :]
-    ; down = weight config key 4 ~dims:[: e; d; w :]
+        Dense.create
+          ~init
+          config
+          (Fox_random.fold_in key 1)
+          ~middle:(config.shared_experts * d)
+    ; router = weight init key 2 ~dims:[: w; e :]
+    ; gate_up = weight init key 3 ~dims:[: e; w; 2 * d :]
+    ; down = weight init key 4 ~dims:[: e; d; w :]
     }
   ;;
+
+  let create config key = create_with ~init:(host config) config key
 
   let%fox forward
     ~(config : (Config.t[@static]))
@@ -349,19 +365,51 @@ type t =
   }
 [@@deriving fox]
 
-let create ~config ~seed =
+let create_with ~init ~config ~seed =
   Config.validate config;
   let key = Fox_random.key seed in
   let key i = Fox_random.fold_in key i in
   let w = config.width in
-  { tokens = weight config (key 0) 0 ~dims:[: config.vocabulary; w :]
-  ; attention = Attention.create config (key 1)
-  ; dense = Dense.create config (key 2) ~middle:config.dense_width
+  { tokens = weight init (key 0) 0 ~dims:[: config.vocabulary; w :]
+  ; attention = Attention.create ~init config (key 1)
+  ; dense = Dense.create ~init config (key 2) ~middle:config.dense_width
   ; blocks =
-      Iarray.init (config.layers - 1) ~f:(fun i -> Sparse.create config (key (i + 4)))
-  ; final_gain = gain w
-  ; head = weight config (key 3) 0 ~dims:[: w; config.vocabulary :]
+      Iarray.init (config.layers - 1) ~f:(fun i ->
+        Sparse.create_with ~init config (key (i + 4)))
+  ; final_gain = init.gain w
+  ; head = weight init (key 3) 0 ~dims:[: w; config.vocabulary :]
   }
+;;
+
+let create ~config ~seed = create_with ~init:(host config) ~config ~seed
+
+let create_on_device ~client ~(config : Config.t) ~seed =
+  let module Dims = struct
+    type t = int iarray [@@deriving compare, hash, sexp_of]
+  end
+  in
+  let samplers = Hashtbl.create (module Dims) in
+  let allocated = ref [] in
+  let keep x =
+    allocated := x :: !allocated;
+    x
+  in
+  let normal ~dims key =
+    let draw =
+      Hashtbl.find_or_add samplers dims ~default:(fun () ->
+        Fox.jit ~client (Fox_random.normal_from_key ~std:config.init_std ~dims))
+    in
+    draw (Fox_random.device_key key) |> keep
+  in
+  let gain width = Fox_jit.device_put ~client (gain width) |> keep in
+  try
+    let model = create_with ~init:{ normal; gain } ~config ~seed in
+    List.iter !allocated ~f:Fox_jit.block_until_ready;
+    model
+  with
+  | exn ->
+    List.iter !allocated ~f:Fox_jit.release;
+    raise exn
 ;;
 
 let%fox forward
