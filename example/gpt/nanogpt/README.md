@@ -320,3 +320,19 @@ warmup defaults to 2% of the updates rounded down. AdamW reaches its
 peak rate (default 0.0006) on the next update. Cosine decay reaches
 one tenth of the peak at the final update. Use the same schedule flags
 when resuming. Set `-steps` separately to stop partway through.
+
+## Sample the output vocabulary early in training
+
+Add `-sampled-classes 12288 -sampled-updates 600` to the short run above to
+try a cheaper training objective through update 600. Each local microbatch
+keeps every distinct target and fills the remaining slots with other token
+IDs. The final projection reads only those rows of the tied embedding.
+Validation always uses the full vocabulary. Compare validation loss, since
+the training losses on either side of the switch have different denominators.
+
+This experiment follows the [modded-nanoGPT sampling idea](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/sampled_softmax.py).
+Fox derives the negative classes from the replica and absolute microbatch
+number, so resuming needs no extra random state. Use the same flags on resume.
+A batch with too many distinct targets raises before dispatch. With multiple
+processes, reserve at least one slot per local prediction to make that
+overflow impossible on every worker.

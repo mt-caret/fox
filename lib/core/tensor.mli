@@ -61,11 +61,15 @@ module Typed : sig
     val create : dims:int iarray -> elt -> t
 
     (** Fill by linear offset in row-major order without allocating an index per entry. *)
-    val init_flat : dims:int iarray -> f:(int -> elt) -> t
+    val init_flat : dims:int iarray -> f:(int -> elt) @ local -> t
 
     (** [init_rows] calls [f ~row] once per row in order. The function it returns supplies
         the elements of that row from left to right. *)
-    val init_rows : rows:int -> columns:int -> f:(row:int -> column:int -> elt) -> t
+    val init_rows
+      :  rows:int
+      -> columns:int
+      -> f:(row:int -> (column:int -> elt) @ local) @ local
+      -> t
 
     val init : dims:int iarray -> f:(int iarray -> elt) -> t
     val of_iarray : elt iarray -> t

@@ -39,6 +39,8 @@ let train
   ~bf16_residual
   ~tanh_gelu
   ~online_loss
+  ~sampled_classes
+  ~sampled_updates
   ~steps
   ~log_interval
   ~batch_size
@@ -186,6 +188,23 @@ let train
           "Not enough tokens for a sequential run"
             (max_steps : int)
             (max_eval_iters : int)]);
+  let sampling =
+    match sampled_classes, sampled_updates with
+    | None, None -> None
+    | Some classes, Some through_step
+      when classes > 0 && classes < vocabulary && through_step > 0 ->
+      (* A worker must never reject an overflow after its peers have entered a collective.
+         Bound the distinct targets by all local positions. *)
+      if distributed && batch_size / replicas > classes / config.context
+      then
+        invalid_arg
+          "Distributed sampled softmax needs at least one class per local prediction";
+      Some { classes; through_step }
+    | Some _, _ | None, Some _ ->
+      invalid_arg
+        "Supply positive -sampled-classes and -sampled-updates together, with fewer \
+         classes than the vocabulary"
+  in
   let tokens_per_update = batch_size * microbatches * config.context in
   let params = Network.create ~config ~seed in
   let parameters =
@@ -230,6 +249,8 @@ let train
        ; "online_loss", flag online_loss
        ; "sequential", flag sequential
        ; "fineweb_shards", int (Option.value fineweb_shards ~default:0)
+       ; "sampled_classes", int (Option.value sampled_classes ~default:0)
+       ; "sampled_updates", int (Option.value sampled_updates ~default:0)
        ; "batch_size", int batch_size
        ; "microbatches", int microbatches
        ; "train_tokens", int train_tokens
@@ -269,6 +290,7 @@ let train
           (bf16 : bool)
           (batch_size : int)
           (microbatches : int)
+          (sampling : (sampling option[@sexp.option]))
           (updates_per_call : int)
           (eval_batches_per_call : int)
           (tokens_per_update : int)
@@ -415,6 +437,12 @@ let train
                    updates_per_call
                    (Int.min (before log_interval) (before eval_interval)))
             in
+            let count =
+              match sampling with
+              | Some { through_step; _ } when !completed < through_step ->
+                Int.min count (through_step - !completed)
+              | Some _ | None -> count
+            in
             let first_step = !completed + 1 in
             let step = !completed + count in
             let ~state:next, ~loss = update !state ~first_step ~count in
@@ -444,6 +472,7 @@ let train
         if updates_per_call = 1
         then
           with_update
+            ?sampling
             ~check_indices
             ~shard_optimizer
             ~preset
@@ -460,6 +489,7 @@ let train
         else
           train
             (make_updates
+               ?sampling
                ~check_indices
                ~shard_optimizer
                ~preset
@@ -499,6 +529,16 @@ let command =
        flag "-bf16-residual" no_arg ~doc:" Keep the residual stream in Bfloat16"
      and tanh_gelu =
        flag "-tanh-gelu" no_arg ~doc:" Use the tanh approximation to GELU in the MLP"
+     and sampled_classes =
+       flag
+         "-sampled-classes"
+         (optional int)
+         ~doc:"N Train on N classes per local microbatch"
+     and sampled_updates =
+       flag
+         "-sampled-updates"
+         (optional int)
+         ~doc:"N Use sampled softmax through update N, validate on all classes"
      and online_loss =
        flag "-online-loss" no_arg ~doc:" Normalize large vocabularies online on CUDA"
      and float32 = flag "-float32" no_arg ~doc:" Use Float32 products"
@@ -596,6 +636,8 @@ let command =
          ~bf16_residual
          ~tanh_gelu
          ~online_loss
+         ~sampled_classes
+         ~sampled_updates
          ~steps
          ~batch_size
          ~microbatches
