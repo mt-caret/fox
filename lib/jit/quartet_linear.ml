@@ -32,7 +32,7 @@ let spread ~like x = X.broadcast_in_dim_iarray x ~dims:(dims like) ~axes:[: 0; 1
 let maximum x = X.reduce_max_iarray (X.abs x) ~axes:[: 2 :]
 let inner ~lhs ~rhs = X.reduce_sum_iarray (X.mul lhs rhs) ~axes:[: 2 :]
 
-let four_over_six b input : Quantized.t =
+let four_over_six_xla b input : Quantized.t =
   let x = blocks (X.convert input F32) in
   let peak = maximum x in
   let global_peak = X.reduce_max_iarray peak ~axes:[: 0; 1 :] in
@@ -54,6 +54,40 @@ let four_over_six b input : Quantized.t =
   ; scales = X.select ~mask:use_four ~on_true:s4 ~on_false:s6
   ; scale
   }
+;;
+
+let four_over_six_cuda b input ~elements : Quantized.t =
+  let shape = dims input in
+  let peak = X.reduce_max_iarray (X.abs (X.convert input F32)) ~axes:[: 0; 1 :] in
+  let scale = nonzero (X.mul peak (scalar b (1. /. (6. *. 256.)))) in
+  let scales = [: shape.:(0); shape.:(1) / 16 :] in
+  let outputs =
+    X.unsafe_triton_call
+      ~name:"four_six"
+      ~ir:Quartet_source.four_six
+      ~grid:(~x:(elements / 2048), ~y:1, ~z:1)
+      ~num_warps:4
+      ~num_stages:1
+      ~results:
+        [: Openxla.Shape.create_iarray S8 shape
+         ; Openxla.Shape.create_iarray BF16 scales
+        :]
+      [: input; scale :]
+  in
+  match outputs with
+  | [: doubled; scales :] ->
+    { values = X.mul (X.convert doubled F32) (scalar b 0.5)
+    ; scales = X.convert scales F32
+    ; scale
+    }
+  | _ -> assert false
+;;
+
+let four_over_six b ~cuda input =
+  let elements = Openxla.Shape.num_elements (X.shape input) in
+  if cuda && elements <= Int32.to_int_exn Int32.max_value
+  then four_over_six_cuda b input ~elements
+  else four_over_six_xla b input
 ;;
 
 let unscaled (q : Quantized.t) =
@@ -195,7 +229,8 @@ let eden b ~cuda ~matrix ~noise input : Quantized.t =
 
 let lower b ~cuda ~random_bits ~key ~weight ~pass input =
   match (pass : X.t Operators_intf.Quartet.pass) with
-  | Forward -> dot ~cuda ~lhs:(four_over_six b input) ~rhs:(four_over_six b weight)
+  | Forward ->
+    dot ~cuda ~lhs:(four_over_six b ~cuda input) ~rhs:(four_over_six b ~cuda weight)
   | Tangent _ ->
     invalid_arg "Fox.quartet_linear: use vjp or grad for the stochastic pullback"
   | Backward { cotangent; wrt } ->
@@ -207,7 +242,7 @@ let lower b ~cuda ~random_bits ~key ~weight ~pass input =
     let matrix = rotation b ~bits in
     let quantize stream x = eden b ~cuda ~matrix ~noise:(bits ~stream) x in
     let requantize stream x =
-      four_over_six b x |> dequantize |> transpose |> quantize stream
+      four_over_six b ~cuda x |> dequantize |> transpose |> quantize stream
     in
     (match wrt with
      | `Input -> dot ~cuda ~lhs:(quantize 1 cotangent) ~rhs:(requantize 2 weight)

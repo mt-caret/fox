@@ -44,4 +44,6 @@
    (progn
     (echo "let eden = {ttir|")
     (cat %{dep:kernels/eden.mlir})
+    (echo "|ttir}\nlet four_six = {ttir|")
+    (cat %{dep:kernels/four_six.mlir})
     (echo "|ttir}")))))
