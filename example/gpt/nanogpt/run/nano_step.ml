@@ -256,23 +256,17 @@ let map_replicas ~client states ~f =
 ;;
 
 let check_replica_settings ~client settings =
-  let%fox collect (rows : (Value.t[@shape [ replicas; fields ]]))
+  let%fox collect ~(replicas : (int[@static])) (row : (Value.t[@shape [ fields ]]))
     : (Value.t[@shape [ replicas; fields ]])
     =
-    Fox.Parallel.psum rows
+    Fox.Parallel.all_gather row
   in
   let replicas = Openxla.Client.device_count client in
-  let fields = Iarray.length settings.:(0) in
-  (* Only one replica writes each row. Summing gathers the exact int64 values on every
-     worker, even for seeds that would overflow when added together. *)
   let inputs =
-    map_replicas ~client settings ~f:(fun values ~replica ->
-      let rows = Tensor.Typed.create Int64 ~dims:[: replicas; fields :] 0L in
-      Iarray.iteri values ~f:(fun i (_, value) ->
-        Tensor.Typed.set rows [: replica; i :] value);
-      Value.of_typed_tensor rows)
+    Iarray.map settings ~f:(fun values ->
+      Tensor.of_list Int64 (Iarray.to_list values |> List.map ~f:snd) |> Value.of_tensor)
   in
-  let gathered = Fox.pmap ~client ~result:`Host collect inputs in
+  let gathered = Fox.pmap ~client ~result:`Host (collect ~replicas) inputs in
   let rows = Value.to_typed_tensor_exn Int64 gathered.:(0) in
   for replica = 1 to replicas - 1 do
     Iarray.iteri settings.:(0) ~f:(fun i (field, _) ->
