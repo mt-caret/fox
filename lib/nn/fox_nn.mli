@@ -24,6 +24,11 @@ val%fox linear
     beyond [448 / scale] in magnitude saturate. The bias is added in Bfloat16. [precision]
     defaults to [`Highest].
 
+    Omit [input_scale] or [weight_scale] to compute that operand's scale on the device for
+    each call. The largest absolute value maps to 448. The inverse scale is at least
+    2⁻¹²⁰, so zero tensors stay zero. For a nonfinite maximum the scale is one. Passing
+    both scales avoids both reductions.
+
     Training uses a straight-through estimator. The derivative of each quantizer is the
     identity, even at saturation. The input gradient uses the rounded weight and the
     weight gradient uses the rounded input. This differs from the zero derivative of
@@ -36,8 +41,8 @@ val%fox linear
     approximation supports first-order reverse mode only. Omit [gradient_scale] to use
     forward mode or higher derivatives. *)
 val%fox fp8_linear
-  :  input_scale:(float[@static])
-  -> weight_scale:(float[@static])
+  :  ?input_scale:(float[@static])
+  -> ?weight_scale:(float[@static])
   -> ?gradient_scale:(float[@static])
   -> ?precision:(Matmul_precision.t[@static])
   -> (unit[@static])
