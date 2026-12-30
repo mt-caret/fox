@@ -20,8 +20,8 @@ let create ~vocabulary ~classes ~replica ~replicas ~step windows =
     | dims -> raise_s [%message "Expected nonempty token windows" (dims : int iarray)]
   in
   let windows = Value.to_typed_tensor_exn Int64 windows in
-  let position = Array.create ~len:vocabulary (-1) in
-  let ids = Array.create ~len:classes 0 in
+  let position = Array.create_local ~len:vocabulary (-1) in
+  let ids = Array.create_local ~len:classes 0 in
   let used = ref 0 in
   let include_id id =
     match position.(id) with
