@@ -45,6 +45,12 @@ each sublayer and also normalizes queries and keys. Half the head dimensions
 rotate. Feed-forward blocks square their ReLU outputs. A separate zero-initialized
 head and a smooth bound of 15 precede cross entropy.
 
+The online loss applies this bound inside the CUDA kernel when it can
+also compute the gradient in the same kernel. This avoids
+writing separate bounded logits and slope tensors. The kernel can use a
+different reduction order. The ordinary forward function still returns
+Float32 bounded logits.
+
 The default decoder omits biases. It keeps Float32 master weights and optimizer
 state, accumulates **mean** gradients, and reads consecutive tokens across
 shards. CUDA uses Bfloat16 activations and an online loss over Bfloat16
