@@ -198,3 +198,26 @@ The [nanoGPT speedrun](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b
 also varies sequence lengths and attention windows. Here those remain
 fixed so the batch schedule can be studied independently. Compare
 cumulative training tokens and elapsed time to the same validation loss.
+
+## Varying decoder depth
+
+Use `-architecture dense11` to drop one of twelve blocks. Then use
+`-architecture seven` to keep all eleven feed-forward sublayers and place
+attention only before sublayers 0, 1, 2, 3, 5, 7 and 9. This is the
+[ANVIL2 depth schedule](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_1_short/2026-08-30_ANVIL2/README.md#L286-L294)
+after renumbering the remaining blocks from zero. Here each attention
+sublayer still uses six 128-dimensional heads, the same rotary angles and
+the same score scale as the default decoder. Only active projections,
+biases and gains occupy parameter and optimizer slots.
+
+Compare the three architectures with a common seed, optimizer, schedule,
+tokens per update and validation prefix. Check validation loss at equal
+elapsed time as well as equal training tokens.
+
+`-architecture mixed` keeps full 128-dimensional heads in blocks 3 and 9.
+Blocks 0, 1, 2, 5 and 7 use six 64-dimensional heads, full rotary coverage
+and a score scale of 0.13. Both configurations keep the 768-wide residual
+stream. This tests a variant of ANVIL2 within the packed cuDNN interface,
+where Q, K and V share a head dimension. ANVIL2 retains 128-dimensional
+values in blocks 0, 2 and 5. Fox stores each geometry in its own bank and
+keeps the output projections in their optimizer orientation.
