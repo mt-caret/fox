@@ -13,6 +13,7 @@ val load : directory:string -> t
 
 val synthetic : vocabulary:int -> t
 val vocabulary : t -> int
+val length : t -> split:[ `Train | `Validation ] -> int
 
 (** Create a stateful sampler for a global replica. [skip] counts complete windows already
     consumed on this replica. Each call returns an Int64 tensor of shape

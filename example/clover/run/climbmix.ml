@@ -65,6 +65,13 @@ type t =
 
 let vocabulary t = t.vocabulary
 
+let tokens t = function
+  | `Train -> t.train
+  | `Validation -> t.validation
+;;
+
+let length t ~split = Bigstring.length (tokens t split) / 2
+
 let load ~directory =
   let map file =
     Core_unix.with_file (Filename.concat directory file) ~mode:[ O_RDONLY ] ~f:(fun fd ->
@@ -94,12 +101,8 @@ let synthetic ~vocabulary =
 ;;
 
 let sampler t ~split ~context ~replica ~seed ~skip =
-  let data =
-    match split with
-    | `Train -> t.train
-    | `Validation -> t.validation
-  in
-  let length = Bigstring.length data / 2 in
+  let data = tokens t split in
+  let length = length t ~split in
   if context <= 0 || context >= length
   then
     raise_s

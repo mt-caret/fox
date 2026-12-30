@@ -26,6 +26,51 @@ projection. Recomputing a checkpointed block reuses those keys. The published
 training run used Quartet II NVFP4. The built-in Float32 and Bfloat16 modes
 provide baselines for checking the model.
 
+## Train
+
+Run the tiny model on a periodic test stream or inspect the full recipe without
+allocating any parameters.
+
+```sh
+dune exec example/clover/run/train.exe
+dune exec example/clover/run/train.exe -- -preset reference -describe
+```
+
+For a quick GPU run on real tokens, use the directory described below.
+
+```sh
+dune exec example/clover/run/train.exe -- -preset probe -data /path/to/climbmix \
+  -cuda -fused-attention -online-loss -remat -micro-batch-size 8 -batch-size 32
+```
+
+The trainer averages gradients across microbatches and replicas. It uses Adam
+with betas 0.9 and 0.95, epsilon 0.000001, zero weight decay and no clipping.
+The weights, gradients and moments stay on the devices. Validation uses one
+fixed microbatch per replica. Rates include sampling and synchronized updates.
+The first update includes compilation. The rate excludes validation and checkpoint I/O.
+
+For the reference model size, start with a single Bfloat16 update on a machine
+with enough memory. The weights and two Adam moments alone take about 45 GiB
+per process on the host. Training also requires device space for the gradients,
+activations and compiled programs.
+
+```sh
+dune exec example/clover/run/train.exe -- -preset reference -data /path/to/climbmix \
+  -devices 0,1,2,3 -precision bfloat16 -fused-attention -online-loss -remat \
+  -shard-optimizer -steps 1
+```
+
+Use `-devices 0,1,2,3,4,5,6,7` for the original eight-way split. For
+multi-process training, run the built executable under `openxla-run` and
+replace its `-devices` argument with `-distributed`. Each worker needs the
+same data and, when resuming, the same checkpoint.
+
+Omitting `-steps` runs the entire preset. A shorter run keeps the original
+learning-rate schedule. With `-checkpoint FILE`, the reference preset saves
+every 20,000 updates and at the end. Use `-resume FILE` to restore all weights,
+Adam moments, the seed and the completed step count. Keep the same batch and
+replica layout. `-steps` includes completed updates.
+
 ## Check against PyTorch
 
 The normal Fox test suite runs without Python. For a separate numerical check,

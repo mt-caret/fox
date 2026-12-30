@@ -1,0 +1,30 @@
+(** Synchronous data-parallel Adam updates. *)
+
+open! Core
+open! Ox
+open! Fox_core
+module State : Treeable.S
+
+val initial : recipe:Recipe.t -> seed:int -> State.t
+
+type t = private
+  { train_step : unit -> float
+  ; validation_loss : unit -> float
+  ; save : path:string -> unit
+  }
+
+(** Upload the state once and keep weights, moments and accumulated gradients on the
+    devices until [f] returns. [start] counts completed updates. Checkpoints include the
+    optimizer state, seed and step. Use the same data and replica layout when resuming. *)
+val with_trainer
+  :  client:Openxla.Client.t
+  -> recipe:Recipe.t
+  -> execution:Clover_model.Execution.t
+  -> shard_optimizer:bool
+  -> online_loss:bool
+  -> data:Climbmix.t
+  -> seed:int
+  -> start:int
+  -> State.t
+  -> f:(t -> 'a)
+  -> 'a
