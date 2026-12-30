@@ -36,6 +36,12 @@ the next file. The second flag computes the validation loss in Float32 without
 rounding the bounded logits to Bfloat16. Both options leave the held-out
 tokens, model and optimizer unchanged. Training still uses the online loss.
 
+Float32 validation uses the target logit as the reference for each row.
+The loss is `log(sum(exp(z - z_target)))`. Since the decoder bounds every
+score between −15 and 15, even the largest exponential fits in Float32.
+This saves a maximum reduction over the vocabulary. The summation order
+can affect the last few digits of the loss.
+
 ## What to compare
 
 Use the same data, context, validation prefix and reduction when comparing

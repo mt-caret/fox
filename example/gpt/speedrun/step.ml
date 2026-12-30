@@ -268,6 +268,25 @@ module State = struct
   ;;
 end
 
+(* The decoder bounds its Float32 logits in [-15, 15]. Subtracting the target logit
+   instead of the row maximum keeps every exponential in [exp(-30), exp(30)]. The target
+   contributes exactly one. This avoids a reduction over the vocabulary and never
+   subtracts two nearly equal numbers after taking the logarithm. *)
+let%fox relative_loss
+  ~(targets : (Value.t[@shape [ batch; time ]]))
+  (logits : (Value.t[@shape [ batch; time; classes ]]))
+  : (Value.t[@shape []])
+  =
+  let dims = Value.dims logits in
+  let indices = Value.reshape targets ~dims:(Iarray.set dims 2 1) in
+  let selected = Value.take_along_axis logits ~dim:2 ~indices in
+  Value.sub logits (Value.broadcast selected ~dims)
+  |> Value.exp
+  |> Value.sum ~dims:(`Just [ 2 ])
+  |> Value.log
+  |> Value.mean
+;;
+
 let%fox evaluate
   ~(config : (Model.Config.t[@static]))
   (params : Model.t)
@@ -275,7 +294,34 @@ let%fox evaluate
   : (Value.t[@shape []])
   =
   let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
-  (Model.loss ~config [@fox]) params ~inputs ~targets
+  match config.online_loss with
+  | true -> (Model.loss ~config [@fox]) params ~inputs ~targets
+  | false ->
+    (Model.forward ~config [@fox]) params inputs |> (relative_loss [@fox]) ~targets
+;;
+
+let%expect_test "a capped row with either extreme as the target" =
+  let check logits ~target =
+    let logits =
+      Tensor.of_list2_exn Float32 [ logits ]
+      |> Tensor.reshape ~dims:[: 1; 1; List.length logits :]
+      |> Value.of_tensor
+    in
+    let targets =
+      Tensor.indices [: target :] |> Tensor.reshape ~dims:[: 1; 1 :] |> Value.of_tensor
+    in
+    let show value = Value.to_float_exn value |> Float.round_decimal ~decimal_digits:6 in
+    let score loss = Fox.jit ~result:`Host loss ~targets logits |> show in
+    let reference = score (Fox_loss.Sparse.cross_entropy ()) in
+    let relative = score relative_loss in
+    print_s [%message (reference : float) (relative : float)]
+  in
+  check [ -15.s; 15.s ] ~target:0;
+  [%expect {| ((reference 30) (relative 30)) |}];
+  check [ -15.s; 15.s ] ~target:1;
+  [%expect {| ((reference 0) (relative 0)) |}];
+  check [ 15.s; 15.s; -15.s ] ~target:1;
+  [%expect {| ((reference 0.693147) (relative 0.693147)) |}]
 ;;
 
 module Batch = struct
