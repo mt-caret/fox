@@ -82,6 +82,38 @@ module Make_with_betas (Params : Treeable.S) (_ : Betas) : sig
     -> gradients:(Params.t[@fox.spec params_spec])
     -> (State.t[@fox.spec state_spec])
     -> (State.t[@fox.spec state_spec])
+
+  (** Replicate the weights but distribute both Adam moments over the global replica axis.
+      Use the same replica count until [gather] restores a full state. *)
+  module Sharded : sig
+    (** Split a full host state before upload. Each replica gets one contiguous piece of
+        each moment, zero-padded for uneven lengths. *)
+    val of_state : replica:int -> replicas:int -> State.t -> State.t
+
+    (** Reconstruct a full host state for a portable checkpoint. Call this on all
+        processes with one shard per local device. Only process zero receives [Some]. A
+        single process assembles all pieces on the host. Distributed workers gather one
+        moment leaf at a time, releasing its device buffers before the next one. Reuse
+        [let save = gather ~client] across checkpoints to share compiled collectives. *)
+    val gather : client:Openxla.Client.t -> State.t iarray -> State.t option
+
+    (** Supply the local full-size gradients to each replica. This step averages gradients
+        with reduce-scatter, optionally clips the global mean by its combined L2 norm,
+        updates each shard and gathers the new weights. [decay_if] sees the original
+        parameter shapes. *)
+    val%fox adamw
+      :  ?max_norm:(float[@static])
+      -> ?decay_if:((Shape.t -> bool)[@static])
+      -> ?eps:(float[@static])
+      -> weight_decay:(float[@static])
+      -> (unit[@static])
+      -> learning_rate:(Value.t[@shape []])
+      -> corrections:
+           (first_moment:(Value.t[@shape []]) * second_moment:(Value.t[@shape []]))
+      -> gradients:(Params.t[@fox.spec params_spec])
+      -> (State.t[@fox.spec state_spec])
+      -> (State.t[@fox.spec state_spec])
+  end
 end
 
 (** Use [beta1=0.9] and [beta2=0.999]. *)
