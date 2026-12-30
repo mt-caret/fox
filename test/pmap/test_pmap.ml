@@ -514,3 +514,22 @@ let%expect_test "all_gather and psum_scatter transpose one another under remat" 
      (tangent (Tensor 18 Float)))
     |}]
 ;;
+
+let%expect_test "a replica index needs a check only when the table has too few rows" =
+  let%fox row (table : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+    Value.gather table ~dim:0 ~indices:(Fox.Parallel.axis_index ())
+  in
+  let transfers = Transfers.create () in
+  let run = Fox.pmap ~client ~transfers row in
+  let result = run [: vector [ 2.; 3. ]; vector [ 5.; 7. ] :] in
+  print_s [%message "" ~downloads:(Transfers.downloaded_elements transfers : int)];
+  [%expect {| (downloads 0) |}];
+  show result;
+  [%expect {|
+    ((Tensor 2 Float)
+     (Tensor 7 Float))
+    |}];
+  Iarray.iter result ~f:Fox_jit.release;
+  require_does_raise (fun () -> run [: vector [ 1. ]; vector [ 2. ] :]);
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}]
+;;
