@@ -39,3 +39,15 @@ val%fox forward
   -> t
   -> (Value.t[@shape [ batch; time ]])
   -> (Value.t[@shape [ batch; time; vocabulary ]])
+
+(** Project onto selected rows of the tied classifier. [candidate_ids] determines the
+    order of the logits on the final axis. The input embeddings still use the complete
+    vocabulary. *)
+val%fox sampled_logits
+  :  config:(Config.t[@static])
+  -> bf16:(bool[@static])
+  -> ?key:(Value.t[@shape []])
+  -> candidate_ids:(Value.t[@shape [ classes ]])
+  -> t
+  -> (Value.t[@shape [ batch; time ]])
+  -> (Value.t[@shape [ batch; time; classes ]])
