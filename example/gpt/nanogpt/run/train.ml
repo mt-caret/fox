@@ -243,10 +243,10 @@ let train
       ~split
       ~step
   in
-  (* [Nano_data] constructs the alphabet or checks every sampled GPT-2 ID, including the
-     last target. The embedding and loss index the same vocabulary. All workers can
-     therefore omit a second, blocking collective check for every microbatch. *)
-  let check_indices = not distributed in
+  (* [Nano_data.batch] constructs the alphabet or checks every sampled GPT-2 ID, including
+     the final target. The embedding and loss use the same vocabulary. A second check
+     would copy and scan these windows again or wait for a device flag. *)
+  let check_indices = false in
   let evaluate = make_evaluate ~client ~config ~bf16 ~check_indices in
   let pending = Queue.create () in
   let submit loss ~f =
