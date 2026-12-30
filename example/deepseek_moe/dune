@@ -43,7 +43,9 @@
 (rule
  (alias runtest-gpu)
  (action
-  (run %{exe:train.exe} -cuda -bf16 -steps 64 -eval-iters 2 -check)))
+  (progn
+   (run %{exe:train.exe} -cuda -bf16 -steps 64 -eval-iters 2 -check)
+   (run %{exe:train.exe} -cuda -bf16 -ragged -steps 64 -eval-iters 2 -check))))
 
 (executable
  (name benchmark)

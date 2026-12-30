@@ -27,6 +27,10 @@ opam exec -- dune exec example/deepseek_moe/train.exe -- \
   -eval-interval 500 -eval-iters 16 -check
 ```
 
+Replace `-block-size 32` with `-ragged` to try the unpadded CUDA kernels.
+These require compute capability 8.0 or later. The default tiled path also
+works on CPU.
+
 Each step computes the loss, gradients, global norm clipping at one and
 AdamW update in one JIT call. Float32 parameters and moments stay on the
 device and are donated to the next step. `-bf16` uses Bfloat16 projections
@@ -100,6 +104,8 @@ bench=_build/default/example/deepseek_moe/benchmark.exe
 export XLA_FLAGS="--xla_gpu_enable_triton_gemm=false"
 "$bench" -cuda -bf16 -reference -mode compare -iterations 3
 "$bench" -cuda -bf16 -reference -mode layer -iterations 2
+"$bench" -cuda -bf16 -reference -ragged -mode compare -iterations 3
+"$bench" -cuda -bf16 -reference -ragged -mode layer -iterations 2
 ```
 
 `compare` runs just the router and routed experts. Both paths project
@@ -150,3 +156,19 @@ one copy of each projection matrix per block. The 255 blocks above need
 can reuse storage across these phases. This cost can outweigh the saved
 matrix products at small batch sizes and widths. Omit `-reference` and
 vary `-batch-size` and `-block-size` to test the tradeoff on the tiny model.
+
+### Unpadded CUDA projections
+
+With `-ragged`, routing still sorts by expert, but all 24,576 selected
+rows at the reference shape go straight into grouped matrix products.
+Fox computes a histogram of the expert IDs. Each count gives the length
+of one run of rows. When differentiating, a second grouped product with
+transposed matrices gives the input gradients. A sum of outer products
+within each run gives one weight gradient per expert, including a zero
+matrix for an unused expert.
+
+The experimental OpenXLA binding enables XLA's Triton ragged-dot fallback
+for these computations so a weight gradient unsupported by cuDNN can
+stay grouped. This is independent of the ordinary Triton GEMM flag above.
+In an optimized HLO dump, look for `ragged-dot` in the cuDNN or Triton
+fusions for all three products.

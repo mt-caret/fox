@@ -3,6 +3,25 @@ open! Fox_core
 module Moe = Fox_nn.Moe
 module Rotary = Fox_nn.Rotary
 
+module Routing = struct
+  type t =
+    | Tiled of int
+    | Ragged
+
+  let of_flags ~cuda ~ragged ~block_size ~default =
+    match ragged, cuda, block_size with
+    | false, _, _ -> Tiled (Option.value block_size ~default)
+    | true, false, _ -> invalid_arg "-ragged requires -cuda"
+    | true, true, Some _ -> invalid_arg "-ragged and -block-size are mutually exclusive"
+    | true, true, None -> Ragged
+  ;;
+
+  let block_size = function
+    | Tiled n -> n
+    | Ragged -> 1
+  ;;
+end
+
 module Config = struct
   type t =
     { vocabulary : int
@@ -192,13 +211,18 @@ module Dense = struct
 end
 
 let%fox project_experts
+  ~(routing : (Routing.t[@static]))
   ~(bf16 : (bool[@static]))
   ~(expert_ids : (Value.t[@shape [ blocks ]]))
   ~(weight : (Value.t[@shape [ experts; inputs; outputs ]]))
   (x : (Value.t[@shape [ blocks; rows; inputs ]]))
   : (Value.t[@shape [ blocks; rows; outputs ]])
   =
-  let linear = (Moe.linear [@fox]) ~expert_ids in
+  let linear =
+    match routing with
+    | Tiled _ -> (Moe.linear [@fox]) ~expert_ids
+    | Ragged -> (Moe.ragged_linear [@fox]) ~expert_ids
+  in
   match bf16 with
   | false -> linear ~weight x
   | true ->
@@ -208,7 +232,7 @@ let%fox project_experts
 
 let%fox routed
   ~(k : (int[@static]))
-  ~(block_size : (int[@static]))
+  ~(routing : (Routing.t[@static]))
   ~(bf16 : (bool[@static]))
   ~(router : (Value.t[@shape [ width; experts ]]))
   ~(down : (Value.t[@shape [ experts; middle; width ]]))
@@ -221,10 +245,11 @@ let%fox routed
   let ~weights, ~indices, ~balance =
     (project ~bf16:false [@fox]) ~weight:router x |> (Moe.top_k ~k [@fox])
   in
+  let block_size = Routing.block_size routing in
   let ~blocks, ~expert_ids, ~order =
     (Moe.dispatch ~experts ~block_size [@fox]) ~indices x
   in
-  let linear = (project_experts ~bf16 [@fox]) ~expert_ids in
+  let linear = (project_experts ~bf16 ~routing [@fox]) ~expert_ids in
   let output =
     linear ~weight:gate_up blocks
     |> (swiglu ~middle [@fox])
@@ -259,7 +284,7 @@ module Sparse = struct
 
   let%fox forward
     ~(config : (Config.t[@static]))
-    ~(block_size : (int[@static]))
+    ~(routing : (Routing.t[@static]))
     ~(bf16 : (bool[@static]))
     ~(positions : Rotary.t)
     ({ attention; shared; router; gate_up; down } : t)
@@ -272,7 +297,7 @@ module Sparse = struct
     (* Concatenating the two shared SwiGLU hidden axes makes their sum one dense FFN. *)
     let shared = (Dense.forward ~bf16 [@fox]) shared normalized in
     let ~output:routed, ~balance =
-      (routed ~k:config.experts_per_token ~block_size ~bf16 [@fox])
+      (routed ~k:config.experts_per_token ~routing ~bf16 [@fox])
         ~router
         ~down
         ~gate_up
@@ -327,7 +352,7 @@ let create ~config ~seed =
 
 let%fox forward
   ~(config : (Config.t[@static]))
-  ~(block_size : (int[@static]))
+  ~(routing : (Routing.t[@static]))
   ~(bf16 : (bool[@static]))
   ({ tokens; attention; dense; blocks; final_gain; head } : t)
   (ids : (Value.t[@shape [ batch; time ]]))
@@ -357,7 +382,7 @@ let%fox forward
     (Attention.forward ~heads:config.heads ~bf16 [@fox]) ~positions attention x
   in
   let output = Value.add residual ((Dense.forward ~bf16 [@fox]) dense normalized) in
-  let block = (Sparse.forward ~config ~block_size ~bf16 [@fox]) ~positions in
+  let block = (Sparse.forward ~config ~routing ~bf16 [@fox]) ~positions in
   let ~output, ~balance =
     Iarray.fold
       blocks
@@ -375,14 +400,14 @@ let%fox forward
 
 let%fox loss
   ~(config : (Config.t[@static]))
-  ~(block_size : (int[@static]))
+  ~(routing : (Routing.t[@static]))
   ~(bf16 : (bool[@static]))
   ~(targets : (Value.t[@shape [ batch; time ]]))
   (model : t)
   (ids : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape []])
   =
-  let ~logits, ~balance = (forward ~config ~block_size ~bf16 [@fox]) model ids in
+  let ~logits, ~balance = (forward ~config ~routing ~bf16 [@fox]) model ids in
   let language = (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits in
   Value.add language (Value.scale balance 0.001)
 ;;

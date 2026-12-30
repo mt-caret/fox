@@ -41,7 +41,7 @@ let ids xs =
 ;;
 
 let%expect_test "later tokens can change routing without affecting earlier predictions" =
-  let forward = Model.forward ~config ~block_size:3 ~bf16:false in
+  let forward = Model.forward ~config ~routing:(Model.Routing.Tiled 3) ~bf16:false in
   let predict = Fox.jit ~result:`Host forward in
   let show values =
     let ids = ids values in

@@ -95,14 +95,14 @@ let%fox routed
   ~(dense : (bool[@static]))
   ~(k : (int[@static]))
   ~(bf16 : (bool[@static]))
-  ~(block_size : (int[@static]))
+  ~(routing : (Model.Routing.t[@static]))
   ({ router; down; gate_up; x } as params : Routed.t)
   : (Value.t[@shape []])
   =
   let ~output, ~balance =
     match dense with
     | true -> (Routed.dense ~k ~bf16 [@fox]) params
-    | false -> (Model.routed ~k ~bf16 ~block_size [@fox]) ~router ~down ~gate_up x
+    | false -> (Model.routed ~k ~bf16 ~routing [@fox]) ~router ~down ~gate_up x
   in
   (objective [@fox]) ~output ~balance
 ;;
@@ -110,7 +110,7 @@ let%fox routed
 let%fox layer
   ~(config : (Model.Config.t[@static]))
   ~(bf16 : (bool[@static]))
-  ~(block_size : (int[@static]))
+  ~(routing : (Model.Routing.t[@static]))
   ({ block; x } : Layer.t)
   : (Value.t[@shape []])
   =
@@ -118,7 +118,7 @@ let%fox layer
     Fox_nn.Rotary.create ~time:(Value.dims x).:(1) ~depth:(config.width / config.heads) ()
   in
   let ~output, ~balance =
-    (Model.Sparse.forward ~config ~bf16 ~block_size [@fox]) ~positions block x
+    (Model.Sparse.forward ~config ~bf16 ~routing [@fox]) ~positions block x
   in
   (objective [@fox]) ~output ~balance
 ;;
@@ -219,6 +219,7 @@ let run
   ~batch_size
   ~time
   ~block_size
+  ~ragged
   ~iterations
   ~skewed
   =
@@ -229,11 +230,19 @@ let run
   in
   let batch_size = Option.value batch_size ~default:(if reference then 1 else 128) in
   let time = Option.value time ~default:config.context in
-  let block_size = Option.value block_size ~default:(if reference then 128 else 64) in
+  let routing =
+    Model.Routing.of_flags
+      ~cuda
+      ~ragged
+      ~block_size
+      ~default:(if reference then 128 else 64)
+  in
+  let block_size = Model.Routing.block_size routing in
   if List.exists [ batch_size; time; block_size; iterations ] ~f:(fun n -> n <= 0)
      || time > config.context
   then invalid_arg "Expected positive counts and time within the configured context";
   (match mode with
+   | `Dense when ragged -> invalid_arg "-ragged requires a sparse path"
    | `Layer when skewed -> invalid_arg "-skewed applies only to isolated routed paths"
    | `Layer | `Sparse | `Dense | `Compare -> ());
   let client =
@@ -247,11 +256,10 @@ let run
   let k = config.experts_per_token in
   let tokens = batch_size * time in
   let experts = config.routed_experts in
-  let blocks = ((tokens * k) + (experts * (block_size - 1))) / block_size in
-  let elements = blocks * 3 * config.width * config.expert_width in
-  let gathered = elements * if bf16 then 2 else 4 in
   printf
-    "%s batch=%d time=%d width=%d expert_width=%d k=%d experts=%d bf16=%b skewed=%b\n%!"
+    "%s batch=%d time=%d width=%d expert_width=%d k=%d experts=%d bf16=%b skewed=%b \
+     ragged=%b\n\
+     %!"
     (Openxla.Client.device_kind client)
     batch_size
     time
@@ -260,15 +268,28 @@ let run
     k
     experts
     bf16
-    skewed;
-  printf
-    "dense_rows=%d sparse_rows=%d tiles=%d rows_per_tile=%d sparse_weight_tiles_mib=%.2f\n\
-     %!"
-    (tokens * experts)
-    (blocks * block_size)
-    blocks
-    block_size
-    (Float.of_int gathered /. 1048576.);
+    skewed
+    ragged;
+  (match routing with
+   | Ragged ->
+     printf
+       "dense_rows=%d sparse_rows=%d groups=%d sparse_weight_tiles_mib=0\n%!"
+       (tokens * experts)
+       (tokens * k)
+       experts
+   | Tiled block_size ->
+     let blocks = ((tokens * k) + (experts * (block_size - 1))) / block_size in
+     let elements = blocks * 3 * config.width * config.expert_width in
+     let gathered = elements * if bf16 then 2 else 4 in
+     printf
+       "dense_rows=%d sparse_rows=%d tiles=%d rows_per_tile=%d \
+        sparse_weight_tiles_mib=%.2f\n\
+        %!"
+       (tokens * experts)
+       (blocks * block_size)
+       blocks
+       block_size
+       (Float.of_int gathered /. 1048576.));
   let x =
     Fox_random.normal
       ~type_:Float32
@@ -284,15 +305,15 @@ let run
     Exn.protect
       ~finally:(fun () -> release (module Layer) input)
       ~f:(fun () ->
-        let fn = layer ~config ~bf16 ~block_size in
+        let fn = layer ~config ~bf16 ~routing in
         ignore (measure (module Layer) ~name:"layer" ~client ~iterations ~fn input))
   | (`Compare | `Dense | `Sparse) as mode ->
     let input =
       Routed.create config ~x ~skewed |> Gpt.Device_state.upload (module Routed) ~client
     in
     let run ~dense =
-      let name = if dense then "dense" else "sparse" in
-      let fn = routed ~dense ~k ~bf16 ~block_size in
+      let name = if dense then "dense" else if ragged then "ragged" else "sparse" in
+      let fn = routed ~dense ~k ~bf16 ~routing in
       measure (module Routed) ~name ~client ~iterations ~fn input
     in
     Exn.protect
@@ -345,6 +366,7 @@ let command =
       ~doc:"MODE compare (default), sparse, dense or layer"
   and batch_size = flag "-batch-size" (optional int) ~doc:"N Sequences per call"
   and time = flag "-time" (optional int) ~doc:"N Tokens per sequence"
+  and ragged = flag "-ragged" no_arg ~doc:" Use unpadded CUDA grouped products"
   and block_size = flag "-block-size" (optional int) ~doc:"N Routed rows per matrix"
   and skewed = flag "-skewed" no_arg ~doc:" Route every token to the same experts"
   and iterations =
@@ -360,6 +382,7 @@ let command =
       ~batch_size
       ~time
       ~block_size
+      ~ragged
       ~iterations
       ~skewed
 ;;
