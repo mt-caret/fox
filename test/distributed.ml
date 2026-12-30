@@ -1,3 +1,4 @@
+module Process = Unix
 open! Core
 open! Ox
 open! Expect_test_helpers_core
@@ -42,9 +43,17 @@ let%expect_test "a local client has rank zero and needs no shutdown" =
   [%expect {| ("Client.process_index client" 0) |}]
 ;;
 
-let launch args =
+let launch ?(visible = "7,3") args =
+  (* A surviving descendant would keep the pipe open and print "escaped". *)
+  let output =
+    Process.open_process_in
+      ("CUDA_VISIBLE_DEVICES=" ^ visible ^ " ../bin/openxla_run.exe " ^ args)
+  in
+  print_string (In_channel.input_all output);
   let status =
-    Stdlib.Sys.command ("CUDA_VISIBLE_DEVICES=7,3 ../bin/openxla_run.exe " ^ args)
+    match Process.close_process_in output with
+    | WEXITED status -> status
+    | WSIGNALED _ | WSTOPPED _ -> failwith "Launcher interrupted"
   in
   print_s [%message (status : int)]
 ;;
@@ -60,19 +69,30 @@ let%expect_test "the launcher remaps visible GPUs and propagates worker failures
   launch {|--devices 0,0 -- true|};
   [%expect
     {|
-    openxla-run: Duplicate GPU ordinal
+    openxla-run: Workers must use distinct GPUs
+    openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    (status 2)
+    |}];
+  launch ~visible:"7,7" {|--devices 0,1 -- true|};
+  [%expect
+    {|
+    openxla-run: Workers must use distinct GPUs
     openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
     (status 2)
     |}];
   launch
-    {|--devices 0,1 --timeout-seconds 5 -- sh -c 'if [ "$OPENXLA_PROCESS_ID" = 1 ]; then exit 19; else exec sleep 60; fi'|};
+    {|--devices 0,1 --timeout-seconds 5 -- sh -c '
+        (sleep 2; echo escaped) &
+        if [ "$OPENXLA_PROCESS_ID" = 1 ]; then exit 19; else wait; fi'|};
   [%expect {|
     openxla-run: process 1 exited with status 19
     (status 19)
     |}];
-  launch {|--devices 0,1 --timeout-seconds 1 -- sleep 60|};
+  launch {|--devices 0,1 --timeout-seconds 1 -- sh -c '(sleep 2; echo escaped) & wait'|};
   [%expect {|
     openxla-run: job timed out
     (status 124)
-    |}]
+    |}];
+  launch {|--devices 0 -- sh -c 'kill -HUP "$PPID"; sleep 2; echo escaped'|};
+  [%expect {| (status 1) |}]
 ;;
