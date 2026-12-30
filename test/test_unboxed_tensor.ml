@@ -4,6 +4,33 @@ open! Fox_core
 open! Expect_test_helpers_core
 module T = Tensor.Typed
 
+let%expect_test "choose each row once, including when there are no columns" =
+  let make ~columns =
+    let rows = Queue.create () in
+    let t =
+      T.I64.init_rows ~rows:2 ~columns ~f:(fun ~row ->
+        Queue.enqueue rows row;
+        fun ~column -> I64.of_int ((10 * row) + column))
+    in
+    print_s [%message (Queue.to_list rows : int list) (T.dims t : int iarray)];
+    t
+  in
+  let t = make ~columns:3 in
+  print_s [%sexp (t : int64 T.t)];
+  [%expect
+    {|
+    (("Queue.to_list rows" (0 1))
+     ("T.dims t"           (2 3)))
+    ((0  1  2)
+     (10 11 12))
+    |}];
+  ignore (make ~columns:0 : int64 T.t);
+  [%expect {|
+    (("Queue.to_list rows" (0 1))
+     ("T.dims t"           (2 0)))
+    |}]
+;;
+
 let%expect_test "boxed and unboxed access share storage at every rank" =
   let x = Float32.one_ulp `Up 1.0s in
   print_endline "(rank boxed unboxed filled)";
