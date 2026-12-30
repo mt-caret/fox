@@ -11,6 +11,7 @@ val create : width:int -> residuals:int -> Splittable_random.t -> t
 val%fox forward
   :  heads:(int[@static])
   -> bf16:(bool[@static])
+  -> fused_attention:(bool[@static])
   -> rotary:Fox_nn.Rotary.t
   -> t
   -> (Value.t[@shape [ batch; time; width ]])

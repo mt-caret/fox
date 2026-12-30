@@ -21,6 +21,7 @@ module Config = struct
     ; block : int
     ; target : float
     ; bf16 : bool
+    ; fused_attention : bool
     }
   [@@deriving sexp_of]
 
@@ -36,6 +37,19 @@ module Config = struct
     ; block = 256
     ; target = 6.
     ; bf16 = false
+    ; fused_attention = false
+    }
+  ;;
+
+  let medium =
+    { large with
+      outer_width = 256
+    ; outer_layers = 2
+    ; width = 384
+    ; layers = 10
+    ; heads = 6
+    ; state = 32
+    ; block = 128
     }
   ;;
 
@@ -76,10 +90,12 @@ module Config = struct
      ; depth
      ; block
      ; target
-     ; bf16 = _
+     ; bf16
+     ; fused_attention
      } as config)
     =
-    let valid_heads width = heads > 0 && width % heads = 0 && width / heads % 4 = 0 in
+    let valid_depth d = d > 0 && (d % if fused_attention then 8 else 4) = 0 in
+    let valid_heads = heads > 0 && width % heads = 0 && valid_depth (width / heads) in
     let hierarchical =
       outer_width > 0
       && outer_width < width
@@ -91,9 +107,12 @@ module Config = struct
       | Flat -> true
       | Hnet ->
         hierarchical && state > 0 && depth > 0 && 2 * outer_width % depth = 0 && block > 0
-      | Transformer_outer -> hierarchical && valid_heads outer_width
+      | Transformer_outer -> hierarchical && valid_depth depth && outer_width % depth = 0
     in
-    if width <= 0 || layers <= 0 || not (valid_heads width && valid_outer)
+    if width <= 0
+       || layers <= 0
+       || (not (valid_heads && valid_outer))
+       || (fused_attention && not bf16)
     then raise_s [%message "Invalid H-Net configuration" (config : t)]
   ;;
 end
@@ -126,7 +145,7 @@ module Stack = struct
     (x : (Value.t[@shape [ batch; time; width ]]))
     : (Value.t[@shape [ batch; time; width ]])
     =
-    let { Config.bf16; heads; block; _ } = config in
+    let { Config.bf16; fused_attention; heads; block; _ } = config in
     let x =
       Iarray.fold mixers ~init:x ~f:(fun x m -> (Mamba2.forward ~bf16 ~block [@fox]) m x)
     in
@@ -135,11 +154,14 @@ module Stack = struct
       then x
       else (
         let dims = Value.dims x in
+        let heads =
+          if dims.:(2) = config.width then heads else dims.:(2) / config.depth
+        in
         let rotary =
           Fox_nn.Rotary.create ~time:dims.:(1) ~depth:(dims.:(2) / heads / 2) ()
         in
         Iarray.fold blocks ~init:x ~f:(fun x layer ->
-          (Transformer.forward ~bf16 ~heads [@fox]) ~rotary layer x))
+          (Transformer.forward ~bf16 ~heads ~fused_attention [@fox]) ~rotary layer x))
     in
     (Layers.norm [@fox]) ~weight:gain x
   ;;

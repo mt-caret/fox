@@ -24,6 +24,7 @@ module Config : sig
     ; block : int
     ; target : float
     ; bf16 : bool
+    ; fused_attention : bool
     }
   [@@deriving sexp_of]
 
@@ -32,8 +33,9 @@ module Config : sig
   val large : t
 
   (** Smaller configurations with the same 2:3 outer-to-inner width ratio. *)
-  val small : t
+  val medium : t
 
+  val small : t
   val tiny : t
 end
 

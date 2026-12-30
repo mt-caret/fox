@@ -26,6 +26,7 @@ let create ~width ~residuals rng =
 let%fox forward
   ~(heads : (int[@static]))
   ~(bf16 : (bool[@static]))
+  ~(fused_attention : (bool[@static]))
   ~(rotary : Fox_nn.Rotary.t)
   ({ attention_gain; qkv; project; mlp_gain; up; down } : t)
   (x : (Value.t[@shape [ batch; time; width ]]))
@@ -52,16 +53,30 @@ let%fox forward
     let left = (Fox_nn.Rotary.apply ~layout:`Split_half [@fox]) rotary left in
     Value.concat [ left; right ] ~dim:3
   in
-  let attended =
-    (Fox_nn.scaled_dot_product_attention ~causal:true ~precision:`Highest () [@fox])
-      ~query:(rotate (head 0))
-      ~key:(rotate (head 1))
-      ~value:(head 2)
-    |> Value.permute ~axes:[: 0; 2; 1; 3 :]
-    |> Value.reshape ~dims
-    |> linear ~weight:project
-    |> Value.add x
+  let query = rotate (head 0) in
+  let key = rotate (head 1) in
+  let value = head 2 in
+  let attention =
+    (* cuDNN needs at least two positions for the pullback. *)
+    if fused_attention && time >= 2
+    then (
+      let pack x =
+        Value.permute x ~axes:[: 0; 2; 1; 3 :]
+        |> Value.reshape ~dims:[: batch; time; 1; heads; depth :]
+      in
+      let packed = Value.concat [ pack query; pack key; pack value ] ~dim:2 in
+      let attended =
+        (Fox_nn.fused_causal_attention ~dropout:0. [@fox]) (Value.cast packed Bfloat16)
+      in
+      Value.cast attended Float32)
+    else
+      (Fox_nn.scaled_dot_product_attention ~causal:true ~precision:`Highest () [@fox])
+        ~query
+        ~key
+        ~value
+      |> Value.permute ~axes:[: 0; 2; 1; 3 :]
   in
+  let attended = Value.reshape attention ~dims |> linear ~weight:project |> Value.add x in
   let hidden = (Value.dims down).:(0) in
   let both = norm ~weight:mlp_gain attended |> linear ~weight:up in
   let gate = Value.slice both ~dim:2 ~start:0 ~stop:hidden |> Value.silu in
