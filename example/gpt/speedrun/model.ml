@@ -3,6 +3,12 @@ open! Ox
 open! Fox_core
 
 module Config = struct
+  type fp8 =
+    | Disabled
+    | Straight_through
+    | Round_gradients of { scale : float }
+  [@@deriving sexp_of]
+
   type t =
     { width : int
     ; depth : int
@@ -11,6 +17,8 @@ module Config = struct
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool
+    ; fp8_head : fp8
+    ; fp8_mlp : fp8
     }
   [@@deriving sexp_of]
 
@@ -22,6 +30,8 @@ module Config = struct
     ; fused = true
     ; bf16 = true
     ; online_loss = true
+    ; fp8_head = Disabled
+    ; fp8_mlp = Disabled
     }
   ;;
 
@@ -33,10 +43,20 @@ module Config = struct
     ; fused = false
     ; bf16 = false
     ; online_loss = false
+    ; fp8_head = Disabled
+    ; fp8_mlp = Disabled
     }
   ;;
 
-  let validate ({ width; depth; vocabulary; layers; fused; bf16; online_loss } as t) =
+  let enabled = function
+    | Disabled -> false
+    | Straight_through | Round_gradients _ -> true
+  ;;
+
+  let validate
+    ({ width; depth; vocabulary; layers; fused; bf16; online_loss; fp8_head; fp8_mlp } as
+     t)
+    =
     if depth < 8
        || depth % 4 <> 0
        || width <= 0
@@ -45,7 +65,7 @@ module Config = struct
        || vocabulary <= 0
        || layers <= 0
        || layers > Int.max_value / 4
-       || ((fused || online_loss) && not bf16)
+       || ((fused || online_loss || enabled fp8_head || enabled fp8_mlp) && not bf16)
     then raise_s [%message "Invalid speedrun architecture" (t : t)]
   ;;
 end
@@ -96,6 +116,8 @@ let create ~(config : Config.t) ~seed ~bias =
       ; fused = _
       ; bf16 = _
       ; online_loss = _
+      ; fp8_head = _
+      ; fp8_mlp = _
       }
     =
     config
@@ -152,6 +174,9 @@ let%fox round_activation ~(bf16 : (bool[@static])) (x : (Value.t[@shape dims]))
 
 let%fox linear
   ~(bf16 : (bool[@static]))
+  ?(fp8 : (Config.fp8[@static]) = Disabled)
+  ?(input_scale : (float[@static]) = 8.)
+  (() : (unit[@static]))
   ?(bias : (Value.t[@shape [ outputs ]]) option)
   ~(weight : (Value.t[@shape [ outputs; inputs ]]))
   (x : (Value.t[@shape [ batch; time; inputs ]]))
@@ -160,7 +185,14 @@ let%fox linear
   let round = round_activation ~bf16 [@fox] in
   let weight = Value.transpose (round weight) in
   let bias = Option.map bias ~f:round in
-  (Fox_nn.linear ~precision:`Highest () [@fox]) ?bias ~weight (round x)
+  let layer =
+    match fp8 with
+    | Disabled -> Fox_nn.linear ~precision:`Highest ()
+    | Straight_through -> Fox_nn.fp8_linear ~input_scale ~weight_scale:512. ()
+    | Round_gradients { scale } ->
+      Fox_nn.fp8_linear ~input_scale ~weight_scale:512. ~gradient_scale:scale ()
+  in
+  (layer [@fox]) ?bias ~weight (round x)
 ;;
 
 let%fox attention
@@ -171,7 +203,17 @@ let%fox attention
   (qkv : (Value.t[@shape [ batch; time; 3 * width ]]))
   : (Value.t[@shape [ batch; time; width ]])
   =
-  let { Config.depth; width; layers = _; vocabulary = _; fused; bf16; online_loss = _ } =
+  let { Config.depth
+      ; width
+      ; layers = _
+      ; vocabulary = _
+      ; fused
+      ; bf16
+      ; online_loss = _
+      ; fp8_head = _
+      ; fp8_mlp = _
+      }
+    =
     config
   in
   let heads = width / depth in
@@ -213,7 +255,7 @@ let%fox attention
       |> round
   in
   Value.reshape y ~dims:[: batch; time; width :]
-  |> (linear ~bf16 [@fox]) ?bias ~weight:project
+  |> (linear ~bf16 () [@fox]) ?bias ~weight:project
 ;;
 
 let%fox features
@@ -226,12 +268,25 @@ let%fox features
   : (Value.t[@shape [ batch; time; width ]])
   =
   Config.validate config;
-  let { Config.width; depth; vocabulary = _; layers; fused = _; bf16; online_loss = _ } =
+  let { Config.width
+      ; depth
+      ; vocabulary = _
+      ; layers
+      ; fused = _
+      ; bf16
+      ; online_loss = _
+      ; fp8_head = _
+      ; fp8_mlp
+      }
+    =
     config
   in
   let time = (Value.dims ids).:(1) in
   let positions = positions ~time ~depth in
-  let linear = linear ~bf16 [@fox] in
+  let expand_layer = linear ~bf16 ~fp8:fp8_mlp () in
+  (* Squared ReLU has a wider dynamic range than normalized features. *)
+  let contract_layer = linear ~bf16 ~fp8:fp8_mlp ~input_scale:2. () in
+  let linear = linear ~bf16 () [@fox] in
   let round = round_activation ~bf16 [@fox] in
   let slice ?(length = 1) x ~start ~dims =
     Value.slice x ~dim:0 ~start ~stop:(start + length) |> Value.reshape ~dims
@@ -270,9 +325,11 @@ let%fox features
     in
     let x = Value.add x attended in
     let h =
-      norm ((2 * i) + 2) x |> linear ?bias:up_bias ~weight:expand |> (Fox_nn.relu [@fox])
+      norm ((2 * i) + 2) x
+      |> (expand_layer [@fox]) ?bias:up_bias ~weight:expand
+      |> (Fox_nn.relu [@fox])
     in
-    Value.add x (linear ?bias:down_bias ~weight:contract (Value.mul h h))
+    Value.add x ((contract_layer [@fox]) ?bias:down_bias ~weight:contract (Value.mul h h))
   in
   let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> norm 0 in
   List.fold (List.range 0 layers) ~init:initial ~f:(fun x i -> block i x)
@@ -334,7 +391,11 @@ let%fox forward
   =
   let x = (features ~config [@fox]) params inputs in
   let bias = Option.map params.auxiliary.bias ~f:(fun b -> b.head) in
-  (linear ~bf16:config.bf16 [@fox]) ?bias ~weight:params.auxiliary.head x |> (cap [@fox])
+  (linear ~bf16:config.bf16 ~fp8:config.fp8_head () [@fox])
+    ?bias
+    ~weight:params.auxiliary.head
+    x
+  |> (cap [@fox])
 ;;
 
 let%fox loss

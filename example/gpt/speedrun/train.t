@@ -40,3 +40,17 @@ Train biases for all projections, including the classifier.
   0 3.4657
   5 3.2230
   10 3.1096
+
+Train the classifier with straight-through gradients, then train both
+projection families with rounded cotangents on two replicas. Each run
+evaluates the learned weights with the ordinary Bfloat16 projections.
+
+  $ train 1 4 -optimizer normuon12 -record-rates -bias -fp8-head ste
+  0 3.4657
+  5 3.2232
+  10 3.1101
+
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-dscale 64
+  0 3.4657
+  5 3.2233
+  10 3.1099

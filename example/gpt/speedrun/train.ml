@@ -20,6 +20,9 @@ let mean_and_release values =
 let run
   ~tiny
   ~bias
+  ~fp8_head
+  ~fp8_mlp
+  ~fp8_dscale
   ~optimizer:optimizer_name
   ~record_rates
   ~cuda
@@ -81,6 +84,31 @@ let run
   let global_batch = product batch devices in
   let microbatch = product global_batch time in
   let tokens = product microbatch count in
+  (* The loss averages over positions and local accumulation. The device mean is applied
+     after the projection pullbacks. *)
+  let local_tokens = Float.of_int (tokens / devices) in
+  let precision ~scale : string option -> Model.Config.fp8 = function
+    | None -> Disabled
+    | Some "ste" -> Straight_through
+    | Some "full" -> Round_gradients { scale = scale *. local_tokens }
+    | Some _ -> invalid_arg "Expected ste or full for FP8 projections"
+  in
+  let gradient_scale = Option.value fp8_dscale ~default:64. in
+  if Option.is_some fp8_dscale && not ([%equal: string option] fp8_mlp (Some "full"))
+  then invalid_arg "-fp8-dscale requires -fp8-mlp full";
+  if not (Operators_intf.Fp8.valid_scale (gradient_scale *. local_tokens))
+  then invalid_arg "Expected a finite positive MLP gradient scale";
+  let config =
+    if Option.is_some fp8_head || Option.is_some fp8_mlp
+    then { config with bf16 = true }
+    else config
+  in
+  let training =
+    { config with
+      fp8_head = precision fp8_head ~scale:256.
+    ; fp8_mlp = precision fp8_mlp ~scale:gradient_scale
+    }
+  in
   let train_tokens = product steps tokens in
   let eval_tokens = product validation microbatch in
   if time = Int.max_value then invalid_arg "Window length overflows";
@@ -127,7 +155,8 @@ let run
   in
   printf
     "speedrun batch=%d accumulation=%d replicas=%d tokens_per_update=%d eval_tokens=%d \
-     steps=%d seed=%d optimizer=%s record_rates=%b bias=%b\n\
+     steps=%d seed=%d optimizer=%s record_rates=%b bias=%b fp8_head=%s fp8_mlp=%s \
+     dscale=%g\n\
      %!"
     batch
     count
@@ -138,7 +167,10 @@ let run
     seed
     optimizer_name
     record_rates
-    bias;
+    bias
+    (Option.value fp8_head ~default:"off")
+    (Option.value fp8_mlp ~default:"off")
+    gradient_scale;
   let state =
     let params = Model.create ~config ~seed ~bias in
     let init = Fox.pmap ~client (State.create ~optimizer) in
@@ -153,7 +185,7 @@ let run
       ~check_indices:false
       ~dispatch:`Async
       ~donate:State.leaves
-      (Step.accumulate ~config ~count)
+      (Step.accumulate ~config:training ~count)
   in
   let finish =
     Fox.pmap
@@ -241,6 +273,18 @@ let command =
          "-bias"
          no_arg
          ~doc:" Train biases for all linear layers, including the output"
+     and fp8_head =
+       flag "-fp8-head" (optional string) ~doc:"MODE ste or full for the classifier"
+     and fp8_mlp =
+       flag
+         "-fp8-mlp"
+         (optional string)
+         ~doc:"MODE ste or full for the feed-forward projections"
+     and fp8_dscale =
+       flag
+         "-fp8-dscale"
+         (optional float)
+         ~doc:"SCALE MLP output-gradient scale per token (default 64)"
      and optimizer =
        flag
          "-optimizer"
@@ -272,6 +316,9 @@ let command =
        run
          ~tiny
          ~bias
+         ~fp8_head
+         ~fp8_mlp
+         ~fp8_dscale
          ~optimizer
          ~record_rates
          ~cuda
