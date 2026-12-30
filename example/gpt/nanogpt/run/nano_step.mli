@@ -15,6 +15,16 @@ module State : sig
   include Treeable.S
 
   val params : t -> Network.t
+
+  (** Place a full host state once per local replica, optionally splitting the moments. *)
+  val upload : client:Openxla.Client.t -> shard_optimizer:bool -> t -> t iarray
+
+  (** All workers participate. Only process zero receives the full state. *)
+  val for_checkpoint
+    :  client:Openxla.Client.t
+    -> shard_optimizer:bool
+    -> t iarray
+    -> t option
 end
 
 val init : Network.t -> State.t
@@ -48,10 +58,12 @@ val make_evaluate
     update consumes the old states, returning their replacements and one global mean loss.
     [batch] draws one fresh window tensor per replica per microbatch. Replica numbers are
     global and start at zero. Microbatches count from one across updates. Run all updates
-    inside [f] so the gradient buffers can be released promptly. [check_indices] defaults
-    to true and has the same precondition as in [make_evaluate]. *)
+    inside [f] so the gradient buffers can be released promptly. [shard_optimizer]
+    defaults to false and must match [State.upload] and [State.for_checkpoint].
+    [check_indices] defaults to true and has the same precondition as in [make_evaluate]. *)
 val with_update
-  :  ?transfers:Fox_jit.Transfers.t
+  :  ?shard_optimizer:bool
+  -> ?transfers:Fox_jit.Transfers.t
   -> ?check_indices:bool
   -> preset:Preset.t
   -> client:Openxla.Client.t

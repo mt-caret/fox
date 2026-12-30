@@ -19,7 +19,26 @@ module Gpt2_opt =
       let beta2 = 0.95
     end)
 
-module State = Opt.State
+module State = struct
+  include Opt.State
+
+  let upload ~client ~shard_optimizer state =
+    if shard_optimizer
+    then (
+      let replicas = Openxla.Client.device_count client in
+      Fox_jit.device_put_sharded (module Opt.State) ~client (fun ~replica ->
+        Opt.Sharded.of_state state ~replica ~replicas))
+    else Fox_jit.device_put_replicated (module Opt.State) ~client state
+  ;;
+
+  let for_checkpoint ~client ~shard_optimizer =
+    if shard_optimizer
+    then Opt.Sharded.gather ~client
+    else
+      fun states ->
+      if Openxla.Client.process_index client = 0 then Some states.:(0) else None
+  ;;
+end
 
 let init = Opt.init
 let state_spec = Fox.Spec.tree (module State)
@@ -116,10 +135,12 @@ module Accumulator = struct
 
   let leaves t = tree_of_t t |> Value_tree.flatten
 
-  (* Average the whole update once, before clipping and computing Adam's moments. The
-     collective is the identity on a single device. *)
-  let%fox global_mean (t : t) : t =
-    tree_of_t t |> Value_tree.map ~f:Fox.Parallel.pmean |> t_of_tree
+  (* Sharded AdamW averages each gradient with reduce-scatter during the update.
+     Replicated AdamW needs the full mean here. Both report the same global loss. *)
+  let%fox synchronize ~(shard_optimizer : (bool[@static])) (t : t) : t =
+    if shard_optimizer
+    then { t with loss = Fox.Parallel.pmean t.loss }
+    else tree_of_t t |> Value_tree.map ~f:Fox.Parallel.pmean |> t_of_tree
   ;;
 
   let%fox zeros (weights : Network.t) : t =
@@ -166,19 +187,26 @@ let%fox differentiate
 ;;
 
 let%fox apply
+  ~(shard_optimizer : (bool[@static]))
   ~(preset : (Preset.t[@static]))
   (state : (State.t[@fox.spec state_spec]))
   (gradients : Network.t)
   ({ learning_rate; first_moment; second_moment } : Schedule.t)
   : (State.t[@fox.spec state_spec])
   =
-  let gradients = (Opt.clip_by_global_norm ~max_norm:1. [@fox]) gradients in
+  let gradients =
+    if shard_optimizer
+    then gradients
+    else (Opt.clip_by_global_norm ~max_norm:1. [@fox]) gradients
+  in
   let decay_if (shape : Shape.t) = Iarray.length shape.dims >= 2 in
   let corrections = ~first_moment, ~second_moment in
   let adamw =
-    match preset with
-    | Shakespeare -> Opt.adamw
-    | Gpt2 -> Gpt2_opt.adamw
+    match preset, shard_optimizer with
+    | Shakespeare, false -> Opt.adamw
+    | Gpt2, false -> Gpt2_opt.adamw
+    | Shakespeare, true -> Opt.Sharded.adamw ~max_norm:1.
+    | Gpt2, true -> Gpt2_opt.Sharded.adamw ~max_norm:1.
   in
   (adamw ~decay_if ~weight_decay:0.1 () [@fox])
     ~learning_rate
@@ -188,6 +216,7 @@ let%fox apply
 ;;
 
 let%fox update
+  ~(shard_optimizer : (bool[@static]))
   ~(preset : (Preset.t[@static]))
   ~(config : (Network.Config.t[@static]))
   ~(bf16 : (bool[@static]))
@@ -198,9 +227,9 @@ let%fox update
   =
   let { Accumulator.loss; gradients } =
     (differentiate ~config ~bf16 ~microbatches:1 [@fox]) weights batch
-    |> (Accumulator.global_mean [@fox])
+    |> (Accumulator.synchronize ~shard_optimizer [@fox])
   in
-  ~state:((apply ~preset [@fox]) state gradients schedule), ~loss
+  ~state:((apply ~preset ~shard_optimizer [@fox]) state gradients schedule), ~loss
 ;;
 
 let%fox accumulate
@@ -217,14 +246,17 @@ let%fox accumulate
 ;;
 
 let%fox finish
+  ~(shard_optimizer : (bool[@static]))
   ~(preset : (Preset.t[@static]))
   (state : (State.t[@fox.spec state_spec]))
   (local_sums : Accumulator.t)
   (schedule : Schedule.t)
   : state:(State.t[@fox.spec state_spec]) * next:Accumulator.t * loss:(Value.t[@shape []])
   =
-  let { Accumulator.loss; gradients } = (Accumulator.global_mean [@fox]) local_sums in
-  let state = (apply ~preset [@fox]) state gradients schedule in
+  let { Accumulator.loss; gradients } =
+    (Accumulator.synchronize ~shard_optimizer [@fox]) local_sums
+  in
+  let state = (apply ~preset ~shard_optimizer [@fox]) state gradients schedule in
   let next = (Accumulator.zeros [@fox]) gradients in
   ~state, ~next, ~loss
 ;;
@@ -328,6 +360,7 @@ let make_evaluate ~client ~config ~bf16 ~check_indices =
 ;;
 
 let with_update
+  ?(shard_optimizer = false)
   ?transfers
   ?check_indices
   ~preset
@@ -358,7 +391,7 @@ let with_update
         ?check_indices
         ~client
         ~donate:(fun (state, _, _) -> leaves state)
-        (update ~preset ~config ~bf16)
+        (update ~shard_optimizer ~preset ~config ~bf16)
     in
     f ~update:(fun states ~step ->
       let schedule = Schedule.create ~preset ~step in
@@ -384,7 +417,7 @@ let with_update
         ?transfers
         ~client
         ~donate:(fun (state, sums, _) -> leaves state @ Accumulator.leaves sums)
-        (finish ~preset)
+        (finish ~shard_optimizer ~preset)
     in
     let sums =
       ref
@@ -498,7 +531,11 @@ let%expect_test "one compiled AdamW update on a fixed window" =
     |> Tensor.reshape ~dims:[: 1; 5 :]
     |> Value.of_tensor
   in
-  let run = Fox.jit ~result:`Host (update ~preset:Shakespeare ~config ~bf16:false) in
+  let run =
+    Fox.jit
+      ~result:`Host
+      (update ~shard_optimizer:false ~preset:Shakespeare ~config ~bf16:false)
+  in
   let ~state, ~loss:before =
     run
       state
@@ -530,7 +567,7 @@ let%expect_test "accumulated updates agree with full batches including both Adam
   in
   let seed = 1337 in
   let initial = Network.create ~config ~seed |> init in
-  let run ~replicas ~microbatches =
+  let run ~shard_optimizer ~replicas ~microbatches =
     let client = Openxla.Client.cpus ~count:replicas in
     let batch ~batch_size ~step ~replica =
       Tensor.Typed.I64.init_flat ~dims:[: batch_size; 5 :] ~f:(fun i ->
@@ -538,10 +575,11 @@ let%expect_test "accumulated updates agree with full batches including both Adam
         I64.of_int ((j + (j / 4)) % 3))
       |> Value.of_typed_tensor
     in
-    let initial = Fox_jit.device_put_replicated (module State) ~client initial in
+    let initial = State.upload ~client ~shard_optimizer initial in
     let transfers = Fox_jit.Transfers.create () in
     let final, losses =
       with_update
+        ~shard_optimizer
         ~preset:Shakespeare
         ~transfers
         ~client
@@ -567,47 +605,76 @@ let%expect_test "accumulated updates agree with full batches including both Adam
     Fox_jit.release loss;
     print_s
       [%message
-        (replicas : int)
+        (shard_optimizer : bool)
+          (replicas : int)
           (microbatches : int)
           (losses : float list)
           (evaluation : float)
           (uploads : int)
           (downloads : int)];
+    let final =
+      if shard_optimizer
+      then (
+        let full =
+          State.for_checkpoint ~client ~shard_optimizer final |> Option.value_exn
+        in
+        Iarray.iter final ~f:(fun state -> List.iter (leaves state) ~f:Fox_jit.release);
+        [: full :])
+      else final
+    in
     Iarray.map final ~f:(fun state ->
       List.map (leaves state) ~f:(fun value ->
         let tensor = Value.to_tensor_exn value in
         Fox_jit.release value;
         tensor))
   in
-  let full = run ~replicas:1 ~microbatches:1 in
+  let full = run ~shard_optimizer:false ~replicas:1 ~microbatches:1 in
   [%expect
     {|
-    ((replicas 1) (microbatches 1) (losses (1.12095 1.13831))
-     (evaluation 1.12072) (uploads 46) (downloads 2))
+    ((shard_optimizer false) (replicas 1) (microbatches 1)
+     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 46) (downloads 2))
     |}];
-  let check ~replicas ~microbatches =
-    Iarray.iter (run ~replicas ~microbatches) ~f:(fun shard ->
+  let check ~shard_optimizer ~replicas ~microbatches =
+    Iarray.iter (run ~shard_optimizer ~replicas ~microbatches) ~f:(fun shard ->
       List.iter2_exn full.:(0) shard ~f:(fun expected actual ->
         if not (Tensor.allclose expected actual)
         then raise_s [%message (expected : Tensor.t) (actual : Tensor.t)]))
   in
-  check ~replicas:1 ~microbatches:2;
+  check ~shard_optimizer:false ~replicas:1 ~microbatches:2;
   [%expect
     {|
-    ((replicas 1) (microbatches 2) (losses (1.12095 1.13831))
-     (evaluation 1.12072) (uploads 46) (downloads 2))
+    ((shard_optimizer false) (replicas 1) (microbatches 2)
+     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 46) (downloads 2))
     |}];
-  check ~replicas:2 ~microbatches:1;
+  check ~shard_optimizer:false ~replicas:2 ~microbatches:1;
   [%expect
     {|
-    ((replicas 2) (microbatches 1) (losses (1.12095 1.13831))
-     (evaluation 1.12072) (uploads 52) (downloads 2))
+    ((shard_optimizer false) (replicas 2) (microbatches 1)
+     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 52) (downloads 2))
     |}];
-  check ~replicas:2 ~microbatches:2;
+  check ~shard_optimizer:false ~replicas:2 ~microbatches:2;
   [%expect
     {|
-    ((replicas 2) (microbatches 2) (losses (1.12095 1.13831))
-     (evaluation 1.12072) (uploads 52) (downloads 2))
+    ((shard_optimizer false) (replicas 2) (microbatches 2)
+     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 52) (downloads 2))
+    |}];
+  check ~shard_optimizer:true ~replicas:1 ~microbatches:1;
+  [%expect
+    {|
+    ((shard_optimizer true) (replicas 1) (microbatches 1)
+     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 46) (downloads 2))
+    |}];
+  check ~shard_optimizer:true ~replicas:2 ~microbatches:1;
+  [%expect
+    {|
+    ((shard_optimizer true) (replicas 2) (microbatches 1)
+     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 52) (downloads 2))
+    |}];
+  check ~shard_optimizer:true ~replicas:2 ~microbatches:2;
+  [%expect
+    {|
+    ((shard_optimizer true) (replicas 2) (microbatches 2)
+     (losses (1.12095 1.13831)) (evaluation 1.12072) (uploads 52) (downloads 2))
     |}]
 ;;
 
