@@ -36,6 +36,7 @@ let train
   ~tokens
   ~layers
   ~time
+  ~batch_size
   ~seed
   ~steps
   ~epoch
@@ -49,6 +50,8 @@ let train
   let reference = Model.Config.deepseek_moe_16b in
   if layers < 2 || layers > reference.layers || time < 2 || time > reference.context
   then invalid_arg "Expected 2 to 28 layers and a sequence length from 2 to 4096";
+  if batch_size <= 0 || batch_size > Int.max_value / (time + 1)
+  then invalid_arg "Invalid batch size";
   if eval_interval <= 0
      || not (Float.is_finite learning_rate && Float.(learning_rate > 0.))
   then
@@ -61,20 +64,21 @@ let train
   let schedule =
     match epoch, steps with
     | true, Some _ -> invalid_arg "-steps and -epoch are mutually exclusive"
-    | true, None -> `Epoch (Corpus.epoch ~path:tokens ~config)
+    | true, None -> `Epoch (Corpus.epoch ~batch_size ~path:tokens ~config)
     | false, steps ->
       let steps = Option.value steps ~default:3 in
       if steps < 2 then invalid_arg "Expected at least two same-batch updates";
-      `Fixed (Corpus.first ~path:tokens ~config, steps)
+      `Fixed (Corpus.first ~batch_size ~path:tokens ~config, steps)
   in
   let client = Openxla.Client.gpu ~memory_fraction ~preallocate:true () in
   printf
-    "DeepSeekMoE %s layers=%d time=%d total=%d active=%d seed=%d lr=%g checkpoint=%b \
-     cache_experts=%b\n\
+    "DeepSeekMoE %s layers=%d time=%d batch=%d total=%d active=%d seed=%d lr=%g \
+     checkpoint=%b cache_experts=%b\n\
      %!"
     (Openxla.Client.device_kind client)
     layers
     time
+    batch_size
     total
     active
     seed
@@ -158,7 +162,7 @@ let train
              wall_s=%.4f\n\
              %!"
             step
-            (step * time)
+            (step * batch_size * time)
             ce
             !training_s
             !steady_s
@@ -166,7 +170,11 @@ let train
           if not (Float.is_finite ce) then failwith "Nonfinite validation loss";
           ce
         in
-        printf "training_windows=%d validation_windows=%d\n%!" steps count;
+        printf
+          "training_windows=%d validation_windows=%d updates=%d\n%!"
+          (steps * batch_size)
+          count
+          steps;
         let initial = score ~step:0 in
         Iarray.iteri training ~f:(fun i batch ->
           let step = i + 1 in
@@ -185,7 +193,9 @@ let command =
     flag "-tokens" (required string) ~doc:"PATH IDs, one per line"
   and layers =
     flag "-layers" (required int) ~doc:"N 28 for the full model, 2 for a rehearsal"
-  and time = flag "-time" (optional_with_default 4096 int) ~doc:"N Tokens per update"
+  and time = flag "-time" (optional_with_default 4096 int) ~doc:"N Tokens per window"
+  and batch_size =
+    flag "-batch-size" (optional_with_default 1 int) ~doc:"N Windows per update"
   and seed = flag "-seed" (optional_with_default 42 int) ~doc:"INT Initializer seed"
   and steps = flag "-steps" (optional int) ~doc:"N Same-batch updates (default 3)"
   and epoch =
@@ -215,6 +225,7 @@ let command =
       ~tokens
       ~layers
       ~time
+      ~batch_size
       ~seed
       ~steps
       ~epoch
