@@ -163,6 +163,7 @@ val%fox loss_and_peaks
   :  config:(Config.t[@static])
   -> ?post_steps:(Value.t[@shape [ layers ]])
   -> ?classes:(Value.t[@shape [ selected ]])
+  -> ?log_inverse:(Value.t[@shape [ selected ]])
   -> ?prediction:(Value.t[@shape [ 3 ]])
   -> t
   -> inputs:(Value.t[@shape [ batch; time ]])

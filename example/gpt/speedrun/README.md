@@ -278,11 +278,41 @@ distinct targets raises before dispatch. The 3,300 updates above have at
 most 14,015 distinct targets per microbatch. With 128 sequences the
 maximum rises to 19,544. Changing the data order can change both numbers.
 
-This changes the training objective. The selected logits use ordinary
+This changes the training objective. By default the selected logits use ordinary
 cross entropy without a sampling correction. A smaller loss during this
 phase is expected. Compare **full-vocabulary validation loss** at the
 same elapsed time. Validation always scores every class. The training
 timer includes sampling and compilation when the full classifier returns.
+
+### Estimating the partition
+
+Pass `-sampling corrected` to draw negatives uniformly without replacement
+and estimate the full partition. For a baseline using the same data, omit
+`-sampling corrected`.
+
+```sh
+dune exec example/gpt/speedrun/train.exe -- -cuda -batch 16 -accumulation 2 \
+  -architecture mixed -width 512 -bias -optimizer normuon12 -record-rates \
+  -fp8-head full -fp8-mlp full -fp8-lagged -mtp-schedule-steps 1122 \
+  -validation-f32 -validation 4 -steps 250 -schedule-steps 3300 -gap 25 \
+  -shards 1 -shard-local -seed 1337 -sampled-classes 6144 \
+  -sampled-updates 1122 -sampling corrected
+```
+
+The classifier always includes the P distinct targets. Of V total classes, the remaining
+V − P are eligible for the C − P open slots. Each sampled negative
+therefore represents (V − P) / (C − P) classes. Scale its contribution
+to the partition by that factor. All target weights remain one.
+
+The code adds the log weights **after** the smooth bound and uses a
+Float32 softmax. Averaged over the possible draws, the partition estimate
+equals the full partition. Taking its logarithm and differentiating can
+still introduce bias. A proper subsample needs at least one negative slot.
+The default policy retains the direct sparse CUDA loss. Compare full
+validation loss at equal time, including the cost of estimating the
+partition.
+
+### Staging class counts
 
 For several widths, replace `-sampled-classes` and `-sampled-updates` with
 one `-sampled-stage STEP,CLASSES` per stage. For example, the same run can

@@ -295,7 +295,59 @@ let check_weighted client ~classes ~choices =
   compare_result "weighted gradient" ~expected ~actual:gradient
 ;;
 
+(* These class offsets place the raw exponential sum outside Float32's range. The
+   resulting scores relative to [shift] are 0, -1, ..., -1, 1. The final label is repeated
+   to check the fused scatter in the last partial tile. *)
+let check_offsets client ~classes ~shift =
+  let last = classes - 1 in
+  let targets =
+    Tensor.of_list2_exn Int64 [ [ 0L; Int64.of_int last; Int64.of_int last ] ]
+    |> Value.of_tensor
+  in
+  let weights = Tensor.of_list2_exn Float32 [ [ 1.s; 1.s; 1.s ] ] |> Value.of_tensor in
+  let offsets =
+    Tensor.init Float32 ~dims:[: classes :] ~f:(fun i ->
+      let delta = if i.:(0) = 0 then -12. else if i.:(0) = last then 13. else -1. in
+      Float32.of_float (shift +. delta))
+    |> Value.of_tensor
+  in
+  let logits =
+    Tensor.init Bfloat16 ~dims:[: 1; classes :] ~f:(fun i ->
+      Bfloat16.of_float (if i.:(1) = 0 then 20. else if i.:(1) = last then -20. else 0.))
+    |> Value.of_tensor
+  in
+  let%fox objective (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+    let capped =
+      Value.cast (Value.For_backend.soft_cap x ~limit:15. ~part:`Value) Float32
+    in
+    let adjusted = Value.add capped (Value.broadcast offsets ~dims:(Value.dims x)) in
+    (Sparse.weighted_cross_entropy () [@fox]) ~targets ~weights adjusted
+  in
+  let ~value, ~gradient =
+    Fox.jit ~client ~result:`Host (Fox.grad_and_value objective) logits
+  in
+  let total = 1. +. Float.exp 1. +. (Float.of_int (classes - 2) *. Float.exp (-1.)) in
+  let expected = Value.of_float ~type_:Float32 ((3. *. Float.log total) -. 2.) in
+  compare_result "offset loss" ~expected ~actual:value;
+  let expected =
+    Tensor.init Bfloat16 ~dims:[: 1; classes :] ~f:(fun i ->
+      let ~score, ~count, ~slope =
+        if i.:(1) = 0
+        then ~score:0., ~count:1., ~slope:0.216
+        else if i.:(1) = last
+        then ~score:1., ~count:2., ~slope:0.216
+        else ~score:(-1.), ~count:0., ~slope:1.
+      in
+      let dy = Bfloat16.of_float ((3. *. Float.exp score /. total) -. count) in
+      Bfloat16.of_float (slope *. Bfloat16.to_float dy))
+    |> Value.of_tensor
+  in
+  compare_result "offset gradient" ~expected ~actual:gradient
+;;
+
 let run client =
+  check_offsets client ~classes:4099 ~shift:128.;
+  check_offsets client ~classes:5 ~shift:(-128.);
   check_weighted client ~classes:1 ~choices:2;
   check_weighted client ~classes:4099 ~choices:3;
   check_weighted client ~classes:5 ~choices:4;

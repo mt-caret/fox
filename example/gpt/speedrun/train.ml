@@ -49,6 +49,7 @@ let run
   ~record_rates
   ~shard_local
   ~validation_f32
+  ~sampling
   ~sampled_classes
   ~sampled_updates
   ~sampled_stages
@@ -116,6 +117,12 @@ let run
   let time = choose context ~small:8 ~reference:1024 in
   let steps = choose steps ~small:10 ~reference:3250 in
   let schedule_steps = Option.value schedule_steps ~default:steps in
+  let sampling : Gpt.Candidate_set.sampling =
+    match sampling with
+    | "rotating" -> Rotating
+    | "corrected" -> Corrected
+    | _ -> invalid_arg "Unknown negative sampling policy"
+  in
   let candidates =
     Step.Candidate_schedule.create
       ~vocabulary:config.vocabulary
@@ -381,6 +388,8 @@ let run
               |> Value.to_tensor_exn
               |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
               |> Step.Batch.stack
+                   ~sampling
+                   ~seed
                    ~step
                    ~copy_head
                    ~mtp_schedule_steps
@@ -505,6 +514,11 @@ let command =
        flag "-shard-local" no_arg ~doc:" Skip shard tails like modded-nanoGPT"
      and validation_f32 =
        flag "-validation-f32" no_arg ~doc:" Score bounded logits in Float32"
+     and sampling =
+       flag
+         "-sampling"
+         (optional_with_default "rotating" string)
+         ~doc:"POLICY rotating (default) or corrected"
      and sampled_classes =
        flag
          "-sampled-classes"
@@ -566,6 +580,7 @@ let command =
          ~record_rates
          ~shard_local
          ~validation_f32
+         ~sampling
          ~sampled_classes
          ~sampled_updates
          ~sampled_stages

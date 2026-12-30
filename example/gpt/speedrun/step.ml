@@ -346,6 +346,8 @@ module Batch = struct
     { windows : Value.t [@shape [ batch; window ]]
     ; prediction :
         (Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Const 3 ])])
+    ; log_inverse :
+        (Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Var "classes" ])])
     ; candidates :
         (Candidate_set.t option
         [@fox.spec Fox.Spec.option (Fox.Spec.tree (module Candidate_set))])
@@ -353,6 +355,8 @@ module Batch = struct
   [@@deriving fox]
 
   let stack
+    ~sampling
+    ~seed
     ~step
     ~copy_head
     ~mtp_schedule_steps
@@ -368,41 +372,44 @@ module Batch = struct
       Option.map mtp_schedule_steps ~f:(fun steps ->
         Prediction.schedule ~step ~steps ~count)
     in
-    let candidates =
-      Option.map classes ~f:(fun classes ->
+    let ~candidates, ~log_inverse =
+      match classes with
+      | None -> ~candidates:None, ~log_inverse:None
+      | Some classes ->
         let slices =
           Iarray.init count ~f:(fun i ->
             let rows = Tensor.left_slice windows ~indices:[: i :] |> Value.of_tensor in
-            let draw ~vocabulary ~classes =
-              Candidate_set.create
-                ~vocabulary
-                ~classes
-                ~replica
-                ~replicas
-                ~step:(first_microbatch + i)
-                rows
-            in
-            match copy_head with
-            | false -> draw ~vocabulary ~classes
-            | true ->
-              let last = vocabulary - 1 in
-              let { Candidate_set.ids; targets } =
-                draw ~vocabulary:last ~classes:(classes - 1)
-              in
-              let gate = Tensor.indices [: last :] |> Value.of_tensor in
-              let ids = eval ~f:(fun () -> Value.concat [ ids; gate ] ~dim:0) in
-              { Candidate_set.ids; targets })
+            Candidate_set.draw
+              ~sampling
+              ~seed
+              ~reserve_last:copy_head
+              ~vocabulary
+              ~classes
+              ~replica
+              ~replicas
+              ~step:(first_microbatch + i)
+              rows)
         in
         let stack f =
           Iarray.map slices ~f:(fun s -> Value.to_tensor_exn (f s))
           |> Tensor.stack
           |> Value.of_tensor
         in
-        { Candidate_set.ids = stack (fun s -> s.ids)
-        ; targets = stack (fun s -> s.targets)
-        })
+        let candidates =
+          { Candidate_set.ids = stack (fun (~selection, ~log_inverse:_) -> selection.ids)
+          ; targets = stack (fun (~selection, ~log_inverse:_) -> selection.targets)
+          }
+        in
+        let log_inverse =
+          match sampling with
+          | Rotating -> None
+          | Corrected ->
+            Some
+              (stack (fun (~selection:_, ~log_inverse) -> Option.value_exn log_inverse))
+        in
+        ~candidates:(Some candidates), ~log_inverse
     in
-    { windows = Value.of_tensor windows; candidates; prediction }
+    { windows = Value.of_tensor windows; candidates; log_inverse; prediction }
   ;;
 end
 
@@ -432,6 +439,7 @@ let%fox accumulate
       (Model.loss_and_peaks ~config [@fox])
         ?post_steps
         ?classes
+        ?log_inverse:input.log_inverse
         ?prediction:input.prediction
         params
         ~inputs
