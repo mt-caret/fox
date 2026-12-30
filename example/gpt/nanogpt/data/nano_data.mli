@@ -24,9 +24,14 @@ val length : t -> split:[ `Train | `Validation ] -> int
     reproduce the same windows. [replica] selects a contiguous, equal share of the global
     batch, numbered from zero. By default return the whole batch. With [count > 1],
     concatenate this shard of [count] consecutive batches starting at [step] along the row
-    axis. This multiplies the number of rows by [count]. *)
+    axis. This multiplies the number of rows by [count].
+
+    With [~sequential:true], read consecutive windows starting at the zero-based global
+    microbatch [step]. Each window's last target is the next window's first input. The
+    seed is ignored. Reject a batch that would overrun the file. *)
 val batch
-  :  ?replicas:int
+  :  ?sequential:bool
+  -> ?replicas:int
   -> ?replica:int
   -> ?count:int
   -> t

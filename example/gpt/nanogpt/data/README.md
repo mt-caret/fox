@@ -72,3 +72,24 @@ PY
 
 The resulting `corpus/` directory holds 111,993,191 training tokens
 and 1,164,533 validation tokens.
+
+## Train on a stream in order
+
+`-tokens DIR` is an alias for `-openwebtext DIR`. It accepts the same pair
+of headerless GPT-2 files, including other corpora with the same encoding.
+
+Pass `-sequential` to take the first training window from token zero and
+advance by exactly one context per row across devices, microbatches
+and updates. A window's last target is the next window's first input.
+The trainer checks that both files are long enough before allocating
+the model. It never wraps to the start of the training stream.
+
+Every evaluation uses the same prefix of each split. With context
+1,024, `-batch-size 32 -eval-iters 320` scores 10,485,760 next-token targets
+from each file. Each split needs at least one more token for the last label.
+Grouping evaluation batches keeps the same positions. The model starts
+a fresh context at each row, even if a document continues into it.
+
+Use the same data, order, batch size and accumulation when resuming. The
+checkpoint stores the completed step, and the trainer calculates the file
+offset from that step and the current batch settings.

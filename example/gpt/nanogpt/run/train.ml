@@ -29,6 +29,7 @@ let train
   ~shard_optimizer
   ~bf16
   ~openwebtext
+  ~sequential
   ~fused_attention
   ~fused_layer_norm
   ~bf16_residual
@@ -150,6 +151,20 @@ let train
       ; vocabulary
       }
   in
+  let train_tokens = Nano_data.length data ~split:`Train in
+  let validation_tokens = Nano_data.length data ~split:`Validation in
+  if sequential
+  then (
+    let available n = (n - 1) / config.context / batch_size in
+    let max_steps = available train_tokens / microbatches in
+    let max_eval_iters = available (Int.min train_tokens validation_tokens) in
+    if ((not eval_only) && steps > max_steps) || eval_iters > max_eval_iters
+    then
+      raise_s
+        [%message
+          "Not enough tokens for a sequential run"
+            (max_steps : int)
+            (max_eval_iters : int)]);
   let tokens_per_update = batch_size * microbatches * config.context in
   let params = Network.create ~config ~seed in
   let parameters =
@@ -165,8 +180,6 @@ let train
   in
   let steps = if eval_only then start else steps in
   if start > steps then invalid_arg "-steps is earlier than the saved update";
-  let train_tokens = Nano_data.length data ~split:`Train in
-  let validation_tokens = Nano_data.length data ~split:`Validation in
   if distributed
   then (
     let int = Int64.of_int in
@@ -190,6 +203,7 @@ let train
        ; "bf16_residual", flag bf16_residual
        ; "tanh_gelu", flag tanh_gelu
        ; "online_loss", flag online_loss
+       ; "sequential", flag sequential
        ; "batch_size", int batch_size
        ; "microbatches", int microbatches
        ; "train_tokens", int train_tokens
@@ -214,6 +228,7 @@ let train
         "nanoGPT"
           (preset : Preset.t)
           (config : Network.Config.t)
+          (sequential : bool)
           (train_tokens : int)
           (validation_tokens : int)
           (parameters : int)
@@ -238,6 +253,7 @@ let train
   let state = ref (State.upload ~client ~shard_optimizer state) in
   let batch ~count ~seed ~split ~step ~replica =
     Nano_data.batch
+      ~sequential
       ~count
       ~replicas
       ~replica
@@ -272,7 +288,7 @@ let train
     let batch = batch ~seed:(seed + 2) ~split in
     for i = 0 to (eval_iters - 1) / eval_batches_per_call do
       let offset = i * eval_batches_per_call in
-      let first = (round * eval_iters) + offset in
+      let first = if sequential then offset else (round * eval_iters) + offset in
       let count = Int.min eval_batches_per_call (eval_iters - offset) in
       let windows = batch ~step:first ~count in
       submit (evaluate !state ~batch:windows) ~f:(fun loss ->
@@ -353,7 +369,11 @@ let train
       let origin = ref (now ()) in
       if start < steps
       then (
-        let train_batch = batch ~count:1 ~seed ~split:`Train in
+        let train_batch ~step ~replica =
+          (* Update callbacks are one-based, the sequential sampler is zero-based. *)
+          let step = if sequential then step - 1 else step in
+          batch ~count:1 ~seed ~split:`Train ~step ~replica
+        in
         let train update =
           let previous = ref start in
           let last = ref 0. in
@@ -429,7 +449,7 @@ let train
 
 let command =
   Command.basic
-    ~summary:"Train nanoGPT on Tiny Shakespeare or GPT-2 on OpenWebText"
+    ~summary:"Train nanoGPT on Tiny Shakespeare or GPT-2 tokens"
     (let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Use GPU 0"
      and devices =
        flag
@@ -458,8 +478,14 @@ let command =
      and openwebtext =
        flag
          "-openwebtext"
+         ~aliases:[ "-tokens" ]
          (optional string)
          ~doc:"DIR Use GPT-2 (124M) with train.bin and val.bin"
+     and sequential =
+       flag
+         "-sequential"
+         no_arg
+         ~doc:" Read nonrepeating targets in order and evaluate a fixed prefix"
      and log_interval =
        flag "-log-interval" (optional int) ~doc:"N Updates between training reports"
      and steps =
@@ -510,6 +536,7 @@ let command =
          ~shard_optimizer
          ~bf16:(not float32)
          ~openwebtext
+         ~sequential
          ~log_interval
          ~fused_attention
          ~fused_layer_norm
