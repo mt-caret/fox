@@ -138,7 +138,18 @@ let donation ~dispatch client =
     [%test_eq: float] x 1.);
   List.iter history ~f:check_donated;
   List.iter [ !weights; delta ] ~f:Fox_jit.release;
-  [%test_eq: int64 option] (Openxla.Client.bytes_in_use client) before;
+  (* The final download can signal completion while its callback still owns the source
+     allocation. Allow that callback to finish before checking teardown. The checks inside
+     the training loop above must still pass immediately. *)
+  let rec wait_for_release ~remaining =
+    let live = Openxla.Client.bytes_in_use client in
+    if remaining = 0 || Option.equal Int64.equal live before
+    then live
+    else (
+      ignore (Core_unix.nanosleep 0.001 : float);
+      wait_for_release ~remaining:(remaining - 1))
+  in
+  [%test_eq: int64 option] (wait_for_release ~remaining:1000) before;
   print_s
     [%message
       "128 CUDA weight updates" (baseline : int64 option) (transfers : Transfers.t)]

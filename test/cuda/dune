@@ -2,6 +2,7 @@
  (name smoke)
  (libraries
   core
+  core_unix
   fox
   fox_core
   fox_jit
