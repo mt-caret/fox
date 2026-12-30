@@ -121,3 +121,24 @@ end
 (** Use [beta1=0.9] and [beta2=0.999]. *)
 module Make (Params : Treeable.S) :
     module type of Make_with_betas (Params) (Default_betas)
+
+(** Muon with a Nesterov update and five Polar Express iterations. Each batch element is a
+    full [outputs; inputs] weight matrix, independently normalized. Use this on hidden
+    projections, with a separate optimizer for embeddings, gains and the language-model
+    head. Average gradients across replicas before calling [update]. Flattened optimizer
+    shards are not full matrices. *)
+module Muon : sig
+  (** Host scalars [momentum] and [weight_decay] fix the update rule. [weights],
+      [velocity], [gradients] and [learning_rate] must be Float32. Initialize [velocity]
+      to zeros. Matrix products inside Polar Express use Bfloat16 operands. The step size
+      scales by [sqrt (max 1 (outputs / inputs))]. *)
+  val%fox update
+    :  momentum:(float[@static])
+    -> weight_decay:(float[@static])
+    -> learning_rate:(Value.t[@shape []])
+    -> weights:(Value.t[@shape [ matrices; outputs; inputs ]])
+    -> velocity:(Value.t[@shape [ matrices; outputs; inputs ]])
+    -> gradients:(Value.t[@shape [ matrices; outputs; inputs ]])
+    -> weights:(Value.t[@shape [ matrices; outputs; inputs ]])
+       * velocity:(Value.t[@shape [ matrices; outputs; inputs ]])
+end
