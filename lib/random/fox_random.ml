@@ -67,13 +67,34 @@ let dropout_mask ~rate ~dims t =
   Tensor.Private.of_char_bigarray mask |> Value.of_typed_tensor
 ;;
 
-let mask_spec dims = Fox.Spec.tensor (Iarray.to_list dims |> List.map ~f:Fox.Dim.const)
+let sample_spec dims = Fox.Spec.tensor (Iarray.to_list dims |> List.map ~f:Fox.Dim.const)
+
+let%fox normal_from_key
+  ~(std : (float[@static]))
+  ~(dims : (int iarray[@static]))
+  (key : (Value.t[@shape []]))
+  : (Value.t[@fox.spec sample_spec dims])
+  =
+  if not (Float.is_finite std && Float.(std >= 0.))
+  then invalid_arg "Fox_random.normal_from_key: std must be nonnegative and finite";
+  let ~left, ~right = (split_device_key [@fox]) key in
+  let words key = Value.cast (Value.random_bits ~dims key) Float32 in
+  (* Box–Muller. Scaling the magnitude of a signed word preserves probabilities in the
+     tails even in Float32. Only a zero word needs to move up to the smallest nonzero
+     magnitude before taking the logarithm. *)
+  let signed = Value.scale (words left) 0x1p-63 in
+  let minimum = Value.broadcast (Value.scalar_like signed 0x1p-63) ~dims in
+  let u = Value.maximum minimum (Value.maximum signed (Value.neg signed)) in
+  let radius = Value.sqrt (Value.scale (Value.log u) (-2.)) in
+  let theta = Value.scale (words right) (Float.pi *. 0x1p-63) in
+  Value.scale (Value.mul radius (Value.cos theta)) std
+;;
 
 let%fox dropout_mask_from_key
   ~(rate : (float[@static]))
   ~(dims : (int iarray[@static]))
   (key : (Value.t[@shape []]))
-  : (Value.t[@fox.spec mask_spec dims])
+  : (Value.t[@fox.spec sample_spec dims])
   =
   check_rate rate;
   let bits = Value.random_bits ~dims key in

@@ -29,6 +29,38 @@ let%expect_test "Xavier uses both widths for the variance and preserves their or
   require (Float.between ~low:0.009 ~high:0.011 variance)
 ;;
 
+let%expect_test "keyed normals repeat by key, with the requested scale" =
+  let dims = [: 256; 256 :] in
+  let draw = Fox_random.normal_from_key ~std:0.25 ~dims in
+  let run = Fox.jit ~result:`Host draw in
+  let key n = Fox_random.device_key (Fox_random.key n) in
+  let sample = run (key 7) in
+  let matches other =
+    Tensor.allclose (Value.to_tensor_exn sample) (Value.to_tensor_exn other)
+  in
+  let same = matches (run (key 7)) in
+  let changed = not (matches (run (key 8))) in
+  let eager = matches (eval ~f:(fun () -> (draw [@fox]) (key 7))) in
+  print_s [%message (same : bool) (changed : bool) (eager : bool)];
+  [%expect {|
+    ((same    true)
+     (changed true)
+     (eager   true))
+    |}];
+  let moment f =
+    eval ~f:(fun () -> f sample)
+    |> Value.to_float_exn
+    |> Float.round_decimal ~decimal_digits:3
+  in
+  let mean = moment (fun x -> Value.mean x) in
+  let std = moment (fun x -> Value.sqrt (Value.var x)) in
+  print_s [%message (mean : float) (std : float)];
+  [%expect {|
+    ((mean 0)
+     (std  0.25))
+    |}]
+;;
+
 let%test_unit "random keys are reproducible across branching and restarting" =
   let sample k =
     Fox_random.xavier_normal ~type_:Float32 ~fan_in:4 ~fan_out:8 k |> Value.to_tensor_exn
