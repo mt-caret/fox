@@ -573,8 +573,8 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
            | T Bfloat16, _ ->
              (* CUDA matrix GEMMs accumulate in Float32 and can round directly into the
                 destination. A separate convert can materialize an entire Float32
-                activation. Keep the explicit accumulator for vectors, batches and CPU. *)
-             let matrix shape = Iarray.length (Shape.dims shape) = 2 in
+                activation. Keep the explicit accumulator for vectors and CPU. *)
+             let matrix shape = Iarray.length (Shape.dims shape) >= 2 in
              if cuda && matrix lhs && matrix rhs
              then Openxla.Op.matmul ~precision a b
              else Openxla.Op.convert (Openxla.Op.matmul_f32 ~precision a b) BF16
