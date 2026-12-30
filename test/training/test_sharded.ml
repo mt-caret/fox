@@ -50,6 +50,40 @@ let sharded_update =
 
 let collect shards = Option.value_exn (Adam.Sharded.gather ~client shards)
 
+let%expect_test "initialize the full moments or only the local padded slices" =
+  let weights = State.params initial in
+  let show ((~first_moment, ~second_moment, ..) : State.t) =
+    print_s
+      [%message
+        "" ~first:(first_moment.matrix : Value.t) ~second:(second_moment.bias : Value.t)]
+  in
+  show (Fox.jit ~result:`Host Adam.init_on_device weights);
+  [%expect
+    {|
+    ((first (Tensor ((0 0 0 0 0)) (dims (1 5)) (type_ Float)))
+     (second (Tensor 0 Float)))
+    |}];
+  let shards =
+    Fox.pmap
+      ~client
+      ~result:`Host
+      Adam.Sharded.init_on_device
+      [: weights; weights; weights :]
+  in
+  show shards.:(2);
+  [%expect
+    {|
+    ((first (Tensor (0 0) (dims (2)) (type_ Float)))
+     (second (Tensor (0) (dims (1)) (type_ Float))))
+    |}];
+  show (collect shards);
+  [%expect
+    {|
+    ((first (Tensor ((0 0 0 0 0)) (dims (1 5)) (type_ Float)))
+     (second (Tensor 0 Float)))
+    |}]
+;;
+
 let rounded x =
   Value.to_typed_tensor_exn Float x
   |> Tensor.Typed.map Float ~f:(Float.round_decimal ~decimal_digits:7)
