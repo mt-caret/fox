@@ -1019,6 +1019,7 @@ let eval_unchecked (op : t Op.t) =
   | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
   | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
   | Fused_layer_norm _ -> invalid_arg "Fox.fused_layer_norm: requires a CUDA jit"
+  | Quartet_linear _ -> invalid_arg "Fox.quartet_linear: use jit on CPU or CUDA"
   | Random_bits { key; dims } ->
     let key = Typed.I64.item (to_typed_exn Int64 key) in
     T

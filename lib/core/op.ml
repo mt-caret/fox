@@ -48,6 +48,12 @@ type 'value t =
       ; replicas : int
       }
   | Online_log_softmax of 'value
+  | Quartet_linear of
+      { input : 'value
+      ; weight : 'value
+      ; key : 'value
+      ; pass : 'value Operators_intf.Quartet.pass
+      }
   | Fused_attention of
       { qkv : 'value
       ; seed : 'value
@@ -157,6 +163,13 @@ let map t ~f =
   | Online_log_softmax x -> Online_log_softmax (f x)
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
+  | Quartet_linear { input; weight; key; pass } ->
+    Quartet_linear
+      { input = f input
+      ; weight = f weight
+      ; key = f key
+      ; pass = Operators_intf.Quartet.map pass ~f
+      }
   | Fused_attention { qkv; seed; rate; pass } ->
     let pass =
       match pass with
@@ -204,6 +217,14 @@ let to_list = function
   | Psum_scatter { value = a; replicas = _ }
   | Psum a
   | Pmean a -> [ a ]
+  | Quartet_linear { input; weight; key; pass } ->
+    let rest =
+      match pass with
+      | Forward -> []
+      | Tangent { input; weight } -> [ input; weight ]
+      | Backward { cotangent; wrt = _ } -> [ cotangent ]
+    in
+    input :: weight :: key :: rest
   | Fused_attention { qkv; seed; rate = _; pass } ->
     (match pass with
      | `Forward -> [ qkv; seed ]
@@ -293,6 +314,8 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     f a b
   | Fused_attention { qkv; seed; rate; pass } ->
     M.For_backend.fused_attention qkv ~seed ~rate ~pass
+  | Quartet_linear { input; weight; key; pass } ->
+    M.For_backend.quartet_linear ~key ~weight ~pass input
   | Fused_layer_norm { input; weight; eps; pass } ->
     M.For_backend.fused_layer_norm input ~weight ~eps ~pass
   | Online_log_softmax x -> M.For_backend.online_log_softmax x
@@ -331,6 +354,15 @@ let to_string t ~f =
       | `Backward x -> [%string " cotangent=%{f x}"]
     in
     [%string "fused_attention %{f qkv} seed=%{f seed} rate=%{rate#Float}%{pass}"]
+  | Quartet_linear { input; weight; key; pass } ->
+    let detail =
+      match pass with
+      | Forward -> ""
+      | Tangent { input; weight } -> [%string " d_input=%{f input} d_weight=%{f weight}"]
+      | Backward { cotangent; wrt = `Input } -> [%string " d_input_from=%{f cotangent}"]
+      | Backward { cotangent; wrt = `Weight } -> [%string " d_weight_from=%{f cotangent}"]
+    in
+    [%string "quartet_linear %{f input} weight=%{f weight} key=%{f key}%{detail}"]
   | Fused_layer_norm { input; weight; eps; pass } ->
     let pass =
       match pass with
@@ -446,6 +478,7 @@ let index_bound t ~dims =
   | Online_log_softmax _
   | Fused_attention _
   | Fused_layer_norm _
+  | Quartet_linear _
   | Random_bits _
   | Argsort _
   | Cast _
@@ -572,6 +605,30 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
            "online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit row and \
             column counts"
              ~op:(t : Shape.t t)])
+  | Quartet_linear { input; weight; key; pass } ->
+    let invalid message =
+      Or_error.error_s
+        [%message [%string "quartet_linear: %{message}"] ~op:(t : Shape.t t)]
+    in
+    let valid n = n > 0 && n % 128 = 0 in
+    (match input.type_, input.dims, weight.type_, weight.dims, key.type_, key.dims with
+     | T Bfloat16, [: m; k :], T Bfloat16, [: n; width :], T Int64, [::]
+       when valid m && valid n && valid k && width = k ->
+       let result = { input with dims = [: m; n :] } in
+       (match pass with
+        | Forward -> Ok result
+        | Tangent { input = dx; weight = dw }
+          when Shape.equal dx input && Shape.equal dw weight -> Ok result
+        | Backward { cotangent; wrt } when Shape.equal cotangent result ->
+          Ok
+            (match wrt with
+             | `Input -> input
+             | `Weight -> weight)
+        | Tangent _ | Backward _ -> invalid "direction shape or type mismatch")
+     | _ ->
+       invalid
+         "expected BF16 [m,k] and [n,k] with positive multiples of 128 and a scalar \
+          Int64 key")
   | Fused_attention { qkv; seed; rate; pass } ->
     let invalid message =
       Or_error.error_s
@@ -971,6 +1028,10 @@ module Make_operators (M : sig
 
   module For_backend = struct
     let online_log_softmax x = eval (Online_log_softmax x)
+
+    let quartet_linear ~key ~weight ~pass input =
+      eval (Quartet_linear { input; weight; key; pass })
+    ;;
 
     let fused_attention qkv ~seed ~rate ~pass =
       eval (Fused_attention { qkv; seed; rate; pass })

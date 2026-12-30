@@ -47,6 +47,12 @@ type 'value t =
       ; replicas : int
       }
   | Online_log_softmax of 'value
+  | Quartet_linear of
+      { input : 'value
+      ; weight : 'value
+      ; key : 'value
+      ; pass : 'value Operators_intf.Quartet.pass
+      }
   | Fused_attention of
       { qkv : 'value
       ; seed : 'value

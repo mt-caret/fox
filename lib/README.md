@@ -89,3 +89,29 @@ shapes and types. Restored leaves are fresh host tensors. Reuse the same
 model configuration, data order, optimizer settings and seed. For a
 completed count of `n`, the next zero-based schedule and mask index is
 `n`, and the next Adam correction step is `n + 1`.
+
+## NVFP4 projections
+
+`fox.quartet` adds a training projection that follows
+[Quartet II in CloverLM](https://github.com/IST-DASLab/CloverLM/tree/806f17598423b8a34a692578b324a691cb5c8c94/quartet2).
+Pass Bfloat16 activations `[tokens; input]`, Bfloat16 weights `[output; input]`
+and a scalar Int64 key to `Fox_quartet.linear` inside `Fox.jit`. All three
+extents must be positive multiples of 128. The result is Bfloat16.
+
+For each group of 16 values the forward pass tries scaling the largest
+magnitude to four or six and keeps the smaller squared error. It stores
+values on the E2M1 grid with E4M3 block scales and one Float32 factor per
+matrix. CUDA uses XLA's block-scaled product, which can select cuDNN on
+Blackwell. CPU JIT uses a decoded Float32 product for checking small cases.
+
+The pullback is a stochastic gradient estimator. For each gradient it
+rotates both operands with the same randomized Hadamard matrix, rounds
+again with the EDEN scale correction and stochastically rounds the block
+scales. It supports first-order reverse mode. Use a new key for every
+projection and training step. Replaying a checkpoint preserves the key.
+
+Fox uses SplitMix64 for draws and XLA arithmetic for the quantizer. The
+reference CUDA implementation uses its own noise source, approximate
+reciprocals and hand-tuned reductions. Expect different rounding decisions
+and training trajectories. The [product tests](../test/quartet) compare
+all three products with a scalar implementation using Fox's random stream.
