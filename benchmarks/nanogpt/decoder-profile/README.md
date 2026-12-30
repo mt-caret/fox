@@ -131,7 +131,16 @@ directly so the collector attaches to the trainer.
 
 These comparisons use a single GPU. For a process driving several GPUs,
 set `TRACE_FIRST_GPU_ONLY=1` to record only device 0. The trace format
-does not distinguish kernels on different devices.
+does not distinguish devices.
+
+Set `TRACE_COPIES=1` to record memory transfers alongside kernels.
+The first three columns are the start and end timestamps in nanoseconds
+and the stream ID. The last three are `K`, zero and the kernel name,
+or `M`, the byte count and CUPTI's numeric copy kind. For example,
+`M 4 2` denotes a four-byte device-to-host copy. A training loop that
+reads one Float32 loss per update can use those copies to locate
+update boundaries. Check their count and sort by timestamp first.
+The decoder summary ignores these rows.
 
 ```sh
 profile=benchmarks/nanogpt/decoder-profile

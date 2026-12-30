@@ -1,5 +1,5 @@
-/* Linux CUDA_INJECTION64_PATH collector for one GPU, CUPTI 13.0.
-   Write the kernel rows of the six-column activity format read by summarize.py. */
+/* Linux CUDA_INJECTION64_PATH collector, CUPTI 13.0.
+   Write six-column kernel and optional memory copy records. */
 #include <cupti.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -29,6 +29,14 @@ static void CUPTIAPI complete(CUcontext context, uint32_t stream, uint8_t *buffe
     CUpti_Activity *record = NULL;
     CUptiResult status;
     while ((status = cuptiActivityGetNextRecord(buffer, used, &record)) == CUPTI_SUCCESS) {
+        if (record->kind == CUPTI_ACTIVITY_KIND_MEMCPY) {
+            const CUpti_ActivityMemcpy6 *copy = (const void *)record;
+            if (first_gpu_only && copy->deviceId != 0) continue;
+            fprintf(trace, "%" PRIu64 "\t%" PRIu64 "\t%u\tM\t%" PRIu64 "\t%u\n",
+                    copy->start, copy->end, copy->streamId, copy->bytes,
+                    (unsigned)copy->copyKind);
+            continue;
+        }
         if (record->kind != CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) continue;
         const CUpti_ActivityKernel10 *kernel = (const void *)record;
         if (first_gpu_only && kernel->deviceId != 0) continue;
@@ -58,6 +66,7 @@ int InitializeInjection(void) {
     }
     check(cuptiActivityRegisterCallbacks(request, complete));
     check(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL));
+    if (getenv("TRACE_COPIES")) check(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMCPY));
     check(cuptiActivityFlushPeriod(50));
     if (atexit(flush)) abort();
     return 1;
