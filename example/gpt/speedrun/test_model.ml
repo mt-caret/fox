@@ -154,3 +154,26 @@ let%expect_test "zero biases preserve features and all projections learn a bias"
      (head 1.74646))
     |}]
 ;;
+
+let%expect_test "candidate stages include their first update and leave early prefixes \
+                 unchanged"
+  =
+  let module Candidates = Step.Candidate_schedule in
+  let stages = List.map [ "1,22"; "4,26"; "7,full" ] ~f:Candidates.stage_of_string in
+  let schedule =
+    Candidates.create
+      ~vocabulary:config.vocabulary
+      ~schedule_steps:10
+      ~sampled_classes:None
+      ~sampled_updates:None
+      ~stages
+  in
+  let show steps =
+    let selected = List.map steps ~f:(fun step -> Candidates.classes schedule ~step) in
+    print_s [%message (steps : int list) (selected : int option list)]
+  in
+  show [ 1; 2; 3 ];
+  [%expect {| ((steps (1 2 3)) (selected ((22) (22) (22)))) |}];
+  show [ 4; 6; 7; 10 ];
+  [%expect {| ((steps (4 6 7 10)) (selected ((26) (26) () ()))) |}]
+;;

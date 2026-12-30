@@ -61,3 +61,10 @@ Selecting every row in a different order recovers the original training curve.
   0 3.4657
   5 3.1546
   10 3.0053
+
+Grow the sampled classifier twice. The final stage sees all 32 classes.
+
+  $ train 2 2 -bias -sampled-stage 1,22 -sampled-stage 4,26 -sampled-stage 7,full
+  0 3.4657
+  5 3.1616
+  10 3.0125
