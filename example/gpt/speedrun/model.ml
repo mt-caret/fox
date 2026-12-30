@@ -708,15 +708,22 @@ let%fox raw_logits
     x
 ;;
 
+let%fox classify
+  ~(config : (Config.t[@static]))
+  (params : t)
+  (hidden : (Value.t[@shape [ batch; time; width ]]))
+  : (Value.t[@shape [ batch; time; vocabulary ]])
+  =
+  (raw_logits ~config [@fox]) params hidden |> (cap [@fox])
+;;
+
 let%fox forward
   ~(config : (Config.t[@static]))
   (params : t)
   (inputs : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape [ batch; time; vocabulary ]])
   =
-  (features ~config [@fox]) params inputs
-  |> (raw_logits ~config [@fox]) params
-  |> (cap [@fox])
+  (features ~config [@fox]) params inputs |> (classify ~config [@fox]) params
 ;;
 
 let%fox loss_and_peaks
