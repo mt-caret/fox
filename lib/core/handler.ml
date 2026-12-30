@@ -381,6 +381,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
               { input = Value input
               ; weight = Value weight
               ; eps
+              ; kind
               ; pass = Tangent { input = dx; weight = dw }
               } ->
             (* A residual path may have already contributed to dx. Pass that term into the
@@ -396,6 +397,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
             let gradient wrt =
               Value.For_backend.fused_layer_norm
                 input
+                ~kind
                 ~weight
                 ~eps
                 ~pass:(Backward { cotangent; skip; wrt })

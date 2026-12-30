@@ -1,5 +1,5 @@
 module {
-  tt.func public @layer_norm_backward(
+  tt.func public @$NAME(
       %input: !tt.ptr<$TYPE> {tt.divisibility = 16 : i32},
       %weight: !tt.ptr<f32> {tt.divisibility = 16 : i32},
       %cotangent: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
@@ -54,7 +54,10 @@ module {
     %mean_dc = arith.mulf %sum_dc, %scale : !row
     %mean_dc1 = tt.expand_dims %mean_dc {axis = 1 : i32} : !row -> tensor<$Rx1xf32>
     %correction = tt.broadcast %mean_dc1 : tensor<$Rx1xf32> -> !tile
-    %dx = arith.subf %dc, %correction : !tile
+    // The derivative of an uncentered input is the identity for RMSNorm.
+    %derivative = arith.subf %dc, %correction : !tile
+    %center = arith.constant dense<$CENTER> : !mask
+    %dx = arith.select %center, %derivative, %dc : !mask, !tile
     %has_skip = arith.constant dense<$SKIP> : !mask
     %read_skip = arith.andi %mask, %has_skip : !mask
     %residuals = tt.splat %skip : !tt.ptr<$TYPE> -> !tile_ptrs

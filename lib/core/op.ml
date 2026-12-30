@@ -58,6 +58,7 @@ type 'value t =
       { input : 'value
       ; weight : 'value
       ; eps : float
+      ; kind : Operators_intf.Layer_norm.kind
       ; pass : 'value Operators_intf.Layer_norm.pass
       }
   | Random_bits of
@@ -165,11 +166,12 @@ let map t ~f =
       | `Backward x -> `Backward (f x)
     in
     Fused_attention { qkv = f qkv; seed = f seed; rate; pass }
-  | Fused_layer_norm { input; weight; eps; pass } ->
+  | Fused_layer_norm { input; weight; eps; kind; pass } ->
     Fused_layer_norm
       { input = f input
       ; weight = f weight
       ; eps
+      ; kind
       ; pass = Operators_intf.Layer_norm.map pass ~f
       }
   | Random_bits { key; dims } -> Random_bits { key = f key; dims }
@@ -208,7 +210,7 @@ let to_list = function
     (match pass with
      | `Forward -> [ qkv; seed ]
      | `Tangent x | `Backward x -> [ qkv; seed; x ])
-  | Fused_layer_norm { input; weight; eps = _; pass } ->
+  | Fused_layer_norm { input; weight; eps = _; kind = _; pass } ->
     let rest =
       match pass with
       | Forward -> []
@@ -293,8 +295,8 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     f a b
   | Fused_attention { qkv; seed; rate; pass } ->
     M.For_backend.fused_attention qkv ~seed ~rate ~pass
-  | Fused_layer_norm { input; weight; eps; pass } ->
-    M.For_backend.fused_layer_norm input ~weight ~eps ~pass
+  | Fused_layer_norm { input; weight; eps; kind; pass } ->
+    M.For_backend.fused_layer_norm input ~kind ~weight ~eps ~pass
   | Online_log_softmax x -> M.For_backend.online_log_softmax x
   | Random_bits { key; dims } -> M.random_bits ~dims key
   | Argsort { value; dim; descending } -> M.argsort value ~dim ~descending
@@ -331,7 +333,7 @@ let to_string t ~f =
       | `Backward x -> [%string " cotangent=%{f x}"]
     in
     [%string "fused_attention %{f qkv} seed=%{f seed} rate=%{rate#Float}%{pass}"]
-  | Fused_layer_norm { input; weight; eps; pass } ->
+  | Fused_layer_norm { input; weight; eps; kind; pass } ->
     let pass =
       match pass with
       | Forward -> ""
@@ -347,7 +349,9 @@ let to_string t ~f =
         in
         [%string " cotangent=%{f cotangent}%{skip} wrt=%{wrt}"]
     in
-    [%string "fused_layer_norm %{f input} weight=%{f weight} eps=%{eps#Float}%{pass}"]
+    [%string
+      "fused_%{Operators_intf.Layer_norm.name kind} %{f input} weight=%{f weight} \
+       eps=%{eps#Float}%{pass}"]
   | Axis_index -> "axis_index"
   | Psum x -> [%string "psum %{f x}"]
   | Pmean x -> [%string "pmean %{f x}"]
@@ -595,10 +599,12 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
        invalid
          "expected nonempty BF16 [batch, time, 3, heads, depth] with depth a multiple of \
           8 and a scalar Int64 key")
-  | Fused_layer_norm { input; weight; eps; pass } ->
+  | Fused_layer_norm { input; weight; eps; kind; pass } ->
     let invalid reason =
       Or_error.error_s
-        [%message [%string "fused_layer_norm: %{reason}"] ~op:(t : Shape.t t)]
+        [%message
+          [%string "fused_%{Operators_intf.Layer_norm.name kind}: %{reason}"]
+            ~op:(t : Shape.t t)]
     in
     (* TTIR uses signed 32-bit offsets, including masked lanes in the last tile. *)
     let elements =
@@ -976,8 +982,8 @@ module Make_operators (M : sig
       eval (Fused_attention { qkv; seed; rate; pass })
     ;;
 
-    let fused_layer_norm input ~weight ~eps ~pass =
-      eval (Fused_layer_norm { input; weight; eps; pass })
+    let fused_layer_norm input ~kind ~weight ~eps ~pass =
+      eval (Fused_layer_norm { input; weight; eps; kind; pass })
     ;;
   end
 
