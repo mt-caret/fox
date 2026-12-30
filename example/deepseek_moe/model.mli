@@ -72,6 +72,15 @@ val%fox forward
   -> (Value.t[@shape [ batch; time ]])
   -> logits:(Value.t[@shape [ batch; time; vocabulary ]]) * balance:(Value.t[@shape []])
 
+(** Next-token cross-entropy and unweighted mean balance per sparse layer. *)
+val%fox evaluate
+  :  config:(Config.t[@static])
+  -> bf16:(bool[@static])
+  -> routing:(Routing.t[@static])
+  -> t
+  -> (Value.t[@shape [ batch; columns ]])
+  -> cross_entropy:(Value.t[@shape []]) * balance:(Value.t[@shape []])
+
 (** Next-token cross-entropy plus 0.001 times the summed balance loss. *)
 val%fox loss
   :  config:(Config.t[@static])

@@ -47,20 +47,6 @@ let%fox update
   ~state, ~loss
 ;;
 
-let%fox evaluate
-  ~(config : (Model.Config.t[@static]))
-  ~(bf16 : (bool[@static]))
-  ~(routing : (Model.Routing.t[@static]))
-  (params : Model.t)
-  (windows : (Value.t[@shape [ batch; columns ]]))
-  : cross_entropy:(Value.t[@shape []]) * balance:(Value.t[@shape []])
-  =
-  let ~ids, ~targets = (Model.split ~time:config.context [@fox]) windows in
-  let ~logits, ~balance = (Model.forward ~config ~routing ~bf16 [@fox]) params ids in
-  let cross_entropy = (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits in
-  ~cross_entropy, ~balance:(Value.scale balance (1. /. Float.of_int (config.layers - 1)))
-;;
-
 (* Draw a new four-token pattern for each row. After the first four positions a causal
    model can predict the next token by looking back one period. *)
 let patterns ~vocabulary ~batch_size ~context ~seed ~split ~step =
@@ -158,7 +144,7 @@ let train
       ~donate:(fun (state, _) -> leaves state)
       (update ~config ~bf16 ~routing)
   in
-  let evaluate = Fox.jit ~client ~result:`Host (evaluate ~config ~bf16 ~routing) in
+  let evaluate = Fox.jit ~client ~result:`Host (Model.evaluate ~config ~bf16 ~routing) in
   let validation =
     Iarray.init eval_iters ~f:(fun step -> windows ~split:`Validation ~step)
   in
