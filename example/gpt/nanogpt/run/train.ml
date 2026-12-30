@@ -29,6 +29,7 @@ let train
   ~shard_optimizer
   ~bf16
   ~openwebtext
+  ~fineweb_shards
   ~sequential
   ~fused_attention
   ~fused_layer_norm
@@ -49,9 +50,10 @@ let train
   ~eval_only
   =
   let preset =
-    match openwebtext with
-    | None -> Preset.Shakespeare
-    | Some _ -> Preset.Gpt2
+    match openwebtext, fineweb_shards with
+    | None, None -> Preset.Shakespeare
+    | Some _, None | None, Some _ -> Preset.Gpt2
+    | Some _, Some _ -> invalid_arg "Choose one of -tokens and -fineweb-shards"
   in
   let choose override ~shakespeare ~gpt2 =
     let default =
@@ -117,9 +119,10 @@ let train
           (batch_size : int)
           (replicas : int)];
   let data =
-    match openwebtext with
-    | None -> Nano_data.load_shakespeare ()
-    | Some directory -> Nano_data.load_tokens ~directory
+    match fineweb_shards, openwebtext with
+    | Some shards, _ -> Nano_data.load_fineweb ~shards
+    | None, Some directory -> Nano_data.load_tokens ~directory
+    | None, None -> Nano_data.load_shakespeare ()
   in
   let vocabulary = Nano_data.vocabulary data in
   let config : Network.Config.t =
@@ -204,6 +207,7 @@ let train
        ; "tanh_gelu", flag tanh_gelu
        ; "online_loss", flag online_loss
        ; "sequential", flag sequential
+       ; "fineweb_shards", int (Option.value fineweb_shards ~default:0)
        ; "batch_size", int batch_size
        ; "microbatches", int microbatches
        ; "train_tokens", int train_tokens
@@ -229,6 +233,7 @@ let train
           (preset : Preset.t)
           (config : Network.Config.t)
           (sequential : bool)
+          (fineweb_shards : (int option[@sexp.option]))
           (train_tokens : int)
           (validation_tokens : int)
           (parameters : int)
@@ -481,6 +486,13 @@ let command =
          ~aliases:[ "-tokens" ]
          (optional string)
          ~doc:"DIR Use GPT-2 (124M) with train.bin and val.bin"
+     and fineweb_shards =
+       flag
+         "-fineweb-shards"
+         (optional int)
+         ~doc:
+           "N Download N FineWeb training shards and one for validation (about 200 MB \
+            each)"
      and sequential =
        flag
          "-sequential"
@@ -536,6 +548,7 @@ let command =
          ~shard_optimizer
          ~bf16:(not float32)
          ~openwebtext
+         ~fineweb_shards
          ~sequential
          ~log_interval
          ~fused_attention
