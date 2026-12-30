@@ -159,6 +159,11 @@ Shakespeare and 124M GPT-2 recipes. See the [B300 comparison](benchmarks/nanogpt
 for training throughput, validation curves and commands to run both Fox
 and the compiled PyTorch reference.
 
+The [DeepSeekMoE example](example/deepseek_moe/README.md) trains a mixture
+of experts from scratch. Try the small decoder on CPU, or run the
+[28-layer model](example/deepseek_moe/README.md#exercise-all-28-layers)
+on a large CUDA GPU with the original tokenizer and all 16.38B parameters.
+
 After [building](#building), train a small model from scratch. The first run
 downloads and verifies the selected dataset. Append `-cuda` to run on the GPU.
 

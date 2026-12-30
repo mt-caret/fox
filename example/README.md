@@ -56,6 +56,13 @@ gradients using eager Fox, Torch, XLA and finite differences. Use
 loss to drop by more than half and accuracy to reach at least 75%.
 Both checks run under `dune runtest` and `dune build @runtest-gpu`.
 
+## DeepSeekMoE
+
+Run `opam exec -- dune exec example/deepseek_moe/train.exe -- -check` for
+an offline CPU training check. The [DeepSeekMoE guide](deepseek_moe/README.md)
+also covers training on Tiny Shakespeare, comparing routed and dense
+models and measuring held-out loss on the full 28-layer network.
+
 ## MNIST with SGD
 
 The [fully connected classifier](mnist.ml) uses float64 and SGD. Run

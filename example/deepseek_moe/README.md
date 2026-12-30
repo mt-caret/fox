@@ -4,6 +4,10 @@ This example implements the decoder in [DeepSeekMoE 16B Base](https://huggingfac
 It trains from scratch. The small preset keeps the routing pattern while
 reducing the number of layers, sequence length and matrix sizes.
 
+Start with the [offline CPU task](#train) or [exercise all 28 layers](#exercise-all-28-layers)
+on one large GPU. For a learning curve, use the
+[held-out text run](#measure-held-out-loss).
+
 ## Train
 
 From the repository root, run a seeded next-token task without downloading
@@ -131,10 +135,19 @@ the prediction task and the validation windows.
 ## Exercise all 28 layers
 
 `full.exe` runs a short descent check at the original widths with a fixed
-batch of real text. The optional preparation script fetches and verifies
+batch of real text. Follow the [CUDA setup](../../README.md#device-values-and-cuda)
+first. Use the adapter and CUDA plugin from the pinned ocaml-openxla
+revision and set `OPENXLA_LIBRARY` and `OPENXLA_GPU_PLUGIN`. If the CUDA
+libraries live outside the runtime search paths, prefix each training
+command with `"$ox/tools/with-cuda" "$cuda_work" opam exec --`.
+
+The optional [preparation script](data/prepare.py) uses `uv` to install
+the pinned tokenizer library, then fetches and verifies
 Tiny Shakespeare and the [original tokenizer](https://huggingface.co/deepseek-ai/deepseek-moe-16b-base/blob/521d2bc4fb69a3f3ae565310fcc3b65f97af2580/tokenizer.json).
 It writes 332,030 decimal token IDs, including the leading BOS token.
-The training binary runs offline. Weights start from scratch.
+You can prepare the file on a different host and copy it to the GPU
+machine. The binary reads one decimal token ID per line and runs offline.
+Each invocation starts with random weights and releases them on exit.
 
 ```sh
 uv run example/deepseek_moe/data/prepare.py /tmp/deepseek.ids
@@ -145,14 +158,29 @@ full=_build/default/example/deepseek_moe/full.exe
 ```
 
 The two-layer rehearsal keeps the full vocabulary, dense first layer
-and one sparse layer. The following command uses 28 layers and a single
-4,096-token sequence. Use a large CUDA device such as a B300. Allow
+and one sparse layer. The following command uses **all 28 layers** and a
+single 4,096-token sequence. Use a large CUDA device such as a B300. Allow
 space for the 61 GiB weights, their gradients and compiler temporaries.
 `-memory-fraction` controls the preallocated pool and defaults to 0.8.
 
 ```sh
 "$full" -tokens /tmp/deepseek.ids -layers 28 -time 4096 -steps 3
 ```
+
+The first fixed-batch runs used seed 42 and the default learning rate of
+0.01. These objectives include the routing loss. Expect small differences
+as compiler versions and routing kernels change.
+
+| Device | Layers | Tokens | Objectives before steps 1, 2 and 3 | Live GiB after step 3 |
+|---|---:|---:|---|---:|
+| RTX 4090 | 2 | 128 | 11.56 → 11.30 → 11.05 | 4.07 |
+| B300 | 28 | 4,096 | 11.63 → 11.39 → 11.17 | 61.12 |
+
+The B300 run also disabled sharded autotuning and wrote HLO dumps.
+Its first update took 62.4 seconds including compilation. The next two
+took about 215 ms each. XLA planned **95.32 GiB** for the training
+computation, including temporaries. A device that fits the live weights
+alone can still run out of memory.
 
 The initializer compiles one Gaussian sampler for each matrix shape,
 then supplies a fresh scalar key for every parameter. Projections use
@@ -178,8 +206,9 @@ would otherwise keep. The flag works with all three memory strategies.
 
 Each objective is measured **before** the corresponding update, on
 the same batch each time. The last objective must beat the first.
-This checks whether the full architecture trains on one batch. It
-does not measure held-out quality or reproduce DeepSeek's pretraining.
+This checks whether the full architecture trains on one batch. For
+held-out quality, run an [epoch](#measure-held-out-loss). Neither
+experiment reproduces DeepSeek's pretraining.
 `update_s` includes compilation on the first step. Transfer and donation
 counts are cumulative for the update function. `resident_gib` measures
 live allocations between updates and excludes temporary workspaces.
@@ -283,7 +312,10 @@ multiply by the number of experts. Average over the batch. This follows
 the [per-sequence setting](https://huggingface.co/deepseek-ai/deepseek-moe-16b-base/blob/main/configuration_deepseek.py)
 and the balance coefficient in [section 5.1 of the paper](https://arxiv.org/pdf/2401.06066#page=15).
 The reference configuration uses the paper's 0.006 initialization standard
-deviation for matrices. The tiny preset uses 0.02. RMSNorm gains start at one.
+deviation for matrices. The published
+[checkpoint configuration](https://huggingface.co/deepseek-ai/deepseek-moe-16b-base/blob/521d2bc4fb69a3f3ae565310fcc3b65f97af2580/config.json)
+lists `initializer_range` as 0.02. The tiny preset uses 0.02. RMSNorm
+gains start at one.
 
 ## Checking the implementation
 
