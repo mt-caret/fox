@@ -61,6 +61,7 @@ let tokens t = function
 let length t ~split = Bigstring.length (tokens t split) / 2
 
 let batch
+  ?(sequential = false)
   ?(replicas = 1)
   ?(replica = 0)
   ?(count = 1)
@@ -111,7 +112,25 @@ let batch
     draw
   in
   let draw =
-    if count = 1
+    if sequential
+    then (
+      (* No wraparound or partial final batches. Count predictions, leaving the final
+         source token available as a next-token target. *)
+      let available = (n - 1) / context / batch_size in
+      if step < 0 || step > available - count
+      then
+        raise_s
+          [%message
+            "Sequential nanoGPT batch outside the stream"
+              (split : [ `Train | `Validation ])
+              (step : int)
+              (count : int)
+              (available : int)];
+      fun ~row ->
+        let batch = step + (row / local_size) in
+        let within = (replica * local_size) + (row % local_size) in
+        ((batch * batch_size) + within) * context)
+    else if count = 1
     then (
       let draw = draw_batch 0 in
       fun ~row:_ -> draw ())
@@ -142,6 +161,51 @@ let batch
 
 module%test _ = struct
   open! Expect_test_helpers_core
+
+  let%expect_test "sequential windows overlap only at the next target" =
+    let t = of_text "abcdefghijklmnopqrstuvwxyz" in
+    let sample ~count ~step ~replicas ~replica =
+      batch
+        ~sequential:true
+        ~replicas
+        ~replica
+        ~count
+        t
+        ~split:`Train
+        ~batch_size:2
+        ~context:3
+        ~seed:7
+        ~step
+      |> Value.to_tensor_exn
+    in
+    let show ~count ~step ~replicas ~replica =
+      print_s [%sexp (sample ~count ~step ~replicas ~replica : Tensor.t)]
+    in
+    show ~count:2 ~step:0 ~replicas:1 ~replica:0;
+    [%expect
+      {|
+      ((0 1  2  3)
+       (3 4  5  6)
+       (6 7  8  9)
+       (9 10 11 12))
+      |}];
+    show ~count:2 ~step:0 ~replicas:2 ~replica:1;
+    [%expect {|
+      ((3 4  5  6)
+       (9 10 11 12))
+      |}];
+    show ~count:1 ~step:2 ~replicas:2 ~replica:0;
+    [%expect {| ((12 13 14 15)) |}];
+    require_does_raise (fun () -> sample ~count:2 ~step:2 ~replicas:2 ~replica:1);
+    [%expect
+      {|
+      ("Sequential nanoGPT batch outside the stream"
+       (split     Train)
+       (step      2)
+       (count     2)
+       (available 3))
+      |}]
+  ;;
 
   let%expect_test "shards partition the original windows in order" =
     let t = of_text "bacbacbacbacbacbacad" in
