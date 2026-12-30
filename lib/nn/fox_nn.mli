@@ -28,10 +28,17 @@ val%fox linear
     identity, even at saturation. The input gradient uses the rounded weight and the
     weight gradient uses the rounded input. This differs from the zero derivative of
     [Value.round_e4m3fn] itself. Native FP8 acceleration depends on XLA, matrix dimensions
-    and hardware. *)
+    and hardware.
+
+    By default cotangents remain Bfloat16. Setting [gradient_scale] rounds the incoming
+    cotangent with the same E4M3FN quantizer before computing the input and weight
+    gradients. The bias gradient remains unrounded. Rounding is nonlinear, so this
+    approximation supports first-order reverse mode only. Omit [gradient_scale] to use
+    forward mode or higher derivatives. *)
 val%fox fp8_linear
   :  input_scale:(float[@static])
   -> weight_scale:(float[@static])
+  -> ?gradient_scale:(float[@static])
   -> ?precision:(Matmul_precision.t[@static])
   -> (unit[@static])
   -> ?bias:(Value.t[@shape [ outputs ]])

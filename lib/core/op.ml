@@ -48,6 +48,10 @@ type 'value t =
       { value : 'value
       ; replicas : int
       }
+  | Fp8_pullback of
+      { value : 'value
+      ; scale : float
+      }
   | Online_log_softmax of 'value
   | Fused_attention of
       { qkv : 'value
@@ -156,6 +160,7 @@ let map t ~f =
   | Pmean x -> Pmean (f x)
   | All_gather { value; replicas } -> All_gather { value = f value; replicas }
   | Psum_scatter { value; replicas } -> Psum_scatter { value = f value; replicas }
+  | Fp8_pullback { value; scale } -> Fp8_pullback { value = f value; scale }
   | Online_log_softmax x -> Online_log_softmax (f x)
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
@@ -221,6 +226,7 @@ let to_list = function
     input :: weight :: rest
   | Argsort { value = a; dim = _; descending = _ }
   | Random_bits { key = a; dims = _ }
+  | Fp8_pullback { value = a; scale = _ }
   | Online_log_softmax a
   | Cast (a, _)
   | Argmax { value = a; dim = _; keep_dims = _ }
@@ -299,6 +305,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     M.For_backend.fused_attention qkv ~seed ~rate ~pass
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     M.For_backend.fused_layer_norm input ~kind ~weight ~eps ~pass
+  | Fp8_pullback { value; scale } -> M.For_backend.fp8_pullback value ~scale
   | Online_log_softmax x -> M.For_backend.online_log_softmax x
   | Random_bits { key; dims } -> M.random_bits ~dims key
   | Argsort { value; dim; descending } -> M.argsort value ~dim ~descending
@@ -361,6 +368,7 @@ let to_string t ~f =
     [%string "all_gather %{f value} replicas=%{replicas#Int}"]
   | Psum_scatter { value; replicas } ->
     [%string "psum_scatter %{f value} replicas=%{replicas#Int}"]
+  | Fp8_pullback { value; scale } -> sprintf "fp8_pullback %g %s" scale (f value)
   | Online_log_softmax x -> [%string "online_log_softmax %{f x}"]
   | Random_bits { key; dims } -> [%string "random_bits %{f key} dims=[%{ints dims}]"]
   | Argsort { value; dim; descending } ->
@@ -449,6 +457,7 @@ let index_bound t ~dims =
   | Pmean _
   | All_gather _
   | Psum_scatter _
+  | Fp8_pullback _
   | Online_log_softmax _
   | Fused_attention _
   | Fused_layer_norm _
@@ -557,6 +566,11 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     else
       Or_error.map (require_numeric value.type_) ~f:(fun () ->
         { value with dims = Iarray.subo value.dims ~pos:1 })
+  | Fp8_pullback { value; scale } ->
+    if Type.Packed.equal value.type_ (T Bfloat16) && Operators_intf.Fp8.valid_scale scale
+    then Ok value
+    else
+      Or_error.error_string "fp8_pullback: expected a Bfloat16 tangent and a valid scale"
   | Online_log_softmax input ->
     (* The CUDA grid has one program per row. Its base pointer uses a 64-bit offset. The
        signed 32-bit column loop increments by 4096 on the final iteration, even for a
@@ -981,18 +995,6 @@ module Make_operators (M : sig
     ;;
   end
 
-  module For_backend = struct
-    let online_log_softmax x = eval (Online_log_softmax x)
-
-    let fused_attention qkv ~seed ~rate ~pass =
-      eval (Fused_attention { qkv; seed; rate; pass })
-    ;;
-
-    let fused_layer_norm input ~kind ~weight ~eps ~pass =
-      eval (Fused_layer_norm { input; weight; eps; kind; pass })
-    ;;
-  end
-
   let random_bits ~dims key = eval (Random_bits { key; dims })
 
   let matmul ?(precision = `Default) ?out_type lhs rhs =
@@ -1073,6 +1075,26 @@ module Make_operators (M : sig
   let scale value float =
     O.(value * broadcast (scalar_like value float) ~dims:(dims value))
   ;;
+
+  module For_backend = struct
+    let scaled_e4m3fn x ~factor =
+      (* XLA recognizes the Float32 inverse scale followed by a Bfloat16 cast as
+         dequantization. A cast between rounding and scaling prevents fusion. *)
+      let rounded = round_e4m3fn (scale (cast x Float32) factor) in
+      cast (scale rounded (1. /. factor)) Bfloat16
+    ;;
+
+    let fp8_pullback value ~scale = eval (Fp8_pullback { value; scale })
+    let online_log_softmax x = eval (Online_log_softmax x)
+
+    let fused_attention qkv ~seed ~rate ~pass =
+      eval (Fused_attention { qkv; seed; rate; pass })
+    ;;
+
+    let fused_layer_norm input ~kind ~weight ~eps ~pass =
+      eval (Fused_layer_norm { input; weight; eps; kind; pass })
+    ;;
+  end
 
   let divide_by_count sum ~input ~axes ~correction =
     (* An empty batch can make the input and output lengths both zero. Count elements in

@@ -79,6 +79,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     | Pmean _
     | All_gather _
     | Psum_scatter _
+    | Fp8_pullback _
     | Online_log_softmax _
     | Fused_attention _
     | Fused_layer_norm _
@@ -493,6 +494,7 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
           (match Shape.type_ shape with
            | T Bool | T Int64 -> Openxla.Op.convert value S64
            | _ -> saturated_int64 builder value shape)
+        | Fp8_pullback _ -> Operators_intf.Fp8.unsupported ()
         | Online_log_softmax (input, _) ->
           if not cuda then invalid_arg "Fox.online_log_softmax: requires a CUDA jit";
           Online_log_softmax.lower input
