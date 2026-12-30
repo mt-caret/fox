@@ -57,6 +57,12 @@ the original global windows. Dropout uses separate streams per replica.
 Keep the replica count, batch size and accumulation settings fixed to reproduce
 the same windows and masks on resume. Collective reductions can change rounding.
 
+For a repeatability check on the same GPUs, set
+`XLA_FLAGS=--xla_gpu_deterministic_ops=true` before launching both jobs.
+Rebuild the CUDA plugin at the pinned revision. An older plugin can fail
+when two attention layers need the same deterministic backward graph.
+The flag can change kernel selection and throughput.
+
 ## Tiny Shakespeare
 
 The reference reports a best validation cross entropy of 1.4697 nats per
