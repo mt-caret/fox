@@ -439,6 +439,13 @@ For a plain OCaml function, use `Fox_core.remat ~f:block x`. Only the
 innermost reverse pass drops intermediate results. When differentiating
 a gradient, checkpoint the gradient function as well to save memory.
 
+Use ``Fox.remat ~policy:`Save_products block`` to retain dense and grouped
+matrix products and fused attention. This trades more memory for less
+recomputation. For instance, a routed feed-forward layer can rebuild its
+input permutation and activations without repeating the matrix products.
+The plain-function equivalent is `Fox_core.remat_with_policy`. An outer
+checkpoint determines the policy for any nested checkpoints.
+
 Fox records tensor operations within the block. Each pullback recomputes
 the intermediate values it needs from the block inputs and captures.
 Fox keeps needed collective results to avoid repeating their communication.
