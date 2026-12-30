@@ -54,3 +54,17 @@ evaluates the learned weights with the ordinary Bfloat16 projections.
   0 3.4657
   5 3.2233
   10 3.1099
+
+Switch after the fifth update. The first validation matches the all-FP8
+run above and the second reflects five Bfloat16 updates. Setting the
+prefix length to zero also runs the first five updates in Bfloat16.
+
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-updates 5
+  0 3.4657
+  5 3.2233
+  10 3.1097
+
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-updates 0
+  0 3.4657
+  5 3.2230
+  10 3.1097

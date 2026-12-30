@@ -158,3 +158,17 @@ dune exec --profile release example/gpt/speedrun/train.exe -- \
   -optimizer normuon12 -record-rates -bias \
   -fp8-head full -fp8-mlp full -fp8-unbounded-down
 ```
+
+### Finish training in Bfloat16
+
+To try higher precision near the end of training, add `-fp8-updates N` to
+a run with FP8 projections. Updates 1 through N use the requested modes.
+The remaining updates use Bfloat16 projections. The model, optimizer
+moments, token position and learning-rate schedule continue across the
+switch. The first Bfloat16 update includes compilation of its accumulation
+graph, so include that cost when comparing time to a target loss.
+
+For example, `-fp8-updates 800` on the 1,000-update command above keeps
+the last 200 updates in Bfloat16. Use `-fp8-updates 0` for a Bfloat16
+control or omit the flag to keep the selected projections throughout.
+Validation always uses Bfloat16 projections in these comparisons.
