@@ -125,8 +125,8 @@ let stochastic_scale b ~noise x =
   |> X.round_f8e4m3fn
 ;;
 
-let eden b ~matrix ~noise input : Quantized.t =
-  let x = blocks (rotate ~matrix input) in
+let eden_blocks b rotated =
+  let x = blocks rotated in
   let base = X.mul (maximum x) (scalar b (17. /. 16. *. 0.93 /. 6.)) in
   (* Truncate to four fraction bits before rounding the values. The EDEN correction then
      preserves the inner product with the unrounded block. *)
@@ -145,6 +145,42 @@ let eden b ~matrix ~noise input : Quantized.t =
      block scales determine both the global maximum and the E4M3 draws. *)
   let rounded = X.optimization_barrier (X.convert corrected BF16) in
   let corrected = X.convert rounded F32 in
+  ~values:(X.reshape_iarray values (dims rotated)), ~corrected
+;;
+
+(* [rotated] is row-major with a multiple of 128 rows and columns. One program covers 128
+   blocks of 16 elements. Preserve the global reduction and the keyed noise in XLA. *)
+let eden_cuda b rotated ~elements =
+  let shape = dims rotated in
+  let scales = [: shape.:(0); shape.:(1) / 16 :] in
+  let outputs =
+    X.unsafe_triton_call
+      ~name:"eden"
+      ~ir:Quartet_source.eden
+      ~grid:(~x:(elements / 2048), ~y:1, ~z:1)
+      ~num_warps:4
+      ~num_stages:1
+      ~results:
+        [: Openxla.Shape.create_iarray S8 shape
+         ; Openxla.Shape.create_iarray BF16 scales
+        :]
+      [: rotated :]
+  in
+  match outputs with
+  | [: doubled; corrected :] ->
+    ( ~values:(X.mul (X.convert doubled F32) (scalar b 0.5))
+    , ~corrected:(X.convert corrected F32) )
+  | _ -> assert false
+;;
+
+let eden b ~cuda ~matrix ~noise input : Quantized.t =
+  let rotated = rotate ~matrix input in
+  let elements = Openxla.Shape.num_elements (X.shape rotated) in
+  let ~values, ~corrected =
+    if cuda && elements <= Int32.to_int_exn Int32.max_value
+    then eden_cuda b rotated ~elements
+    else eden_blocks b rotated
+  in
   let scale =
     X.mul (X.reduce_max_iarray corrected ~axes:[: 0; 1 :]) (scalar b (1. /. 256.))
   in
@@ -154,7 +190,7 @@ let eden b ~matrix ~noise input : Quantized.t =
       ~noise:(noise ~dims:(dims corrected))
       (X.div corrected (nonzero scale))
   in
-  { values = X.reshape_iarray values (dims input); scales; scale }
+  { values; scales; scale }
 ;;
 
 let lower b ~cuda ~random_bits ~key ~weight ~pass input =
@@ -169,7 +205,7 @@ let lower b ~cuda ~random_bits ~key ~weight ~pass input =
       random_bits ~key:(X.reshape_iarray seed [::]) ~dims
     in
     let matrix = rotation b ~bits in
-    let quantize stream x = eden b ~matrix ~noise:(bits ~stream) x in
+    let quantize stream x = eden b ~cuda ~matrix ~noise:(bits ~stream) x in
     let requantize stream x =
       four_over_six b x |> dequantize |> transpose |> quantize stream
     in
