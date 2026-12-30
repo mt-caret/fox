@@ -162,6 +162,9 @@ module Op = struct
     | Unary of Unary.t * 'value
     | Binary of Binary.t * 'value * 'value
     | Cast of 'value * Dtype.t
+    | Axis_index
+    | Psum of 'value
+    | Pmean of 'value
     | Online_log_softmax of 'value [@quickcheck.do_not_generate]
     | Fused_attention of
         { qkv : 'value
@@ -318,14 +321,16 @@ let op_generator ~values_by_shape =
   in
   Op.quickcheck_generator Generator.unit
   |> generator_filter_bind ~f:(function
-    | Unary (kind, ()) ->
+    | Axis_index -> return (Some Op.Axis_index)
+    | (Unary _ | Psum () | Pmean ()) as unary ->
+      let make value = Fox_core.Op.map unary ~f:(fun () -> value) in
       let valid_shapes =
         Map.keys values_by_shape
         |> List.filter ~f:(fun shape ->
-          Fox_core.Op.infer_shape (Op.Unary (kind, shape)) |> Or_error.is_ok)
+          Fox_core.Op.infer_shape (make shape) |> Or_error.is_ok)
       in
       let%map value = choose valid_shapes >>| Map.find_exn values_by_shape >>= choose in
-      Some (Op.Unary (kind, value))
+      Some (make value)
     | Binary (kind, (), ()) ->
       let valid_shapes =
         Map.keys values_by_shape
@@ -513,47 +518,58 @@ let expr_generator ~(type_ : Type.Precision.t) ~op_nums =
 
 let%expect_test "expr_generator" =
   let random = Splittable_random.of_int 0 in
-  for i = 1 to 5 do
+  let show op_nums =
     let expr =
-      Generator.generate (expr_generator ~type_:Float ~op_nums:i) ~size:6 ~random
+      Generator.generate (expr_generator ~type_:Float ~op_nums) ~size:6 ~random
     in
     Expr.to_string_hum expr ~value_to_string:(fun value ->
       [%sexp (Value.shape value : Shape.t)] |> Sexp.to_string)
-    |> print_endline;
-    print_endline "--------------------------------"
-  done;
+    |> print_endline
+  in
+  show 1;
   [%expect
     {|
     arg[4]: float ->
     v_0[1]: float = slice arg dim=0 start=3 stop=4;
     ( v_0 )
-    --------------------------------
+    |}];
+  show 2;
+  [%expect
+    {|
     arg[5]: float ->
     v_0[10]: float = concat arg arg dim=0;
     v_1[10]: float = sqrt v_0;
     ( v_1 )
-    --------------------------------
+    |}];
+  show 3;
+  [%expect
+    {|
     arg[6]: float ->
     v_0[4]: float = scatter_add arg dim=0 indices=((dims(6))(type_ Int64)) size=4;
-    v_1[4]: float = select ((dims(4))(type_ Bool)) v_0 ((dims(4))(type_ Float));
-    v_2[8]: float = concat v_1 v_1 dim=0;
+    v_1[1]: float = take_along_axis arg dim=-1 indices=((dims(1))(type_ Int64));
+    v_2[4]: float = maximum v_0 v_0;
     ( v_2 )
-    --------------------------------
-    arg[3,2]: float ->
-    v_0[3,4]: float = concat arg arg dim=1;
-    v_1[3,1]: float = take_along_axis arg dim=-1 indices=((dims(3 1))(type_ Int64));
-    v_2[3,1]: float = take_along_axis v_0 dim=-1 indices=((dims(3 1))(type_ Int64));
-    v_3[2,3,1]: float = reshape arg dims=[2, 3, 1];
+    |}];
+  show 4;
+  [%expect
+    {|
+    arg[5]: float ->
+    v_0[5]: float = broadcast arg dims=[5];
+    v_1[2,4]: float = gather v_0 dim=0 indices=((dims(2 4))(type_ Int64));
+    v_2[2,4]: float = psum v_1;
+    v_3[1]: float = slice arg dim=-1 start=0 stop=1;
     ( v_3 )
-    --------------------------------
-    arg[2,2]: float ->
-    v_0[2,2]: float = gather arg dim=1 indices=((dims(2))(type_ Int64));
-    v_1[2,2]: float = matmul v_0 arg precision=highest;
-    v_2[1,1]: float = sum arg dims=all keep_dims=true;
-    v_3[1,1]: float = min arg dims=all keep_dims=true;
-    v_4[2,2]: bool = gt arg v_0;
+    |}];
+  show 5;
+  [%expect
+    {|
+    arg[4,1]: float ->
+    v_0[4,1]: bool = lt arg arg;
+    v_1[4,1]: bool = gather v_0 dim=0 indices=((dims(4))(type_ Int64));
+    v_2[8,1]: bool = concat v_0 v_0 dim=-2;
+    v_3[1]: int64 = argmax arg dim=0 keep_dims=false;
+    v_4[8,2]: bool = concat v_2 v_2 dim=1;
     ( v_4 )
-    --------------------------------
     |}]
 ;;
 

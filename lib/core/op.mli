@@ -35,6 +35,9 @@ type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
   | Cast of 'value * Type.Packed.t
+  | Axis_index
+  | Psum of 'value
+  | Pmean of 'value
   | Online_log_softmax of 'value
   | Fused_attention of
       { qkv : 'value

@@ -74,6 +74,9 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
         | _ -> None)
       |> Option.iter ~f:(offer var)
     | Argsort _
+    | Axis_index
+    | Psum _
+    | Pmean _
     | Online_log_softmax _
     | Fused_attention _
     | Fused_layer_norm _
@@ -329,7 +332,7 @@ let fused_attention qkv ~seed ~rate ~pass =
     A.backward call ~cotangent
 ;;
 
-let lower ~cuda (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -435,7 +438,11 @@ let lower ~cuda (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
   in
   let env =
     List.fold equations ~init:env ~f:(fun env { var; op } ->
-      let constant = List.for_all (Op.to_list op) ~f:is_constant in
+      let constant =
+        match op with
+        | Axis_index | Psum _ | Pmean _ -> false
+        | _ -> List.for_all (Op.to_list op) ~f:is_constant
+      in
       (* A barrier after a broadcast forces XLA to materialize the expanded tensor.
          Protect the smaller operand and let XLA fuse the broadcast with division. *)
       let protect_broadcast =
@@ -452,6 +459,19 @@ let lower ~cuda (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
       let op = Op.map op ~f:(read_operand ~env var) in
       let xla_op =
         match op with
+        | Axis_index ->
+          if replicas = 1
+          then Openxla.Op.scalar_s64 builder #0L
+          else Openxla.Op.replica_id builder
+        | (Psum (x, _) | Pmean (x, _)) when replicas = 1 -> x
+        | Psum (x, _) -> Openxla.Op.all_reduce_sum x
+        | Pmean (x, _) ->
+          (* The global replica count is known at compile time. Avoid a second rendezvous
+             to sum ones, and preserve division as for [Value.div]. *)
+          let count =
+            scalar var (F64.of_int replicas) |> Openxla.Op.optimization_barrier
+          in
+          Openxla.Op.div (Openxla.Op.all_reduce_sum x) count
         | Cast ((value, shape), T Int64) ->
           (match Shape.type_ shape with
            | T Bool | T Int64 -> Openxla.Op.convert value S64
@@ -613,7 +633,9 @@ let lower ~cuda (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
 ;;
 
 let xla_subcomp ~cuda ~aliases expr arguments ~const_ops ~builder ~bounds =
-  let ops, shapes, valid = lower ~cuda expr arguments ~const_ops ~builder ~bounds in
+  let ops, shapes, valid =
+    lower ~cuda ~replicas:1 expr arguments ~const_ops ~builder ~bounds
+  in
   let ops, shapes =
     match valid with
     | None -> ops, shapes
@@ -1124,7 +1146,14 @@ include Control.Make (struct
         |> Expr.Var.Map.of_alist_exn
       in
       let ops, _, valid =
-        lower ~cuda:(is_cuda client) expr arguments ~const_ops ~builder ~bounds
+        lower
+          ~cuda:(is_cuda client)
+          ~replicas:1
+          expr
+          arguments
+          ~const_ops
+          ~builder
+          ~bounds
       in
       ops, valid
     ;;

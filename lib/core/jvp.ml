@@ -150,6 +150,9 @@ let handle t ~f =
               | Some tangent -> Value.cast tangent type_
               | None ->
                 Value.broadcast (Value.scalar_like primal 0.) ~dims:(Value.dims primal)))
+      | Axis_index -> None
+      | Psum x -> Option.map x.tangent ~f:Value.Parallel.psum
+      | Pmean x -> Option.map x.tangent ~f:Value.Parallel.pmean
       | Online_log_softmax input ->
         Option.map input.tangent ~f:(fun dx ->
           let dx = Value.cast dx Float32 in

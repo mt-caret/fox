@@ -37,11 +37,17 @@ module Checkpoint = struct
   let residual t value = Hashtbl.find t.recipes (key value) |> Option.value ~default:value
 
   let record t op result =
-    let value = { Recipe.block = t.id; op = Op.map op ~f:(residual t) } in
-    let recipe =
-      Value.create ~type_id:Recipe.type_id ~value ~shape:(Value.shape result)
-    in
-    Hashtbl.set t.recipes ~key:(key result) ~data:recipe
+    match op with
+    | Op.Psum _ | Pmean _ ->
+      (* Retain a needed collective result. Replaying it on demand during a pullback would
+         introduce an extra rendezvous between replicas. *)
+      ()
+    | _ ->
+      let value = { Recipe.block = t.id; op = Op.map op ~f:(residual t) } in
+      let recipe =
+        Value.create ~type_id:Recipe.type_id ~value ~shape:(Value.shape result)
+      in
+      Hashtbl.set t.recipes ~key:(key result) ~data:recipe
   ;;
 
   (* Each pullback invocation gets a fresh cache. Drop the previous block on the first

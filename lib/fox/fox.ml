@@ -1,6 +1,7 @@
 open! Core
 open! Fox_core
 module Dim = Dim
+module Parallel = Value.Parallel
 module Spec = Spec
 
 module Fn = struct
