@@ -29,6 +29,33 @@ let compare_result name ~expected ~actual =
             (actual : Float32.t)])
 ;;
 
+let check_rounded_logits client ~classes =
+  (* 1.003 rounds to 1 in Bfloat16. Every class is equally likely, even when the
+     classifier computes its logits in Float32 and narrows them inside the jit. *)
+  let targets = Value.indices [: 0; 0 :] in
+  let logits =
+    Tensor.init Float32 ~dims:[: 2; classes :] ~f:(fun _ -> 1.003s) |> Value.of_tensor
+  in
+  let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+    (Sparse.online_cross_entropy () [@fox]) ~targets (Value.cast x Bfloat16)
+  in
+  let expected = Value.of_float ~type_:Float32 (Float.log (Float.of_int classes)) in
+  let actual = Fox.jit ~client ~result:`Host loss logits in
+  compare_result "rounding before normalization" ~expected ~actual;
+  let ~value, ~gradient =
+    Fox.jit ~client ~result:`Host (Fox.grad_and_value loss) logits
+  in
+  compare_result "rounding with pullback" ~expected ~actual:value;
+  let expected =
+    let p = 1. /. Float.of_int classes in
+    Tensor.init Bfloat16 ~dims:[: 2; classes :] ~f:(fun i ->
+      let target = if i.:(1) = 0 then 1. else 0. in
+      Bfloat16.of_float ((p -. target) /. 2.))
+    |> Value.of_tensor
+  in
+  compare_result "rounded probabilities in pullback" ~expected ~actual:gradient
+;;
+
 let check client ~classes ~targets ~logit =
   let values f =
     Tensor.init
@@ -154,6 +181,8 @@ let check_projection client =
 let run client =
   check_projection client;
   check_indices client;
+  check_rounded_logits client ~classes:1;
+  check_rounded_logits client ~classes:2;
   let tied ~row:_ ~col:_ = 1e30 in
   check client ~classes:1 ~targets:[: 0 :] ~logit:tied;
   check client ~classes:3 ~targets:[: 2; -1; 0 :] ~logit:tied;
