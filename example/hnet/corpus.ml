@@ -9,14 +9,22 @@ type t =
   ; batch : int
   }
 
-let create bytes ~context ~batch =
+let create ?split_byte bytes ~context ~batch =
   let length = String.length bytes in
-  let cut = length * 9 / 10 in
-  if context < 1 || context >= cut || batch < 1
+  let cut = Option.value split_byte ~default:(length * 9 / 10) in
+  if context < 1 || context >= cut || cut >= length || batch < 1
   then
-    raise_s [%message "Invalid byte corpus" (length : int) (context : int) (batch : int)];
+    raise_s
+      [%message
+        "Invalid byte corpus"
+          (length : int)
+          ~split_byte:(cut : int)
+          (context : int)
+          (batch : int)];
   { bytes; cut; context; batch }
 ;;
+
+let split_byte t = t.cut
 
 let windows { bytes; context; batch; cut = _ } ~start =
   Tensor.Typed.I64.init_rows ~rows:batch ~columns:(context + 1) ~f:(fun ~row ->

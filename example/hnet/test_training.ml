@@ -18,6 +18,17 @@ let%expect_test "raw byte windows stay on their side of the held-out split" =
      ((Tensor ((0 1 2 3)) (dims (1 4)) (type_ Int64))
       (Tensor ((3 4 5 6)) (dims (1 4)) (type_ Int64))
       (Tensor ((6 7 8 9)) (dims (1 4)) (type_ Int64))))
+    |}];
+  let joined = Corpus.create ~split_byte:4 "ABCDEFGH" ~context:3 ~batch:1 in
+  let split_byte = Corpus.split_byte joined in
+  let training = Corpus.sample joined ~rng in
+  let held_out = Corpus.validation joined ~batches:1 in
+  print_s [%message (split_byte : int) (training : Value.t) (held_out : Value.t iarray)];
+  [%expect
+    {|
+    ((split_byte 4)
+     (training (Tensor ((65 66 67 68)) (dims (1 4)) (type_ Int64)))
+     (held_out ((Tensor ((69 70 71 72)) (dims (1 4)) (type_ Int64)))))
     |}]
 ;;
 

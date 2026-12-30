@@ -64,6 +64,7 @@ let train
   ~config
   ~cuda
   ~data
+  ~split_byte
   ~context
   ~batch
   ~bucket
@@ -92,7 +93,7 @@ let train
     | Some path -> In_channel.read_all path
     | None -> Fox_datasets.Datasets.shakespeare ()
   in
-  let corpus = Corpus.create bytes ~context ~batch in
+  let corpus = Corpus.create ?split_byte bytes ~context ~batch in
   let validation = Corpus.validation corpus ~batches:eval_batches in
   let rng = Splittable_random.of_int seed in
   let client =
@@ -104,7 +105,7 @@ let train
     let weights = Network.create ~config ~seed in
     printf
       "parameters=%d corpus_bytes=%d context=%d batch=%d steps=%d seed=%d bucket=%d \
-       capacity=%d peak=%g held_out_targets=%d\n\
+       capacity=%d peak=%g held_out_targets=%d split_byte=%d\n\
        %!"
       (parameter_count weights)
       (String.length bytes)
@@ -115,7 +116,8 @@ let train
       bucket
       capacity
       peak
-      (eval_batches * batch * context);
+      (eval_batches * batch * context)
+      (Corpus.split_byte corpus);
     print_s [%sexp (config : Network.Config.t)];
     State.create weights
     |> State.tree_of_t
@@ -255,6 +257,11 @@ let command =
   let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Use the first visible GPU"
   and data =
     flag "-data" (optional string) ~doc:"FILE Read raw bytes instead of Tiny Shakespeare"
+  and split_byte =
+    flag
+      "-split-byte"
+      (optional int)
+      ~doc:"N Zero-based index of first held-out byte (defaults to 90% of the file)"
   and profile =
     flag
       "-profile"
@@ -349,6 +356,7 @@ let command =
       ~config
       ~cuda
       ~data
+      ~split_byte
       ~context
       ~batch
       ~bucket

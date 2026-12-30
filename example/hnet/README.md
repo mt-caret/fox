@@ -30,12 +30,50 @@ average. The updates compiled four distinct shapes (`first_uses`).
 
 ## Compare with a byte Transformer
 
-Use the same file, seed, batch and context for both runs. This command
-trains a 19.69M parameter H-Net for 32,768,000 byte predictions.
+Use the same file, seed, split, batch and context for every model.
+The example below uses the first 32,768 documents from the pinned
+[ClimbMix10M shard](https://huggingface.co/datasets/gvlassis/ClimbMix10M/blob/4973e91b605ed0ba184b309b69f3952ebb391036/data/train-00000-of-00060.parquet).
+It trains on 29,696 documents and reserves the final 3,072.
+
+<details>
+<summary>Prepare the raw UTF-8 data with curl, sha256sum and uv</summary>
+
+Run in a directory without an existing `bytes.txt`. The command keeps
+the original document order and appends two line feeds per document.
+
+```bash
+(
+  set -e
+  revision=4973e91b605ed0ba184b309b69f3952ebb391036
+  url="https://huggingface.co/datasets/gvlassis/ClimbMix10M/resolve/$revision"
+  test -f sample.parquet || curl --fail --location \
+    "$url/data/train-00000-of-00060.parquet" --output sample.parquet
+  echo 'cecc3dc31f8125ad4c956695c91dd960f75c9400ee1f94bead8123df2344f89c  sample.parquet' | sha256sum --check -
+  uv run --no-project --python 3.12 --with pyarrow==20.0.0 python - <<'PY'
+from itertools import islice
+import pyarrow.parquet as pq
+
+batches = pq.ParquetFile("sample.parquet").iter_batches(512, columns=["text"])
+with open("bytes.txt", "xb") as out:
+    for i, batch in enumerate(islice(batches, 64)):
+        if i == 58:
+            print("-split-byte", out.tell())
+        for text in batch.column(0).to_pylist():
+            out.write(text.encode("utf-8") + b"\n\n")
+PY
+  echo 'e7db18be817c097d6aed156b7a1090cfbf4c090ffe862f36d35ef34bcf0703ea  bytes.txt' | sha256sum --check -
+)
+```
+
+</details>
+
+From the repository root, adjust the path to `bytes.txt` as needed.
+This trains a 19.69M parameter H-Net for 32,768,000 byte predictions.
 
 ```bash
 opam exec -- dune exec example/hnet/train.exe -- \
-  -cuda -bf16 -fused-attention -profile medium -data corpus.txt \
+  -cuda -bf16 -fused-attention -profile medium \
+  -data bytes.txt -split-byte 88327025 \
   -context 512 -batch 16 -steps 4000 -eval-batches 8 \
   -learning-rate 0.0006 -seed 1337 -capacity 160
 ```
@@ -47,10 +85,12 @@ For a flat Transformer, replace `-capacity 160` with one of the following.
 | `-model flat -layers 11` | 11 | 384 | 6 | 19.67M | Parameter count |
 | `-model flat-narrow` | 10 | 256 | 4 | 8.04M | Approximate matrix arithmetic |
 
-All three models predict the same 256 classes. Training samples windows
-with replacement from the first 90% of the file.
-Validation uses fixed, evenly spaced windows with disjoint targets in
-the final 10%. The split is by byte and can fall inside a document.
+All three models predict the same 256 classes. `-split-byte N` puts
+the first N bytes into training and reserves the rest for validation.
+For concatenated files, set N to the training file's size in bytes.
+Omitting the flag splits at 90% of the file, which can divide a document.
+Training samples windows with replacement. Validation uses fixed,
+evenly spaced windows with disjoint targets. Neither crosses the split.
 
 Compare `valid_bpb` at equal `train_bytes` and at equal `elapsed_s`.
 The initial evaluation and ten further evaluations score only
