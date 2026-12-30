@@ -65,6 +65,10 @@ val to_string : t -> string
 include Treeable.S with type t := t
 include Operators_intf.S with type t := t
 
+(** [stop_gradient x] returns [x] unchanged. Forward and reverse differentiation treat
+    this use of [x] as constant, including in higher derivatives. *)
+val stop_gradient : t -> t
+
 module Tuple2 : sig
   include Treeable.S with type t = t * t
 

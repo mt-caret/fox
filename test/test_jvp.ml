@@ -72,3 +72,37 @@ let%expect_test "pertubation confusion avoidance" =
   |> print_s;
   [%expect {| (Tensor 0 Float) |}]
 ;;
+
+let%expect_test "stop_gradient ignores even a nonfinite tangent" =
+  let vector xs = Value.of_tensor (Tensor.of_list Float32 xs) in
+  let ~value, ~tangent =
+    eval ~f:(fun () ->
+      jvp'
+        ~f:Value.stop_gradient
+        ~primal:(vector [ 1.s; 2.s ])
+        ~tangent:(vector [ Float32.nan; Float32.infinity ]))
+  in
+  print_s [%message (value : Value.t) (tangent : Value.t)];
+  [%expect
+    {|
+    ((value (Tensor (1 2) (dims (2)) (type_ Float32)))
+     (tangent (Tensor (0 0) (dims (2)) (type_ Float32))))
+    |}]
+;;
+
+let%expect_test "only the stopped path is constant, even across nested gradients" =
+  let f = remat ~f:(fun x -> Value.mul x (Value.stop_gradient x)) in
+  let first x = grad' ~f ~x in
+  let second x = grad' ~f:first ~x in
+  let x = Value.of_float 3. in
+  eval ~f:(fun () ->
+    print_s [%message (f x : Value.t) (first x : Value.t) (second x : Value.t)]);
+  [%expect
+    {|
+    (("f x" (Tensor 9 Float)) ("first x" (Tensor 3 Float))
+     ("second x" (Tensor 0 Float)))
+    |}];
+  let compiled = Staged.unstage (Fox_jit.jit' ~f:second ()) in
+  print_s [%sexp (compiled x |> Value.to_tensor_exn : Tensor.t)];
+  [%expect {| 0 |}]
+;;
