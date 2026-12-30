@@ -31,6 +31,9 @@ let train
   ~openwebtext
   ~fineweb_shards
   ~sequential
+  ~schedule_steps
+  ~warmup_steps
+  ~peak_lr
   ~fused_attention
   ~fused_layer_norm
   ~bf16_residual
@@ -55,11 +58,26 @@ let train
     | Some _, None | None, Some _ -> Preset.Gpt2
     | Some _, Some _ -> invalid_arg "Choose one of -tokens and -fineweb-shards"
   in
+  let preset =
+    match preset, schedule_steps, warmup_steps, peak_lr with
+    | _, None, None, None -> preset
+    | Gpt2, Some steps, warmup, peak ->
+      let warmup_steps = Option.value warmup ~default:(steps / 50) in
+      let peak = Option.value peak ~default:(Preset.peak Gpt2) in
+      if steps < 2 || warmup_steps < 0 || warmup_steps >= steps - 1
+      then
+        invalid_arg
+          "A short schedule needs a nonnegative warmup and at least two more updates";
+      if not (Float.is_finite peak && Float.(peak > 0.))
+      then invalid_arg "Expected a finite positive -peak-lr";
+      Gpt2_short { steps; warmup_steps; peak }
+    | _ -> invalid_arg "Schedule overrides require GPT-2 tokens and -schedule-steps"
+  in
   let choose override ~shakespeare ~gpt2 =
     let default =
       match preset with
       | Shakespeare -> shakespeare
-      | Gpt2 -> gpt2
+      | Gpt2 | Gpt2_short _ -> gpt2
     in
     Option.value override ~default
   in
@@ -127,7 +145,7 @@ let train
   let vocabulary = Nano_data.vocabulary data in
   let config : Network.Config.t =
     match preset with
-    | Gpt2 ->
+    | Gpt2 | Gpt2_short _ ->
       { context = 1024
       ; width = 768
       ; heads = 12
@@ -193,7 +211,11 @@ let train
        ; ( "preset"
          , match preset with
            | Shakespeare -> 0L
-           | Gpt2 -> 1L )
+           | Gpt2 -> 1L
+           | Gpt2_short _ -> 2L )
+       ; "schedule_steps", int (Preset.steps preset)
+       ; "warmup_steps", int (Preset.warmup_steps preset)
+       ; "peak_lr", Int64.bits_of_float (Preset.peak preset)
        ; "context", int config.context
        ; "width", int config.width
        ; "layers", int config.layers
@@ -498,6 +520,21 @@ let command =
          "-sequential"
          no_arg
          ~doc:" Read nonrepeating targets in order and evaluate a fixed prefix"
+     and schedule_steps =
+       flag
+         "-schedule-steps"
+         (optional int)
+         ~doc:"N Set a short GPT-2 cosine schedule ending at update N"
+     and warmup_steps =
+       flag
+         "-warmup-steps"
+         (optional int)
+         ~doc:"N Warm up for N updates (default 2% of the short schedule)"
+     and peak_lr =
+       flag
+         "-peak-lr"
+         (optional float)
+         ~doc:"R Peak GPT-2 learning rate for the short schedule (default 0.0006)"
      and log_interval =
        flag "-log-interval" (optional int) ~doc:"N Updates between training reports"
      and steps =
@@ -550,6 +587,9 @@ let command =
          ~openwebtext
          ~fineweb_shards
          ~sequential
+         ~schedule_steps
+         ~warmup_steps
+         ~peak_lr
          ~log_interval
          ~fused_attention
          ~fused_layer_norm
