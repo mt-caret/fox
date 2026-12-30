@@ -150,6 +150,22 @@ let check_bfloat16 client =
 ;;
 
 let check_bfloat16_gemm client =
+  let%fox loss
+    ~(x : (Value.t[@shape [ batch; rows; inputs ]]))
+    ~(weight : (Value.t[@shape [ inputs; outputs ]]))
+    : (Value.t[@shape []])
+    =
+    Value.sum (Value.matmul x weight)
+  in
+  let bf16 xs ~dims =
+    Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float) |> Tensor.reshape ~dims
+  in
+  let x = bf16 [ 1.; 1. /. 256.; -1.; 0. ] ~dims:[: 2; 2; 1 :] |> Value.of_tensor in
+  let weight n = bf16 [ n ] ~dims:[: 1; 1 :] in
+  let ~x:_, ~weight:gradient =
+    Fox.jit ~client ~result:`Host (Fox.grad loss) ~x ~weight:(Value.of_tensor (weight 1.))
+  in
+  check gradient ~expected:(weight (1. /. 256.));
   let%fox product (x : (Value.t[@shape batch @ [ m; k ]]))
     : (Value.t[@shape batch @ [ m; m ]])
     =

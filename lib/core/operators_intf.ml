@@ -144,6 +144,11 @@ module type S = sig
       differentiation performs the tangent products in Float32, and a reverse-mode
       gradient for a Bfloat16 operand rounds to Bfloat16.
 
+      Reverse mode contracts all batch dimensions together for an operand shared across
+      the batch. This can change floating-point reduction order. In particular Bfloat16
+      rounds the final gradient once. Use [broadcast] explicitly before [matmul] to round
+      each batch element's gradient before summing.
+
       [precision] defaults to [`Default]. It controls the XLA dot in both the forward and
       differentiated computations. Eager and Torch execution use their usual arithmetic
       for all settings. *)

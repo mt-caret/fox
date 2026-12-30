@@ -83,6 +83,13 @@ on every backend.
 scalars. For example, `Tensor.Typed.F32.of_iarray [: #1.0s; #2.0s :]` builds
 a vector and `Value.of_f32 #1.0s` builds a scalar.
 
+When one matrix is shared across every batch, reverse mode computes its
+gradient in one matrix product over the batch and row axes. This avoids a
+gradient buffer per batch element. The order of floating-point sums can
+change. For Bfloat16 inputs the shared gradient now rounds once, after
+accumulating all the rows. To round each batch gradient separately before
+summing, apply `Value.broadcast` to the shared matrix before `Value.matmul`.
+
 Matrix products accept an optional XLA precision request. Use
 ``Value.matmul ~precision:`Highest x w`` for the highest available operand
 precision in the forward and backward passes. The default lets XLA choose

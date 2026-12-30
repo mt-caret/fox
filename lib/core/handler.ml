@@ -271,13 +271,29 @@ let sum_to_dims cotangent ~dims =
     Value.sum cotangent ~dims:(`Just axes) ~keep_dims:true |> reshape_if_needed ~dims
 ;;
 
+(* A shared weight has a single matrix, possibly behind singleton batch axes. For Y = X W,
+   fold batch and row axes into one contracted axis of X^T dY. This avoids materializing
+   one [inputs; outputs] gradient per batch element. The left operand uses the same rule
+   on dY^T and the transposed right operand. *)
+let shared_matrix dims =
+  let batch_rank = Iarray.length dims - 2 in
+  Iarray.for_alli dims ~f:(fun i n -> i >= batch_rank || n = 1)
+;;
+
+let flatten_rows x =
+  let dims = Value.dims x in
+  let last = Iarray.length dims - 1 in
+  let rows = Iarray.foldi dims ~init:1 ~f:(fun i n d -> if i = last then n else n * d) in
+  Value.reshape x ~dims:[: rows; dims.:(last) :]
+;;
+
 let transpose_matmul ~precision ~side var v cotangent =
   let matmul = Value.matmul ~precision in
   let dims = Expr.Var.dims var in
-  let lhs, rhs =
+  let ~lhs, ~rhs =
     match side with
-    | `Left -> dims, Value.dims v
-    | `Right -> Value.dims v, dims
+    | `Left -> ~lhs:dims, ~rhs:(Value.dims v)
+    | `Right -> ~lhs:(Value.dims v), ~rhs:dims
   in
   match side, lhs, rhs with
   (* A single matrix acting on a vector needs no temporary axes. *)
@@ -288,13 +304,20 @@ let transpose_matmul ~precision ~side var v cotangent =
        dB = A^T @ dY over the broadcast batch. *)
     let shape = Matmul_shape.create_exn ~lhs ~rhs in
     let dy = reshape_if_needed cotangent ~dims:shape.matrix_output in
+    let shared_product ~lhs ~rhs =
+      matmul (Value.transpose (flatten_rows lhs)) (flatten_rows rhs)
+    in
     (match side with
      | `Left ->
        let b = reshape_if_needed v ~dims:shape.rhs in
-       matmul dy (Value.transpose b) |> sum_to_dims ~dims:shape.lhs
+       if shared_matrix shape.lhs && not (shared_matrix shape.rhs)
+       then shared_product ~lhs:(Value.transpose dy) ~rhs:(Value.transpose b)
+       else matmul dy (Value.transpose b) |> sum_to_dims ~dims:shape.lhs
      | `Right ->
        let a = reshape_if_needed v ~dims:shape.lhs in
-       matmul (Value.transpose a) dy |> sum_to_dims ~dims:shape.rhs)
+       if shared_matrix shape.rhs && not (shared_matrix shape.lhs)
+       then shared_product ~lhs:a ~rhs:dy
+       else matmul (Value.transpose a) dy |> sum_to_dims ~dims:shape.rhs)
     |> reshape_if_needed ~dims
 ;;
 

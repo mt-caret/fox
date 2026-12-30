@@ -856,3 +856,38 @@ let%expect_test "gather and scatter preserve empty row shapes on all three backe
   show ~f:Fox.Parallel.psum_scatter (Tensor.reshape x ~dims:[: 1; 0 :]);
   [%expect {| (Tensor ((dims (0))) (dims (0)) (type_ Float32)) |}]
 ;;
+
+let%expect_test "a shared Bfloat16 gradient rounds after contracting the batch" =
+  (* Per-batch rounding would lose 1/256 in the first partial sum. *)
+  let x =
+    bfloat16_vector [ 1.; 1. /. 256.; -1.; 0. ]
+    |> Tensor.reshape ~dims:[: 2; 2; 1 :]
+    |> Value.of_tensor
+  in
+  let weight = bfloat16_vector [ 1. ] |> Tensor.reshape ~dims:[: 1; 1 :] in
+  let run ~broadcast =
+    show weight ~f:(fun w ->
+      grad' ~x:w ~f:(fun w ->
+        let w = if broadcast then Value.broadcast w ~dims:[: 2; 1; 1 :] else w in
+        Value.sum (Value.matmul x w)))
+  in
+  run ~broadcast:false;
+  [%expect {| (Tensor ((0.00390625)) (dims (1 1)) (type_ Bfloat16)) |}];
+  run ~broadcast:true;
+  [%expect {| (Tensor ((0)) (dims (1 1)) (type_ Bfloat16)) |}]
+;;
+
+let%expect_test "an empty batch still has a zero gradient for a shared weight" =
+  let x = Tensor.zeros ~dims:[: 2; 0; 4; 2 :] |> Value.of_tensor in
+  let w = Tensor.of_list Float [ 1.; 2. ] |> Tensor.reshape ~dims:[: 1; 2; 1 :] in
+  show w ~f:(fun w -> grad' ~x:w ~f:(fun w -> Value.sum (Value.matmul x w)));
+  [%expect
+    {|
+    (Tensor
+      ((
+        (0)
+        (0)))
+      (dims (1 2 1))
+      (type_ Float))
+    |}]
+;;
