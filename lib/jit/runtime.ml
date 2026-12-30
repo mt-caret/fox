@@ -315,10 +315,17 @@ let results client ~device ~transfers ~result ~shapes ~checked (buffers @ unique
 ;;
 
 let owners inputs ~donors =
-  List.map donors ~f:(fun i ->
-    match Device.get (List.nth_exn inputs i) with
+  let owner input =
+    match Device.get input with
     | Some owner -> owner
-    | None -> invalid_arg "Fox: donation requires a device value")
+    | None -> invalid_arg "Fox: donation requires a device value"
+  in
+  match donors with
+  | [] -> []
+  | [ i ] -> [ owner (List.nth_exn inputs i) ]
+  | _ ->
+    let inputs = Iarray.of_list inputs in
+    List.map donors ~f:(fun i -> owner inputs.:(i))
 ;;
 
 let compile ?client ?(dispatch = `Blocking) ~out_shapes ~checked ~donors computation =
