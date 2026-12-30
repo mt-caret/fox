@@ -8,6 +8,17 @@ let usage =
   "openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]"
 ;;
 
+(* CUDA treats "0", "00" and " 0" as the same device. Leave GPU and MIG identifiers intact
+   so the driver can resolve them. *)
+let normalize_device id =
+  let id = String.strip id in
+  if String.is_empty id || not (String.for_all id ~f:Char.is_digit)
+  then id
+  else (
+    let digits = String.lstrip id ~drop:(Char.equal '0') in
+    if String.is_empty digits then "0" else digits)
+;;
+
 let parse () =
   let devices = ref None in
   let port = ref 0 in
@@ -36,7 +47,8 @@ let parse () =
         | _ -> invalid_arg "Expected nonnegative GPU ordinals")
   in
   let available =
-    Option.map (Sys.getenv "CUDA_VISIBLE_DEVICES") ~f:(String.split ~on:',')
+    Option.map (Sys.getenv "CUDA_VISIBLE_DEVICES") ~f:(fun ids ->
+      String.split ids ~on:',' |> List.map ~f:normalize_device)
   in
   let devices =
     List.map ordinals ~f:(fun ordinal ->

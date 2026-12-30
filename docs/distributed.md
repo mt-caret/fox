@@ -17,6 +17,9 @@ The launcher starts one process per selected device. Ordinals refer to
 the current `CUDA_VISIBLE_DEVICES`. For example, with
 `CUDA_VISIBLE_DEVICES=7,3`, `--devices 1,0` assigns GPU 3 to the first
 worker and GPU 7 to the second. The selected device IDs must be distinct.
+The launcher trims whitespace and normalizes decimal IDs. It passes GPU
+and MIG identifiers through to CUDA. Avoid mixing ordinals, UUIDs and
+abbreviations that could refer to the same physical device.
 Each worker sees a single GPU as device zero. Process zero hosts XLA's
 coordinator on a loopback port selected at startup. Use `--port 12345`
 to choose a specific port. The launcher checks that the port is free

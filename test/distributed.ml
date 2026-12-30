@@ -47,7 +47,10 @@ let launch ?(visible = "7,3") args =
   (* A surviving descendant would keep the pipe open and print "escaped". *)
   let output =
     Process.open_process_in
-      ("CUDA_VISIBLE_DEVICES=" ^ visible ^ " ../bin/openxla_run.exe " ^ args)
+      ("CUDA_VISIBLE_DEVICES="
+       ^ Stdlib.Filename.quote visible
+       ^ " ../bin/openxla_run.exe "
+       ^ args)
   in
   print_string (In_channel.input_all output);
   let status =
@@ -79,6 +82,22 @@ let%expect_test "the launcher remaps visible GPUs and propagates worker failures
     openxla-run: Workers must use distinct GPUs
     openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
     (status 2)
+    |}];
+  launch ~visible:"0, 00 " {|--devices 0,1 -- true|};
+  [%expect
+    {|
+    openxla-run: Workers must use distinct GPUs
+    openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    (status 2)
+    |}];
+  launch
+    ~visible:" 0003 , GPU-a123, MIG-GPU-b456/1/2 "
+    {|--devices 2,0,1 -- sh -c 'echo "$OPENXLA_PROCESS_ID $CUDA_VISIBLE_DEVICES"' | sort|};
+  [%expect {|
+    0 MIG-GPU-b456/1/2
+    1 3
+    2 GPU-a123
+    (status 0)
     |}];
   launch
     {|--devices 0,1 --timeout-seconds 5 -- sh -c '
