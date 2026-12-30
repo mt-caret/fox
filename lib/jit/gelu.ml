@@ -209,13 +209,17 @@ let%expect_test "only tabulate the intended BF16 function and its derivative" =
     in
     print_s [%sexp (selected : column list)]
   in
+  let project x =
+    let weights = Value.broadcast (Value.scalar_like x 1.) ~dims:[: 256; 256 :] in
+    Value.matmul x weights
+  in
   show ~f:Value.gelu ();
   [%expect {| (Erf_derivative Cdf Output) |}];
-  show
-    ~f:(fun x ->
-      let weights = Value.broadcast (Value.scalar_like x 1.) ~dims:[: 256; 256 :] in
-      Value.matmul (Value.gelu (Value.matmul x weights)) weights)
-    ();
+  show ~f:(fun x -> project (Value.gelu (project x))) ();
+  [%expect {| (Erf_derivative Cdf Output) |}];
+  show ~f:(fun x -> Value.mul x (Value.erf x)) ();
+  [%expect {| () |}];
+  show ~f:(fun x -> Value.add (project (Value.gelu x)) (Value.erf x)) ();
   [%expect {| (Erf_derivative Cdf Output) |}];
   show ~embedded:false ~f:Value.gelu ();
   [%expect {| () |}];
@@ -234,4 +238,17 @@ let%expect_test "only tabulate the intended BF16 function and its derivative" =
       Value.mul x cdf)
     ();
   [%expect {| () |}]
+;;
+
+let%expect_test "gather sizes fit in S32" =
+  let show dims =
+    let x = { Var.name = "x"; shape = { type_ = T Bfloat16; dims } } in
+    print_s [%sexp (eligible x : bool)]
+  in
+  show [: 0; 65536 :];
+  [%expect {| false |}];
+  show [: 32767; 65536 :];
+  [%expect {| true |}];
+  show [: 32768; 65536 :];
+  [%expect {| false |}]
 ;;
