@@ -537,3 +537,113 @@ module Default_betas = struct
 end
 
 module Make (Params : Treeable.S) = Make_with_betas (Params) (Default_betas)
+
+module Muon = struct
+  (* Five-stage Polar Express, from modded-nanogpt record 38.
+     https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_1_short/2025-09-29_PolarExpress/0e3f0af5-ad08-47a6-813d-0c709b50d422.txt#L376-L416 *)
+  type map =
+    { linear : float
+    ; cubic : float
+    ; quintic : float
+    }
+
+  let maps =
+    [: { linear = 8.156554524902461
+       ; cubic = -22.48329292557795
+       ; quintic = 15.878769915207462
+       }
+     ; { linear = 4.042929935166739
+       ; cubic = -2.808917465908714
+       ; quintic = 0.5000178451051316
+       }
+     ; { linear = 3.8916678022926607
+       ; cubic = -2.772484153217685
+       ; quintic = 0.5060648178503393
+       }
+     ; { linear = 3.285753657755655
+       ; cubic = -2.3681294933425376
+       ; quintic = 0.46449024233003106
+       }
+     ; { linear = 2.3465413258596377
+       ; cubic = -1.7097828382687081
+       ; quintic = 0.42323551169305323
+       }
+    :]
+  ;;
+
+  let%fox polynomial
+    ({ linear; cubic; quintic } : (map[@static]))
+    (x : (Value.t[@shape [ matrices; rows; columns ]]))
+    : (Value.t[@shape [ matrices; rows; columns ]])
+    =
+    (* Keep each product in Float32 through the multiply-add, then round to Bfloat16 once
+       before feeding the next matrix product. *)
+    let gram = Value.matmul x (Value.transpose x) in
+    let square = Value.matmul ~out_type:(T Float32) gram gram in
+    let correction =
+      Value.add (Value.scale (Value.cast gram Float32) cubic) (Value.scale square quintic)
+    in
+    let product = Value.matmul ~out_type:(T Float32) (Value.cast correction Bfloat16) x in
+    Value.cast (Value.add (Value.scale (Value.cast x Float32) linear) product) Bfloat16
+  ;;
+
+  let%fox polar_express (x : (Value.t[@shape [ matrices; rows; columns ]]))
+    : (Value.t[@shape [ matrices; rows; columns ]])
+    =
+    let dims = Value.dims x in
+    let orient x = if dims.:(1) > dims.:(2) then Value.transpose x else x in
+    let x = orient x in
+    let norm =
+      Value.mul x x |> Value.sum ~dims:(`Just [ 1; 2 ]) ~keep_dims:true |> Value.sqrt
+    in
+    let margin =
+      Value.add
+        (Value.scale norm 1.02)
+        (Value.broadcast (Value.scalar_like norm 1e-6) ~dims:(Value.dims norm))
+    in
+    let x = Value.div x (Value.broadcast margin ~dims:(Value.dims x)) in
+    let x =
+      Iarray.fold maps ~init:(Value.cast x Bfloat16) ~f:(fun x map ->
+        (polynomial map [@fox]) x)
+    in
+    Value.cast (orient x) Float32
+  ;;
+
+  let%fox update
+    ~(momentum : (float[@static]))
+    ~(weight_decay : (float[@static]))
+    ~(learning_rate : (Value.t[@shape []]))
+    ~(weights : (Value.t[@shape [ matrices; outputs; inputs ]]))
+    ~(velocity : (Value.t[@shape [ matrices; outputs; inputs ]]))
+    ~(gradients : (Value.t[@shape [ matrices; outputs; inputs ]]))
+    : weights:(Value.t[@shape [ matrices; outputs; inputs ]])
+      * velocity:(Value.t[@shape [ matrices; outputs; inputs ]])
+    =
+    if not Float.(0. <= momentum && momentum < 1.)
+    then invalid_arg "Fox_optim.Muon: momentum must be in [0, 1)";
+    if not (Float.is_finite weight_decay && Float.(weight_decay >= 0.))
+    then invalid_arg "Fox_optim.Muon: expected finite nonnegative weight decay";
+    List.iter [ weights; velocity; gradients; learning_rate ] ~f:(fun x ->
+      match Value.type_ x with
+      | T Float32 -> ()
+      | _ -> invalid_arg "Fox_optim.Muon: expected Float32 inputs");
+    let dims = Value.dims weights in
+    let outputs = dims.:(1) in
+    let inputs = dims.:(2) in
+    if inputs = 0 || outputs = 0
+    then invalid_arg "Fox_optim.Muon: expected nonempty matrices";
+    let gain = Float.sqrt (Float.max 1. (Float.of_int outputs /. Float.of_int inputs)) in
+    let step = Value.scale gradients (1. -. momentum) in
+    let velocity = Value.add (Value.scale velocity momentum) step in
+    let direction = Value.add (Value.scale velocity momentum) step in
+    let direction =
+      Value.add
+        (Value.scale ((polar_express [@fox]) direction) gain)
+        (Value.scale weights weight_decay)
+    in
+    let weights =
+      Value.sub weights (Value.mul (Value.broadcast learning_rate ~dims) direction)
+    in
+    ~weights, ~velocity
+  ;;
+end
