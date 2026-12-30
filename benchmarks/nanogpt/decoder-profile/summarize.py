@@ -21,6 +21,8 @@ def read_log(path):
         return [dict(re.findall(r"(\w+)=(\S+)", s)) for s in lines if s.startswith(prefix)]
 
     (config,) = records("speedrun ")
+    for architecture in records("architecture="):
+        config.update(architecture)
     updates = records("update ")
     validations = records("validation ")
     check(len(updates) >= 2 and validations, "need two updates and a validation result")
@@ -34,7 +36,7 @@ def read_log(path):
     check(config["replicas"] == "1" and config["bias"] == "true", "expected one GPU and bias")
     check(accumulation >= 2 and steps >= 2, "need two steps and two microbatches per step")
     check(tokens == batch * 1024 * accumulation, "expected a 1024-token context")
-    return {
+    return config, {
         "batch": batch,
         "accumulation": accumulation,
         "steps": steps,
@@ -60,7 +62,7 @@ def scan_hlo(folder, batch):
     memory = int(total[1])
     packed = 'name = "qkv_forward"' in hlo
     names = {"qkv_forward": "qk", "qkv_backward": "qk_grad"}
-    for name, shape, args in re.findall(r"^  %([\w.]+) = (.*?) fusion\((.*?)\)", hlo, re.M):
+    for name, shape, args in re.findall(r"^  %([\w.]+) = (.*?) fusion\((.*?)\)", hlo, re.MULTILINE):
         if name.startswith("input_reduce_fusion") and re.search(
             r"f32\[\d+,(?:2304|3,6,128)\]|bf16\[(?:2304|3,6,128)\]", shape
         ):
@@ -128,28 +130,33 @@ def classify(window, names, packed):
     return times
 
 
+def loss_windows(events, log, *, skip_steps):
+    """Yield in-update intervals between consecutive microbatch losses."""
+    anchors = [i for i, (_, _, k) in enumerate(events) if k == "sparse_loss"]
+    count = log["accumulation"]
+    check(
+        len(anchors) == count * log["steps"],
+        f"expected {count * log['steps']} sparse loss launches, got {len(anchors)}",
+    )
+    for i in range(skip_steps * count, len(anchors) - 1):
+        if (i + 1) % count:  # Exclude optimizer, evaluation and gaps between updates.
+            yield events[anchors[i] : anchors[i + 1]]
+
+
 def extract(trace):
     name, separator, directory = trace.partition("=")
     check(name and separator and directory, "use NAME=DIRECTORY for each capture")
     path = Path(directory).resolve()
-    log = read_log(path / "run.log")
+    _, log = read_log(path / "run.log")
     folder = path / "hlo"
     if not folder.is_dir():
         folder = path.parent.parent / "hlo" / path.name
     memory, packed, groups = scan_hlo(folder, log["batch"])
     events = kernels(path / "activities.tsv")
-    anchors = [i for i, (_, _, k) in enumerate(events) if k == "sparse_loss"]
-    count = log["accumulation"]
-    check(
-        len(anchors) == count * log["steps"],
-        f"{name} expected {count * log['steps']} sparse loss launches, got {len(anchors)}",
-    )
     totals, windows = Counter(), 0
-    for i in range(count, len(anchors) - 1):
-        if (i + 1) % count:  # Exclude optimizer, evaluation and gaps between updates.
-            a, b = anchors[i:i + 2]
-            totals.update(classify(events[a:b], groups, packed))
-            windows += 1
+    for window in loss_windows(events, log, skip_steps=1):
+        totals.update(classify(window, groups, packed))
+        windows += 1
     result = {
         "name": name,
         **log,

@@ -5,6 +5,9 @@ baseline. Using FP8 for both the classifier and feed-forward layers gave
 **14.5%** over the BF16 control in the FP8 build. These were separate
 experiments. No run combined the two changes.
 
+The [attention projection comparison](projections.md) combines them and
+measures the additional effect of FP8 on the packed QKV and output matrices.
+
 Each run trained the [12-block decoder](../../../example/gpt/speedrun/README.md)
 for 50 updates using seed 1337. One update accumulated eight microbatches of
 64 sequences × 1,024 tokens. That gives 26,214,400 training tokens in all.
