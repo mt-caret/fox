@@ -904,6 +904,24 @@ let device_put_replicated
   unpack_replicas (module T) ~def:(Value_tree.to_def tree) copies
 ;;
 
+let device_put_sharded
+  (type a)
+  (module T : Treeable_intf.S with type t = a)
+  ~client
+  ?(transfers = Transfers.create ())
+  make_shard
+  =
+  let local = Openxla.Client.local_device_count client in
+  let first = Openxla.Client.process_index client * local in
+  with_uploads ~client ~transfers (fun upload ->
+    Iarray.init local ~f:(fun device ->
+      T.tree_of_t (make_shard ~replica:(first + device))
+      |> Value_tree.map ~f:(fun x ->
+        if is_device x then invalid_arg "Fox: expected a host tensor for each shard";
+        upload ~device x)
+      |> T.t_of_tree))
+;;
+
 let snapshot ?client ~transfers expr =
   with_snapshot ?client ~transfers (fun f -> Expr.map_consts expr ~f)
 ;;

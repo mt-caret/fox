@@ -420,6 +420,21 @@ let%fox scatter (x : (Value.t[@shape [ replicas ]])) : (Value.t[@shape []]) =
   Fox.Parallel.psum_scatter x
 ;;
 
+let%expect_test "build independent shards in global replica order" =
+  let put = Fox_jit.device_put_sharded (module Value) ~client in
+  let values = put (fun ~replica -> Value.of_float (Float.of_int (replica + 1))) in
+  show (Fox.pmap ~client ~result:`Host gather values);
+  [%expect
+    {|
+    ((Tensor (1 2) (dims (2)) (type_ Float))
+     (Tensor (1 2) (dims (2)) (type_ Float)))
+    |}];
+  require_does_raise (fun () ->
+    put (fun ~replica -> if replica = 0 then Value.of_float 0. else values.:(1)));
+  [%expect {| (Invalid_argument "Fox: expected a host tensor for each shard") |}];
+  Iarray.iter values ~f:Fox_jit.release
+;;
+
 let%expect_test "gather stacks in global order and scatter returns each replica's row" =
   let%fox inspect (x : (Value.t[@shape [ n ]]))
     : rows:(Value.t[@shape [ 2; n ]]) * count:(Value.t[@shape []])
