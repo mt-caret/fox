@@ -92,6 +92,19 @@ batch of 64 windows now gives each GPU 16 windows.
   "$train" -distributed -steps 10 -eval-iters 2
 ```
 
+If the GPUs wait for the host to launch work, try letting PJRT queue launches
+on a separate CPU thread per local GPU.
+
+```sh
+PJRT_GPU_ENABLE_ASYNC_DISPATCH=1 "$ox/tools/with-cuda" "$cuda_work" opam exec -- \
+  "$train" -devices 0,1 -steps 22 -log-interval 2 -eval-iters 1
+```
+
+Compare `tokens_per_s` after warmup with the same command and the flag set to
+`0`. The effect depends on the hardware and workload. You can also prefix the
+worker commands above with the same setting. `openxla-run` forwards it to
+each worker.
+
 When using `openxla-run`, pass `-distributed` to the trainer. Each worker uses all
 its assigned GPUs. The trainer checks the flag before loading data so separate
 workers cannot accidentally train independent models and save to the same path.
