@@ -35,6 +35,24 @@ module type S = sig
       convert to true. Only casts between floats propagate derivatives. *)
   val cast : t -> 'a Type.t -> t
 
+  (** Operations on the single replica axis. Every replica must execute the same
+      collectives in the same order. Eager execution and ordinary [jit] have one replica,
+      so both reductions are identities and [axis_index ()] is zero. *)
+  module Parallel : sig
+    (** The zero-based global replica number as a scalar Int64. *)
+    val axis_index : unit -> t
+
+    (** Elementwise sum of a numeric tensor across replicas. All replicas receive the
+        result, with the input shape and type. Bfloat16 sums accumulate in Float32. The
+        transpose is another [psum]. *)
+    val psum : t -> t
+
+    (** Elementwise mean of a floating-point tensor across replicas. The result has the
+        input shape and type. Bfloat16 sums and division use Float32. The transpose is
+        another [pmean]. *)
+    val pmean : t -> t
+  end
+
   (** Backend-specific primitives used by higher-level layers and transformations. *)
   module For_backend : sig
     val online_log_softmax : t -> t

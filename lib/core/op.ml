@@ -36,6 +36,9 @@ type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
   | Cast of 'value * Type.Packed.t
+  | Axis_index
+  | Psum of 'value
+  | Pmean of 'value
   | Online_log_softmax of 'value
   | Fused_attention of
       { qkv : 'value
@@ -138,6 +141,9 @@ type 'value t =
 
 let map t ~f =
   match t with
+  | Axis_index -> Axis_index
+  | Psum x -> Psum (f x)
+  | Pmean x -> Pmean (f x)
   | Online_log_softmax x -> Online_log_softmax (f x)
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
@@ -183,6 +189,8 @@ let map t ~f =
 ;;
 
 let to_list = function
+  | Axis_index -> []
+  | Psum a | Pmean a -> [ a ]
   | Fused_attention { qkv; seed; rate = _; pass } ->
     (match pass with
      | `Forward -> [ qkv; seed ]
@@ -221,6 +229,9 @@ let to_list = function
 
 let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
   match t with
+  | Axis_index -> M.Parallel.axis_index ()
+  | Psum x -> M.Parallel.psum x
+  | Pmean x -> M.Parallel.pmean x
   | Unary (kind, a) ->
     let f =
       match kind with
@@ -306,6 +317,9 @@ let to_string t ~f =
         [%string " cotangent=%{f cotangent}%{skip} wrt=%{wrt}"]
     in
     [%string "fused_layer_norm %{f input} weight=%{f weight} eps=%{eps#Float}%{pass}"]
+  | Axis_index -> "axis_index"
+  | Psum x -> [%string "psum %{f x}"]
+  | Pmean x -> [%string "pmean %{f x}"]
   | Online_log_softmax x -> [%string "online_log_softmax %{f x}"]
   | Random_bits { key; dims } -> [%string "random_bits %{f key} dims=[%{ints dims}]"]
   | Argsort { value; dim; descending } ->
@@ -389,6 +403,9 @@ let index_bound t ~dims =
     Some (indices, shape.:(dim))
   | Scatter_add_along_axis { value = _; dim = _; indices; size }
   | Scatter_add { value = _; dim = _; indices; size } -> Some (indices, size)
+  | Axis_index
+  | Psum _
+  | Pmean _
   | Online_log_softmax _
   | Fused_attention _
   | Fused_layer_norm _
@@ -479,6 +496,9 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     | other -> require_float other
   in
   match t with
+  | Axis_index -> Ok { Shape.dims = [::]; type_ = T Int64 }
+  | Psum x -> Or_error.map (require_numeric x.type_) ~f:(fun () -> x)
+  | Pmean x -> Or_error.map (require_float x.type_) ~f:(fun () -> x)
   | Online_log_softmax input ->
     (* The CUDA grid has one program per row. Its base pointer uses a 64-bit offset. The
        signed 32-bit column loop increments by 4096 on the final iteration, even for a
@@ -882,6 +902,12 @@ module Make_operators (M : sig
   let gt a b = eval (Binary (Gt, a, b))
   let lt a b = eval (Binary (Lt, a, b))
   let select ~mask ~on_true ~on_false = eval (Select { mask; on_true; on_false })
+
+  module Parallel = struct
+    let axis_index () = eval Axis_index
+    let psum x = with_float32_intermediates x ~f:(fun x -> eval (Psum x))
+    let pmean x = with_float32_intermediates x ~f:(fun x -> eval (Pmean x))
+  end
 
   module For_backend = struct
     let online_log_softmax x = eval (Online_log_softmax x)

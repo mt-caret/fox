@@ -7,6 +7,24 @@ let check value ~expected =
   then raise_s [%message "CUDA result mismatch" (expected : Tensor.t) (actual : Tensor.t)]
 ;;
 
+let check_collectives client =
+  let%fox loss (x : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+    let index = Value.cast (Fox.Parallel.axis_index ()) Bfloat16 in
+    let y = Fox.Parallel.psum x in
+    Value.mul y y |> Value.sum |> Fox.Parallel.pmean |> Value.add index
+  in
+  let bf16 xs = Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float) in
+  let ~value, ~gradient =
+    Fox.jit
+      ~client
+      ~result:`Host
+      (Fox.grad_and_value loss)
+      (Value.of_tensor (bf16 [ 2.; -3. ]))
+  in
+  check value ~expected:(Tensor.of_lit Bfloat16 (Bfloat16.of_float 13.));
+  check gradient ~expected:(bf16 [ 4.; -6. ])
+;;
+
 let check_attention client input ~is_finite =
   let x = Value.of_typed_tensor input in
   (* Two batches of scalar queries. Reusing a key exercises accumulation in the gather
@@ -229,6 +247,7 @@ let () =
   Attention.run client;
   Layer_norm.run client;
   Online_loss.run client;
+  check_collectives client;
   check_highest client;
   check_bfloat16 client;
   check_bfloat16_gemm client;

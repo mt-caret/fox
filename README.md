@@ -374,6 +374,20 @@ which is 3. A capture is fixed for the inner derivative. If the captured
 value is an input of an enclosing Fox function, differentiating that
 outer function can still propagate gradients through the capture.
 
+### Replica collectives
+
+Use `Fox.Parallel.psum x` to sum corresponding elements across replicas or
+`Fox.Parallel.pmean x` to average floating-point values, for example a
+gradient leaf from equal-sized local batches. Each replica gets the same
+result, with the original shape and type. A Bfloat16 reduction computes
+the sum and any division in Float32 before rounding once. Both reductions
+are their own transposes.
+
+`Fox.Parallel.axis_index ()` gives the zero-based global replica number as
+an Int64 scalar. Each replica must participate in the same collectives in
+the same order. Ordinary `Fox.jit`, eager evaluation and Torch have one
+replica, so the index is zero and the reductions are identities.
+
 ### Activation checkpointing
 
 Use `Fox.remat` on each block of a deep model so the backward pass can
@@ -409,6 +423,7 @@ a gradient, checkpoint the gradient function as well to save memory.
 
 Fox records tensor operations within the block. Each pullback recomputes
 the intermediate values it needs from the block inputs and captures.
+Fox keeps needed collective results to avoid repeating their communication.
 Keep those values unchanged until the pullback finishes. Nested checkpoints
 share the outer block. During reverse mode, the JIT passes the block's
 external tensor inputs through one barrier. Both recomputation and the
@@ -635,7 +650,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/15029d277f9d8c2d57370c1702b8f9fb4ab1577b)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/927e9a15aef99d7f3b2721ecd08174566ada17b8)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
 the pin, reinstall the locked bindings, rebuild the runtime and check that
@@ -710,7 +725,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/15029d277f9d8c2d57370c1702b8f9fb4ab1577b/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/927e9a15aef99d7f3b2721ecd08174566ada17b8/docs/building.md#cuda)
 at the pinned revision. The CPU helper above builds only the adapter. To use
 the adapter and plugin from a CUDA Dune build, set both paths from the Fox
 root. Here `ox` points to the separate ocaml-openxla checkout and `cuda_work`

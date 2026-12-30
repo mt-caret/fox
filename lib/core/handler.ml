@@ -417,6 +417,10 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
               ~ct_env
               var
               (transpose_matmul ~precision ~side:`Right var (materialize v) cotangent)
+          (* Both replica reductions have symmetric matrices. Their adjoints communicate
+             the incoming cotangents across the same replicas. *)
+          | Psum (Var var) -> accum_gradient ~ct_env var (Value.Parallel.psum cotangent)
+          | Pmean (Var var) -> accum_gradient ~ct_env var (Value.Parallel.pmean cotangent)
           | Transpose (Var var) -> accum_gradient ~ct_env var (Value.transpose cotangent)
           | Permute { value = Var var; axes } ->
             Value.permute cotangent ~axes:(Op.inverse_permutation_exn axes)
@@ -502,6 +506,9 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
           | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), _)
           | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
           | Argsort _
+          | Axis_index
+          | Psum _
+          | Pmean _
           | Online_log_softmax _
           | Fused_attention _
           | Fused_layer_norm _

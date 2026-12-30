@@ -38,6 +38,16 @@ let show ~f input =
   print_s [%sexp (Value.of_tensor eager : Value.t)]
 ;;
 
+let%expect_test "single-replica primitives agree across eager, JIT and Torch" =
+  let x = Tensor.of_list Float [ 3.; -2. ] in
+  show x ~f:(fun _ -> Fox.Parallel.axis_index ());
+  [%expect {| (Tensor 0 Int64) |}];
+  show x ~f:Fox.Parallel.pmean;
+  [%expect {| (Tensor (3 -2) (dims (2)) (type_ Float)) |}];
+  show (Tensor.of_list Int64 [ 1L; -7L ]) ~f:Fox.Parallel.psum;
+  [%expect {| (Tensor (1 -7) (dims (2)) (type_ Int64)) |}]
+;;
+
 let%expect_test "casts round, truncate and saturate consistently" =
   let input =
     Tensor.of_list
