@@ -174,7 +174,62 @@ let%expect_test "every local input must have the same tree, types and donation p
     |}]
 ;;
 
-let%expect_test "one bad index fails the entire group, then the same executable recovers" =
+let%expect_test "local shards can skip the shared index check only while all are proven" =
+  let transfers = Transfers.create () in
+  let table = vector [ 3.; -2. ] in
+  let%fox lookup (ids : (Value.t[@shape [ 2 ]])) : (Value.t[@shape [ 1 ]]) =
+    let indices = Value.slice ids ~dim:0 ~start:0 ~stop:1 in
+    Value.gather table ~dim:0 ~indices |> Fox.Parallel.psum
+  in
+  let run = Fox.pmap ~client ~transfers ~dispatch:`Async lookup in
+  let ids = Tensor.Typed.I64.init_flat ~dims:[: 2 :] ~f:I64.of_int in
+  let second = Fox_jit.device_put ~client ~device:1 (Value.indices [: 1; 0 :]) in
+  let inputs = [: Value.of_typed_tensor ids; second :] in
+  let report () =
+    let downloads = Transfers.downloaded_elements transfers in
+    print_s [%message (downloads : int)]
+  in
+  let read () =
+    let result = run inputs in
+    report ();
+    show result;
+    Iarray.iter result ~f:Fox_jit.release
+  in
+  read ();
+  [%expect
+    {|
+    (downloads 0)
+    ((Tensor (1) (dims (1)) (type_ Float))
+     (Tensor (1) (dims (1)) (type_ Float)))
+    |}];
+  (* Outside the slice, invalid data needs a device check but must still succeed. *)
+  Tensor.Typed.I64.set ids [: 1 :] #2L;
+  read ();
+  [%expect
+    {|
+    (downloads 3)
+    ((Tensor (1) (dims (1)) (type_ Float))
+     (Tensor (1) (dims (1)) (type_ Float)))
+    |}];
+  Tensor.Typed.I64.set ids [: 0 :] #2L;
+  require_does_raise (fun () -> read ());
+  report ();
+  [%expect {|
+    (Invalid_argument "Fox: index out of bounds")
+    (downloads 6)
+    |}];
+  Tensor.Typed.I64.fill ids #1L;
+  read ();
+  [%expect
+    {|
+    (downloads 6)
+    ((Tensor (-4) (dims (1)) (type_ Float))
+     (Tensor (-4) (dims (1)) (type_ Float)))
+    |}];
+  Fox_jit.release second
+;;
+
+let%expect_test "one bad index fails the entire group, then a valid call recovers" =
   let table = vector [ 2.; -1. ] in
   let%fox gather (indices : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
     Value.gather table ~dim:0 ~indices |> Fox.Parallel.psum

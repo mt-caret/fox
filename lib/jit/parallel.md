@@ -94,7 +94,13 @@ and release the final owners with `Iarray.iter updated ~f:Fox_jit.release`.
 Keep the number of outstanding steps bounded with ``~dispatch:`Async``
 and wait with `Fox_jit.block_until_ready` before timing or shutting down.
 
-Index checks use a common error flag, so a bad index on one replica
-makes the whole call fail. When a runtime check is needed, each process
-reads one scalar and waits even with asynchronous dispatch. A submitted
-replicated execution is never retried.
+When all devices are local, Fox can prove index bounds from snapshots
+of small host inputs or the range recorded at upload. If every shard
+passes, the call needs no index synchronization. Other inputs share one
+checked executable per donation pattern. Multiple processes always keep
+the collective check when a bound depends on a runtime input. This keeps
+workers on the same sequence of collectives.
+
+An unproven bound uses a common error flag, so a bad index on one replica
+makes the whole call fail. Each process reads one scalar and waits even
+with asynchronous dispatch. A submitted replicated execution is never retried.

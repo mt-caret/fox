@@ -549,13 +549,13 @@ let%expect_test "accumulated updates agree with full batches including both Adam
   [%expect
     {|
     ((replicas 2) (microbatches 1) (losses (1.12095 1.13831))
-     (evaluation 1.12072) (uploads 52) (downloads 4))
+     (evaluation 1.12072) (uploads 52) (downloads 2))
     |}];
   check ~replicas:2 ~microbatches:2;
   [%expect
     {|
     ((replicas 2) (microbatches 2) (losses (1.12095 1.13831))
-     (evaluation 1.12072) (uploads 52) (downloads 6))
+     (evaluation 1.12072) (uploads 52) (downloads 2))
     |}]
 ;;
 
