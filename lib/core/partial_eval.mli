@@ -33,7 +33,7 @@ val partially_apply_expr_flat
   -> f:(Value.t list -> Value.t list * Value.t list * Value_tree.Def.t)
   -> Linearization.t
 
-val remat : f:('a -> 'b) -> 'a -> 'b
+val remat : policy:[ `Recompute | `Save_products ] -> f:('a -> 'b) -> 'a -> 'b
 
 (** Resolve deferred residuals on demand. Create once per invocation of the linear
     function or its transpose so replays never escape their evaluation context. *)

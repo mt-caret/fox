@@ -2,7 +2,8 @@ open! Core
 module Partial_value = Partial_eval.Partial_value
 
 let partially_apply_expr_flat = Partial_eval.partially_apply_expr_flat
-let remat = Partial_eval.remat
+let remat_with_policy = Partial_eval.remat
+let remat ~f = remat_with_policy ~policy:`Recompute ~f
 
 let flatten_function
   (type in_ out)
