@@ -17,7 +17,7 @@ let%fox collect ~(replicas : (int[@static])) (x : (Value.t[@shape []]))
   Fox.Parallel.all_gather (Value.mul x (Value.of_float scale))
 ;;
 
-let () =
+let test_pmap () =
   let client = Client.distributed_gpus_from_env () in
   let rank = Client.process_index client in
   let local = Client.local_device_count client in
@@ -73,4 +73,46 @@ let () =
         (cotangent : Value.t)]
     |> Sexp.to_string
     |> print_endline)
+;;
+
+let test_scan () =
+  let client = Client.distributed_gpus_from_env () in
+  let rank = Client.process_index client in
+  let devices = Client.local_device_count client in
+  let replicas = Client.device_count client in
+  let table = Value.of_tensor (Tensor.of_list Float [ 1.; 4. ]) in
+  let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+    : carry:(Value.t[@shape []]) * output:(Value.t[@shape []])
+    =
+    let sum = Value.gather table ~indices:input ~dim:0 |> Fox.Parallel.psum in
+    let next = Value.add carry sum in
+    ~carry:next, ~output:next
+  in
+  let run = Fox.pmap_scan ~client ~result:`Host step in
+  let call ~bad =
+    Iarray.init devices ~f:(fun device ->
+      let id = (rank * devices) + device in
+      let middle = if bad && id = replicas - 1 then 2 else id % 2 in
+      ~init:(Value.of_float (Float.of_int id)), ~inputs:(Value.indices [: 0; middle; 1 :]))
+    |> run
+  in
+  let invalid = Or_error.try_with (fun () -> ignore (call ~bad:true)) in
+  let results = call ~bad:false in
+  Client.shutdown client;
+  Iarray.iteri results ~f:(fun device (~carry, ~outputs) ->
+    [%message
+      (rank : int)
+        (device : int)
+        (invalid : unit Or_error.t)
+        (carry : Value.t)
+        (outputs : Value.t)]
+    |> Sexp.to_string
+    |> print_endline)
+;;
+
+let () =
+  match Sys.get_argv () with
+  | [| _ |] -> test_pmap ()
+  | [| _; "-scan" |] -> test_scan ()
+  | _ -> invalid_arg "Expected worker.exe [-scan]"
 ;;
