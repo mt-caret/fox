@@ -136,7 +136,7 @@ let check_indices client =
 (* The private matmul result can become the gradient buffer. The same logits passed as a
    function argument have to survive the call. Exercise both sides of a tile boundary and
    the last column in a partial tile. *)
-let check_projection client ~soft_cap ~with_bias =
+let check_projection client ~soft_cap ~with_bias ~copy =
   let labels = [: 0; 8191; 8192; 16_390 :] in
   let rows = Iarray.length labels in
   let targets = Value.indices labels in
@@ -164,7 +164,25 @@ let check_projection client ~soft_cap ~with_bias =
     if with_bias then Value.add y (Value.broadcast bias ~dims:(Value.dims y)) else y
   in
   let%fox objective (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
-    (Sparse.online_cross_entropy ?soft_cap () [@fox]) ~targets x
+    match copy with
+    | false -> (Sparse.online_cross_entropy ?soft_cap () [@fox]) ~targets x
+    | true ->
+      (* The posterior reads the last and target columns before the sparse loss overwrites
+         its private input. Test both reads in the partial tile. *)
+      let limit = Option.value_exn soft_cap in
+      let cap column =
+        Value.cast (Value.For_backend.soft_cap column ~limit ~part:`Value) Float32
+      in
+      let raw = Value.stop_gradient x in
+      let targets = Value.reshape targets ~dims:[: rows; 1 :] in
+      let target = Value.take_along_axis raw ~dim:1 ~indices:targets |> cap in
+      let stop = (Value.dims raw).:(1) in
+      let gate = Value.slice raw ~dim:1 ~start:(stop - 1) ~stop |> cap in
+      let weights = Value.sigmoid (Value.sub gate target) in
+      (Sparse.weighted_cross_entropy ~online:true ~soft_cap:limit () [@fox])
+        ~targets
+        ~weights
+        x
   in
   let evaluate ~project =
     let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
@@ -194,7 +212,7 @@ let check_projection client ~soft_cap ~with_bias =
   let through layer =
     let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
       let logits = Value.matmul identity ((layer [@fox]) x) in
-      (Sparse.online_cross_entropy ?soft_cap () [@fox]) ~targets logits
+      (objective [@fox]) logits
     in
     Fox.jit ~client ~result:`Host (Fox.grad_and_value loss) input
   in
@@ -353,9 +371,10 @@ let run client =
   check_weighted client ~classes:5 ~choices:4;
   check_soft_cap client ~ignored:false;
   check_soft_cap client ~ignored:true;
-  check_projection client ~soft_cap:None ~with_bias:false;
-  check_projection client ~soft_cap:(Some 15.) ~with_bias:false;
-  check_projection client ~soft_cap:(Some 15.) ~with_bias:true;
+  check_projection client ~soft_cap:None ~with_bias:false ~copy:false;
+  check_projection client ~soft_cap:(Some 15.) ~with_bias:false ~copy:false;
+  check_projection client ~soft_cap:(Some 15.) ~with_bias:true ~copy:false;
+  check_projection client ~soft_cap:(Some 15.) ~with_bias:true ~copy:true;
   check_indices client;
   check_rounded_logits client ~classes:1;
   check_rounded_logits client ~classes:2;
