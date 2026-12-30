@@ -389,3 +389,24 @@ On the synthetic task, try
 ```sh
 dune exec example/gpt/speedrun/train.exe -- -tiny -copy-head -context 40
 ```
+
+## Score a document-local predictor
+
+With `-validation-f32 -score-suffix`, validation also prints `suffix` lines.
+The ordinary `validation` lines still measure the learned model. Training
+does not use the suffix predictor.
+
+For each input position, find the longest suffix of up to 16 tokens with
+a previous continuation strictly before this position in the same
+document and row. Each tied occurrence votes for its continuation.
+Blend the resulting frequencies into the learned distribution with
+weight `0.5 × (length / 16)^2.5`, or zero if nothing matched.
+The target selects a bin after matching. It has no effect on the match
+length, ties or weight.
+
+This follows [the suffix experiment in modded-nanoGPT](https://github.com/KellerJordan/modded-nanogpt/pull/461).
+Fox also supports it without a learned copy head and uses its usual
+full vocabulary. Each evaluation uses one model forward pass. Elapsed
+time includes CPU matching on the first pass and the transfer of the
+two cached Float32 values per target on every pass. At 10,485,760
+targets, the cache occupies 80 MiB of host memory.

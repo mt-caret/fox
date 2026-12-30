@@ -112,6 +112,20 @@ let%fox gap
    (sum_i exp(z_i) + exp(g)). Keep the ordinary sparse loss for the denominator and add
    the correction only for the next-token numerator. The exponential is bounded by
    exp(30). *)
+let%fox bonus_per_token
+  ~(online : (bool[@static]))
+  ~(targets : (Value.t[@shape [ batch; time ]]))
+  ~(probability : (Value.t[@shape [ batch; time ]]))
+  (logits : (Value.t[@shape [ batch; time; classes ]]))
+  : (Value.t[@shape [ batch; time ]])
+  =
+  let one =
+    Value.broadcast (Value.scalar_like probability 1.) ~dims:(Value.dims targets)
+  in
+  let odds = Value.exp ((gap ~online [@fox]) ~targets logits) in
+  Value.add one (Value.mul odds probability) |> Value.log
+;;
+
 let%fox bonus
   ~(online : (bool[@static]))
   ~(targets : (Value.t[@shape [ batch; time ]]))
@@ -119,11 +133,7 @@ let%fox bonus
   (logits : (Value.t[@shape [ batch; time; classes ]]))
   : (Value.t[@shape []])
   =
-  let one =
-    Value.broadcast (Value.scalar_like probability 1.) ~dims:(Value.dims targets)
-  in
-  let odds = Value.exp ((gap ~online [@fox]) ~targets logits) in
-  Value.add one (Value.mul odds probability) |> Value.log |> Value.mean
+  (bonus_per_token ~online [@fox]) ~targets ~probability logits |> Value.mean
 ;;
 
 (* Given the observed token, infer which part of the mixture predicted it. The classifier
