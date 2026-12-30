@@ -5,7 +5,8 @@ module Atomic = Stdlib.Atomic
 module Signal = Stdlib.Sys
 
 let usage =
-  "openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]"
+  "openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds \
+   N] -- COMMAND [ARG ...]"
 ;;
 
 (* CUDA treats "0", "00" and " 0" as the same device. Leave GPU and MIG identifiers intact
@@ -21,6 +22,7 @@ let normalize_device id =
 
 let parse () =
   let devices = ref None in
+  let devices_per_process = ref 1 in
   let port = ref 0 in
   let timeout = ref 0 in
   let command = ref [] in
@@ -28,6 +30,9 @@ let parse () =
     [ ( "--devices"
       , Arg.String (fun s -> devices := Some s)
       , "Comma-separated visible GPU ordinals" )
+    ; ( "--devices-per-process"
+      , Arg.Set_int devices_per_process
+      , "GPUs per process in the specified order (default: one)" )
     ; "--port", Arg.Set_int port, "Loopback coordinator port (default: automatic)"
     ; "--timeout-seconds", Arg.Set_int timeout, "Limit total job time (default: no limit)"
     ; "--", Arg.Rest (fun s -> command := s :: !command), "Command and arguments"
@@ -61,9 +66,12 @@ let parse () =
   in
   if List.contains_dup devices ~compare:String.compare
   then invalid_arg "Workers must use distinct GPUs";
+  if !devices_per_process < 1 || List.length devices % !devices_per_process <> 0
+  then invalid_arg "--devices-per-process must be positive and divide the device count";
+  let groups = List.chunks_of devices ~length:!devices_per_process in
   let command = Array.of_list_rev !command in
   if Array.is_empty command then invalid_arg "Missing command";
-  ~devices, ~command, ~port:!port, ~timeout:!timeout
+  ~groups, ~command, ~port:!port, ~timeout:!timeout
 ;;
 
 let coordinator_port requested =
@@ -80,12 +88,13 @@ let coordinator_port requested =
       | ADDR_UNIX _ -> assert false)
 ;;
 
-let environment ~coordinator ~device ~process_id ~num_processes =
+let environment ~coordinator ~devices ~process_id ~num_processes =
   let bindings =
     [ "OPENXLA_COORDINATOR_ADDRESS", coordinator
     ; "OPENXLA_PROCESS_ID", Int.to_string process_id
     ; "OPENXLA_NUM_PROCESSES", Int.to_string num_processes
-    ; "CUDA_VISIBLE_DEVICES", device
+    ; "OPENXLA_LOCAL_DEVICE_COUNT", Int.to_string (List.length devices)
+    ; "CUDA_VISIBLE_DEVICES", String.concat devices ~sep:","
     ]
   in
   let inherited =
@@ -122,7 +131,7 @@ let kill pid =
   | Unix.Unix_error (ESRCH, _, _) -> ()
 ;;
 
-let run (~devices, ~command, ~port, ~timeout) =
+let run (~groups, ~command, ~port, ~timeout) =
   let coordinator = "127.0.0.1:" ^ Int.to_string (coordinator_port port) in
   let workers = Hashtbl.create (module Int) in
   let interrupted = Atomic.make 0 in
@@ -144,10 +153,9 @@ let run (~devices, ~command, ~port, ~timeout) =
   Exn.protect ~finally:cleanup ~f:(fun () ->
     trap (Signal.Signal_handle (fun signal -> Atomic.set interrupted signal));
     if timeout > 0 then ignore (Unix.alarm timeout : int);
-    List.iteri devices ~f:(fun process_id device ->
-      let env =
-        environment ~coordinator ~device ~process_id ~num_processes:(List.length devices)
-      in
+    let num_processes = List.length groups in
+    List.iteri groups ~f:(fun process_id devices ->
+      let env = environment ~coordinator ~devices ~process_id ~num_processes in
       let pid = spawn ~env command in
       Hashtbl.add_exn workers ~key:pid ~data:process_id);
     let rec wait () =

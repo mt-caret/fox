@@ -73,21 +73,21 @@ let%expect_test "the launcher remaps visible GPUs and propagates worker failures
   [%expect
     {|
     openxla-run: Workers must use distinct GPUs
-    openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
     (status 2)
     |}];
   launch ~visible:"7,7" {|--devices 0,1 -- true|};
   [%expect
     {|
     openxla-run: Workers must use distinct GPUs
-    openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
     (status 2)
     |}];
   launch ~visible:"0, 00 " {|--devices 0,1 -- true|};
   [%expect
     {|
     openxla-run: Workers must use distinct GPUs
-    openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
     (status 2)
     |}];
   launch
@@ -116,6 +116,41 @@ let%expect_test "the launcher remaps visible GPUs and propagates worker failures
   [%expect {| (status 1) |}]
 ;;
 
+let%expect_test "multi-GPU workers preserve the requested order and own equal groups" =
+  launch
+    ~visible:"8,3,7,5"
+    {|--devices 1,3,2,0 --devices-per-process 2 -- sh -c '
+        echo "$OPENXLA_PROCESS_ID $OPENXLA_NUM_PROCESSES $OPENXLA_LOCAL_DEVICE_COUNT $CUDA_VISIBLE_DEVICES"' | sort|};
+  [%expect {|
+    0 2 2 3,5
+    1 2 2 7,8
+    (status 0)
+    |}];
+  launch ~visible:"0,1,2" {|--devices 0,1,2 --devices-per-process 2 -- echo launched|};
+  [%expect
+    {|
+    openxla-run: --devices-per-process must be positive and divide the device count
+    openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    (status 2)
+    |}];
+  launch {|--devices 0,1 --devices-per-process 0 -- echo launched|};
+  [%expect
+    {|
+    openxla-run: --devices-per-process must be positive and divide the device count
+    openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    (status 2)
+    |}];
+  launch
+    ~visible:"3,7,03,5"
+    {|--devices 0,1,2,3 --devices-per-process 2 -- echo launched|};
+  [%expect
+    {|
+    openxla-run: Workers must use distinct GPUs
+    openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    (status 2)
+    |}]
+;;
+
 let%expect_test "an occupied coordinator port prevents all workers from starting" =
   let socket = Process.socket PF_INET SOCK_STREAM 0 in
   Exn.protect
@@ -130,7 +165,7 @@ let%expect_test "an occupied coordinator port prevents all workers from starting
   [%expect
     {|
     openxla-run: Coordinator port is already in use
-    openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
     (status 2)
     |}]
 ;;

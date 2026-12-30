@@ -222,7 +222,7 @@ module Client = struct
     ?memory_fraction
     ?preallocate
     ?timeout_seconds
-    ~(devices @ local)
+    ?(devices @ local)
     ()
     =
     let read name =
@@ -234,6 +234,23 @@ module Client = struct
       match Int.of_string_opt (read name) with
       | Some n -> n
       | None -> invalid_arg ("Openxla: expected an integer in " ^ name)
+    in
+    let devices =
+      match Sys.getenv "OPENXLA_LOCAL_DEVICE_COUNT", devices with
+      | None, Some ids -> ids
+      | None, None -> [: 0 :]
+      | Some _, _ ->
+        let count = read_int "OPENXLA_LOCAL_DEVICE_COUNT" in
+        let visible = read "CUDA_VISIBLE_DEVICES" in
+        if String.is_empty visible
+           || count <> 1 + String.count visible ~f:(Char.equal ',')
+        then invalid_arg "Openxla: CUDA_VISIBLE_DEVICES does not match the launcher";
+        (match devices with
+         | None -> Iarray.init count ~f:Fn.id
+         | Some ids ->
+           if Iarray.length ids <> count
+           then invalid_arg "Openxla: use every GPU assigned by the launcher";
+           ids)
     in
     distributed_gpus
       ?plugin
