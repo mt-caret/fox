@@ -7,6 +7,43 @@ let check value ~expected =
   then raise_s [%message "CUDA result mismatch" (expected : Tensor.t) (actual : Tensor.t)]
 ;;
 
+let check_row_orders client =
+  let%fox scatter
+    ~(batched : (bool[@static]))
+    ~(size : (int[@static]))
+    ~(keys : (Value.t[@shape [ 6 ]]))
+    (rows : (Value.t[@shape [ 2; 3; width ]]))
+    : (Value.t[@shape [ size; width ]])
+    =
+    let dims = [: 2; 3 :] in
+    let indices =
+      match batched with
+      | true -> Value.reshape keys ~dims |> Value.argsort ~dim:1
+      | false -> Value.argsort keys ~dim:0 |> Value.reshape ~dims
+    in
+    Value.scatter_add rows ~dim:0 ~indices ~size
+  in
+  let rows =
+    Tensor.init Float32 ~dims:[: 2; 3; 256 :] ~f:(fun i ->
+      Float32.of_int ((i.:(0) * 768) + (i.:(1) * 256) + i.:(2)))
+    |> Value.of_tensor
+  in
+  let run ~batched ~size =
+    let f = scatter ~batched ~size in
+    let compiled = Fox.jit ~client ~result:`Host f in
+    List.iter
+      [ [: 2; 0; 2; 1; 3; 0 :]; [: 4; 4; 4; 4; 4; 4 :] ]
+      ~f:(fun keys ->
+        let keys = Value.indices keys in
+        let expected = eval ~f:(fun () -> (f [@fox]) ~keys rows) |> Value.to_tensor_exn in
+        check (compiled ~keys rows) ~expected)
+  in
+  run ~batched:false ~size:6;
+  (* An extra output row must stay zero. Sorting per batch repeats destinations. *)
+  run ~batched:false ~size:7;
+  run ~batched:true ~size:6
+;;
+
 let check_collectives client =
   let%fox loss (x : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
     let index = Value.cast (Fox.Parallel.axis_index ()) Bfloat16 in
@@ -248,6 +285,7 @@ let () =
   Gelu.run client;
   Layer_norm.run client;
   Ragged.run client;
+  check_row_orders client;
   Online_loss.run client;
   check_collectives client;
   check_highest client;

@@ -189,6 +189,22 @@ let iota builder ~dims ~axis =
   Openxla.Op.iota builder ~axis (Openxla.Shape.create_iarray S64 dims)
 ;;
 
+(* Scatter row numbers to invert the permutation. When every destination is written
+   exactly once, XLA can fuse the resulting gather with its consumer. *)
+let restore_rows builder ~length ~order ~zero updates =
+  let module X = Openxla.Op in
+  let dims = [: length :] in
+  let inverse =
+    X.index_add
+      (index_limit builder ~dims 0)
+      ~axis:0
+      ~indices:order
+      ~updates:(iota builder ~dims ~axis:0)
+  in
+  (* Preserve the addition to +0, including its effect on negative zero. *)
+  X.add zero (X.index_select updates ~axis:0 ~indices:inverse)
+;;
+
 let random_bits builder ~key ~dims =
   let module X = Openxla.Op in
   let fill x = X.broadcast_in_dim_iarray x ~dims ~axes:[::] in
@@ -431,9 +447,16 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
   (* Constant folding also sees through broadcasts and other operations on literals. *)
   let constants = Hash_set.create (module Expr.Var) in
   let divisors = Hash_set.create (module Expr.Var) in
-  List.iter equations ~f:(fun { op; _ } ->
+  let permutations = Hash_set.create (module Expr.Var) in
+  List.iter equations ~f:(fun { op; var } ->
     match op with
     | Binary (Div, _, Var var) -> Hash_set.add divisors var
+    (* A rank-one argsort covers the full flattened range. Reshaping preserves that
+       property. A slice or a batched sort need not cover the range. *)
+    | Argsort _ when cuda && Iarray.length (Expr.Var.dims var) = 1 ->
+      Hash_set.add permutations var
+    | Reshape { value = Var source; dims = _ }
+      when cuda && Hash_set.mem permutations source -> Hash_set.add permutations var
     | _ -> ());
   let is_constant (atom : Value.t Expr.Atom.t) =
     match atom with
@@ -458,6 +481,12 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
       let constant_divisor =
         match op with
         | Binary (Div, _, divisor) -> is_constant divisor
+        | _ -> false
+      in
+      let permutation =
+        match op with
+        | Scatter_add { indices = Var indices; value = _; dim = _; size = _ } ->
+          Hash_set.mem permutations indices
         | _ -> false
       in
       let op = Op.map op ~f:(read_operand ~env var) in
@@ -634,18 +663,25 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
           let dims = Expr.Var.dims var in
           let dim = Op.normalize_dim dims dim |> ok_exn in
           let vector, length = index_vector indices in
-          (* XLA gathers clamp, while XLA scatters discard out-of-range updates. Clamp
-             before scattering to make the operations adjoints. *)
-          let clamped =
-            match length with
-            | 0 -> vector
-            | _ -> clamp_indices builder ~dims:[: length :] ~size vector
-          in
           let updates = Openxla.Op.reshape_iarray updates (Iarray.set dims dim length) in
-          let zeros =
-            Openxla.Op.broadcast_in_dim_iarray (scalar var #0.0) ~dims ~axes:[::]
-          in
-          Openxla.Op.index_add zeros ~axis:dim ~indices:clamped ~updates
+          (match dims with
+           (* Inverting a permutation adds a kernel. In a CUDA sweep from 1 to 2,048
+              columns the gain was consistent for wide rows. *)
+           | [: rows; width :]
+             when permutation && dim = 0 && rows = length && length > 0 && width >= 256 ->
+             restore_rows builder ~length ~order:vector ~zero:(scalar var #0.0) updates
+           | _ ->
+             (* XLA gathers clamp, while XLA scatters discard out-of-range updates. Clamp
+                before scattering to make the operations adjoints. *)
+             let clamped =
+               match length with
+               | 0 -> vector
+               | _ -> clamp_indices builder ~dims:[: length :] ~size vector
+             in
+             let zeros =
+               Openxla.Op.broadcast_in_dim_iarray (scalar var #0.0) ~dims ~axes:[::]
+             in
+             Openxla.Op.index_add zeros ~axis:dim ~indices:clamped ~updates)
       in
       let shape = Op.map op ~f:snd |> Op.infer_shape_exn in
       Map.add_exn env ~key:var ~data:(xla_op, shape))
