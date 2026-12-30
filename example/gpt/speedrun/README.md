@@ -161,8 +161,12 @@ flag at fixed `-optimizer` and `-record-rates` settings.
 ## FP8 projections
 
 `-fp8-head` selects the output classifier. `-fp8-mlp` selects both feed-forward
-layers in each block. Each accepts `ste` or `full`, and omitting it keeps the
-ordinary projection. For a paired 65,536-token run, compare this command with
+layers in each block. Use `-fp8-qkv` for the packed query, key and value
+projection, and `-fp8-attention-output` for the projection back to model width.
+All four accept `ste` or `full`. Omit a flag to keep that projection at its
+ordinary precision.
+
+For a paired 65,536-token run, compare this command with
 a second run omitting the two FP8 options and `-fp8-dscale`.
 
 ```sh
@@ -178,18 +182,21 @@ Both modes train with E4M3FN-rounded operands. `ste` uses straight-through
 derivatives with Bfloat16 cotangents. `full` also rounds the incoming
 cotangent before computing the input and weight gradients. Bias gradients,
 optimizer state and validation keep their usual precision. With `-tiny`,
-enabling either option switches the example from Float32 to Bfloat16
+enabling any of these options switches the example from Float32 to Bfloat16
 products, including for validation. CUDA may lower these products to native
 FP8 GEMMs. Compare validation loss and elapsed time as well as tokens/s.
 
 The [ANVIL decoder](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/model/gpt.py)
 inspired the projection choices. This experiment uses E4M3FN for both
-directions, with fixed scales. Normalized inputs use 8, squared ReLU outputs
-use 2 and weights use 512. To compensate for the loss mean and gradient
+directions, with fixed scales. The classifier and the first feed-forward
+projection scale normalized inputs by 8. The packed attention projection
+scales them by 56. Attention outputs use 16, squared ReLU outputs use 2
+and weights use 512. To compensate for the loss mean and gradient
 accumulation, multiply the per-token gradient scale by the number of tokens
-per replica per update. The classifier uses 256 per token. Feed-forward
-projections use `-fp8-dscale` (default 64). Large values can saturate at
-448 and small values can round to zero before rescaling.
+per replica per update. The classifier uses 256 per token and both
+attention projections use 448. Feed-forward projections use `-fp8-dscale`
+(default 64). Large values can saturate at 448 and small values can round
+to zero before rescaling.
 
 Both FP8 MLP modes stop the input derivative when a squared ReLU exceeds
 224, the largest value the contraction can represent at its fixed scale.
@@ -390,6 +397,7 @@ On the synthetic task, try
 ```sh
 dune exec example/gpt/speedrun/train.exe -- -tiny -copy-head -context 40
 ```
+
 ## Varying residual width
 
 Use `-width` to vary the number of attention heads and the feed-forward

@@ -185,7 +185,8 @@ the same weights at every step.
   5 3.1845
   10 3.0272
 
-Use a separate scan for each precision and microbatch count. Three
+Use straight-through QKV gradients and rounded attention output gradients.
+Each precision and microbatch count gets a separate scan. Three
 microbatches make an incorrect FP8 gradient multiplier visible even when
 a factor of two would leave the quantized result unchanged. Revisit one
 microbatch with a full vocabulary, then switch to Bfloat16 at count three.
@@ -195,7 +196,7 @@ microbatch with a full vocabulary, then switch to Bfloat16 at count three.
   >   -sampled-stage 1,22 -sampled-stage 3,26 -sampled-stage 5,full \
   >   -mtp-schedule-steps 6 -optimizer normuon12 -record-rates -bias \
   >   -architecture mixed -fp8-head full -fp8-mlp full -fp8-lagged \
-  >   -fp8-updates 6 -seed 1337 >training.log
+  >   -fp8-qkv ste -fp8-attention-output full -fp8-updates 6 -seed 1337 >training.log
   $ awk -F'[ =]' '
   >   /^update / {print $3, $7, $9}
   >   /^validation / {printf "loss %.4f\n", $5}
@@ -207,9 +208,16 @@ microbatch with a full vocabulary, then switch to Bfloat16 at count three.
   4 352 3
   loss 3.2579
   6 440 1
-  loss 3.1877
+  loss 3.1878
   8 704 3
-  loss 3.1593
+  loss 3.1592
+
+Round both attention projections, including the projection cotangents.
+
+  $ train 1 4 -optimizer normuon12 -record-rates -bias -fp8-qkv full -fp8-attention-output full
+  0 3.4657
+  5 3.2229
+  10 3.1095
 
 One copy gate belongs to the classifier in every replica. Repeated input
 tokens become useful once the 32-token synthetic stream wraps around.

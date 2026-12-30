@@ -19,6 +19,8 @@ module Config = struct
     ; bf16 : bool
     ; online_loss : bool
     ; fp8_head : fp8
+    ; fp8_qkv : fp8
+    ; fp8_project : fp8
     ; fp8_mlp : fp8
     ; saturated_down_gradient : [ `Zero | `Straight_through ]
     }
@@ -34,6 +36,8 @@ module Config = struct
     ; bf16 = true
     ; online_loss = true
     ; fp8_head = Disabled
+    ; fp8_qkv = Disabled
+    ; fp8_project = Disabled
     ; fp8_mlp = Disabled
     ; saturated_down_gradient = `Zero
     }
@@ -49,6 +53,8 @@ module Config = struct
     ; bf16 = false
     ; online_loss = false
     ; fp8_head = Disabled
+    ; fp8_qkv = Disabled
+    ; fp8_project = Disabled
     ; fp8_mlp = Disabled
     ; saturated_down_gradient = `Zero
     }
@@ -111,6 +117,8 @@ module Config = struct
      ; bf16
      ; online_loss
      ; fp8_head
+     ; fp8_qkv
+     ; fp8_project
      ; fp8_mlp
      ; saturated_down_gradient = _
      } as t)
@@ -123,7 +131,10 @@ module Config = struct
        || vocabulary <= 0
        || layers <= 0
        || layers > Int.max_value / 4
-       || ((fused || online_loss || enabled fp8_head || enabled fp8_mlp) && not bf16)
+       || ((fused
+            || online_loss
+            || List.exists [ fp8_head; fp8_qkv; fp8_project; fp8_mlp ] ~f:enabled)
+           && not bf16)
     then raise_s [%message "Invalid speedrun architecture" (t : t)];
     match attention_layers with
     | `All -> ()
@@ -225,6 +236,8 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
       ; bf16 = _
       ; online_loss = _
       ; fp8_head = _
+      ; fp8_qkv = _
+      ; fp8_project = _
       ; fp8_mlp = _
       ; saturated_down_gradient = _
       }
@@ -400,6 +413,8 @@ let%fox attention
       ; bf16
       ; online_loss = _
       ; fp8_head = _
+      ; fp8_qkv = _
+      ; fp8_project
       ; fp8_mlp = _
       ; saturated_down_gradient = _
       }
@@ -459,7 +474,7 @@ let%fox attention
       |> round
   in
   Value.reshape y ~dims:[: batch; time; channels :]
-  |> (linear ~bf16 () [@fox]) ?bias ~weight:project
+  |> (linear ~bf16 ~fp8:fp8_project ~input_scale:16. () [@fox]) ?bias ~weight:project
 ;;
 
 (* Only the training loop sees these statistics. They are auxiliary outputs of
@@ -516,6 +531,8 @@ let%fox features_and_peaks
       ; bf16
       ; online_loss = _
       ; fp8_head = _
+      ; fp8_qkv
+      ; fp8_project = _
       ; fp8_mlp
       ; saturated_down_gradient = _
       }
@@ -530,7 +547,7 @@ let%fox features_and_peaks
   in
   let positions = positions ~time ~depth ~narrow:false in
   let expand_layer = linear ~bf16 ~fp8:fp8_mlp () in
-  let linear = linear ~bf16 () [@fox] in
+  let project_qkv = linear ~bf16 ~fp8:fp8_qkv ~input_scale:56. () [@fox] in
   let round = round_activation ~bf16 [@fox] in
   let slice ?(length = 1) x ~start ~dims =
     Value.slice x ~dim:0 ~start ~stop:(start + length) |> Value.reshape ~dims
@@ -554,7 +571,7 @@ let%fox features_and_peaks
     let project_bias =
       Option.map bias ~f:(fun b -> slice b.attention ~start:output ~dims:[: width :])
     in
-    linear ?bias:qkv_bias ~weight:qkv x
+    project_qkv ?bias:qkv_bias ~weight:qkv x
     |> (attention ~config ~narrow:false [@fox]) ?bias:project_bias ~project positions
   in
   let attend_narrow i x =
@@ -571,7 +588,7 @@ let%fox features_and_peaks
     let project_bias =
       Option.map bias ~f:(fun b -> slice b.project ~start:i ~dims:[: width :])
     in
-    linear ?bias:qkv_bias ~weight:qkv x
+    project_qkv ?bias:qkv_bias ~weight:qkv x
     |> (attention ~config ~narrow:true [@fox]) ?bias:project_bias ~project positions
   in
   let mlp i x =

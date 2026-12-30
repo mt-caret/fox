@@ -17,6 +17,20 @@ let mean_and_release values =
       /. Float.of_int (Iarray.length values))
 ;;
 
+module Fp8_mode = struct
+  type t =
+    | Ste
+    | Full
+  [@@deriving enumerate, equal]
+
+  let to_string = function
+    | Ste -> "ste"
+    | Full -> "full"
+  ;;
+
+  let describe = Option.value_map ~default:"off" ~f:to_string
+end
+
 let run
   ~architecture
   ~width
@@ -24,6 +38,8 @@ let run
   ~bias
   ~copy_head
   ~fp8_head
+  ~fp8_qkv
+  ~fp8_project
   ~fp8_mlp
   ~fp8_dscale
   ~fp8_updates
@@ -137,13 +153,16 @@ let run
   if unbounded_down && Option.is_none fp8_mlp
   then invalid_arg "-fp8-unbounded-down requires -fp8-mlp";
   let gradient_scale = Option.value fp8_dscale ~default:64. in
-  if Option.is_some fp8_dscale && not ([%equal: string option] fp8_mlp (Some "full"))
+  if Option.is_some fp8_dscale && not ([%equal: Fp8_mode.t option] fp8_mlp (Some Full))
   then invalid_arg "-fp8-dscale requires -fp8-mlp full";
-  let use_fp8 = Option.is_some fp8_head || Option.is_some fp8_mlp in
+  let use_fp8 =
+    List.exists [ fp8_head; fp8_qkv; fp8_project; fp8_mlp ] ~f:Option.is_some
+  in
   let fp8_updates =
     match fp8_updates with
     | None -> if use_fp8 then schedule_steps else 0
-    | Some _ when not use_fp8 -> invalid_arg "-fp8-updates requires -fp8-head or -fp8-mlp"
+    | Some _ when not use_fp8 ->
+      invalid_arg "-fp8-updates requires at least one FP8 projection"
     | Some n ->
       if n < 0 || n > schedule_steps
       then invalid_arg "-fp8-updates is outside the schedule";
@@ -151,21 +170,24 @@ let run
   in
   let config = if use_fp8 then { config with bf16 = true } else config in
   (* The loss averages local tokens across all microbatches before the final mean across
-     replicas. Use the count of the current batch stage for both gradient scales. *)
+     replicas. Use the count of the current batch stage for all gradient scales. *)
   let training ~count =
     let local_tokens = Float.of_int (product microbatch count / devices) in
-    let precision ~scale : string option -> Model.Config.fp8 = function
+    let precision ~scale : Fp8_mode.t option -> Model.Config.fp8 = function
       | None -> Disabled
-      | Some "ste" -> Straight_through
-      | Some "full" ->
+      | Some Ste -> Straight_through
+      | Some Full ->
         let scale = scale *. local_tokens in
         if not (Operators_intf.Fp8.valid_scale scale)
         then invalid_arg "Expected a positive invertible Float32 FP8 gradient scale";
         Round_gradients { scale }
-      | Some _ -> invalid_arg "Expected ste or full for FP8 projections"
     in
+    (* One FP8 unit of range per target after the loss mean and accumulation. *)
+    let attention = precision ~scale:448. in
     { config with
       fp8_head = precision fp8_head ~scale:256.
+    ; fp8_qkv = attention fp8_qkv
+    ; fp8_project = attention fp8_project
     ; fp8_mlp = precision fp8_mlp ~scale:gradient_scale
     ; saturated_down_gradient =
         (if unbounded_down then `Straight_through else config.saturated_down_gradient)
@@ -245,8 +267,8 @@ let run
   in
   printf
     "speedrun batch=%d accumulation=%d replicas=%d %s eval_tokens=%d steps=%d seed=%d \
-     optimizer=%s record_rates=%b bias=%b fp8_head=%s fp8_mlp=%s dscale=%g \
-     unbounded_down=%b lagged=%b fp8_updates=%d\n\
+     optimizer=%s record_rates=%b bias=%b fp8_head=%s fp8_qkv=%s fp8_project=%s \
+     fp8_mlp=%s dscale=%g unbounded_down=%b lagged=%b fp8_updates=%d\n\
      %!"
     batch
     count
@@ -258,8 +280,10 @@ let run
     optimizer_name
     record_rates
     bias
-    (Option.value fp8_head ~default:"off")
-    (Option.value fp8_mlp ~default:"off")
+    (Fp8_mode.describe fp8_head)
+    (Fp8_mode.describe fp8_qkv)
+    (Fp8_mode.describe fp8_project)
+    (Fp8_mode.describe fp8_mlp)
     gradient_scale
     unbounded_down
     lagged
@@ -406,6 +430,9 @@ let run
 ;;
 
 let command =
+  let mode =
+    Command.Arg_type.enumerated ~accept_unique_prefixes:false (module Fp8_mode)
+  in
   Command.basic
     ~summary:"Measure a modern decoder on consecutive FineWeb tokens"
     (let%map_open.Command architecture =
@@ -431,13 +458,16 @@ let command =
          "-copy-head"
          no_arg
          ~doc:" Mix predictions with earlier tokens from the same document"
-     and fp8_head =
-       flag "-fp8-head" (optional string) ~doc:"MODE ste or full for the classifier"
-     and fp8_mlp =
+     and fp8_head = flag "-fp8-head" (optional mode) ~doc:"MODE Classifier"
+     and fp8_qkv =
+       flag "-fp8-qkv" (optional mode) ~doc:"MODE Packed query/key/value projection"
+     and fp8_project =
        flag
-         "-fp8-mlp"
-         (optional string)
-         ~doc:"MODE ste or full for the feed-forward projections"
+         "-fp8-attention-output"
+         (optional mode)
+         ~doc:"MODE Attention output projection"
+     and fp8_mlp =
+       flag "-fp8-mlp" (optional mode) ~doc:"MODE Both feed-forward projections"
      and fp8_updates =
        flag
          "-fp8-updates"
@@ -526,6 +556,8 @@ let command =
          ~bias
          ~copy_head
          ~fp8_head
+         ~fp8_qkv
+         ~fp8_project
          ~fp8_mlp
          ~fp8_dscale
          ~fp8_updates
