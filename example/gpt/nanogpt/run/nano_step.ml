@@ -96,9 +96,18 @@ module Preset = struct
   ;;
 end
 
+type sampling =
+  { classes : int
+  ; through_step : int
+  }
+[@@deriving sexp_of]
+
 module Batch = struct
   type t =
     { windows : Value.t [@shape [ batch; window ]]
+    ; candidates :
+        (Candidate_set.t option
+        [@fox.spec Fox.Spec.option (Fox.Spec.tree (module Candidate_set))])
     ; key : (Value.t option[@fox.spec Fox.Spec.option Fox.Spec.scalar])
     }
   [@@deriving fox]
@@ -114,7 +123,18 @@ module Batch = struct
         let key = if replica = 0 then key else Fox_random.fold_in key replica in
         Some (Fox_random.device_key key))
     in
-    { windows; key }
+    { windows; key; candidates = None }
+  ;;
+
+  let sample t ~sampling ~vocabulary ~replicas ~replica ~step ~update =
+    match sampling with
+    | None -> t
+    | Some { through_step; _ } when update > through_step -> t
+    | Some { classes; _ } ->
+      let candidates =
+        Candidate_set.create ~vocabulary ~classes ~replicas ~replica ~step t.windows
+      in
+      { t with candidates = Some candidates }
   ;;
 end
 
@@ -138,6 +158,31 @@ module Schedule = struct
   ;;
 end
 
+let%fox training_loss
+  ~(config : (Network.Config.t[@static]))
+  ~(bf16 : (bool[@static]))
+  ?(key : (Value.t[@shape []]) option)
+  ?(candidates : Candidate_set.t option)
+  (weights : Network.t)
+  (windows : (Value.t[@shape [ batch; window ]]))
+  : (Value.t[@shape []])
+  =
+  let ~ids, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
+  let ~targets, ~logits =
+    match candidates with
+    | None -> ~targets, ~logits:((Network.forward ~config ~bf16 [@fox]) ?key weights ids)
+    | Some { ids = candidate_ids; targets } ->
+      let logits =
+        (Network.sampled_logits ~config ~bf16 [@fox]) ?key ~candidate_ids weights ids
+      in
+      ~targets, ~logits
+  in
+  match config.online_loss with
+  | false -> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits
+  | true ->
+    (Fox_loss.Sparse.online_cross_entropy () [@fox]) ~targets (Value.cast logits Bfloat16)
+;;
+
 let%fox objective
   ~(config : (Network.Config.t[@static]))
   ~(bf16 : (bool[@static]))
@@ -146,12 +191,7 @@ let%fox objective
   (windows : (Value.t[@shape [ batch; window ]]))
   : (Value.t[@shape []])
   =
-  let ~ids, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
-  let logits = (Network.forward ~config ~bf16 [@fox]) ?key weights ids in
-  match config.online_loss with
-  | false -> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits
-  | true ->
-    (Fox_loss.Sparse.online_cross_entropy () [@fox]) ~targets (Value.cast logits Bfloat16)
+  (training_loss ~config ~bf16 [@fox]) ?key ?candidates:None weights windows
 ;;
 
 module Accumulator = struct
@@ -201,11 +241,11 @@ let%fox differentiate
   ~(bf16 : (bool[@static]))
   ~(microbatches : (int[@static]))
   (weights : Network.t)
-  ({ windows; key } : Batch.t)
+  ({ windows; key; candidates } : Batch.t)
   : Accumulator.t
   =
   let%fox loss (weights : Network.t) : (Value.t[@shape []]) =
-    let loss = (objective ~config ~bf16 [@fox]) ?key weights windows in
+    let loss = (training_loss ~config ~bf16 [@fox]) ?key ?candidates weights windows in
     if microbatches = 1
     then loss
     else Value.div loss (Value.of_float ~type_:Float32 (Float.of_int microbatches))
@@ -408,6 +448,7 @@ let make_evaluate ~client ~config ~bf16 ~check_indices =
 module Inputs = Treeable.Tuple2 (Batch) (Schedule)
 
 let make_updates
+  ?sampling
   ?transfers
   ?check_indices
   ~shard_optimizer
@@ -433,6 +474,11 @@ let make_updates
   in
   fun states ~first_step ~count ->
     if count < 1 then invalid_arg "Expected a positive update count";
+    (match sampling with
+     | Some { through_step; _ }
+       when first_step <= through_step && count - 1 > through_step - first_step ->
+       invalid_arg "Split grouped updates at the end of sampled softmax"
+     | Some _ | None -> ());
     let schedules =
       Iarray.init count ~f:(fun i -> Schedule.create ~preset ~step:(first_step + i))
     in
@@ -444,6 +490,13 @@ let make_updates
             let windows = batch ~step ~replica in
             let input =
               Batch.create ~dropout:config.dropout ~seed ~step ~replica ~windows
+              |> Batch.sample
+                   ~sampling
+                   ~vocabulary:config.vocabulary
+                   ~replicas:(Openxla.Client.device_count client)
+                   ~replica
+                   ~step
+                   ~update:step
             in
             input, schedule)
           |> Fox.stack_host (module Inputs)
@@ -457,6 +510,7 @@ let make_updates
 ;;
 
 let with_update
+  ?sampling
   ?(shard_optimizer = false)
   ?transfers
   ?check_indices
@@ -480,6 +534,13 @@ let with_update
       ~step
       ~replica
       ~windows:(batch ~step ~replica)
+    |> Batch.sample
+         ~sampling
+         ~vocabulary:config.vocabulary
+         ~replicas:(Openxla.Client.device_count client)
+         ~replica
+         ~step
+         ~update:(((step - 1) / microbatches) + 1)
   in
   match microbatches with
   | 1 ->
@@ -676,6 +737,76 @@ module%test _ = struct
       |> Value.of_tensor
     in
     ~config, ~seed, ~state, ~windows
+  ;;
+
+  let%expect_test "including the full vocabulary in a new order preserves the tied \
+                   gradient"
+    =
+    let ~config, ~seed:_, ~state, ~windows = fixed_window () in
+    let params = State.params state in
+    let run ?candidates () =
+      let%fox loss (weights : Network.t) : (Value.t[@shape []]) =
+        (training_loss ~config ~bf16:false [@fox]) ?candidates weights windows
+      in
+      Fox.jit ~result:`Host (Fox.grad_and_value loss) params
+    in
+    let ~value:full, ~gradient:reference = run () in
+    let candidates =
+      Candidate_set.create ~vocabulary:3 ~classes:3 ~replica:0 ~replicas:1 ~step:1 windows
+    in
+    let ~value:permuted, ~gradient = run ~candidates () in
+    let tensors w =
+      Network.tree_of_t w |> Value_tree.flatten |> List.map ~f:Value.to_tensor_exn
+    in
+    let agreement =
+      List.for_all2_exn (tensors reference) (tensors gradient) ~f:Tensor.allclose
+    in
+    let rounded x = Value.to_float_exn x |> Float.round_decimal ~decimal_digits:5 in
+    print_s
+      [%message (rounded full : float) (rounded permuted : float) (agreement : bool)];
+    [%expect
+      {| (("rounded full" 1.12423) ("rounded permuted" 1.12423) (agreement true)) |}]
+  ;;
+
+  let%expect_test "a sampled device loop switches once, and evaluation always uses every \
+                   class"
+    =
+    let ~config, ~seed, ~state:_, ~windows = fixed_window () in
+    let config = { config with vocabulary = 11 } in
+    let client = Openxla.Client.cpu () in
+    let initial =
+      Network.create ~config ~seed |> init |> State.upload ~client ~shard_optimizer:false
+    in
+    let evaluate = make_evaluate ~client ~config ~bf16:false ~check_indices:true in
+    let read x =
+      let loss = Value.to_float_exn x in
+      Fox_jit.release x;
+      Float.round_decimal ~decimal_digits:5 loss
+    in
+    with_update
+      ~sampling:{ classes = 5; through_step = 1 }
+      ~client
+      ~config
+      ~bf16:false
+      ~microbatches:2
+      ~seed
+      ~initial
+      ~preset:Gpt2
+      ~batch:(fun ~step:_ ~replica:_ -> windows)
+      ~f:(fun ~update ->
+        let run states ~step =
+          let validation = evaluate states ~batch:(fun ~replica:_ -> windows) |> read in
+          let ~state, ~loss = update states ~step in
+          print_s
+            [%message (step : int) (validation : float) ~training:(read loss : float)];
+          state
+        in
+        let states = run initial ~step:1 in
+        [%expect {| ((step 1) (validation 2.40842) (training 1.63385)) |}];
+        let states = run states ~step:2 in
+        [%expect {| ((step 2) (validation 2.40842) (training 2.40842)) |}];
+        Iarray.iter states ~f:(fun s -> List.iter (leaves s) ~f:Fox_jit.release))
+      ()
   ;;
 
   let%expect_test "one compiled AdamW update on a fixed window" =

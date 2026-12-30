@@ -19,6 +19,14 @@ module Preset : sig
   val rate : t -> step:int -> float
 end
 
+(** Use a fixed number of classes per replica and microbatch through an inclusive
+    optimizer step. Evaluation and later steps always use the full vocabulary. *)
+type sampling =
+  { classes : int
+  ; through_step : int
+  }
+[@@deriving sexp_of]
+
 module State : sig
   include Treeable.S
 
@@ -84,7 +92,8 @@ val make_evaluate
     [State.for_checkpoint]. [check_indices] defaults to true and has the same precondition
     as in [make_evaluate]. *)
 val with_update
-  :  ?shard_optimizer:bool
+  :  ?sampling:sampling
+  -> ?shard_optimizer:bool
   -> ?transfers:Fox_jit.Transfers.t
   -> ?check_indices:bool
   -> preset:Preset.t
@@ -104,7 +113,8 @@ val with_update
     the call returns, as in [make_evaluate]. Disable index checks only when the sampler
     validates every token. *)
 val make_updates
-  :  ?transfers:Fox_jit.Transfers.t
+  :  ?sampling:sampling
+  -> ?transfers:Fox_jit.Transfers.t
   -> ?check_indices:bool
   -> shard_optimizer:bool
   -> preset:Preset.t
