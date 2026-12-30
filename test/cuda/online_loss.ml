@@ -105,7 +105,42 @@ let check_indices client =
     ~actual:value
 ;;
 
+(* The private matmul result can become the gradient buffer. The same logits passed as a
+   function argument have to survive the call. Exercise both sides of a tile boundary and
+   the last column in a partial tile. *)
+let check_projection client =
+  let labels = [: 0; 8191; 8192; 16_390 :] in
+  let rows = Iarray.length labels in
+  let targets = Value.indices labels in
+  let identity =
+    Tensor.init Bfloat16 ~dims:[: rows; rows :] ~f:(fun i ->
+      Bfloat16.of_float (if i.:(0) = i.:(1) then 1. else 0.))
+    |> Value.of_tensor
+  in
+  let weights =
+    Tensor.init Bfloat16 ~dims:[: rows; 16_391 :] ~f:(fun i ->
+      Bfloat16.of_float
+        (if i.:(1) = labels.:(i.:(0)) then 4. else Float.of_int (i.:(1) % 7)))
+    |> Value.of_tensor
+  in
+  let input = Fox_jit.device_put ~client weights in
+  let evaluate ~project =
+    let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+      let logits = if project then Value.matmul identity x else x in
+      (Sparse.online_cross_entropy () [@fox]) ~targets logits
+    in
+    Fox.jit ~client ~result:`Host (Fox.grad_and_value loss) input
+  in
+  let ~value, ~gradient = evaluate ~project:true in
+  let ~value:y, ~gradient:g = evaluate ~project:false in
+  compare_result "projected loss" ~expected:y ~actual:value;
+  compare_result "projected gradient" ~expected:g ~actual:gradient;
+  compare_result "borrowed weights" ~expected:weights ~actual:input;
+  Fox_jit.release input
+;;
+
 let run client =
+  check_projection client;
   check_indices client;
   let tied ~row:_ ~col:_ = 1e30 in
   check client ~classes:1 ~targets:[: 0 :] ~logit:tied;

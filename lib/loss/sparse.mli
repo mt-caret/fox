@@ -21,7 +21,9 @@ val%fox cross_entropy
     respect to the logits are Bfloat16. Label checks and [ignore_index] are the same as
     for [cross_entropy]. For up to 65,536 classes, reverse mode can compute the selected
     log probabilities and the gradient together when the incoming cotangent is independent
-    of those probabilities. Logits may span more than 2^31 elements. The row count and the
+    of those probabilities. The gradient can reuse a matrix product's temporary buffer
+    when only this loss consumes the logits. Input buffers remain subject to the caller's
+    usual donation policy. Logits may span more than 2^31 elements. The row count and the
     class count rounded up to a multiple of 4096 must each fit in a signed 32-bit integer. *)
 val%fox online_cross_entropy
   :  ?ignore_index:(int[@static])

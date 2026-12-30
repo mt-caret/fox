@@ -109,6 +109,9 @@ module {
       %deriv = arith.addf %adjust, %scaled : !values
       %dz = arith.truncf %deriv : !values to !logits
       %grad_ptr = tt.addptr %grad_bases, %col : !ptrs, !columns
+      // One program owns each row. Finish all reads, including the
+      // selected scalar, before overwriting any part of the current tile.
+      ttg.barrier local|global_read|global_write
       tt.store %grad_ptr, %dz, %valid : !ptrs
     }
     tt.return
