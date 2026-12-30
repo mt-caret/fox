@@ -40,3 +40,23 @@ This loads the exact same weights into the upstream PyTorch model, including
 the tied embedding. It compares every logit, the mean next-token cross-entropy
 and every parameter gradient in a small two-block Float32 model. The check
 uses the upstream PyTorch attention path on CPU with Quartet disabled.
+
+## Input and schedule
+
+Use a directory with `train.bin` and `val.bin`. Each file is a flat sequence
+of little-endian uint16 IDs without a header. The
+[upstream tokenizer](https://github.com/IST-DASLab/CloverLM/blob/806f17598423b8a34a692578b324a691cb5c8c94/src/train.py)
+uses the 32,000-entry TokenMonster vocabulary with end-of-text ID 14,199.
+Keep the original document separators in the stream. The reader maps each
+file and checks IDs as it samples, so startup does not scan the corpus.
+
+Each replica samples contiguous windows with replacement. The sampler follows
+[the reference data loader](https://github.com/IST-DASLab/CloverLM/blob/806f17598423b8a34a692578b324a691cb5c8c94/src/data/utils_data.py)
+with seed `654356 + replica * 2097593`. Tests check window starts against
+PyTorch 2.7.1's CPU `torch.randint` for both short and large streams.
+
+The reference batch comprises 512 sequences of 1,024 predictions. Eight
+replicas each process two microbatches of 32 sequences before each update.
+The `590000` updates total 309,329,920,000 predicted tokens. The learning rate
+rises from 0.000003 to 0.003 over 2,000 updates, stays level, then falls
+linearly over the last 20,000 updates.

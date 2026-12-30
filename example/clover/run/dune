@@ -1,0 +1,16 @@
+(library
+ (name clover_training)
+ (modules climbmix recipe)
+ (inline_tests)
+ (libraries
+  clover_model
+  core
+  core_unix
+  core_unix.bigstring_unix
+  core_unix.filename_unix
+  core_unix.sys_unix
+  expect_test_helpers_core
+  fox_core
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
