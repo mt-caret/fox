@@ -92,6 +92,10 @@ over each row of Bfloat16 logits. The kernel accumulates in Float32. It can
 change the last bits of the loss because it sums the classes in a different
 order. Keep the default for a small vocabulary such as Tiny Shakespeare.
 
+The online kernel supports more than 2^31 logits. On a larger GPU,
+`-batch-size 48 -gradient-accumulation-steps 10` keeps the same token count.
+Each BF16 logits tensor alone then occupies 4,716 MiB.
+
 The model uses 12 layers, 12 heads, width 768, tied input and output
 embeddings, a padded vocabulary of 50,304, no biases and no dropout.
 AdamW uses betas 0.9 and 0.95. The learning rate warms up to 0.0006 over
