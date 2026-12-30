@@ -1,0 +1,387 @@
+open! Core
+open! Ox
+open! Fox_core
+
+module Config = struct
+  type t =
+    { context : int
+    ; vocabulary : int
+    ; layers : int
+    ; heads : int
+    ; kv_heads : int
+    ; depth : int
+    }
+  [@@deriving sexp_of]
+
+  let tiny =
+    { context = 16; vocabulary = 64; layers = 2; heads = 4; kv_heads = 1; depth = 8 }
+  ;;
+
+  let probe =
+    { context = 128
+    ; vocabulary = 32_000
+    ; layers = 1
+    ; heads = 4
+    ; kv_heads = 1
+    ; depth = 128
+    }
+  ;;
+
+  let reference =
+    { context = 1024
+    ; vocabulary = 32_000
+    ; layers = 29
+    ; heads = 28
+    ; kv_heads = 7
+    ; depth = 128
+    }
+  ;;
+
+  let width t = t.heads * t.depth
+  let kv_width t = t.kv_heads * t.depth
+
+  let validate ({ context; vocabulary; layers; heads; kv_heads; depth } as config) =
+    if context <= 0
+       || vocabulary <= 0
+       || layers <= 0
+       || heads <= 0
+       || kv_heads <= 0
+       || heads % kv_heads <> 0
+       || depth <= 0
+       || depth % 2 <> 0
+    then raise_s [%message "Invalid CloverLM configuration" (config : t)]
+  ;;
+
+  let parameters t =
+    validate t;
+    let width = width t in
+    let attention = (2 * width * (width + kv_width t)) + t.heads in
+    let mlp = 8 * width * width in
+    (t.vocabulary * width) + (t.layers * (attention + mlp + (2 * width))) + width
+  ;;
+end
+
+module type Projection = sig
+  val%fox linear
+    :  key:(Value.t[@shape []])
+    -> weight:(Value.t[@shape [ output; input ]])
+    -> (Value.t[@shape [ tokens; input ]])
+    -> (Value.t[@shape [ tokens; output ]])
+end
+
+module Precision = struct
+  type t =
+    | Float32
+    | Bfloat16
+    | Custom of (module Projection)
+
+  let%fox cast ~(precision : (t[@static])) (x : (Value.t[@shape dims]))
+    : (Value.t[@shape dims])
+    =
+    match precision with
+    | Float32 -> x
+    | Bfloat16 | Custom _ -> Value.cast x Bfloat16
+  ;;
+end
+
+module Execution = struct
+  type t =
+    { precision : Precision.t
+    ; fused_attention : bool
+    ; checkpoint : bool
+    }
+
+  let float32 = { precision = Float32; fused_attention = false; checkpoint = false }
+end
+
+let%fox linear
+  ~(precision : (Precision.t[@static]))
+  ~(key : (Value.t[@shape []]))
+  ~(weight : (Value.t[@shape [ output; input ]]))
+  (x : (Value.t[@shape [ batch; time; input ]]))
+  : (Value.t[@shape [ batch; time; output ]])
+  =
+  let batch = (Value.dims x).:(0) in
+  let time = (Value.dims x).:(1) in
+  let output = (Value.dims weight).:(0) in
+  let x = Value.reshape x ~dims:[: batch * time; (Value.dims x).:(2) :] in
+  let x = (Precision.cast ~precision [@fox]) x in
+  let weight = (Precision.cast ~precision [@fox]) weight in
+  let y =
+    match precision with
+    | Float32 | Bfloat16 -> Value.matmul ~precision:`Highest x (Value.transpose weight)
+    | Custom (module P) -> (P.linear [@fox]) ~key ~weight x
+  in
+  Value.reshape y ~dims:[: batch; time; output :]
+;;
+
+let%fox rms_norm
+  ~(precision : (Precision.t[@static]))
+  ~(gain : (Value.t[@shape [ width ]]))
+  (x : (Value.t[@shape [ batch; time; width ]]))
+  : (Value.t[@shape [ batch; time; width ]])
+  =
+  (* torch.nn.RMSNorm uses the epsilon of the accumulation type. *)
+  (Fox_nn.rms_norm ~eps:0x1p-23 () [@fox]) ~weight:gain (Value.cast x Float32)
+  |> (Precision.cast ~precision [@fox])
+  |> fun y -> Value.cast y Float32
+;;
+
+let%fox unit_norm (x : (Value.t[@shape [ batch; heads; time; depth ]]))
+  : (Value.t[@shape [ batch; heads; time; depth ]])
+  =
+  let x = Value.cast x Float32 in
+  let sum = Value.sum (Value.mul x x) ~dims:(`Just [ 3 ]) ~keep_dims:true in
+  (* Clamp before sqrt so the derivative at an all-zero vector is finite. *)
+  let floor = Value.broadcast (Value.scalar_like x 1e-24) ~dims:(Value.dims sum) in
+  let norm = Value.sqrt (Value.maximum sum floor) in
+  Value.div x (Value.broadcast norm ~dims:(Value.dims x))
+;;
+
+let%fox repeat_heads
+  ~(heads : (int[@static]))
+  (x : (Value.t[@shape [ batch; groups; time; depth ]]))
+  : (Value.t[@shape [ batch; heads; time; depth ]])
+  =
+  let dims = Value.dims x in
+  let batch = dims.:(0) in
+  let groups = dims.:(1) in
+  let time = dims.:(2) in
+  let depth = dims.:(3) in
+  Value.reshape x ~dims:[: batch; groups; 1; time; depth :]
+  |> Value.broadcast ~dims:[: batch; groups; heads / groups; time; depth :]
+  |> Value.reshape ~dims:[: batch; heads; time; depth :]
+;;
+
+let%fox attention
+  ~(execution : (Execution.t[@static]))
+  ~(scale : (Value.t[@shape [ 1; heads; 1; 1 ]]))
+  ~(query : (Value.t[@shape [ batch; heads; time; depth ]]))
+  ~(key : (Value.t[@shape [ batch; groups; time; depth ]]))
+  ~(value : (Value.t[@shape [ batch; groups; time; depth ]]))
+  : (Value.t[@shape [ batch; time; heads; depth ]])
+  =
+  let dims = Value.dims query in
+  let batch = dims.:(0) in
+  let heads = dims.:(1) in
+  let time = dims.:(2) in
+  let depth = dims.:(3) in
+  let repeat = repeat_heads ~heads [@fox] in
+  let query = (unit_norm [@fox]) query in
+  let key = (unit_norm [@fox]) key |> repeat in
+  let value = repeat value in
+  match execution.fused_attention with
+  | true ->
+    (* cuDNN divides scores by sqrt(depth). CloverLM's learned scale replaces it. *)
+    let query =
+      Value.mul query (Value.broadcast scale ~dims)
+      |> fun q -> Value.scale q (Float.sqrt (Float.of_int depth))
+    in
+    let pack x =
+      Value.cast x Bfloat16
+      |> Value.permute ~axes:[: 0; 2; 1; 3 :]
+      |> Value.reshape ~dims:[: batch; time; 1; heads; depth :]
+    in
+    Value.concat [ pack query; pack key; pack value ] ~dim:2
+    |> (Fox_nn.fused_causal_attention ~dropout:0. [@fox])
+  | false ->
+    let cast = Precision.cast ~precision:execution.precision [@fox] in
+    let scores =
+      Value.matmul ~precision:`Highest (cast query) (Value.transpose (cast key))
+      |> fun x -> Value.cast x Float32
+    in
+    let dims = Value.dims scores in
+    let scores = Value.mul scores (Value.broadcast scale ~dims) in
+    let mask_dims = [: time; time :] in
+    let columns =
+      Value.indices (Iarray.init time ~f:Fn.id) |> Value.broadcast ~dims:mask_dims
+    in
+    let limits =
+      Value.indices (Iarray.init time ~f:Int.succ)
+      |> Value.reshape ~dims:[: time; 1 :]
+      |> Value.broadcast ~dims:mask_dims
+    in
+    let mask = Value.lt columns limits |> Value.broadcast ~dims in
+    let on_false = Value.broadcast (Value.scalar_like scores Float.neg_infinity) ~dims in
+    let weights =
+      Value.select ~mask ~on_true:scores ~on_false |> Value.softmax ~dim:3 |> cast
+    in
+    Value.matmul ~precision:`Highest weights value |> Value.permute ~axes:[: 0; 2; 1; 3 :]
+;;
+
+let gain width =
+  Tensor.Typed.create Float32 ~dims:[: width :] 1.0s |> Value.of_typed_tensor
+;;
+
+let matrix key ~input ~output =
+  Fox_random.normal ~type_:Float32 ~std:0.02 ~dims:[: output; input :] key
+;;
+
+module Block = struct
+  type t =
+    { query : Value.t [@shape [ width; width ]]
+    ; key : Value.t [@shape [ kv_width; width ]]
+    ; value : Value.t [@shape [ kv_width; width ]]
+    ; project : Value.t [@shape [ width; width ]]
+    ; scale : Value.t [@shape [ 1; heads; 1; 1 ]]
+    ; attention_gain : Value.t [@shape [ width ]]
+    ; up : Value.t [@shape [ 4 * width; width ]]
+    ; down : Value.t [@shape [ width; 4 * width ]]
+    ; mlp_gain : Value.t [@shape [ width ]]
+    }
+  [@@deriving fox]
+
+  let create config rng =
+    let width = Config.width config in
+    let kv_width = Config.kv_width config in
+    let weight i = matrix (Fox_random.fold_in rng i) in
+    let scale =
+      Tensor.Typed.create
+        Float32
+        ~dims:[: 1; config.heads; 1; 1 :]
+        (Float32.of_float (Float.sqrt (Float.of_int config.depth)))
+      |> Value.of_typed_tensor
+    in
+    { query = weight 0 ~input:width ~output:width
+    ; key = weight 1 ~input:width ~output:kv_width
+    ; value = weight 2 ~input:width ~output:kv_width
+    ; project = weight 3 ~input:width ~output:width
+    ; scale
+    ; attention_gain = gain width
+    ; up = weight 4 ~input:width ~output:(4 * width)
+    ; down = weight 5 ~input:(4 * width) ~output:width
+    ; mlp_gain = gain width
+    }
+  ;;
+
+  let%fox forward
+    ~(config : (Config.t[@static]))
+    ~(execution : (Execution.t[@static]))
+    ~(rope : (Fox_nn.Rotary.t[@static]))
+    ~(keys : (Value.t[@shape [ 6 ]]))
+    ({ query; key; value; project; scale; attention_gain; up; down; mlp_gain } : t)
+    (x : (Value.t[@shape [ batch; time; width ]]))
+    : (Value.t[@shape [ batch; time; width ]])
+    =
+    let batch = (Value.dims x).:(0) in
+    let time = (Value.dims x).:(1) in
+    let precision = execution.precision in
+    let normalize = rms_norm ~precision [@fox] in
+    let rotate x =
+      (Fox_nn.Rotary.apply ~layout:`Interleaved [@fox]) rope (Value.cast x Float32)
+      |> (Precision.cast ~precision [@fox])
+    in
+    let project_at i ~weight =
+      let key =
+        Value.slice keys ~dim:0 ~start:i ~stop:(i + 1) |> Value.reshape ~dims:[::]
+      in
+      (linear ~precision [@fox]) ~key ~weight
+    in
+    let split heads x =
+      Value.reshape x ~dims:[: batch; time; heads; config.depth :]
+      |> Value.permute ~axes:[: 0; 2; 1; 3 :]
+    in
+    let query = project_at 0 ~weight:query x |> split config.heads |> rotate in
+    let key = project_at 1 ~weight:key x |> split config.kv_heads |> rotate in
+    let value = project_at 2 ~weight:value x |> split config.kv_heads in
+    let attended =
+      (attention ~execution [@fox]) ~scale ~query ~key ~value
+      |> Value.reshape ~dims:(Value.dims x)
+      |> project_at 3 ~weight:project
+      |> normalize ~gain:attention_gain
+    in
+    let x = Value.add x attended in
+    let hidden = project_at 4 ~weight:up x |> (Fox_nn.relu [@fox]) in
+    Value.mul hidden hidden
+    |> project_at 5 ~weight:down
+    |> normalize ~gain:mlp_gain
+    |> Value.add x
+  ;;
+end
+
+module Blocks = struct
+  type t = Block.t iarray
+
+  let tree_of_t blocks =
+    Iarray.mapi blocks ~f:(fun i b -> Int.to_string i, Block.tree_of_t b)
+    |> Iarray.to_list
+    |> String.Map.of_alist_exn
+    |> Value_tree.node
+  ;;
+
+  let t_of_tree tree =
+    Iarray.init (Value_tree.num_children_exn tree) ~f:(fun i ->
+      Value_tree.get_exn tree (Int.to_string i) |> Block.t_of_tree)
+  ;;
+end
+
+let blocks_spec = Fox.Spec.tree (module Blocks)
+
+type t =
+  { embedding : Value.t [@shape [ vocabulary; width ]]
+  ; blocks : (Blocks.t[@fox.spec blocks_spec])
+  ; final_gain : Value.t [@shape [ width ]]
+  }
+[@@deriving fox]
+
+let create ~config ~seed =
+  Config.validate config;
+  let width = Config.width config in
+  let key = Fox_random.key seed in
+  let key i = Fox_random.fold_in key i in
+  { embedding = matrix (key 0) ~input:width ~output:config.vocabulary
+  ; blocks = Iarray.init config.layers ~f:(fun i -> Block.create config (key (i + 1)))
+  ; final_gain = gain width
+  }
+;;
+
+let%fox forward
+  ~(config : (Config.t[@static]))
+  ~(execution : (Execution.t[@static]))
+  ~(key : (Value.t[@shape []]))
+  ({ embedding; blocks; final_gain } : t)
+  (ids : (Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape [ batch; time; vocabulary ]])
+  =
+  Config.validate config;
+  let time = (Value.dims ids).:(1) in
+  if time = 0 || time > config.context
+  then invalid_arg "CloverLM: context length outside the configured range";
+  if Iarray.length blocks <> config.layers
+     || not
+          (Iarray.equal
+             Int.equal
+             (Value.dims embedding)
+             [: config.vocabulary; Config.width config :])
+  then invalid_arg "CloverLM: configuration and parameter shapes disagree";
+  let precision = execution.precision in
+  let keys =
+    let dims = [: 6 * config.layers :] in
+    match precision with
+    | Custom _ -> Value.random_bits ~dims key
+    | Float32 when execution.fused_attention ->
+      invalid_arg "CloverLM: fused attention requires Bfloat16 products"
+    | Float32 | Bfloat16 -> Value.broadcast key ~dims
+  in
+  let rope = Fox_nn.Rotary.create ~theta:1024. ~time ~depth:config.depth () in
+  let block = Block.forward ~config ~execution ~rope in
+  let block =
+    match execution.checkpoint with
+    | true -> Fox.remat block
+    | false -> block
+  in
+  let input = (Fox_nn.embedding [@fox]) ~weight:embedding ids in
+  let hidden =
+    Iarray.foldi blocks ~init:input ~f:(fun i x params ->
+      let keys = Value.slice keys ~dim:0 ~start:(6 * i) ~stop:(6 * (i + 1)) in
+      (block [@fox]) ~keys params x)
+  in
+  let head_precision =
+    match precision with
+    | Float32 -> Precision.Float32
+    | Bfloat16 | Custom _ -> Precision.Bfloat16
+  in
+  (rms_norm ~precision:Float32 [@fox]) ~gain:final_gain hidden
+  |> (linear ~precision:head_precision [@fox]) ~key ~weight:embedding
+  |> fun logits -> Value.cast logits Float32
+;;
