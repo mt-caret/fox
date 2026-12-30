@@ -125,6 +125,17 @@ end = struct
   [@@deriving fox]
 end
 
+let%expect_test "derived record trees use current values in name order" =
+  let show (model : Model.t) =
+    let leaves = Model.tree_of_t model |> Value_tree.flatten in
+    print_s [%sexp (leaves : Value.t list)]
+  in
+  show { w = vector [ 2.; 3. ]; bias = Value.of_float 1. };
+  [%expect {| ((Tensor 1 Float) (Tensor (2 3) (dims (2)) (type_ Float))) |}];
+  show { w = vector [ 4.; 5.; 6. ]; bias = Value.of_float 7. };
+  [%expect {| ((Tensor 7 Float) (Tensor (4 5 6) (dims (3)) (type_ Float))) |}]
+;;
+
 let%fox predict ({ w; bias } : Model.t) (x : (Value.t[@shape [ batch; features ]]))
   : (Value.t[@shape [ batch ]])
   =
