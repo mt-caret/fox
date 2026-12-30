@@ -98,6 +98,20 @@ struct ClientState {
   }
 };
 using Client = std::shared_ptr<ClientState>;
+
+// Once Execute succeeds, teardown must wait for every local replica. Even
+// registering the events or joining dependency futures can fail to allocate.
+struct DispatchGuard {
+  const std::optional<std::vector<xla::Future<>>>& events;
+  bool armed = true;
+  ~DispatchGuard() {
+    if (!armed || !events) return;
+    for (const auto& event : *events) {
+      if (event.IsValid()) (void)event.Await();
+    }
+  }
+};
+
 struct Builder {
   explicit Builder(const char* name) : value(name) {}
   xla::XlaBuilder value;
@@ -1354,11 +1368,15 @@ int Execute(void* executable, const ox_argument* arguments, int replicas,
     // execution errors. Join earlier dispatches without waiting on the host.
     std::optional<std::vector<xla::Future<>>> completed(std::in_place);
     TRY(results, e->value->Execute(inputs, options, completed));
-    if (asynchronous && completed) {
-      for (const auto& done : *completed) e->client->Track(done);
-    }
+    DispatchGuard pending{completed};
     if (results.size() != devices.size() || !completed || completed->size() != devices.size())
       return absl::InternalError("Unexpected number of execution replicas");
+    for (const auto& done : *completed) {
+      if (!done.IsValid())
+        return absl::InternalError("Missing execution completion event");
+      if (asynchronous) e->client->Track(done);
+    }
+    if (asynchronous) pending.armed = false;
     const xla::Future<>* previous = nullptr;
     for (const auto& input : borrowed) {
       const auto* done = input->completion.get();
@@ -1371,7 +1389,9 @@ int Execute(void* executable, const ox_argument* arguments, int replicas,
     if (asynchronous) {
       completion = std::make_shared<xla::Future<>>(xla::JoinFutures(*completed));
     } else {
-      CHECK_STATUS(xla::JoinFutures(*completed).Await());
+      auto status = xla::JoinFutures(*completed).Await();
+      pending.armed = false;
+      if (!status.ok()) return status;
     }
     std::vector<std::unique_ptr<BufferSlot>> owned;
     const size_t output_count = OutputCount(e);
