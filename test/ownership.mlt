@@ -240,6 +240,23 @@ Error: This value is used here, but it is also being used as unique at:
 Line _, characters _-_:
 |}]
 
+let donate_on_two_replicas executable (b @ unique) =
+  Executable.run_replicated_donating executable [[Donate b]; [Donate b]]
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it is also being used as unique at:
+Line _, characters _-_:
+|}]
+
+let use_after_async_donation executable (b @ unique) =
+  ignore (Executable.run_replicated_donating_async executable [[Donate b]]);
+  Buffer.shape b
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it has already been used as unique at:
+Line _, characters _-_:
+|}]
+
 let borrow_and_donate executable (b @ unique) =
   Executable.run_donating executable [Borrow b; Donate b]
 [%%expect {|

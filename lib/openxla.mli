@@ -111,6 +111,8 @@ module Client : sig @@ portable
     -> t
 
   val platform_name : t -> string
+
+  (** Device kind of the first local device. *)
   val device_kind : t -> string
 
   (** Number of addressable devices in this process. *)
@@ -119,8 +121,8 @@ module Client : sig @@ portable
   (** Total number of devices across processes. *)
   val device_count : t -> int
 
-  (** Device allocator bytes currently in use, if the backend reports them. This includes
-      allocations outside the bindings and excludes idle pool space. *)
+  (** Allocator bytes currently in use on the first local device if the backend reports
+      them. This includes allocations outside the bindings and excludes idle pool space. *)
   val bytes_in_use : t -> int64 option
 end
 
@@ -524,6 +526,7 @@ end
 module Executable : sig @@ portable
   type t : value mod contended portable
 
+  (** Compile for the first local device. *)
   val compile : Client.t -> Computation.t -> t
 
   (** Compile one replica per device. All replicas run the same computation with their own

@@ -29,4 +29,6 @@
   ppx_jane
   ppxlib
   (ocamlformat :with-dev-setup)
+  (core :with-test)
+  (expect_test_helpers_core :with-test)
   (toplevel_expect_test :with-test)))

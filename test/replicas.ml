@@ -1,0 +1,216 @@
+open! Core
+open! Ox
+open! Expect_test_helpers_core
+open Stdlib.Bigarray
+open Openxla
+
+let client =
+  lazy
+    (Backend.load "../native/libopenxla.so";
+     match Sys.getenv "OPENXLA_TEST_REPLICAS_GPU" with
+     | Some "1" -> Client.gpus ~devices:[: 0; 1 :] ~memory_fraction:0.1 ()
+     | _ -> Client.cpus ~count:2)
+;;
+
+let host values = genarray_of_array1 (Array1.of_array float32 c_layout values)
+
+let upload client ~device values : Buffer.t @ unique =
+  Buffer.of_bigarray ~device client (host values)
+;;
+
+let read (b @ local) =
+  let a = array1_of_genarray (Buffer.to_bigarray b ~kind:float32) in
+  Array.init (Array1.dim a) ~f:(fun i -> a.{i})
+;;
+
+let describe (b @ local) =
+  let device = Buffer.device b in
+  let values = read b in
+  let donated_parameter = Buffer.donated_parameter b in
+  [%message (device : int) (values : float array) (donated_parameter : int option)]
+;;
+
+let build_sum client =
+  let builder = Builder.create "sum" in
+  let x = Op.parameter builder ~index:0 (Shape.create_iarray F32 [: 2 :]) in
+  Op.all_reduce_sum x
+  |> Computation.build ~aliases:[ { parameter = 0; output = 0 } ]
+  |> Executable.compile_replicated client
+;;
+
+let%expect_test "replica IDs and results follow local device order" =
+  let client = force client in
+  print_s
+    [%message (Client.local_device_count client : int) (Client.device_count client : int)];
+  [%expect
+    {|
+    (("Client.local_device_count client" 2)
+     ("Client.device_count client"       2))
+    |}];
+  let builder = Builder.create "replica_ids" in
+  let id = Op.replica_id builder in
+  let program = Computation.tuple_iarray [: id; Op.all_reduce_sum id :] in
+  let read_ids =
+    Array.map ~f:(fun b -> Genarray.get (Buffer.to_bigarray b ~kind:int64) [||])
+  in
+  let e = Executable.compile_replicated client program in
+  let ids = Executable.run_replicated e [: [::]; [::] :] |> Array.map ~f:read_ids in
+  print_s [%sexp (ids : int64 array array)];
+  [%expect {|
+    ((0 1)
+     (1 1))
+    |}];
+  let single = Executable.compile client program in
+  print_s [%sexp (read_ids (Executable.run single [||]) : int64 array)];
+  [%expect {| (0 0) |}];
+  Buffer.with_scope (fun scope ->
+    let x = Buffer.of_bigarray_in scope client (host [| 1.; -3. |]) in
+    let y = Buffer.of_bigarray_in ~device:1 scope client (host [| 10.; 4. |]) in
+    let inputs = stack_ [: [: x :]; [: y :] :] in
+    let outputs = Executable.run_replicated (build_sum client) inputs in
+    Array.iter outputs ~f:(Array.iter ~f:(fun b -> print_s (describe b)));
+    print_s [%message (read x : float array) (read y : float array)]);
+  [%expect
+    {|
+    ((device 0) (values (11 1)) (donated_parameter ()))
+    ((device 1) (values (11 1)) (donated_parameter ()))
+    (("read x" (1  -3))
+     ("read y" (10 4)))
+    |}]
+;;
+
+let%expect_test "donated and retained inputs across consecutive collectives" =
+  let client = force client in
+  let e = build_sum client in
+  let a = upload client ~device:0 [| 1.; -3. |] in
+  let b = upload client ~device:1 [| 10.; 4. |] in
+  let first = Executable.run_replicated_donating_async e [ [ Donate a ]; [ Donate b ] ] in
+  match first with
+  | [ [ x ]; [ y ] ] ->
+    print_s (describe (borrow_ x));
+    print_s (describe (borrow_ y));
+    [%expect
+      {|
+      ((device 0) (values (11 1)) (donated_parameter (0)))
+      ((device 1) (values (11 1)) (donated_parameter (0)))
+      |}];
+    let saved = Buffer.retain (borrow_ x) in
+    let second = Executable.run_replicated_donating e [ [ Donate x ]; [ Donate y ] ] in
+    Buffer.with_release saved (fun b -> print_s (describe b));
+    [%expect {| ((device 0) (values (11 1)) (donated_parameter (0))) |}];
+    (match second with
+     | [ [ a ]; [ b ] ] ->
+       Buffer.with_release a (fun a -> print_s (describe a));
+       Buffer.with_release b (fun b -> print_s (describe b))
+     | _ -> failwith "Expected a sum for each replica");
+    [%expect
+      {|
+      ((device 0) (values (22 2)) (donated_parameter ()))
+      ((device 1) (values (22 2)) (donated_parameter ()))
+      |}]
+  | _ -> failwith "Expected a sum for each replica"
+;;
+
+let%expect_test "chaining pending outputs and borrowing a column" =
+  let client = force client in
+  let e = build_sum client in
+  let input = upload client ~device:0 [| 1.; -3. |] in
+  let rec step count (rows @ unique) : Buffer.t list list @ unique =
+    let outputs = Executable.run_replicated_donating_async e rows in
+    if count = 1
+    then outputs
+    else (
+      match outputs with
+      | [ [ x ]; [ y ] ] -> step (count - 1) [ [ Donate x ]; [ Donate y ] ]
+      | _ -> failwith "Expected a sum for each replica")
+  in
+  let outputs =
+    step 8 [ [ Borrow input ]; [ Donate (upload client ~device:1 [| 10.; 4. |]) ] ]
+  in
+  (match outputs with
+   | [ [ x ]; [ y ] ] ->
+     Buffer.await_ready (borrow_ y);
+     Buffer.with_release x (fun x -> print_s (describe x));
+     Buffer.with_release y (fun y -> print_s (describe y))
+   | _ -> failwith "Expected a sum for each replica");
+  [%expect
+    {|
+    ((device 0) (values (1408 128)) (donated_parameter (0)))
+    ((device 1) (values (1408 128)) (donated_parameter (0)))
+    |}];
+  print_s (describe input);
+  [%expect {| ((device 0) (values (1 -3)) (donated_parameter ())) |}]
+;;
+
+let%expect_test "multiple arguments, aliases and output order" =
+  let client = force client in
+  let builder = Builder.create "paired" in
+  let input index = Op.parameter builder ~index (Shape.create_iarray F32 [: 2 :]) in
+  let x = input 0
+  and y = input 1 in
+  let aliases =
+    [ { Computation.parameter = 1; output = 0 }
+    ; { Computation.parameter = 0; output = 1 }
+    ]
+  in
+  let program = Computation.tuple ~aliases [| Op.neg y; Op.all_reduce_sum x |] in
+  let e = Executable.compile_replicated client program in
+  let a = upload client ~device:0 [| 1.; -3. |] in
+  let b = upload client ~device:0 [| 6.; 5. |] in
+  let c = upload client ~device:1 [| 10.; 4. |] in
+  let d = upload client ~device:1 [| 2.; 1. |] in
+  let outputs =
+    Executable.run_replicated_donating
+      e
+      [ [ Donate a; Donate b ]; [ Borrow c; Donate d ] ]
+  in
+  (match outputs with
+   | [ [ y0; x0 ]; [ y1; x1 ] ] ->
+     let show (x @ unique) = Buffer.with_release x (fun x -> print_s (describe x)) in
+     show y0;
+     show x0;
+     show y1;
+     show x1
+   | _ -> failwith "Expected two results for each replica");
+  [%expect
+    {|
+    ((device 0) (values (-6 -5)) (donated_parameter (1)))
+    ((device 0) (values (11 1)) (donated_parameter ()))
+    ((device 1) (values (-2 -1)) (donated_parameter (1)))
+    ((device 1) (values (11 1)) (donated_parameter ()))
+    |}];
+  print_s (describe c);
+  [%expect {| ((device 1) (values (10 4)) (donated_parameter ())) |}]
+;;
+
+let%expect_test "validation checks all replicas before launching any collective" =
+  let client = force client in
+  require_does_raise (fun () -> Client.cpus ~count:0);
+  [%expect {| (Invalid_argument "Openxla: expected at least one CPU device") |}];
+  require_does_raise (fun () -> Client.gpus ~devices:[: 0; 0 :] ());
+  [%expect {| (Invalid_argument "Openxla: GPU ordinals must be increasing") |}];
+  require_does_raise (fun () -> upload client ~device:2 [| 2. |]);
+  [%expect {| ("Openxla.Error(\"INVALID_ARGUMENT: Local device index out of range\")") |}];
+  let e = build_sum client in
+  let x = upload client ~device:0 [| 1.; 2. |] in
+  let y = upload client ~device:1 [| 3.; 4. |] in
+  require_does_raise (fun () -> Executable.run_replicated e [: [: x :] :]);
+  [%expect {| (Invalid_argument "Openxla: incorrect number of local replicas") |}];
+  require_does_raise (fun () -> Executable.run_replicated e [: [: x :]; [::] :]);
+  [%expect {| (Invalid_argument "Openxla: incorrect number of executable arguments") |}];
+  require_does_raise (fun () -> Executable.run_replicated e [: [: y :]; [: x :] :]);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Buffer is on a different device from the executable\")") |}];
+  require_does_raise (fun () ->
+    Executable.run_replicated_donating
+      e
+      [ [ Donate (Buffer.retain x) ]; [ Donate (upload client ~device:1 [| 3. |]) ] ]);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Argument element type or dimensions do not match the computation\")") |}];
+  print_s [%message (Buffer.reference_count x : int) (read x : float array)];
+  [%expect {| (("Buffer.reference_count x" 1) ("read x" (1 2))) |}];
+  let other = upload (Client.cpu ()) ~device:0 [| 1.; 2. |] in
+  require_does_raise (fun () -> Executable.run_replicated e [: [: other :]; [: y :] :]);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Buffer belongs to a different client\")") |}]
+;;
