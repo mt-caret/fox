@@ -279,10 +279,12 @@ let train
   in
   let for_checkpoint = State.for_checkpoint ~client ~shard_optimizer in
   let save path ~step =
+    (* If gathering a moment fails, let the launcher stop the job. An error exchange here
+       could otherwise meet a peer still gathering that moment. *)
+    let snapshot = for_checkpoint !state in
     let result =
       Or_error.try_with (fun () ->
-        for_checkpoint !state
-        |> Option.iter ~f:(Fox_checkpoint.save (module State) ~path ~step ~seed))
+        Option.iter snapshot ~f:(Fox_checkpoint.save (module State) ~path ~step ~seed))
     in
     let failed =
       if not distributed
