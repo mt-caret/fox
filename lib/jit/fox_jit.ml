@@ -358,7 +358,9 @@ let fused_attention qkv ~seed ~rate ~pass =
     A.backward call ~cotangent
 ;;
 
-let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+let lower ~client ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+  let cuda = is_cuda client in
+  let capability = lazy (Option.bind client ~f:Openxla.Client.cuda_capability) in
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -549,8 +551,19 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
           let module R = Openxla.Op.Ragged_dot in
           let partition () = R.of_ids builder ~groups ids in
           (match mode with
-           | `Matmul -> R.matmul (partition ()) ~lhs ~rhs
-           | `Matmul_transposed -> R.matmul_transposed (partition ()) ~lhs ~rhs
+           | (`Matmul | `Matmul_transposed) as mode ->
+             Grouped_linear.lower
+               ~builder
+               ~capability:(force capability)
+               ~groups
+               ~ids
+               ~lhs
+               ~rhs
+               ~mode
+               ~fallback:(fun () ->
+                 match mode with
+                 | `Matmul -> R.matmul (partition ()) ~lhs ~rhs
+                 | `Matmul_transposed -> R.matmul_transposed (partition ()) ~lhs ~rhs)
            | `Outer_sum ->
              Grouped_outer.lower ~builder ~groups ~ids ~lhs ~rhs ~fallback:(fun () ->
                R.outer_sum (partition ()) ~lhs ~rhs))
@@ -719,9 +732,9 @@ let all_valid builder ~replicas valid =
     X.eq (X.all_reduce_sum error) zero
 ;;
 
-let xla_subcomp ~cuda ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds =
+let xla_subcomp ~client ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds =
   let ops, shapes, valid =
-    lower ~cuda ~replicas expr arguments ~const_ops ~builder ~bounds
+    lower ~client ~replicas expr arguments ~const_ops ~builder ~bounds
   in
   let ops, shapes =
     match valid with
@@ -931,15 +944,7 @@ let build_computation
     |> List.map ~f:(fun alias -> { alias with parameter = physical alias.parameter })
   in
   let computation, out_shapes =
-    xla_subcomp
-      ~cuda:(is_cuda client)
-      ~replicas
-      ~aliases
-      expr
-      arguments
-      ~const_ops
-      ~builder
-      ~bounds
+    xla_subcomp ~client ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds
   in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
@@ -1527,7 +1532,7 @@ let lower_body
     |> Expr.Var.Map.of_alist_exn
   in
   let ops, _, valid =
-    lower ~cuda:(is_cuda client) ~replicas expr arguments ~const_ops ~builder ~bounds
+    lower ~client ~replicas expr arguments ~const_ops ~builder ~bounds
   in
   ops, valid
 ;;

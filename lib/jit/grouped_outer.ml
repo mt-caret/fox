@@ -40,13 +40,13 @@ let source ~name ~inputs ~outputs =
 
 (* Match [Openxla.Op.Ragged_dot.of_ids] so XLA can share this histogram with the forward
    and input gradient products. No row reordering takes place here. *)
-let sizes builder ~ids ~rows =
+let sizes builder ~groups ~ids ~rows =
   let fill n x = X.broadcast_in_dim_iarray x ~dims:[: n :] ~axes:[::] in
   let zero = X.scalar_s64 builder #0L in
-  let last = X.scalar_s64 builder (I64.of_int (experts - 1)) in
+  let last = X.scalar_s64 builder (I64.of_int (groups - 1)) in
   let indices = X.min (X.max ids zero) last in
   X.index_add
-    (fill experts zero)
+    (fill groups zero)
     ~axis:0
     ~indices
     ~updates:(fill rows (X.scalar_s64 builder #1L))
@@ -67,8 +67,8 @@ let lower ~builder ~groups ~ids ~lhs ~rhs ~fallback =
       ~grid:(~x:(outputs / tile_outputs), ~y:(inputs / tile_inputs), ~z:experts)
       ~num_warps:4
       ~num_stages:3
-      ~results:[: Shape.create_iarray BF16 [: experts; inputs; outputs :] :]
-      [: lhs; rhs; sizes builder ~ids ~rows :]
+      ~results:[: Shape.create_iarray BF16 [: groups; inputs; outputs :] :]
+      [: lhs; rhs; sizes builder ~groups ~ids ~rows :]
     |> fun outputs -> outputs.:(0)
   | _ -> fallback ()
 ;;
