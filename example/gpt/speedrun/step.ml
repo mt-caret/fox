@@ -31,10 +31,34 @@ module Schedule = struct
   ;;
 end
 
+type optimizer =
+  | Muon
+  | Normuon of Fox_optim.Muon.orthogonalization
+
+module Variance = struct
+  type t =
+    { attention : Value.t [@shape [ 4 * layers; width ]]
+    ; up : Value.t [@shape [ layers; 4 * width ]]
+    ; down : Value.t [@shape [ layers; 4 * width ]]
+    }
+  [@@deriving fox]
+
+  let%fox create (params : Matrices.t) : t =
+    let zero = Value.of_float ~type_:Float32 0. in
+    let init p =
+      let dims = Value.dims p in
+      Value.broadcast zero ~dims:[: dims.:(0); Int.max dims.:(1) dims.:(2) :]
+    in
+    { attention = init params.attention; up = init params.up; down = init params.down }
+  ;;
+end
+
 module State = struct
   type t =
     { params : Model.t
     ; velocity : Matrices.t
+    ; variance :
+        (Variance.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Variance))])
     ; first : Auxiliary.t
     ; second : Auxiliary.t
     ; gradients : Model.t
@@ -52,11 +76,17 @@ module State = struct
     |> Model.t_of_tree
   ;;
 
-  let%fox create (params : Model.t) : t =
+  let%fox create ~(optimizer : (optimizer[@static])) (params : Model.t) : t =
+    let variance =
+      match optimizer with
+      | Muon -> None
+      | Normuon _ -> Some ((Variance.create [@fox]) params.matrices)
+    in
     let zeros = (empty [@fox]) params in
     let loss = Value.of_float ~type_:Float32 0. in
     { params
     ; velocity = zeros.matrices
+    ; variance
     ; first = zeros.auxiliary
     ; second = zeros.auxiliary
     ; gradients = zeros
@@ -122,7 +152,47 @@ let%fox matrices
   , ~velocity:{ attention = attention_v; up = up_v; down = down_v } )
 ;;
 
+let%fox normuon
+  ~(orthogonalization : (Fox_optim.Muon.orthogonalization[@static]))
+  ~(rate : (Value.t[@shape []]))
+  ~(params : Matrices.t)
+  ~(velocity : Matrices.t)
+  ~(gradients : Matrices.t)
+  ~(variance : Variance.t)
+  : params:Matrices.t * velocity:Matrices.t * variance:Variance.t
+  =
+  let step =
+    Fox_optim.Muon.normuon
+      ~orthogonalization
+      ~momentum:0.95
+      ~beta2:0.95
+      ~weight_decay:0.025 [@fox]
+  in
+  let learning_rate = Value.scale rate 0.035 in
+  let update get ~second_moment =
+    step
+      ~weights:(get params)
+      ~velocity:(get velocity)
+      ~gradients:(get gradients)
+      ~second_moment
+      ~learning_rate
+  in
+  let ~weights:attention, ~velocity:attention_v, ~second_moment:attention_s =
+    update (fun t -> t.attention) ~second_moment:variance.attention
+  in
+  let ~weights:up, ~velocity:up_v, ~second_moment:up_s =
+    update (fun t -> t.up) ~second_moment:variance.up
+  in
+  let ~weights:down, ~velocity:down_v, ~second_moment:down_s =
+    update (fun t -> t.down) ~second_moment:variance.down
+  in
+  ( ~params:{ attention; up; down }
+  , ~velocity:{ attention = attention_v; up = up_v; down = down_v }
+  , ~variance:{ attention = attention_s; up = up_s; down = down_s } )
+;;
+
 let%fox auxiliary
+  ~(record_rates : (bool[@static]))
   ~(schedule : Schedule.t)
   ~(params : Auxiliary.t)
   ~(first : Auxiliary.t)
@@ -130,7 +200,12 @@ let%fox auxiliary
   ~(gradients : Auxiliary.t)
   : params:Auxiliary.t * first:Auxiliary.t * second:Auxiliary.t
   =
-  let step = Adam.adamw ~weight_decay:0.001 ~eps:1e-10 () [@fox] in
+  let ~embedding_lr, ~head_lr, ~gains_lr, ~weight_decay =
+    match record_rates with
+    | true -> ~embedding_lr:0.3, ~head_lr:0.003125, ~gains_lr:0.01, ~weight_decay:0.
+    | false -> ~embedding_lr:0.7, ~head_lr:0.004, ~gains_lr:0.015, ~weight_decay:0.001
+  in
+  let step = Adam.adamw ~weight_decay ~eps:1e-10 () [@fox] in
   let update ~peak get =
     let learning_rate = Value.scale schedule.rate peak in
     let corrections =
@@ -143,13 +218,13 @@ let%fox auxiliary
       (~params:(get params), ~first_moment:(get first), ~second_moment:(get second))
   in
   let ~params:embedding, ~first_moment:em, ~second_moment:ev =
-    update ~peak:0.7 (fun t -> t.embedding)
+    update ~peak:embedding_lr (fun t -> t.embedding)
   in
   let ~params:head, ~first_moment:hm, ~second_moment:hv =
-    update ~peak:0.004 (fun t -> t.head)
+    update ~peak:head_lr (fun t -> t.head)
   in
   let ~params:gains, ~first_moment:gm, ~second_moment:gv =
-    update ~peak:0.015 (fun t -> t.gains)
+    update ~peak:gains_lr (fun t -> t.gains)
   in
   ( ~params:{ embedding; head; gains }
   , ~first:{ embedding = em; head = hm; gains = gm }
@@ -157,22 +232,41 @@ let%fox auxiliary
 ;;
 
 let%fox finish
-  ({ params; velocity; first; second; gradients; loss } : State.t)
+  ~(optimizer : (optimizer[@static]))
+  ~(record_rates : (bool[@static]))
+  ({ params; velocity; variance; first; second; gradients; loss } : State.t)
   (schedule : Schedule.t)
   : state:State.t * loss:(Value.t[@shape []])
   =
   let gradients =
     Model.tree_of_t gradients |> Value_tree.map ~f:Fox.Parallel.pmean |> Model.t_of_tree
   in
-  let ~params:matrices, ~velocity =
-    (matrices [@fox])
-      ~rate:schedule.rate
-      ~params:params.matrices
-      ~velocity
-      ~gradients:gradients.matrices
+  let ~params:matrices, ~velocity, ~variance =
+    match optimizer, variance with
+    | Muon, None ->
+      let ~params, ~velocity =
+        (matrices [@fox])
+          ~rate:schedule.rate
+          ~params:params.matrices
+          ~velocity
+          ~gradients:gradients.matrices
+      in
+      ~params, ~velocity, ~variance:None
+    | Normuon orthogonalization, Some variance ->
+      let ~params, ~velocity, ~variance =
+        (normuon ~orthogonalization [@fox])
+          ~rate:schedule.rate
+          ~params:params.matrices
+          ~velocity
+          ~gradients:gradients.matrices
+          ~variance
+      in
+      ~params, ~velocity, ~variance:(Some variance)
+    | Muon, Some _ | Normuon _, None ->
+      invalid_arg "Optimizer state does not match the selected optimizer"
   in
   let ~params:auxiliary, ~first, ~second =
-    (auxiliary [@fox])
+    (auxiliary ~record_rates [@fox])
       ~schedule
       ~params:params.auxiliary
       ~first
@@ -184,6 +278,7 @@ let%fox finish
   let state =
     { State.params
     ; velocity
+    ; variance
     ; first
     ; second
     ; gradients

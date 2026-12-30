@@ -12,13 +12,19 @@ module Schedule : sig
   val create : step:int -> steps:int -> t
 end
 
+(** Both NorMuon variants use the same rates. Choose the matrix orthogonalization
+    independently of the AdamW hyperparameters for the remaining leaves. *)
+type optimizer =
+  | Muon
+  | Normuon of Fox_optim.Muon.orthogonalization
+
 module State : sig
   type t [@@deriving fox]
 
   val leaves : t -> Value.t list
   val params : t -> Model.t
 
-  val%fox create : Model.t -> t
+  val%fox create : optimizer:(optimizer[@static]) -> Model.t -> t
 end
 
 val%fox evaluate
@@ -36,7 +42,12 @@ val%fox accumulate
   -> input:(Value.t[@shape [ batch; window ]])
   -> carry:State.t * output:unit
 
-(** Average gradients across replicas. Update the projection banks with Muon and the
-    embeddings, classifier and gains with AdamW. Clear the accumulators and return the
-    global mean loss. *)
-val%fox finish : State.t -> Schedule.t -> state:State.t * loss:(Value.t[@shape []])
+(** Average gradients across replicas, update the projection banks and auxiliary
+    parameters, then clear the accumulators. Use the optimizer passed to [State.create].
+    [record_rates] selects the NorMuon record's AdamW rates and disables auxiliary decay. *)
+val%fox finish
+  :  optimizer:(optimizer[@static])
+  -> record_rates:(bool[@static])
+  -> State.t
+  -> Schedule.t
+  -> state:State.t * loss:(Value.t[@shape []])

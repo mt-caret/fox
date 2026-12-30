@@ -19,6 +19,8 @@ let mean_and_release values =
 
 let run
   ~tiny
+  ~optimizer:optimizer_name
+  ~record_rates
   ~cuda
   ~devices
   ~batch
@@ -42,6 +44,13 @@ let run
   in
   let choose value ~small ~reference =
     Option.value value ~default:(if tiny then small else reference)
+  in
+  let optimizer : Step.optimizer =
+    match optimizer_name with
+    | "muon" -> Muon
+    | "normuon" -> Normuon Polar_express
+    | "normuon12" -> Normuon Newton_schulz
+    | _ -> invalid_arg "Expected muon, normuon or normuon12"
   in
   let config = if tiny then Model.Config.tiny else Model.Config.reference in
   let batch = choose batch ~small:2 ~reference:64 in
@@ -117,7 +126,7 @@ let run
   in
   printf
     "speedrun batch=%d accumulation=%d replicas=%d tokens_per_update=%d eval_tokens=%d \
-     steps=%d seed=%d\n\
+     steps=%d seed=%d optimizer=%s record_rates=%b\n\
      %!"
     batch
     count
@@ -125,10 +134,12 @@ let run
     tokens
     eval_tokens
     steps
-    seed;
+    seed
+    optimizer_name
+    record_rates;
   let state =
     let params = Model.create ~config ~seed in
-    let init = Fox.pmap ~client State.create in
+    let init = Fox.pmap ~client (State.create ~optimizer) in
     init (Iarray.init devices ~f:(fun _ -> params))
   in
   (* Nano_data checks every token while decoding it. The tiny counter wraps at the
@@ -147,7 +158,7 @@ let run
       ~client
       ~pack_scalars:true
       ~donate:(fun (state, _) -> State.leaves state)
-      Step.finish
+      (Step.finish ~optimizer ~record_rates)
   in
   let training = ref 0. in
   let validate state ~step =
@@ -224,6 +235,16 @@ let command =
     ~summary:"Measure a modern decoder on consecutive FineWeb tokens"
     (let%map_open.Command tiny =
        flag "-tiny" no_arg ~doc:" Run a small deterministic task"
+     and optimizer =
+       flag
+         "-optimizer"
+         (optional_with_default "muon" string)
+         ~doc:"NAME muon (default), normuon (Polar Express) or normuon12 (Newton-Schulz)"
+     and record_rates =
+       flag
+         "-record-rates"
+         no_arg
+         ~doc:" Use the NorMuon record's AdamW rates and disable auxiliary weight decay"
      and cuda = flag "-cuda" no_arg ~doc:" Use CUDA"
      and devices =
        flag "-devices" (optional_with_default 1 int) ~doc:"N Local device count"
@@ -244,6 +265,8 @@ let command =
      fun () ->
        run
          ~tiny
+         ~optimizer
+         ~record_rates
          ~cuda
          ~devices
          ~batch
