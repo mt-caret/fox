@@ -52,6 +52,7 @@ let run
   ~shard_local
   ~validation_f32
   ~sampling
+  ~score_suffix
   ~sampled_classes
   ~sampled_updates
   ~sampled_stages
@@ -70,6 +71,8 @@ let run
   ~shards
   =
   let started = now () in
+  if score_suffix && not validation_f32
+  then invalid_arg "-score-suffix needs -validation-f32";
   if devices < 1 then invalid_arg "Expected at least one local device";
   let per_replica ~global ~flag =
     if global % devices <> 0
@@ -341,7 +344,37 @@ let run
      vocabulary size. *)
   let evaluate =
     let config = if validation_f32 then { config with online_loss = false } else config in
-    Fox.pmap ~client ~check_indices:false (Step.evaluate ~config)
+    match score_suffix with
+    | false ->
+      let run = Fox.pmap ~client ~check_indices:false (Step.evaluate ~config) in
+      fun ~index:_ inputs -> ~model:(mean_and_release (run inputs)), ~mixture:None
+    | true ->
+      let run = Fox.pmap ~client ~check_indices:false (Step.evaluate_suffix ~config) in
+      (* The validation windows stay fixed. Time matching and transfers as part of
+         validation and store only two Float32 values per target. *)
+      let cache = Int.Table.create () in
+      fun ~index inputs ->
+        let history =
+          Hashtbl.find_or_add cache index ~default:(fun () ->
+            Iarray.map inputs ~f:(fun (_, rows) ->
+              Suffix.prepare (Value.to_typed_tensor_exn Int64 rows)))
+        in
+        let values =
+          run (Iarray.mapi inputs ~f:(fun i (params, rows) -> params, rows, history.:(i)))
+        in
+        Exn.protect
+          ~finally:(fun () ->
+            Iarray.iter values ~f:(fun (~model, ~mixture) ->
+              Fox_jit.release model;
+              Fox_jit.release mixture))
+          ~f:(fun () ->
+            let mean f =
+              Iarray.fold values ~init:0. ~f:(fun sum v ->
+                sum +. Value.to_float_exn (f v))
+              /. Float.of_int devices
+            in
+            ( ~model:(mean (fun (~model, ~mixture:_) -> model))
+            , ~mixture:(Some (mean (fun (~model:_, ~mixture) -> mixture))) ))
   in
   (* Each scan caches all the candidate shapes for one accumulation count and one
      projection precision. Reusing a count in a later stage reuses the scan. *)
@@ -367,13 +400,22 @@ let run
   let training = ref 0. in
   let validate state ~step =
     let total = ref 0. in
+    let blended = ref 0. in
     for i = 0 to validation - 1 do
       let inputs =
         Iarray.mapi state ~f:(fun replica (s : State.t) ->
           State.params s, windows ~index:i ~replica ~split:`Validation)
       in
-      total := !total +. mean_and_release (evaluate inputs)
+      let ~model, ~mixture = evaluate ~index:i inputs in
+      total := !total +. model;
+      Option.iter mixture ~f:(fun m -> blended := !blended +. m)
     done;
+    if score_suffix
+    then (
+      let loss = !blended /. Float.of_int validation in
+      if not (Float.is_finite loss)
+      then raise_s [%message "Nonfinite suffix score" (step : int)];
+      printf "suffix step=%d val=%.8f\n%!" step loss);
     let loss = !total /. Float.of_int validation in
     if not (Float.is_finite loss) then raise_s [%message "Nonfinite loss" (step : int)];
     printf
@@ -539,6 +581,11 @@ let command =
          ~doc:" Use the NorMuon record's AdamW rates and disable auxiliary weight decay"
      and shard_local =
        flag "-shard-local" no_arg ~doc:" Skip shard tails like modded-nanoGPT"
+     and score_suffix =
+       flag
+         "-score-suffix"
+         no_arg
+         ~doc:" Also score document suffixes during Float32 validation"
      and validation_f32 =
        flag "-validation-f32" no_arg ~doc:" Score bounded logits in Float32"
      and sampling =
@@ -610,6 +657,7 @@ let command =
          ~shard_local
          ~validation_f32
          ~sampling
+         ~score_suffix
          ~sampled_classes
          ~sampled_updates
          ~sampled_stages

@@ -60,6 +60,15 @@ val%fox evaluate
   -> (Value.t[@shape [ batch; window ]])
   -> (Value.t[@shape []])
 
+(** Compare both predictors on the same bounded Float32 logits. Only the mixture uses the
+    supplied suffix frequencies. *)
+val%fox evaluate_suffix
+  :  config:(Model.Config.t[@static])
+  -> Model.t
+  -> (Value.t[@shape [ batch; window ]])
+  -> Suffix.t
+  -> model:(Value.t[@shape []]) * mixture:(Value.t[@shape []])
+
 module Batch : sig
   type t [@@deriving fox]
 
