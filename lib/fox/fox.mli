@@ -237,3 +237,23 @@ val scan
   -> init:'a
   -> Value.t
   -> carry:'a * outputs:Value.t
+
+(** Compile one loop across all devices. Each local replica supplies an initial carry and
+    a tree of stacked inputs. All input leaves must agree on the leading axis. [step]
+    receives one slice of each input, and may use [Parallel] collectives. The carry keeps
+    its tree, shapes and types. The output tree gains a leading axis for the steps.
+
+    Placement, dispatch and capture rules follow [pmap]. Only the initial carry may be
+    donated. A run containing dynamic index checks waits for one shared validity flag at
+    the end of the loop. *)
+val pmap_scan
+  :  client:Openxla.Client.t
+  -> ?print_hlo:bool
+  -> ?check_indices:bool
+  -> ?dispatch:[ `Blocking | `Async ]
+  -> ?result:[ `Host | `Device ]
+  -> ?donate:('a -> Value.t list)
+  -> ?transfers:Fox_jit.Transfers.t
+  -> ((carry:'a * input:'b) -> carry:'a * output:'c, _, _, _) Fn.descriptor
+  -> (init:'a * inputs:'b) iarray
+  -> (carry:'a * outputs:'c) iarray
