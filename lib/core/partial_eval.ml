@@ -49,12 +49,10 @@ module Checkpoint = struct
   ;;
 
   let record t op result =
-    match op with
-    | Op.Psum _ | Pmean _ | All_gather _ | Psum_scatter _ ->
-      (* Retain a needed collective result. Replaying it on demand during a pullback would
-         introduce an extra rendezvous between replicas. *)
-      ()
-    | _ -> save t result (Primitive (Op.map op ~f:(residual t)))
+    (* Retain a needed collective result. Replaying it on demand during a pullback would
+       introduce an extra rendezvous between replicas. *)
+    if not (Op.is_collective op)
+    then save t result (Primitive (Op.map op ~f:(residual t)))
   ;;
 
   let record_custom t rule ~input ~result =

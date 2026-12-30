@@ -440,11 +440,11 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
     | Var var -> Hash_set.mem constants var
   in
   let env =
-    List.fold equations ~init:env ~f:(fun env { var; op } ->
+    Sparse_pullback.fold ~cuda expr ~read:read_atom ~init:env ~f:(fun env { var; op } ->
       let constant =
         match op with
-        | Axis_index | Psum _ | Pmean _ | All_gather _ | Psum_scatter _ -> false
-        | _ -> List.for_all (Op.to_list op) ~f:is_constant
+        | Axis_index -> false
+        | _ -> (not (Op.is_collective op)) && List.for_all (Op.to_list op) ~f:is_constant
       in
       (* A barrier after a broadcast forces XLA to materialize the expanded tensor.
          Protect the smaller operand and let XLA fuse the broadcast with division. *)
