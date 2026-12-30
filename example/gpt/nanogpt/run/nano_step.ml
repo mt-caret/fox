@@ -681,14 +681,16 @@ module%test _ = struct
       |}]
   ;;
 
-  let%expect_test "bad accumulation steps leave the sampler and weights untouched" =
+  let%expect_test "accumulation can retry after preflight or sampling fails" =
     let open Expect_test_helpers_core in
     let client = Openxla.Client.cpu () in
     let ~config, ~seed, ~state, ~windows = fixed_window () in
     let initial = State.upload ~client ~shard_optimizer:false state in
     let transfers = Fox_jit.Transfers.create () in
+    let available = ref 1 in
     let batch ~step ~replica:_ =
       print_s [%message "sample" (step : int)];
+      if step > !available then failwith "window unavailable";
       windows
     in
     with_update
@@ -715,6 +717,15 @@ module%test _ = struct
         require_does_raise (fun () -> update initial ~step:Int.max_value);
         [%expect
           {| (Invalid_argument "nanoGPT: microbatch number exceeds Int.max_value") |}];
+        require_does_raise (fun () -> update initial ~step:1);
+        [%expect
+          {|
+          (sample (step 1))
+          (sample (step 2))
+          (Failure "window unavailable")
+          |}];
+        (* The retry must count the first window only once. *)
+        available := 2;
         let ~state, ~loss = update initial ~step:1 in
         print_s
           [%sexp
