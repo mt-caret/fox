@@ -35,6 +35,7 @@ module Config = struct
     ; routed_experts : int
     ; experts_per_token : int
     ; init_std : float
+    ; fused_attention : bool
     }
   [@@deriving sexp_of]
 
@@ -50,6 +51,7 @@ module Config = struct
     ; routed_experts = 64
     ; experts_per_token = 6
     ; init_std = 0.006
+    ; fused_attention = false
     }
   ;;
 
@@ -141,7 +143,7 @@ module Attention = struct
   ;;
 
   let%fox forward
-    ~(heads : (int[@static]))
+    ~(config : (Config.t[@static]))
     ~(bf16 : (bool[@static]))
     ~(positions : Rotary.t)
     ({ gain; qkv; out; ffn_gain } : t)
@@ -151,6 +153,7 @@ module Attention = struct
     =
     let dims = Value.dims x in
     let width = dims.:(2) in
+    let heads = config.heads in
     let shape = [: dims.:(0); dims.:(1); heads; width / heads :] in
     let linear = project ~bf16 [@fox] in
     let norm = Fox_nn.rms_norm () [@fox] in
@@ -161,16 +164,27 @@ module Attention = struct
       |> Value.reshape ~dims:shape
       |> Value.permute ~axes:[: 0; 2; 1; 3 :]
     in
-    let residual =
-      (Fox_nn.scaled_dot_product_attention ~precision:`Highest ~causal:true () [@fox])
-        ~query:(rotate (split 0))
-        ~key:(rotate (split 1))
-        ~value:(split 2)
-      |> Value.permute ~axes:[: 0; 2; 1; 3 :]
-      |> Value.reshape ~dims
-      |> linear ~weight:out
-      |> Value.add x
+    let query = rotate (split 0) in
+    let key = rotate (split 1) in
+    let value = split 2 in
+    let attended =
+      match config.fused_attention with
+      | false ->
+        (Fox_nn.scaled_dot_product_attention ~precision:`Highest ~causal:true () [@fox])
+          ~query
+          ~key
+          ~value
+        |> Value.permute ~axes:[: 0; 2; 1; 3 :]
+      | true ->
+        if not bf16 then invalid_arg "DeepSeekMoE: fused attention requires BF16";
+        (* Apply split-half RoPE in Float32, then pack Q, K and V for cuDNN. *)
+        Value.concat [ query; key; value ] ~dim:1
+        |> Value.permute ~axes:[: 0; 2; 1; 3 :]
+        |> Value.reshape ~dims:[: dims.:(0); dims.:(1); 3; heads; width / heads :]
+        |> (fun packed -> Value.cast packed Bfloat16)
+        |> (Fox_nn.fused_causal_attention ~dropout:0. [@fox])
     in
+    let residual = Value.reshape attended ~dims |> linear ~weight:out |> Value.add x in
     ~residual, ~normalized:(norm ~weight:ffn_gain residual)
   ;;
 end
@@ -292,7 +306,7 @@ module Sparse = struct
     : output:(Value.t[@shape [ batch; time; width ]]) * balance:(Value.t[@shape []])
     =
     let ~residual, ~normalized =
-      (Attention.forward ~heads:config.heads ~bf16 [@fox]) ~positions attention x
+      (Attention.forward ~config ~bf16 [@fox]) ~positions attention x
     in
     (* Concatenating the two shared SwiGLU hidden axes makes their sum one dense FFN. *)
     let shared = (Dense.forward ~bf16 [@fox]) shared normalized in
@@ -379,7 +393,7 @@ let%fox forward
   let positions = Rotary.create ~time ~depth:(config.width / config.heads) () in
   let x = (Fox_nn.embedding [@fox]) ~weight:tokens ids in
   let ~residual, ~normalized =
-    (Attention.forward ~heads:config.heads ~bf16 [@fox]) ~positions attention x
+    (Attention.forward ~config ~bf16 [@fox]) ~positions attention x
   in
   let output = Value.add residual ((Dense.forward ~bf16 [@fox]) dense normalized) in
   let block = (Sparse.forward ~config ~routing ~bf16 [@fox]) ~positions in

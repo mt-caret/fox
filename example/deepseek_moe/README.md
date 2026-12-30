@@ -31,10 +31,18 @@ Replace `-block-size 32` with `-ragged` to try the unpadded CUDA kernels.
 These require compute capability 8.0 or later. The default tiled path also
 works on CPU.
 
+With `-cuda -bf16`, add `-fused-attention` to use packed cuDNN attention.
+The model still applies RoPE in Float32, then rounds the query, key and
+value tensors to Bfloat16. The fused kernel avoids allocating a square
+score matrix for each attention head. In a 3,000-step Tiny Shakespeare
+run with `-ragged`, validation cross-entropy went from 4.19 to 1.645 nats
+with fused attention and 1.635 with the default attention.
+
 Each step computes the loss, gradients, global norm clipping at one and
 AdamW update in one JIT call. Float32 parameters and moments stay on the
 device and are donated to the next step. `-bf16` uses Bfloat16 projections
-with Float32 routing scores, attention and residuals. The tiny run uses
+with Float32 routing scores, residuals and, by default, attention. The
+tiny run uses
 a 0.003 peak learning rate with 2% linear warmup and drops at 80% and 90%
 of the run. `-check` requires validation cross-entropy to improve.
 
@@ -104,8 +112,9 @@ bench=_build/default/example/deepseek_moe/benchmark.exe
 export XLA_FLAGS="--xla_gpu_enable_triton_gemm=false"
 "$bench" -cuda -bf16 -reference -mode compare -iterations 3
 "$bench" -cuda -bf16 -reference -mode layer -iterations 2
-"$bench" -cuda -bf16 -reference -ragged -mode compare -iterations 3
-"$bench" -cuda -bf16 -reference -ragged -mode layer -iterations 2
+"$bench" -cuda -bf16 -reference -ragged -mode compare -iterations 4
+"$bench" -cuda -bf16 -reference -ragged -mode layer -iterations 4
+"$bench" -cuda -bf16 -reference -ragged -fused-attention -mode layer -iterations 4
 ```
 
 `compare` runs just the router and routed experts. Both paths project
@@ -123,7 +132,7 @@ median of seven rounds of blocking calls, after warmup, in milliseconds
 per call. Inputs stay on device. Timing excludes initialization, compilation
 and the checks on the loss and gradient norm. There is no optimizer step.
 
-One RTX 4090 run with Bfloat16 projections and `-memory-fraction 0.60`
+RTX 4090 runs with Bfloat16 projections and `-memory-fraction 0.60`
 gave the following results. That flag preallocates a 14.1 GiB pool on
 this card. XLA's planned memory includes arguments, outputs and temporaries
 for the compiled forward and backward computation. The allocator and
@@ -131,9 +140,17 @@ compiler can use more.
 
 | 4,096 tokens at width 2,048 | Forward | Forward + backward | XLA planned |
 |---|---:|---:|---:|
-| Routed experts, dense baseline | 36.75 ms | 104.91 ms | 10.33 GiB |
-| Routed experts, sparse | 18.19 ms | 62.76 ms | 10.00 GiB |
-| Full sparse block | 26.08 ms | 88.33 ms | 10.69 GiB |
+| Routed experts, dense baseline | 36.55 ms | 104.71 ms | 10.33 GiB |
+| Routed experts, tiled | 18.19 ms | 62.76 ms | 10.00 GiB |
+| Routed experts, ragged | 10.47 ms | 25.82 ms | 4.98 GiB |
+| Full block, tiled | 26.08 ms | 88.33 ms | 10.69 GiB |
+| Full block, ragged | 18.37 ms | 51.76 ms | 6.54 GiB |
+| Full block, ragged and fused attention | 13.23 ms | 35.65 ms | 5.47 GiB |
+
+At the tiny preset's width of 64, also using 4,096 tokens, tiled products
+with 64 rows per tile took 0.45 ms for forward and backward. Ragged
+products took 0.69 ms and the dense baseline took 1.18 ms. The fastest
+implementation depends on matrix sizes and routing.
 
 To inspect the plan, add `--xla_dump_to=/tmp/fox-moe --xla_dump_hlo_as_text`
 to `XLA_FLAGS` and inspect the GPU buffer assignments and memory usage reports.

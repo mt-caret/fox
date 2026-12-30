@@ -109,6 +109,7 @@ let scalar x =
 let train
   ~cuda
   ~bf16
+  ~fused_attention
   ~shakespeare
   ~steps
   ~batch_size
@@ -122,6 +123,8 @@ let train
   =
   if Option.is_some (Sys.getenv "OPENXLA_NUM_PROCESSES")
   then invalid_arg "This trainer uses a single device. Run directly without openxla-run";
+  if fused_attention && not (cuda && bf16)
+  then invalid_arg "-fused-attention requires -cuda and -bf16";
   let routing = Model.Routing.of_flags ~cuda ~ragged ~block_size ~default:16 in
   let block_size = Model.Routing.block_size routing in
   if List.exists [ steps; batch_size; block_size; eval_interval; eval_iters ] ~f:(fun i ->
@@ -137,13 +140,13 @@ let train
           Nano_data.batch data ~batch_size ~seed ~context ~split ~step )
     | false -> 32, patterns ~vocabulary:32 ~batch_size ~seed
   in
-  let config = Model.Config.tiny ~vocabulary in
+  let config = { (Model.Config.tiny ~vocabulary) with fused_attention } in
   let windows = windows ~context:config.context in
   let client = if cuda then Openxla.Client.gpu () else Openxla.Client.cpu () in
   let ~total, ~active = Model.Config.parameter_counts config in
   printf
     "DeepSeekMoE tiny  %s  %s  total=%d active=%d batch=%d context=%d block=%d ragged=%b \
-     seed=%d bf16=%b\n\
+     seed=%d bf16=%b fused_attention=%b\n\
      %!"
     (Openxla.Client.device_kind client)
     (if shakespeare then "Shakespeare" else "patterns")
@@ -154,7 +157,8 @@ let train
     block_size
     ragged
     seed
-    bf16;
+    bf16
+    fused_attention;
   let update =
     Fox.jit
       ~client
@@ -239,6 +243,8 @@ let command =
   and steps = flag "-steps" (optional_with_default 600 int) ~doc:"N Training updates"
   and batch_size =
     flag "-batch-size" (optional_with_default 8 int) ~doc:"N Sequences per update"
+  and fused_attention =
+    flag "-fused-attention" no_arg ~doc:" Use packed BF16 causal attention on CUDA"
   and ragged = flag "-ragged" no_arg ~doc:" Use unpadded CUDA grouped products"
   and block_size =
     flag "-block-size" (optional int) ~doc:"N Routed rows per matrix (default 16)"
@@ -260,6 +266,7 @@ let command =
     train
       ~cuda
       ~bf16
+      ~fused_attention
       ~shakespeare
       ~steps
       ~batch_size

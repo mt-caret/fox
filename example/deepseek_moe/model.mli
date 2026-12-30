@@ -25,6 +25,7 @@ module Config : sig
     ; routed_experts : int
     ; experts_per_token : int
     ; init_std : float
+    ; fused_attention : bool
     }
   [@@deriving sexp_of]
 
@@ -47,8 +48,9 @@ val create : config:Config.t -> seed:int -> t
 
 (** [Tiled n] packs [n] rows per routed matrix. [Ragged] uses unpadded, contiguous
     projections on CUDA. [bf16] rounds projection operands and products to Bfloat16.
-    Router scores, residuals, attention, normalization and outputs stay Float32. [balance]
-    sums the per-sequence auxiliary losses across sparse layers, before weighting. *)
+    [config.fused_attention] also runs CUDA causal attention in Bfloat16 after Float32
+    RoPE. Router scores, residuals, normalization and outputs stay Float32. [balance] sums
+    the per-sequence auxiliary losses across sparse layers, before weighting. *)
 val%fox forward
   :  config:(Config.t[@static])
   -> routing:(Routing.t[@static])
