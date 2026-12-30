@@ -60,6 +60,17 @@ val%fox fused_layer_norm
   -> (Value.t[@shape prefix @ [ width ]])
   -> (Value.t[@shape prefix @ [ width ]])
 
+(** CUDA JIT only. Compute [rms_norm () ~weight (Value.cast x Float32)] with a Float32
+    gain and round the result to Bfloat16. The default [eps] is 1e-6. Input formats,
+    supported widths and derivative limits match [fused_layer_norm]. Reductions use a
+    rounded reciprocal and may round differently. *)
+val%fox fused_rms_norm
+  :  ?eps:(float[@static])
+  -> (unit[@static])
+  -> weight:(Value.t[@shape [ width ]])
+  -> (Value.t[@shape prefix @ [ width ]])
+  -> (Value.t[@shape prefix @ [ width ]])
+
 (** Rotary position embeddings for attention queries and keys. *)
 module Rotary = Rotary
 

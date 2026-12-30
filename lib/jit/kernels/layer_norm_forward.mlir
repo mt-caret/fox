@@ -1,5 +1,5 @@
 module {
-  tt.func public @layer_norm_forward(
+  tt.func public @$NAME(
       %input: !tt.ptr<$TYPE> {tt.divisibility = 16 : i32},
       %weight: !tt.ptr<f32> {tt.divisibility = 16 : i32},
       %output: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
@@ -12,7 +12,11 @@ module {
       %v = arith.addf %a, %b : f32
       tt.reduce.return %v : f32
     }) : (!tile) -> !row
-    %mean = arith.mulf %sum, %scale : !row
+    // RMSNorm uses an exact zero center. The kind is a compile-time constant.
+    %average = arith.mulf %sum, %scale : !row
+    %center = arith.constant dense<$CENTER> : tensor<$Rxi1>
+    %zeros = arith.constant dense<0.0> : !row
+    %mean = arith.select %center, %average, %zeros : tensor<$Rxi1>, !row
     %mean1 = tt.expand_dims %mean {axis = 1 : i32} : !row -> tensor<$Rx1xf32>
     %mu = tt.broadcast %mean1 : tensor<$Rx1xf32> -> !tile
     %shift = arith.subf %x, %mu : !tile

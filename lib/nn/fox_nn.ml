@@ -112,7 +112,17 @@ let%fox fused_layer_norm
   (x : (Value.t[@shape prefix @ [ width ]]))
   : (Value.t[@shape prefix @ [ width ]])
   =
-  Value.For_backend.fused_layer_norm x ~weight ~eps ~pass:Forward
+  Value.For_backend.fused_layer_norm x ~kind:Layer ~weight ~eps ~pass:Forward
+;;
+
+let%fox fused_rms_norm
+  ?(eps : (float[@static]) = 1e-6)
+  (() : (unit[@static]))
+  ~(weight : (Value.t[@shape [ width ]]))
+  (x : (Value.t[@shape prefix @ [ width ]]))
+  : (Value.t[@shape prefix @ [ width ]])
+  =
+  Value.For_backend.fused_layer_norm x ~kind:Rms ~weight ~eps ~pass:Forward
 ;;
 
 module Rotary = Rotary
