@@ -68,36 +68,47 @@ module {
     }) : (!values) -> f32
     %log = math.log %total : f32
 
-    // The separate bounds check can complete later. Clamp before narrowing.
-    %label_ptr = tt.addptr %targets, %row : !tt.ptr<i64>, i32
-    %raw = tt.load %label_ptr : !tt.ptr<i64>
-    %upper = arith.minsi %raw, %last : i64
-    %safe = arith.maxsi %upper, %first : i64
-    %target = arith.trunci %safe : i64 to i32
-    %target_ptr = tt.addptr %base, %target : !tt.ptr<bf16>, i32
-    %label = tt.load %target_ptr : !tt.ptr<bf16>
-    %raw_y = arith.extf %label : bf16 to f32
-    %upper_y = arith.minimumf %raw_y, %safe_max : f32
-    %value_y = arith.maximumf %upper_y, %safe_min : f32
-    %target_num = arith.mulf %value_y, %limit : f32
-    %target_sq = arith.mulf %value_y, %value_y : f32
-    %target_sum = arith.addf %target_sq, %squared : f32
-    %target_inv = math.rsqrt %target_sum : f32
-    %target_bound = arith.mulf %target_num, %target_inv : f32
-    %target_round = arith.truncf %target_bound : f32 to bf16
-    %y = arith.extf %target_round : bf16 to f32
-    %loss = arith.subf %y, %log : f32
-    %out = tt.addptr %losses, %row : !tt.ptr<f32>, i32
-    tt.store %out, %loss : !tt.ptr<f32>
+    // Each selected class shares the same log normalizer. Read all selected
+    // scalars before reusing a private projection for the gradient.
+    %labels = arith.constant $LABELS : i64
+    %one = arith.constant 1 : i64
+    %origin = arith.muli %r, %labels : i64
+    %none = arith.constant 0.0 : f32
+    %sum = scf.for %j = %first to %labels step %one
+        iter_args(%acc = %none) -> (f32) : i64 {
+      %index = arith.addi %origin, %j : i64
+      // The separate bounds check can complete later. Clamp before narrowing.
+      %label_ptr = tt.addptr %targets, %index : !tt.ptr<i64>, i64
+      %raw = tt.load %label_ptr : !tt.ptr<i64>
+      %upper = arith.minsi %raw, %last : i64
+      %safe = arith.maxsi %upper, %first : i64
+      %target = arith.trunci %safe : i64 to i32
+      %target_ptr = tt.addptr %base, %target : !tt.ptr<bf16>, i32
+      %label = tt.load %target_ptr : !tt.ptr<bf16>
+      %raw_y = arith.extf %label : bf16 to f32
+      %upper_y = arith.minimumf %raw_y, %safe_max : f32
+      %value_y = arith.maximumf %upper_y, %safe_min : f32
+      %target_num = arith.mulf %value_y, %limit : f32
+      %target_sq = arith.mulf %value_y, %value_y : f32
+      %target_sum = arith.addf %target_sq, %squared : f32
+      %target_inv = math.rsqrt %target_sum : f32
+      %target_bound = arith.mulf %target_num, %target_inv : f32
+      %target_round = arith.truncf %target_bound : f32 to bf16
+      %y = arith.extf %target_round : bf16 to f32
+      %loss = arith.subf %y, %log : f32
+      %out = tt.addptr %losses, %index : !tt.ptr<f32>, i64
+      tt.store %out, %loss : !tt.ptr<f32>
 
-    %weight_ptr = tt.addptr %cotangents, %row : !tt.ptr<f32>, i32
-    %weight = tt.load %weight_ptr : !tt.ptr<f32>
-    %scale = tt.splat %weight : f32 -> !values
+      %weight_ptr = tt.addptr %cotangents, %index : !tt.ptr<f32>, i64
+      %weight = tt.load %weight_ptr : !tt.ptr<f32>
+      %next = arith.addf %acc, %weight : f32
+      scf.yield %next : f32
+    }
+    %scale = tt.splat %sum : f32 -> !values
     %unit = arith.constant 1.0 : f32
     %inv = arith.divf %unit, %total : f32
     %norm = tt.splat %inv : f32 -> !values
     %neg = arith.negf %scale : !values
-    %target_col = tt.splat %target : i32 -> !columns
     %grad_base = tt.addptr %grad, %offset : !tt.ptr<bf16>, i64
     %grad_bases = tt.splat %grad_base : !tt.ptr<bf16> -> !ptrs
     ttg.barrier local|global_read|global_write
@@ -122,8 +133,24 @@ module {
       %exp = math.exp %z : !values
       %p = arith.mulf %exp, %norm : !values
       %scaled = arith.mulf %p, %neg : !values
-      %chosen = arith.cmpi eq, %col, %target_col : !columns
-      %adjust = arith.select %chosen, %scale, %zero : !mask, !values
+      // Sum repeated classes in Float32 before rounding their common gradient.
+      %adjust = scf.for %j = %first to %labels step %one
+          iter_args(%acc = %zero) -> (!values) : i64 {
+        %index = arith.addi %origin, %j : i64
+        %label_ptr = tt.addptr %targets, %index : !tt.ptr<i64>, i64
+        %raw = tt.load %label_ptr : !tt.ptr<i64>
+        %upper = arith.minsi %raw, %last : i64
+        %safe = arith.maxsi %upper, %first : i64
+        %target = arith.trunci %safe : i64 to i32
+        %target_col = tt.splat %target : i32 -> !columns
+        %weight_ptr = tt.addptr %cotangents, %index : !tt.ptr<f32>, i64
+        %weight = tt.load %weight_ptr : !tt.ptr<f32>
+        %amount = tt.splat %weight : f32 -> !values
+        %chosen = arith.cmpi eq, %col, %target_col : !columns
+        %part = arith.select %chosen, %amount, %zero : !mask, !values
+        %next = arith.addf %acc, %part : !values
+        scf.yield %next : !values
+      }
       %deriv = arith.addf %adjust, %scaled : !values
       // The cotangent crosses two Bfloat16 boundaries, one on each
       // side of the derivative of the smooth cap.

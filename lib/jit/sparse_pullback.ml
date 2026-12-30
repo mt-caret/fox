@@ -43,14 +43,15 @@ let private_projection (expr : Value.t Expr.t) ~get ~capped logits =
   projection (if capped then 2 else 1) logits
 ;;
 
-(* Sparse online cross entropy selects one final-axis log probability per row. Transposing
+(* Sparse online cross entropy selects a few log probabilities per row. Transposing
    [take_along_axis (online_log_softmax x)] gives
 
    [s = scatter_add_along_axis update]
 
    [dx = cast (s + exp log_p * broadcast (sum (-s)))]
 
-   Only this exact pullback can substitute [-update] for the reduction. *)
+   Only this exact pullback can reduce [-update] instead of the wide [-s]. Multiple labels
+   can name the same class, so the scatter must sum their cotangents. *)
 let find (expr : Value.t Expr.t) =
   let equations = expr.equations in
   let open Option.Let_syntax in
@@ -72,7 +73,12 @@ let find (expr : Value.t Expr.t) =
       | Take_along_axis { value = Var value; dim; indices = Var indices }
         when Var.equal value normalizer
              && dim = axis
-             && Iarray.equal Int.equal (Var.dims indices) (Iarray.set dims axis 1) ->
+             && Iarray.length (Var.dims indices) = axis + 1
+             && Int.between (Var.dims indices).:(axis) ~low:1 ~high:4
+             && Iarray.equal
+                  Int.equal
+                  (Var.dims indices)
+                  (Iarray.set dims axis (Var.dims indices).:(axis)) ->
         Some (~selected:var, ~indices)
       | _ -> None)
   in
@@ -85,6 +91,9 @@ let find (expr : Value.t Expr.t) =
     | Some (Unary (Exp, Var value)), Some (Broadcast { value = Var sum; dims = _ })
       when Var.equal value normalizer ->
       (match get sum with
+       (* Transposition elides the reduction along a singleton class axis. *)
+       | Some (Unary (Neg, Var value)) when width = 1 && Var.equal value scatter ->
+         Some (~sum, ~neg:sum)
        | Some (Sum { value = Var neg; dims = `Just [ dim ]; keep_dims = true })
          when dim = axis ->
          (match get neg with
@@ -141,11 +150,16 @@ let find (expr : Value.t Expr.t) =
   List.find_map equations ~f:(fun { var = gradient; op } ->
     match op with
     | Cast (Var value, T Bfloat16) ->
-      let%map update, internal = match_add value in
+      let%bind update, internal = match_add value in
       let logits, cap, gradient, internal =
         match cap_and_slope ~gradient ~internal with
         | Some result -> result
         | None -> logits, None, gradient, internal
+      in
+      (* The unbounded kernel handles one target. The bounded kernel can also accumulate a
+         short list without a second scan of the vocabulary. *)
+      let%map () =
+        Option.some_if ((Var.dims indices).:(axis) = 1 || Option.is_some cap) ()
       in
       let reuse_logits =
         private_projection expr ~get ~capped:(Option.is_some cap) logits
@@ -242,7 +256,7 @@ let lower { logits; indices; update; selected; gradient; reuse_logits; cap } ~re
   let update_shape = X.shape cotangent in
   let width = Iarray.last_exn (Var.dims gradient) in
   (* Check the actual buffers at the unsafe boundary. Every program consumes one
-     contiguous BF16 row, one Int64 label and one Float32 cotangent. *)
+     contiguous BF16 row and an Int64 label plus Float32 cotangent per target. *)
   let matches shape var =
     Iarray.equal Int.equal (Shape.dims_iarray shape) (Var.dims var)
   in
@@ -271,6 +285,9 @@ let lower { logits; indices; update; selected; gradient; reuse_logits; cap } ~re
          Online_log_softmax_source.bounded
          ~pattern:"$LIMIT"
          ~with_:(sprintf "0x%08lX" bits))
+    |> String.substr_replace_all
+         ~pattern:"$LABELS"
+         ~with_:(Int.to_string (Iarray.last_exn (Var.dims selected)))
     |> String.substr_replace_all ~pattern:"$WIDTH" ~with_:(Int.to_string width)
     |> String.substr_replace_all ~pattern:"$LAST" ~with_:(Int.to_string (width - 1))
     |> String.substr_replace_all ~pattern:"$BLOCK" ~with_:(Int.to_string block)
@@ -311,7 +328,7 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
     let in_tree_def =
       Value_tree.Def.leaf_of_shape { dims = [: 2; classes :]; type_ = T Bfloat16 }
     in
-    let indices = Value.indices (Iarray.init (labels * 2) ~f:Fn.id) in
+    let indices = Value.indices (Iarray.init (labels * 2) ~f:(fun i -> i % classes)) in
     let loss logits =
       let logits =
         match limit with
@@ -400,6 +417,20 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
   show `Input ~classes:50_304 ~labels:1 ~f:(fun x -> Value.mul x x);
   [%expect {| separate |}];
   show `Input ~classes:50_304 ~labels:2 ~f:scaled;
+  [%expect {| separate |}];
+  show ~limit:15. `Projection ~classes:50_304 ~labels:3 ~f:scaled;
+  [%expect
+    {|
+    (cap (15))
+    (fused (selected (2 3)) (gradient (2 50304)) (reuse_logits true))
+    |}];
+  show ~limit:15. `Input ~classes:1 ~labels:2 ~f:scaled;
+  [%expect
+    {|
+    (cap (15))
+    (fused (selected (2 2)) (gradient (2 1)) (reuse_logits false))
+    |}];
+  show ~limit:15. `Input ~classes:50_304 ~labels:5 ~f:scaled;
   [%expect {| separate |}];
   show `Input ~classes:65_537 ~labels:1 ~f:scaled;
   [%expect {| separate |}]
