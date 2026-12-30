@@ -26,6 +26,7 @@ let run
   ~validation_f32
   ~sampled_classes
   ~sampled_updates
+  ~sampled_stages
   ~cuda
   ~devices
   ~batch
@@ -66,16 +67,14 @@ let run
   let time = choose context ~small:8 ~reference:1024 in
   let steps = choose steps ~small:10 ~reference:3250 in
   let schedule_steps = Option.value schedule_steps ~default:steps in
-  (match sampled_classes with
-   | None when sampled_updates = 0 -> ()
-   | Some n
-     when n > 0
-          && n <= config.vocabulary
-          && sampled_updates > 0
-          && sampled_updates <= schedule_steps -> ()
-   | _ ->
-     invalid_arg
-       "Set both -sampled-classes and -sampled-updates within the vocabulary and schedule");
+  let candidates =
+    Step.Candidate_schedule.create
+      ~vocabulary:config.vocabulary
+      ~schedule_steps
+      ~sampled_classes
+      ~sampled_updates
+      ~stages:sampled_stages
+  in
   let gap = choose gap ~small:2 ~reference:250 in
   let validation =
     Option.value_or_thunk validation ~default:(fun () ->
@@ -178,6 +177,8 @@ let run
     let config = if validation_f32 then { config with online_loss = false } else config in
     Fox.pmap ~client ~check_indices:false (Step.evaluate ~config)
   in
+  (* One scan caches each candidate width by its input shape. Reusing a width or changing
+     the actual sampled IDs needs no new trace. *)
   let accumulate =
     Fox.pmap_scan
       ~client
@@ -222,7 +223,7 @@ let run
       for step = 1 to steps do
         let before = now () in
         let schedule = Step.Schedule.create ~step ~steps:schedule_steps in
-        let classes = if step <= sampled_updates then sampled_classes else None in
+        let classes = Step.Candidate_schedule.classes candidates ~step in
         let inputs =
           Iarray.mapi !state ~f:(fun replica init ->
             let inputs =
@@ -300,8 +301,13 @@ let command =
      and sampled_updates =
        flag
          "-sampled-updates"
-         (optional_with_default 0 int)
+         (optional int)
          ~doc:"N First updates with a reduced classifier"
+     and sampled_stages =
+       flag
+         "-sampled-stage"
+         (listed (Arg_type.create Step.Candidate_schedule.stage_of_string))
+         ~doc:"STEP,CLASSES Start a stage at STEP, using a candidate count or full"
      and cuda = flag "-cuda" no_arg ~doc:" Use CUDA"
      and devices =
        flag "-devices" (optional_with_default 1 int) ~doc:"N Local device count"
@@ -329,6 +335,7 @@ let command =
          ~validation_f32
          ~sampled_classes
          ~sampled_updates
+         ~sampled_stages
          ~cuda
          ~devices
          ~batch

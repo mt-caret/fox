@@ -5,6 +5,27 @@ open! Core
 open! Ox
 open! Fox_core
 
+(** Select the training vocabulary on the host. The first stage starts at update one.
+    Check every stage against [schedule_steps] even for a shorter prefix run. *)
+module Candidate_schedule : sig
+  type stage
+  type t
+
+  (** Parse [STEP,CLASSES] or [STEP,full]. Each start is inclusive. *)
+  val stage_of_string : string -> stage
+
+  val create
+    :  vocabulary:int
+    -> schedule_steps:int
+    -> sampled_classes:int option
+    -> sampled_updates:int option
+    -> stages:stage list
+    -> t
+
+  (** [None] uses the full classifier without sampling. *)
+  val classes : t -> step:int -> int option
+end
+
 module Schedule : sig
   type t [@@deriving fox]
 

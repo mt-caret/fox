@@ -12,6 +12,67 @@ end
 module Adam = Fox_optim.Make_with_betas (Value) (Betas)
 module Bias_adam = Fox_optim.Make_with_betas (Model.Bias) (Betas)
 
+module Candidate_schedule = struct
+  type stage =
+    { start : int
+    ; classes : int option
+    }
+
+  type t = int option Int.Map.t
+
+  let stage_of_string text =
+    let invalid () =
+      raise_s [%message "Expected STEP,CLASSES or STEP,full" (text : string)]
+    in
+    let number x =
+      match Int.of_string_opt x with
+      | Some n -> n
+      | None -> invalid ()
+    in
+    match String.split text ~on:',' with
+    | [ start; classes ] ->
+      let classes = if String.equal classes "full" then None else Some (number classes) in
+      { start = number start; classes }
+    | _ -> invalid ()
+  ;;
+
+  let create ~vocabulary ~schedule_steps ~sampled_classes ~sampled_updates ~stages : t =
+    let stages =
+      match stages, sampled_classes, sampled_updates with
+      | _ :: _, None, None -> stages
+      | _ :: _, _, _ ->
+        invalid_arg "Use -sampled-stage without -sampled-classes or -sampled-updates"
+      | [], None, (None | Some 0) -> []
+      | [], Some classes, Some updates when updates > 0 && updates <= schedule_steps ->
+        let first = { start = 1; classes = Some classes } in
+        if updates = schedule_steps
+        then [ first ]
+        else [ first; { start = updates + 1; classes = None } ]
+      | [], _, _ ->
+        invalid_arg
+          "Set both -sampled-classes and -sampled-updates within the vocabulary and \
+           schedule"
+    in
+    List.fold stages ~init:Int.Map.empty ~f:(fun t { start; classes } ->
+      (match Map.max_elt t with
+       | None when start <> 1 -> invalid_arg "The first -sampled-stage must start at 1"
+       | Some (previous, _) when start <= previous ->
+         invalid_arg "The -sampled-stage updates must be strictly increasing"
+       | None | Some _ -> ());
+      if start > schedule_steps
+      then
+        raise_s
+          [%message "Stage outside the schedule" (start : int) (schedule_steps : int)];
+      Option.iter classes ~f:(fun classes ->
+        if classes < 1 || classes > vocabulary
+        then
+          raise_s [%message "Invalid candidate count" (classes : int) (vocabulary : int)]);
+      Map.add_exn t ~key:start ~data:classes)
+  ;;
+
+  let classes t ~step = Map.closest_key t `Less_or_equal_to step |> Option.bind ~f:snd
+end
+
 module Schedule = struct
   type t =
     { rate : Value.t [@shape []]

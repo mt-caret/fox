@@ -130,13 +130,41 @@ XLA_FLAGS=--xla_gpu_enable_triton_gemm=false \
 
 The host includes every distinct target in each local microbatch, then
 fills the remaining slots with other token IDs. A microbatch with too many
-distinct targets raises before dispatch. The run above has at most 14,015 distinct
-targets per microbatch in all 3,300 updates above. With 128 sequences the
+distinct targets raises before dispatch. The 3,300 updates above have at
+most 14,015 distinct targets per microbatch. With 128 sequences the
 maximum rises to 19,544. Changing the data order can change both numbers.
 
 This changes the training objective. The selected logits use ordinary
 cross entropy without a sampling correction. A smaller loss during this
 phase is expected. Compare **full-vocabulary validation loss** at the
 same elapsed time. Validation always scores every class. The training
-timer includes sampling and the second compilation when the full
-classifier returns.
+timer includes sampling and compilation when the full classifier returns.
+
+For several widths, replace `-sampled-classes` and `-sampled-updates` with
+one `-sampled-stage STEP,CLASSES` per stage. For example, the same run can
+start with 16,384 candidates, grow to 24,576 and finish with all classes.
+
+```text
+-sampled-stage 1,16384 -sampled-stage 1025,24576 -sampled-stage 1981,full
+```
+
+Start at update 1 and list stages in increasing order. Each start is
+inclusive. The last stage continues to the end. For a short prefix,
+keep `-schedule-steps 3300` and lower `-steps`. All stages are checked
+against the full schedule, but only widths reached during training compile.
+The same scan handles different class IDs at a given width.
+
+[Track 1 in modded-nanogpt](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/sampled_softmax.py#L20-L25)
+used the following widths, with steps converted to Fox's one-based updates.
+
+| Updates | Classes |
+|---|---:|
+| 1–681 | 10,240 |
+| 682–965 | 14,336 |
+| 966–1,107 | 24,576 |
+| 1,108 onward | Full |
+
+Those counts fit the record's own microbatches. With 64 sequences of
+1,024 tokens in the Fox example above, even the first microbatch has
+10,913 distinct targets. Choose counts that cover the distinct targets
+on **each replica** for the chosen batch size, context and data order.
