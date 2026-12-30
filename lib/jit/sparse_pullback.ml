@@ -8,7 +8,7 @@ module Shape = Openxla.Shape
 
 type t =
   { logits : Value.t Expr.Atom.t
-  ; indices : Var.t
+  ; indices : Value.t Expr.Atom.t
   ; update : Value.t Expr.Atom.t
   ; selected : Var.t
   ; gradient : Var.t
@@ -67,19 +67,18 @@ let find (expr : Value.t Expr.t) =
     Option.some_if (axis >= 0 && Int.between dims.:(axis) ~low:1 ~high:65_536) ()
   in
   let width = dims.:(axis) in
-  let%bind ~selected, ~indices =
+  let%bind ~selected, ~indices, ~labels =
     List.find_map equations ~f:(fun { var; op } ->
       match op with
-      | Take_along_axis { value = Var value; dim; indices = Var indices }
-        when Var.equal value normalizer
-             && dim = axis
-             && Iarray.length (Var.dims indices) = axis + 1
-             && Int.between (Var.dims indices).:(axis) ~low:1 ~high:4
-             && Iarray.equal
-                  Int.equal
-                  (Var.dims indices)
-                  (Iarray.set dims axis (Var.dims indices).:(axis)) ->
-        Some (~selected:var, ~indices)
+      | Take_along_axis { value = Var value; dim; indices }
+        when Var.equal value normalizer && dim = axis ->
+        let shape = Expr.Atom.dims indices in
+        let%bind () = Option.some_if (Iarray.length shape = axis + 1) () in
+        let labels = shape.:(axis) in
+        Option.some_if
+          (Int.between labels ~low:1 ~high:4
+           && Iarray.equal Int.equal shape (Iarray.set dims axis labels))
+          (~selected:var, ~indices, ~labels)
       | _ -> None)
   in
   let definitions =
@@ -106,9 +105,13 @@ let find (expr : Value.t Expr.t) =
     match get var with
     | Some (Binary (Add, Var scatter, Var product)) ->
       (match get scatter, get product with
-       | ( Some (Scatter_add_along_axis { value; dim; indices = Var index; size })
+       | ( Some (Scatter_add_along_axis { value; dim; indices = index; size })
          , Some (Binary (Mul, Var exponent, Var factor)) )
-         when dim = axis && size = width && Var.equal indices index ->
+       (* A small capture may be a literal. Require the same variable or literal identity
+          in both directions without reading any tensor contents. *)
+         when dim = axis
+              && size = width
+              && Expr.Atom.compare Value.On_id.compare indices index = 0 ->
          let%map ~sum, ~neg = correction ~scatter ~exponent ~factor in
          ( value
          , Var.Set.of_list
@@ -158,9 +161,7 @@ let find (expr : Value.t Expr.t) =
       in
       (* The unbounded kernel handles one target. The bounded kernel can also accumulate a
          short list without a second scan of the vocabulary. *)
-      let%map () =
-        Option.some_if ((Var.dims indices).:(axis) = 1 || Option.is_some cap) ()
-      in
+      let%map () = Option.some_if (labels = 1 || Option.is_some cap) () in
       let reuse_logits =
         private_projection expr ~get ~capped:(Option.is_some cap) logits
       in
@@ -207,7 +208,7 @@ let plan (expr : Value.t Expr.t) =
     | Value _ -> false
   in
   let needs_hidden (eq : Value.t Expr.Eq.t) = List.exists (Op.to_list eq.op) ~f:hidden in
-  let arguments = [ logits; update; Expr.Atom.Var indices ] in
+  let arguments = [ logits; update; indices ] in
   let%bind () =
     Option.some_if
       (not
@@ -249,7 +250,7 @@ let plan (expr : Value.t Expr.t) =
 let lower { logits; indices; update; selected; gradient; reuse_logits; cap } ~read env =
   let op atom = fst (read atom ~env) in
   let input = op logits in
-  let labels = op (Expr.Atom.Var indices) in
+  let labels = op indices in
   let cotangent = op update in
   let shape = X.shape input in
   let label_shape = X.shape labels in
@@ -463,4 +464,49 @@ let%expect_test "fusing the loss preserves the order of replica collectives" =
   let ~before, ~call:_, ~after = Option.value_exn (plan expr) in
   print_s [%sexp (collectives (before @ after) : string list)];
   [%expect {| (psum pmean) |}]
+;;
+
+let%expect_test "a captured label tensor can be embedded before the sparse rewrite" =
+  let labels () =
+    Tensor.indices [: 0; 2; 0; 1; 1; 2 :]
+    |> Tensor.reshape ~dims:[: 2; 3 :]
+    |> Value.of_tensor
+  in
+  let indices = labels () in
+  let loss x =
+    Value.For_backend.soft_cap x ~limit:15. ~part:`Value
+    |> Value.For_backend.online_log_softmax
+    |> Value.take_along_axis ~dim:(-1) ~indices
+    |> Value.sum
+  in
+  let in_tree_def =
+    Value_tree.Def.leaf_of_shape { dims = [: 2; 8 :]; type_ = T Bfloat16 }
+  in
+  let expr =
+    build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun x ->
+      grad_and_value' ~x ~f:loss)
+    |> Expr.inline_consts ~f:Option.some
+  in
+  let show expr = print_s [%message "" ~fused:(Option.is_some (plan expr) : bool)] in
+  show expr;
+  [%expect {| (fused true) |}];
+  (* A different tensor in the scatter does not establish that its labels match the
+     gather, even if their current contents agree. *)
+  let equations =
+    List.map expr.equations ~f:(fun (eq : _ Eq.t) ->
+      match eq.op with
+      | Scatter_add_along_axis scatter ->
+        { eq with
+          op = Scatter_add_along_axis { scatter with indices = Value (labels ()) }
+        }
+      | _ -> eq)
+  in
+  show
+    (Expr.create
+       ~parameters:expr.parameters
+       ~consts:expr.consts
+       ~equations
+       ~return_vals:expr.return_vals
+       ~out_tree_def:expr.out_tree_def);
+  [%expect {| (fused false) |}]
 ;;

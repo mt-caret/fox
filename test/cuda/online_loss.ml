@@ -223,10 +223,13 @@ let check_soft_cap client ~ignored =
 
 let check_weighted client ~classes ~choices =
   (* Repeat the final class, including one row where all but the first label have zero
-     weight. Uniform logits give a closed-form loss and pullback. *)
+     weight. Uniform logits give a closed-form loss and pullback. Capture the complete
+     label tensor so a small one becomes a literal in the JIT. *)
   let targets =
     Iarray.init (2 * choices) ~f:(fun i -> if i % choices = 0 then 0 else classes - 1)
-    |> Value.indices
+    |> Tensor.indices
+    |> Tensor.reshape ~dims:[: 2; choices :]
+    |> Value.of_tensor
   in
   let weights =
     Tensor.init Float32 ~dims:[: 2; choices :] ~f:(fun i ->
@@ -238,7 +241,6 @@ let check_weighted client ~classes ~choices =
     |> Value.of_tensor
   in
   let%fox objective (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
-    let targets = Value.reshape targets ~dims:[: 2; choices :] in
     (Sparse.weighted_cross_entropy ~online:true ~soft_cap:15. () [@fox])
       ~targets
       ~weights
