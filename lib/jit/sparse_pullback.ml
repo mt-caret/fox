@@ -8,6 +8,7 @@ module Shape = Openxla.Shape
 
 type t =
   { logits : Value.t Expr.Atom.t
+  ; offsets : Value.t Expr.Atom.t option
   ; indices : Value.t Expr.Atom.t
   ; update : Value.t Expr.Atom.t
   ; selected : Var.t
@@ -57,6 +58,89 @@ let private_projection (expr : Value.t Expr.t) ~get ~capped logits =
   projection (if capped then 2 else 1) logits
 ;;
 
+(* Recognize log_softmax (float32 (soft_cap logits) + broadcast offsets). In particular
+   the offset comes after rounding to BF16. A pre-cap channel bias remains part of the raw
+   projection and is differentiated through the cap. *)
+let adjusted_normalizer ~(get : Var.t -> Value.t Expr.Atom.t Op.t option) normalizer =
+  let open Option.Let_syntax in
+  let dims = Var.dims normalizer in
+  let axis = Iarray.length dims - 1 in
+  let last dim = dim = -1 || dim = axis in
+  let sub var =
+    match get var with
+    | Some (Binary (Sub, Var lhs, Var rhs)) -> Some (~lhs, ~rhs)
+    | _ -> None
+  in
+  let expansion var =
+    match get var with
+    | Some (Broadcast { value = Var source; dims = _ }) -> Some source
+    | _ -> None
+  in
+  let%bind () = Option.some_if (axis >= 0) () in
+  let%bind ~lhs:shifted, ~rhs:log_total_rows = sub normalizer in
+  let%bind ~lhs:scores, ~rhs:peak_rows = sub shifted in
+  let%bind peak = expansion peak_rows in
+  let%bind () =
+    match get peak with
+    | Some (Max { value = Var x; dims = `Just [ dim ]; keep_dims = true })
+      when last dim && Var.equal x scores -> Some ()
+    | _ -> None
+  in
+  let%bind log_total = expansion log_total_rows in
+  let%bind total =
+    match get log_total with
+    | Some (Unary (Log, Var total)) -> Some total
+    | _ -> None
+  in
+  let%bind weights =
+    match get total with
+    | Some (Sum { value = Var x; dims = `Just [ dim ]; keep_dims = true }) when last dim
+      -> Some x
+    | _ -> None
+  in
+  let%bind () =
+    match get weights with
+    | Some (Unary (Exp, Var x)) when Var.equal x shifted -> Some ()
+    | _ -> None
+  in
+  let%bind ~wide, ~rows =
+    match get scores with
+    | Some (Binary (Add, Var wide, Var rows)) -> Some (~wide, ~rows)
+    | _ -> None
+  in
+  let%bind ~logits, ~offsets =
+    match get wide, get rows with
+    | Some (Cast (logits, T Float32)), Some (Broadcast { value; dims = _ })
+      when Fox_core.Shape.equal
+             (Expr.Atom.shape value)
+             { dims = [: dims.:(axis) :]; type_ = T Float32 }
+           && Fox_core.Shape.equal (Expr.Atom.shape logits) { dims; type_ = T Bfloat16 }
+      -> Some (~logits, ~offsets:value)
+    | _ -> None
+  in
+  (* The ordinary log_softmax accepts more shapes than the CUDA row grid. *)
+  let%bind () =
+    Op.infer_shape (Online_log_softmax (Expr.Atom.shape logits))
+    |> Result.ok
+    |> Option.map ~f:ignore
+  in
+  let extra =
+    Var.Set.of_list
+      [ log_total_rows
+      ; log_total
+      ; total
+      ; weights
+      ; shifted
+      ; peak_rows
+      ; peak
+      ; scores
+      ; wide
+      ; rows
+      ]
+  in
+  Some (~normalizer, ~logits, ~offsets:(Some offsets), ~extra)
+;;
+
 (* Sparse online cross entropy selects a few log probabilities per row. Transposing
    [take_along_axis (online_log_softmax x)] gives
 
@@ -69,10 +153,17 @@ let private_projection (expr : Value.t Expr.t) ~get ~capped logits =
 let find (expr : Value.t Expr.t) =
   let equations = expr.equations in
   let open Option.Let_syntax in
-  let%bind ~normalizer, ~logits =
+  let definitions =
+    lazy (List.map equations ~f:(fun { var; op } -> var, op) |> Var.Map.of_alist_exn)
+  in
+  let get var = Map.find (Lazy.force definitions) var in
+  let%bind ~normalizer, ~logits, ~offsets, ~extra =
     List.find_map equations ~f:(fun { var; op } ->
       match op with
-      | Online_log_softmax logits -> Some (~normalizer:var, ~logits)
+      | Online_log_softmax logits ->
+        Some (~normalizer:var, ~logits, ~offsets:None, ~extra:Var.Set.empty)
+      | Take_along_axis { value = Var normalizer; indices = _; dim = _ } ->
+        adjusted_normalizer ~get normalizer
       | _ -> None)
   in
   let dims = Var.dims normalizer in
@@ -95,10 +186,6 @@ let find (expr : Value.t Expr.t) =
           (~selected:var, ~indices, ~labels)
       | _ -> None)
   in
-  let definitions =
-    List.map equations ~f:(fun { var; op } -> var, op) |> Var.Map.of_alist_exn
-  in
-  let get = Map.find definitions in
   let correction ~scatter ~exponent ~factor =
     match get exponent, get factor with
     | Some (Unary (Exp, Var value)), Some (Broadcast { value = Var sum; dims = _ })
@@ -168,10 +255,12 @@ let find (expr : Value.t Expr.t) =
     match op with
     | Cast (Var value, T Bfloat16) ->
       let%bind update, internal = match_add value in
-      let logits, cap, gradient, internal =
+      let internal = Set.union internal extra in
+      let%bind logits, cap, gradient, internal =
         match cap_and_slope ~gradient ~internal with
-        | Some result -> result
-        | None -> logits, None, gradient, internal
+        | Some _ as result -> result
+        | None ->
+          Option.some_if (Option.is_none offsets) (logits, None, gradient, internal)
       in
       (* The unbounded kernel handles one target. The bounded kernel can also accumulate a
          short list without a second scan of the vocabulary. *)
@@ -179,14 +268,22 @@ let find (expr : Value.t Expr.t) =
       let reuse_logits =
         private_projection expr ~get ~capped:(Option.is_some cap) logits
       in
-      { logits; indices; update; selected; gradient; reuse_logits; cap }, internal
+      ( { logits; offsets; indices; update; selected; gradient; reuse_logits; cap }
+      , internal )
     | _ -> None)
 ;;
 
 let plan (expr : Value.t Expr.t) =
   let open Option.Let_syntax in
-  let%bind ( ({ selected; gradient; logits; update; indices; reuse_logits = _; cap = _ }
-              as call)
+  let%bind ( ({ selected
+              ; gradient
+              ; logits
+              ; offsets
+              ; update
+              ; indices
+              ; reuse_logits = _
+              ; cap = _
+              } as call)
            , internal )
     =
     find expr
@@ -222,7 +319,7 @@ let plan (expr : Value.t Expr.t) =
     | Value _ -> false
   in
   let needs_hidden (eq : Value.t Expr.Eq.t) = List.exists (Op.to_list eq.op) ~f:hidden in
-  let arguments = [ logits; update; indices ] in
+  let arguments = [ logits; update; indices ] @ Option.to_list offsets in
   let%bind () =
     Option.some_if
       (not
@@ -261,7 +358,46 @@ let plan (expr : Value.t Expr.t) =
   ~before, ~call, ~after
 ;;
 
-let lower { logits; indices; update; selected; gradient; reuse_logits; cap } ~read env =
+(* Subtract the largest column offset after adding the offsets to the rounded logits. For
+   finite data the maximum is then in [-limit, limit] up to Float32 rounding. Even a
+   rounding error as large as the bound keeps both exp and the sum in range. XLA computes
+   the shared shift once for all rows. *)
+let adjusted_kernel ~adjusted ir =
+  let optional key body text =
+    String.substr_replace_all text ~pattern:key ~with_:(if adjusted then body else "")
+  in
+  ir
+  |> optional "$EXTRA_PARAMETERS" "%offsets: !tt.ptr<f32>, %maximum: !tt.ptr<f32>,"
+  |> optional
+       "$SETUP"
+       {ttir|%offset_bases = tt.splat %offsets : !tt.ptr<f32> -> !offset_ptrs
+    %shift = tt.load %maximum : !tt.ptr<f32>
+    %shifts = tt.splat %shift : f32 -> !values|ttir}
+  |> optional
+       "$ADJUST_TILE"
+       {ttir|%offset_ptr = tt.addptr %offset_bases, %col : !offset_ptrs, !columns
+      %bias = tt.load %offset_ptr, %valid, %zero : !offset_ptrs
+      %biased = arith.addf %z, %bias : !values
+      %adjusted = arith.subf %biased, %shifts : !values|ttir}
+  |> optional
+       "$ADJUST_LABEL"
+       {ttir|%target_offset = tt.addptr %offsets, %target : !tt.ptr<f32>, i32
+      %target_bias = tt.load %target_offset : !tt.ptr<f32>
+      %label_score = arith.addf %y, %target_bias : f32
+      %adjusted_y = arith.subf %label_score, %shift : f32|ttir}
+  |> String.substr_replace_all
+       ~pattern:"$SCORE"
+       ~with_:(if adjusted then "%adjusted" else "%z")
+  |> String.substr_replace_all
+       ~pattern:"$LABEL_SCORE"
+       ~with_:(if adjusted then "%adjusted_y" else "%y")
+;;
+
+let lower
+  { logits; offsets; indices; update; selected; gradient; reuse_logits; cap }
+  ~read
+  env
+  =
   let op atom = fst (read atom ~env) in
   let input = op logits in
   let labels = op indices in
@@ -285,6 +421,18 @@ let lower { logits; indices; update; selected; gradient; reuse_logits; cap } ~re
           && matches label_shape selected
           && matches update_shape selected -> ()
    | _ -> invalid_arg "Fox: unexpected sparse pullback operands");
+  let inputs =
+    match offsets with
+    | None -> [: input; labels; cotangent :]
+    | Some offsets ->
+      let terms = op offsets in
+      let terms_shape = X.shape terms in
+      (match Shape.element_type terms_shape with
+       | F32 when Iarray.equal Int.equal (Shape.dims_iarray terms_shape) [: width :] -> ()
+       | _ -> invalid_arg "Fox: expected one Float32 offset per class");
+      let maximum = X.reduce_max_iarray terms ~axes:[: 0 :] ~keep_dims:false in
+      [: input; labels; cotangent; terms; maximum :]
+  in
   let rows = Shape.num_elements shape / width in
   (* Keep a bounded tile of running statistics per block. Reverse the first scan so the
      first gradient stores revisit the most recently read columns. *)
@@ -299,7 +447,8 @@ let lower { logits; indices; update; selected; gradient; reuse_logits; cap } ~re
        String.substr_replace_all
          Online_log_softmax_source.bounded
          ~pattern:"$LIMIT"
-         ~with_:(sprintf "0x%08lX" bits))
+         ~with_:(sprintf "0x%08lX" bits)
+       |> adjusted_kernel ~adjusted:(Option.is_some offsets))
     |> String.substr_replace_all
          ~pattern:"$LABELS"
          ~with_:(Int.to_string (Iarray.last_exn (Var.dims selected)))
@@ -318,7 +467,7 @@ let lower { logits; indices; update; selected; gradient; reuse_logits; cap } ~re
       ~num_warps:(Int.max 1 (block / 512))
       ~num_stages:1
       ~results:[: update_shape; shape :]
-      [: input; labels; cotangent :]
+      inputs
   with
   | [: y; dx :] ->
     Map.add_exn env ~key:selected ~data:(y, Var.shape selected)
@@ -339,7 +488,7 @@ let fold ~cuda (expr : Value.t Expr.t) ~init ~read ~f =
 ;;
 
 let%expect_test "fusing a row pullback and reusing a private projection" =
-  let show ?limit ?(bias = false) source ~classes ~labels ~f =
+  let show ?limit ?(bias = false) ?(adjust = false) source ~classes ~labels ~f =
     let in_tree_def =
       Value_tree.Def.leaf_of_shape { dims = [: 2; classes :]; type_ = T Bfloat16 }
     in
@@ -351,10 +500,16 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
         | None -> logits
       in
       let indices = Value.reshape indices ~dims:[: 2; labels :] in
-      Value.For_backend.online_log_softmax logits
-      |> Value.take_along_axis ~indices ~dim:(-1)
-      |> Value.sum
-      |> f
+      let log_p =
+        match adjust with
+        | false -> Value.For_backend.online_log_softmax logits
+        | true ->
+          let x = Value.cast logits Float32 in
+          let offsets = Value.broadcast (Value.scalar_like x 1.) ~dims:[: classes :] in
+          Value.add x (Value.broadcast offsets ~dims:(Value.dims x))
+          |> Value.log_softmax ~dim:(-1)
+      in
+      log_p |> Value.take_along_axis ~indices ~dim:(-1) |> Value.sum |> f
     in
     let expr =
       build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun x ->
@@ -396,6 +551,7 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
                 ; reuse_logits
                 ; cap
                 ; logits = _
+                ; offsets = _
                 ; indices = _
                 ; update = _
                 }
@@ -409,6 +565,16 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
             (reuse_logits : bool)]
   in
   let scaled x = Value.div x (Value.of_float ~type_:Float32 40.) in
+  show ~limit:15. ~bias:true ~adjust:true `Projection ~classes:6144 ~labels:3 ~f:scaled;
+  [%expect
+    {|
+    (cap (15))
+    (fused (selected (2 3)) (gradient (2 6144)) (reuse_logits true))
+    |}];
+  show ~adjust:true `Projection ~classes:8 ~labels:1 ~f:scaled;
+  [%expect {| separate |}];
+  show ~adjust:true ~limit:21. `Projection ~classes:8 ~labels:1 ~f:scaled;
+  [%expect {| separate |}];
   show ~limit:15. `Projection ~classes:50_304 ~labels:1 ~f:scaled;
   [%expect
     {|
