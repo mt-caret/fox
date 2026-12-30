@@ -476,6 +476,20 @@ let%fox forward
   ~logits, ~balance
 ;;
 
+let%fox evaluate
+  ~(config : (Config.t[@static]))
+  ~(bf16 : (bool[@static]))
+  ~(routing : (Routing.t[@static]))
+  (params : t)
+  (windows : (Value.t[@shape [ batch; columns ]]))
+  : cross_entropy:(Value.t[@shape []]) * balance:(Value.t[@shape []])
+  =
+  let ~ids, ~targets = (split ~time:config.context [@fox]) windows in
+  let ~logits, ~balance = (forward ~config ~routing ~bf16 [@fox]) params ids in
+  let cross_entropy = (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits in
+  ~cross_entropy, ~balance:(Value.scale balance (1. /. Float.of_int (config.layers - 1)))
+;;
+
 let%fox loss
   ~(config : (Config.t[@static]))
   ~(routing : (Routing.t[@static]))

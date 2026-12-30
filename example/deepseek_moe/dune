@@ -1,6 +1,6 @@
 (library
  (name deepseek_moe)
- (modules model test_model)
+ (modules corpus model test_model)
  (inline_tests)
  (libraries core fox fox_core fox_jit fox_nn fox_random fox_loss openxla ox)
  (preprocess
@@ -26,7 +26,6 @@
   fox
   fox_core
   fox_jit
-  fox_loss
   fox_optim
   gpt
   nano_data

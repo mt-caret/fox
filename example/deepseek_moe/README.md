@@ -113,6 +113,32 @@ does not measure held-out quality or reproduce DeepSeek's pretraining.
 counts are cumulative for the update function. `resident_gib` measures
 live allocations between updates and excludes temporary workspaces.
 
+## Measure held-out loss
+
+Use `-epoch` in place of `-steps` to train on consecutive windows and
+measure generalization. Split the original token stream 90/10 before
+making windows. Each window advances by the context length, so targets
+never repeat and no example spans the split. Both splits discard an
+incomplete final window. At 4,096 tokens per update this gives 72
+training windows and 8 validation windows on Tiny Shakespeare.
+
+```sh
+"$full" -tokens /tmp/deepseek.ids -layers 2 -time 4096 -epoch
+"$full" -tokens /tmp/deepseek.ids -layers 2 -time 4096 -epoch -keep-activations
+```
+
+Use `-layers 28` on a large GPU for the full network. Both runs evaluate
+every validation window before training, every `-eval-interval` updates
+(default 12) and at the end. `validation_ce` excludes the router loss and
+is measured in nats per DeepSeek token. It uses a different tokenization
+from the tiny character model, so their losses cannot be compared directly.
+
+`wall_s` includes loading IDs, device initialization, compilation, training
+and validation. `training_s` covers only the updates, including the first
+compilation and batch uploads. `steady_s` also excludes the first update.
+For a time-to-loss comparison, use `wall_s` at the first validation pass
+that reaches the same target for both runs.
+
 ## Architecture
 
 Each residual block uses pre-RMSNorm, bias-free multi-head causal attention
