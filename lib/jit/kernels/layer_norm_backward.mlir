@@ -1,11 +1,11 @@
 module {
   tt.func public @layer_norm_backward(
-      %input: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+      %input: !tt.ptr<$TYPE> {tt.divisibility = 16 : i32},
       %weight: !tt.ptr<f32> {tt.divisibility = 16 : i32},
       %cotangent: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
       %means: !tt.ptr<f32>, %stdevs: !tt.ptr<f32>,
-      %skip: !tt.ptr<f32> {tt.divisibility = 16 : i32},
-      %dx_out: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+      %skip: !tt.ptr<$TYPE> {tt.divisibility = 16 : i32},
+      %dx_out: !tt.ptr<$TYPE> {tt.divisibility = 16 : i32},
       %dw_out: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
     $LOAD
 
@@ -57,11 +57,12 @@ module {
     %dx = arith.subf %dc, %correction : !tile
     %has_skip = arith.constant dense<$SKIP> : !mask
     %read_skip = arith.andi %mask, %has_skip : !mask
-    %residuals = tt.splat %skip : !tt.ptr<f32> -> !tile_ptrs
+    %residuals = tt.splat %skip : !tt.ptr<$TYPE> -> !tile_ptrs
     %residual_ptr = tt.addptr %residuals, %offset : !tile_ptrs, !offsets
-    %residual = tt.load %residual_ptr, %read_skip, %zero : !tile_ptrs
-    %total = arith.addf %residual, %dx : !tile
-    %dxs = tt.splat %dx_out : !tt.ptr<f32> -> !tile_ptrs
+    %residual = tt.load %residual_ptr, %read_skip, %pad : !tile_ptrs
+    $NARROW
+    %total = arith.addf %residual, $DELTA : !input_tile
+    %dxs = tt.splat %dx_out : !tt.ptr<$TYPE> -> !tile_ptrs
     %dxp = tt.addptr %dxs, %offset : !tile_ptrs, !offsets
     tt.store %dxp, %total, %mask : !tile_ptrs
 

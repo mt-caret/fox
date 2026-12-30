@@ -1,6 +1,6 @@
 module {
   tt.func public @layer_norm_forward(
-      %input: !tt.ptr<f32> {tt.divisibility = 16 : i32},
+      %input: !tt.ptr<$TYPE> {tt.divisibility = 16 : i32},
       %weight: !tt.ptr<f32> {tt.divisibility = 16 : i32},
       %output: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
       %means: !tt.ptr<f32>, %stdevs: !tt.ptr<f32>) {

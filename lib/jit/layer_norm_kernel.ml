@@ -4,10 +4,27 @@ open! Fox_core
 module X = Openxla.Op
 module Shape = Openxla.Shape
 
-let source template ~width ~height ~eps ~skip =
+let source template ~width ~height ~eps ~skip ~bf16 =
   let f32 x = Printf.sprintf "%.9e" (Float32.to_float (Float32.of_float x)) in
+  (* The normalization itself uses Float32 for both input formats. Round dx before adding
+     an existing residual derivative, as with an explicit cast. *)
+  let ~dtype, ~raw, ~extend, ~narrow, ~delta =
+    match bf16 with
+    | false -> ~dtype:"f32", ~raw:"%x", ~extend:"", ~narrow:"", ~delta:"%dx"
+    | true ->
+      ( ~dtype:"bf16"
+      , ~raw:"%bits"
+      , ~extend:"%x = arith.extf %bits : !input_tile to !tile"
+      , ~narrow:"%rounded = arith.truncf %dx : !tile to !input_tile"
+      , ~delta:"%rounded" )
+  in
   let bindings =
     [ "$LOAD", Layer_norm_sources.load
+    ; "$TYPE", dtype
+    ; "$RAW", raw
+    ; "$EXTEND", extend
+    ; "$NARROW", narrow
+    ; "$DELTA", delta
     ; "$R", Int.to_string height
     ; "$C", Int.to_string (Int.ceil_pow2 width)
     ; "$W", Int.to_string width
@@ -34,6 +51,8 @@ let tangent builder ~input ~weight ~mean ~stdev ~dx ~dw ~rows ~width =
   let avg x =
     X.reduce_sum_iarray x ~axes:[: 1 :] ~keep_dims:false |> X.mul scale |> expand ~axis:0
   in
+  let input = X.convert input F32 in
+  let dx = X.convert dx F32 in
   let stdev = expand stdev ~axis:0 in
   let z = X.div (X.sub (X.reshape_iarray input dims) (expand mean ~axis:0)) stdev in
   let dx = X.reshape_iarray dx dims in
@@ -45,6 +64,11 @@ let tangent builder ~input ~weight ~mean ~stdev ~dx ~dw ~rows ~width =
 
 let lower builder input ~weight ~eps ~(pass : X.t Operators_intf.Layer_norm.pass) =
   let shape = X.shape input in
+  let bf16 =
+    match Shape.element_type shape with
+    | BF16 -> true
+    | _ -> false
+  in
   let dims = Shape.dims_iarray shape in
   let width = Iarray.last_exn dims in
   let rows = Shape.num_elements shape / width in
@@ -55,7 +79,7 @@ let lower builder input ~weight ~eps ~(pass : X.t Operators_intf.Layer_norm.pass
   let call ~name ~template ~skip ~results operands =
     X.unsafe_triton_call
       ~name
-      ~ir:(source template ~width ~height ~eps ~skip)
+      ~ir:(source template ~width ~height ~eps ~skip ~bf16)
       ~grid:(~x:(rows / height), ~y:1, ~z:1)
       ~num_warps:1
       ~num_stages:1

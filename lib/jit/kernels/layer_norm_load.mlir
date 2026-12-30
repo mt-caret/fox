@@ -20,9 +20,11 @@
     %scale = arith.constant dense<$SCALE> : !row
     %zero = arith.constant dense<0.0> : !tile
     %zero_col = arith.constant dense<0.0> : !column
-    %xs = tt.splat %input : !tt.ptr<f32> -> !tile_ptrs
+    %xs = tt.splat %input : !tt.ptr<$TYPE> -> !tile_ptrs
     %xp = tt.addptr %xs, %offset : !tile_ptrs, !offsets
-    %x = tt.load %xp, %mask, %zero : !tile_ptrs
+    %pad = arith.constant dense<0.0> : !input_tile
+    $RAW = tt.load %xp, %mask, %pad : !tile_ptrs
+    $EXTEND
     %ws = tt.splat %weight : !tt.ptr<f32> -> !column_ptrs
     %wp = tt.addptr %ws, %c : !column_ptrs, !columns
     %gain = tt.load %wp, %valid, %zero_col : !column_ptrs
