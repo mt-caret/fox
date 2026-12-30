@@ -19,20 +19,25 @@ let check client type_ =
     Op.concatenate_iarray [: zeros; zeros; value :] ~axis:2
     |> fun x -> Op.reshape_iarray x [: 1; n; 3; 1; n :]
   in
-  let run ?dropout () =
+  let run ?dropout ?(cotangent = value) () =
     let t = A.forward ?dropout qkv in
     let dv =
       Op.slice_iarray
-        (A.backward t ~cotangent:value)
+        (A.backward t ~cotangent)
         ~starts:[: 0; 0; 2; 0; 0 :]
         ~limits:[: 1; n; 3; 1; n :]
     in
     ~output:(Op.convert (A.output t) F32), ~dv:(Op.convert dv F32)
   in
   let ~output, ~dv = run () in
+  (* Two gradients with identical shapes exercise both a miss and a hit in cuDNN's graph
+     cache. Distinct cotangents keep both calls live. *)
+  let ~output:_, ~dv:negative_dv = run ~cotangent:(Op.neg value) () in
   let rate = 0.2 in
   let ~output:masked, ~dv:masked_dv = run ~dropout:(~rate, ~seed) () in
-  let computation = Computation.tuple_iarray [: output; dv; masked; masked_dv :] in
+  let computation =
+    Computation.tuple_iarray [: output; dv; masked; masked_dv; negative_dv :]
+  in
   let executable = Executable.compile client computation in
   let identity = Genarray.create int16_unsigned c_layout [| 1; n; 1; n |] in
   Genarray.fill identity 0;
@@ -53,7 +58,8 @@ let check client type_ =
     let output = Iarray.get results 0
     and dv = Iarray.get results 1
     and masked = Iarray.get results 2
-    and masked_dv = Iarray.get results 3 in
+    and masked_dv = Iarray.get results 3
+    and negative_dv = Iarray.get results 4 in
     let close ~expected actual =
       if Float.(not (abs (actual - expected) <= 0.005 * expected))
       then raise_s [%message (expected : float) (actual : float)]
@@ -63,6 +69,7 @@ let check client type_ =
         let p = if j > i then 0. else 1. /. Float.of_int (i + 1) in
         close ~expected:p output.{i, j};
         close ~expected:p dv.{j, i};
+        close ~expected:p (-.negative_dv.{j, i});
         let dropped = Float.(masked.{i, j} = 0.) in
         let p = if dropped then 0. else p /. (1. -. rate) in
         close ~expected:p masked.{i, j};

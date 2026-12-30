@@ -150,6 +150,9 @@ Dune build consumes the prepared files offline.
 
 If compilation reports an unregistered `__cudnn$fmhaPackedSoftmax` call,
 point `OPENXLA_GPU_PLUGIN` at the plugin built from this revision.
+Older plugins can also report `No serialized cuDNN graph` when several
+layers share an attention shape under `--xla_gpu_deterministic_ops=true`.
+Rebuild the CUDA plugin to update its graph cache handling.
 
 For dropout, pass a scalar S64 seed per layer and training step. This lets
 the pullback and checkpoint replay recover the original mask. A different

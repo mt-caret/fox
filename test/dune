@@ -95,7 +95,12 @@
    (setenv
     OPENXLA_GPU_PLUGIN
     ""
-    (run %{exe:bindings.exe} --gpu)))))
+    (progn
+     (run %{exe:bindings.exe} --gpu)
+     (setenv
+      XLA_FLAGS
+      "%{env:XLA_FLAGS=} --xla_gpu_deterministic_ops=true"
+      (run %{exe:bindings.exe} --gpu-deterministic-attention)))))))
 
 (library
  (name replicas)

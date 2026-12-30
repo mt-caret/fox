@@ -31,7 +31,7 @@
  bool IsCustomCallTofMHAF8(const HloInstruction& hlo) {
 --- a/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
 +++ b/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
-@@ -511,10 +511,99 @@
+@@ -511,10 +511,97 @@
    return graph;
  }
 
@@ -111,8 +111,6 @@
 +                        ShapeUtil::MakeValidatedShape(type, {b, h, t, t}));
 +  const auto p = MatmulTensorDescriptor::For(
 +      data_type, scores.dimensions(), {3, 2, 1, 0}, {0, 1}, {2});
-+  config.set_force_deterministic(RequireDeterminism(call->GetModule()->config()));
-+  ABSL_RETURN_IF_ERROR(call->set_backend_config(gpu_config));
 +  return se::gpu::GetCudnnFlashAttentionBackwardOperationGraph(
 +      dnn_support, gpu_device_info, rhs, rhs, p, lhs, dy, grad, grad, grad,
 +      std::nullopt, std::nullopt, rate, std::nullopt, config.fmha_scale(),
@@ -131,6 +129,18 @@
    if (IsFwdCustomCallTofMHA(*custom_call)) {
      return BuildGraphForCustomCallToForwardFMHA(dnn_support, gpu_device_info,
                                                  custom_call);
+@@ -564,3 +651,11 @@
++    // Set the deterministic bit before looking up the workspace. A cache
++    // hit skips graph construction, but the thunk still needs the same key.
++    if (hlo->custom_call_target() == kCudnnPackedAttentionBackward) {
++      ABSL_ASSIGN_OR_RETURN(auto config, hlo->backend_config<GpuBackendConfig>());
++      config.mutable_cudnn_fmha_backend_config()->set_force_deterministic(
++          RequireDeterminism(hlo->GetModule()->config()));
++      ABSL_RETURN_IF_ERROR(hlo->set_backend_config(config));
++    }
+     ABSL_ASSIGN_OR_RETURN(const std::string fingerprint_without_workspace,
+                           FingerprintWithBackendConfig<GpuBackendConfig>(*hlo));
+     auto workspace_size_it =
 --- a/xla/service/gpu/thunk_emitter.cc
 +++ b/xla/service/gpu/thunk_emitter.cc
 @@ -337,6 +337,32 @@
