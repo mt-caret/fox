@@ -1,0 +1,7 @@
+(library
+ (name hnet)
+ (modules chunking test_chunking)
+ (libraries core expect_test_helpers_core fox fox_core fox_nn ox)
+ (inline_tests)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
