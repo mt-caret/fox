@@ -148,6 +148,6 @@ let%expect_test "mixed products differentiate through a variable number of block
     {|
     ((layers 2) (parameters 1632) (types (Float32))
      (activation_adds (Float32 Bfloat16 Bfloat16 Bfloat16 Bfloat16))
-     ("rounded value" 0.1985))
+     ("rounded value" 0.1986))
     |}]
 ;;

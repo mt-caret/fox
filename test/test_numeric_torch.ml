@@ -111,6 +111,10 @@ let%expect_test "casts round, truncate and saturate consistently" =
   show (Tensor.of_list Bool [ true; false ]) ~f:(fun x -> Value.cast x Float32);
   [%expect {| (Tensor (1 0) (dims (2)) (type_ Float32)) |}];
   show
+    (Tensor.of_list Float32 [ 1.00390625s; 1.01171875s ])
+    ~f:(fun x -> Value.cast (Value.cast x Bfloat16) Float32);
+  [%expect {| (Tensor (1 1.015625) (dims (2)) (type_ Float32)) |}];
+  show
     (Tensor.of_list Float [ 16_777_217.; 3.25 ])
     ~f:(fun x -> Value.cast (Value.cast x Float32) Float);
   [%expect {| (Tensor (16777216 3.25) (dims (2)) (type_ Float)) |}]
