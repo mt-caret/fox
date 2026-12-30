@@ -52,6 +52,27 @@ the small ClimbMix sample fell from 10.54 to 7.87 nats over those updates.
 This checks the 29-layer training loop on 1,638,400 sampled tokens. It does
 not predict the final loss of the 4B model.
 
+### Quartet II
+
+Pass `-precision quartet` to train the six internal projections of each
+block with [NVFP4 products](../../lib/README.md#nvfp4-projections). The
+tied vocabulary projection still uses Bfloat16. The trainer derives a
+separate key for each update, replica, microbatch, block and projection.
+The `probe`, `scaled` and `reference` presets have the required multiples
+of 128. For example, run the following on a CUDA GPU.
+
+```sh
+dune exec example/clover/run/train.exe -- -preset probe -data /tmp/clover-data \
+  -cuda -precision quartet -fused-attention -online-loss -remat \
+  -micro-batch-size 8 -batch-size 32 -steps 20
+```
+
+For a paired baseline change only `-precision quartet` to
+`-precision bfloat16`. The Float32 master weights and optimizer state
+have the same shapes in both cases.
+
+### Optimizer and distributed training
+
 The trainer averages gradients across microbatches and replicas. It uses Adam
 with betas 0.9 and 0.95, epsilon 0.000001, zero weight decay and no clipping.
 The weights, gradients and moments stay on the devices. Validation uses one

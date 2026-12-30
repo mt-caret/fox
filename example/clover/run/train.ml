@@ -6,11 +6,13 @@ module Precision = struct
   type t =
     | Float32
     | Bfloat16
+    | Quartet
   [@@deriving enumerate, sexp]
 
   let model : t -> Clover_model.Precision.t = function
     | Float32 -> Float32
     | Bfloat16 -> Bfloat16
+    | Quartet -> Custom (module Fox_quartet)
   ;;
 end
 
@@ -130,7 +132,8 @@ let train
      ; ( "precision"
        , match precision with
          | Float32 -> 0L
-         | Bfloat16 -> 1L )
+         | Bfloat16 -> 1L
+         | Quartet -> 2L )
      ; "fused_attention", flag fused_attention
      ; "online_loss", flag online_loss
      ; "remat", flag remat
@@ -183,7 +186,9 @@ let command =
          "-precision"
          (optional
             (Arg_type.enumerated_sexpable ~case_sensitive:false (module Precision)))
-         ~doc:"TYPE Float32 by default on tiny, Bfloat16 otherwise"
+         ~doc:
+           "TYPE Float32, Bfloat16 or Quartet (default Float32 on tiny, Bfloat16 \
+            otherwise)"
      and cuda = flag "-cuda" no_arg ~doc:" Train on the first visible GPU"
      and devices =
        flag
@@ -245,10 +250,13 @@ let command =
            | None, Tiny -> Precision.Float32
            | None, (Probe | Scaled | Reference) -> Precision.Bfloat16
          in
-         (match precision with
-          | Float32 when fused_attention || online_loss ->
-            invalid_arg "The fused kernels require -precision bfloat16"
-          | Float32 | Bfloat16 -> ());
+         (match precision, preset with
+          | Float32, _ when fused_attention || online_loss ->
+            invalid_arg "The fused kernels require -precision bfloat16 or quartet"
+          | Quartet, Tiny ->
+            invalid_arg
+              "Quartet needs 128-wide projections. Use -preset probe, scaled or reference"
+          | (Float32 | Bfloat16), _ | Quartet, (Probe | Scaled | Reference) -> ());
          if (fused_attention || online_loss || Option.is_some memory_fraction) && not cuda
          then invalid_arg "The requested GPU options require CUDA";
          let devices = Option.map devices ~f:Iarray.of_list in
