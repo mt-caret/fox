@@ -82,6 +82,10 @@ device with `Buffer.of_bigarray ~device`. [The replica examples](test/replicas.m
 show how `Op.replica_id` and `Op.all_reduce_sum` work with borrowed and
 donated inputs.
 
+For one OCaml process per GPU, [launch the workers](docs/distributed.md)
+with `openxla-run --devices 0,1 -- ./train.exe` and create the client with
+`Client.distributed_gpus_from_env ~devices:[: 0 :] ()`.
+
 For matrix products, ``Op.matmul ~precision:`Highest x w`` requests XLA's
 highest operand precision. The default lets the backend choose and may
 use TF32 for float32 inputs on NVIDIA GPUs. The same option applies to

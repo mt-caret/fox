@@ -1,0 +1,94 @@
+# Distributed CUDA workers
+
+Build the [CUDA plugin with NCCL](building.md#cuda). If your prepared
+CPU bundle predates the distributed runtime, rerun `python3 tools/prepare.py`
+before building the adapter. The bindings-only installation includes
+`openxla-run` and needs a matching external adapter and plugin.
+
+## One machine
+
+Use the installed launcher to run a program on two visible GPUs.
+
+```sh
+tools/with-cuda "$cuda_work" openxla-run --devices 0,1 -- ./train.exe
+```
+
+The launcher starts one process per selected device. Ordinals refer to
+the current `CUDA_VISIBLE_DEVICES`. For example, with
+`CUDA_VISIBLE_DEVICES=7,3`, `--devices 1,0` assigns GPU 3 to the first
+worker and GPU 7 to the second. Each worker sees a single GPU as device
+zero. Process zero hosts XLA's coordinator on a loopback port selected
+at startup. Use `--port 12345` to choose a specific port.
+
+```ocaml
+open Openxla
+
+let run train =
+  let client = Client.distributed_gpus_from_env ~devices:[: 0 :] () in
+  let rank = Client.process_index client in
+  let result = train client ~rank in
+  Client.shutdown client;
+  result
+```
+
+Each worker compiles the same computation with
+`Executable.compile_replicated` and submits one row of arguments per
+**local** device. The number of rows is `Client.local_device_count client`.
+`Client.device_count client` counts all devices. Ranks use the same
+number of local GPUs. Ordered by rank and then local device index,
+replicas receive distinct zero-based `Op.replica_id` values. All
+replicas must execute the same collectives in the same order.
+The [two-process test](../test/distributed_worker.ml) shows a global sum.
+
+After the last successful step, call `Client.shutdown` on every worker.
+It waits for pending work and for peers to finish. Calling it again has
+no effect. An unhandled worker error should reach the launcher promptly.
+The launcher stops and reaps the other workers and reports the failing
+rank. Avoid waiting for a shutdown barrier while unwinding a failed
+worker. To bound the entire job, pass `--timeout-seconds N` before `--`.
+The launcher returns 124 on timeout.
+
+## Several machines
+
+Use a job supervisor to start one process per worker and terminate the
+job if any worker fails. XLA's coordinator uses **unencrypted,
+unauthenticated gRPC**. Use only on a trusted, isolated network. Set
+these environment variables before starting each process.
+
+| Variable | Value |
+| --- | --- |
+| `OPENXLA_COORDINATOR_ADDRESS` | The same reachable `host:port` on process zero for every worker |
+| `OPENXLA_NUM_PROCESSES` | Number of workers |
+| `OPENXLA_PROCESS_ID` | This worker's unique rank, starting at zero |
+
+Set `CUDA_VISIBLE_DEVICES` so workers on the same machine own disjoint
+GPUs. Each may control several GPUs, for example with
+`Client.distributed_gpus_from_env ~devices:[: 0; 1 :] ()`.
+Alternatively, supply the three settings explicitly to
+`Client.distributed_gpus`. Both functions accept the usual allocator
+settings and `~timeout_seconds` (default 120) for coordinator startup,
+heartbeats and shutdown. XLA allows some additional time for errors to
+propagate. This timeout does not cancel GPU kernels or stalled collectives.
+
+## Verification
+
+From the source checkout, set `cuda_work` to the CUDA preparation directory.
+The following test uses two GPUs, one per process.
+
+```sh
+dune build --profile cuda --build-dir _build-cuda @cuda
+OPENXLA_TEST_DISTRIBUTED_GPU=1 \
+OPENXLA_GPU_PLUGIN="$PWD/_build-cuda/default/native/pjrt_c_api_gpu_plugin.so" \
+  tools/with-cuda "$cuda_work" dune build @test/runtest --force
+```
+
+XLA validates the GPU topology across workers. If the fingerprints
+differ, compare the logged topology descriptions, including toolkit,
+driver and clock speeds. Our two RTX 4090s reported different factory
+clocks (2.52 and 2.58 GHz) with matching architecture and software.
+For this specific case, we tested with
+`XLA_PJRT_GPU_VALIDATE_TOPOLOGY=false` and
+`XLA_FLAGS=--xla_gpu_shard_autotuning=false`. The first setting skips
+the fingerprint check. The second lets each worker tune its own kernels
+when the workers' tuning cache keys differ. Both are optional overrides.
+Leave validation enabled on other machines.
