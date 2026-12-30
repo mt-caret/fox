@@ -88,3 +88,65 @@ Run `dune build @example/deepseek_moe/runtest`. With the optional Torch
 bindings installed, the tests compare a small three-layer decoder against
 a separate libtorch implementation that evaluates all experts. They check
 logits, the balance term, the training loss and every parameter gradient.
+
+## Measure one layer
+
+To exercise all 64 expert matrices at their original width without
+allocating the full model, run the following from the repository root.
+
+```sh
+opam exec -- dune build example/deepseek_moe/benchmark.exe
+bench=_build/default/example/deepseek_moe/benchmark.exe
+export XLA_FLAGS="--xla_gpu_enable_triton_gemm=false"
+"$bench" -cuda -bf16 -reference -mode compare -iterations 3
+"$bench" -cuda -bf16 -reference -mode layer -iterations 2
+```
+
+`compare` runs just the router and routed experts. Both paths project
+the same inputs, select the same six experts per token, and use the same
+weights. The dense baseline evaluates all 64 and masks the unselected
+outputs. The sparse path uses the model's actual dispatch. Try `-skewed`
+to send every token to the same six experts. `layer` measures a complete
+sparse decoder block with attention, residuals and the shared experts.
+`-mode dense` and `-mode sparse` isolate one path per process.
+
+Each benchmark differentiates the root mean square of the output plus
+the auxiliary loss with respect to both inputs and parameters. The
+comparison checks the objective and the gradient norm. Times are the
+median of seven rounds of blocking calls, after warmup, in milliseconds
+per call. Inputs stay on device. Timing excludes initialization, compilation
+and the checks on the loss and gradient norm. There is no optimizer step.
+
+One RTX 4090 run with Bfloat16 projections and `-memory-fraction 0.60`
+gave the following results. That flag preallocates a 14.1 GiB pool on
+this card. XLA's planned memory includes arguments, outputs and temporaries
+for the compiled forward and backward computation. The allocator and
+compiler can use more.
+
+| 4,096 tokens at width 2,048 | Forward | Forward + backward | XLA planned |
+|---|---:|---:|---:|
+| Routed experts, dense baseline | 36.75 ms | 104.91 ms | 10.33 GiB |
+| Routed experts, sparse | 18.19 ms | 62.76 ms | 10.00 GiB |
+| Full sparse block | 26.08 ms | 88.33 ms | 10.69 GiB |
+
+To inspect the plan, add `--xla_dump_to=/tmp/fox-moe --xla_dump_hlo_as_text`
+to `XLA_FLAGS` and inspect the GPU buffer assignments and memory usage reports.
+The first compilation for each path computes the objective and gradients,
+the second reduces the gradient norm and the third is forward only.
+
+### Why block size matters
+
+`Fox_nn.Moe.dispatch` pads each expert with up to `block_size - 1` empty
+rows before a stable sort. This prevents a block from holding real rows
+from different experts. Every assignment survives, including when one
+expert is much more popular than the others.
+
+At block size 128 the example performs 32,640 rows of expert work,
+including padding, versus 262,144 dense rows. Larger blocks reduce the
+number of weight copies but increase padding. The sparse path gathers
+one copy of each projection matrix per block. The 255 blocks above need
+4.11 GiB of Bfloat16 weight tiles. The larger per-block gradient occupies
+5.48 GiB in Float32 before summing repeated expert contributions. XLA
+can reuse storage across these phases. This cost can outweigh the saved
+matrix products at small batch sizes and widths. Omit `-reference` and
+vary `-batch-size` and `-block-size` to test the tradeoff on the tiny model.

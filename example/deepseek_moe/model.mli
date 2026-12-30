@@ -57,3 +57,31 @@ val%fox loss
   -> t
   -> (Value.t[@shape [ batch; time ]])
   -> (Value.t[@shape []])
+
+(** One routed feed-forward path, including the router projection, selection, expert
+    projections, weighted sum and auxiliary loss. *)
+val%fox routed
+  :  k:(int[@static])
+  -> block_size:(int[@static])
+  -> bf16:(bool[@static])
+  -> router:(Value.t[@shape [ width; experts ]])
+  -> down:(Value.t[@shape [ experts; middle; width ]])
+  -> gate_up:(Value.t[@shape [ experts; width; 2 * middle ]])
+  -> (Value.t[@shape [ batch; time; width ]])
+  -> output:(Value.t[@shape [ batch; time; width ]]) * balance:(Value.t[@shape []])
+
+(** A complete sparse decoder block, including attention and the shared path. *)
+module Sparse : sig
+  type t [@@deriving fox]
+
+  val create : Config.t -> Fox_random.t -> t
+
+  val%fox forward
+    :  config:(Config.t[@static])
+    -> block_size:(int[@static])
+    -> bf16:(bool[@static])
+    -> positions:Fox_nn.Rotary.t
+    -> t
+    -> (Value.t[@shape [ batch; time; width ]])
+    -> output:(Value.t[@shape [ batch; time; width ]]) * balance:(Value.t[@shape []])
+end
