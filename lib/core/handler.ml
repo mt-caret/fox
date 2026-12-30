@@ -546,7 +546,9 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
             |> accum_gradient ~ct_env var
           (* Nonlinear primitives are differentiated by JVP before this pass. Only their
              linear tangent equations have a transpose. *)
-          | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), _)
+          | Unary
+              ( (Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf | Round_e4m3fn)
+              , _ )
           | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
           | Argsort _
           | Axis_index

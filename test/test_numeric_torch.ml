@@ -38,6 +38,50 @@ let show ~f input =
   print_s [%sexp (Value.of_tensor eager : Value.t)]
 ;;
 
+let%expect_test "direct Float32 rounding straddles a tie inside a Bfloat16 bin" =
+  let ulp = 0x1p-23 in
+  let input =
+    Tensor.of_list
+      Float32
+      (List.map [ 1.0625 -. ulp; 1.0625; 1.0625 +. ulp ] ~f:Float32.of_float)
+  in
+  show input ~f:Value.round_e4m3fn;
+  [%expect {| (Tensor (1 1 1.125) (dims (3)) (type_ Float32)) |}]
+;;
+
+let%expect_test "E4M3FN round trips all Bfloat16 inputs through eager, Torch and XLA" =
+  let f x = Value.cast (Value.round_e4m3fn (Value.cast x Float32)) Bfloat16 in
+  let xs =
+    [ -0.; 1. /. 1024.; 3. /. 1024.; 1.0625; 1.1875; 500.; Float.neg_infinity; Float.nan ]
+  in
+  show ~f (Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float));
+  [%expect
+    {| (Tensor (-0 0 0.00390625 1 1.25 448 -448 NAN) (dims (8)) (type_ Bfloat16)) |}];
+  let all =
+    Tensor.init Bfloat16 ~dims:[: 65536 :] ~f:(fun i -> Bfloat16.of_bits_exn i.:(0))
+  in
+  let ~eager, ~torch, ~jit = evaluate ~f all in
+  let differences actual =
+    let actual = Tensor.to_typed_exn Bfloat16 actual in
+    let count = ref 0 in
+    Tensor.Typed.iteri (Tensor.to_typed_exn Bfloat16 eager) ~f:(fun index expected ->
+      let got = Tensor.Typed.get actual index in
+      let nan x = Float32.is_nan (Bfloat16.to_float32 x) in
+      if Bfloat16.to_bits got <> Bfloat16.to_bits expected && not (nan got && nan expected)
+      then Int.incr count);
+    !count
+  in
+  print_s
+    [%message
+      ""
+        ~torch_differences:(differences torch : int)
+        ~jit_differences:(differences jit : int)];
+  [%expect {|
+    ((torch_differences 0)
+     (jit_differences   0))
+    |}]
+;;
+
 let%expect_test "single-replica primitives agree across eager, JIT and Torch" =
   let x = Tensor.of_list Float [ 3.; -2. ] in
   show x ~f:(fun _ -> Fox.Parallel.axis_index ());

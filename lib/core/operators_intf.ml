@@ -133,6 +133,11 @@ module type S = sig
   val tanh : t -> t
   val erf : t -> t
 
+  (** Round a Float32 tensor to E4M3FN and return the values as Float32. Ties round to
+      even. Saturate infinities and outliers at ±448 and preserve NaNs. The derivative of
+      rounding is defined as zero everywhere. *)
+  val round_e4m3fn : t -> t
+
   (** Exact Gaussian error linear unit. *)
   val gelu : t -> t
 

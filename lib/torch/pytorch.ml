@@ -202,7 +202,11 @@ module Eval = struct
        | Log -> Tt.log a
        | Sigmoid -> Tt.sigmoid a
        | Tanh -> Tt.tanh a
-       | Erf -> Tt.erf a)
+       | Erf -> Tt.erf a
+       | Round_e4m3fn ->
+         Tt.clamp a ~min:(Torch.Scalar.int (-448)) ~max:(Torch.Scalar.int 448)
+         |> Tt.to_type ~type_:Kind.(T Float8_e4m3fn)
+         |> Tt.to_type ~type_:Kind.(T Float))
     | Binary (kind, a, b) ->
       (match kind with
        | Add -> Tt.add a b

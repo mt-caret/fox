@@ -65,6 +65,7 @@ let unary_tangent kind ~input ~primal tangent =
   else (
     match kind with
     | Op.Unary.Neg -> Value.neg tangent
+    | Round_e4m3fn -> Value.broadcast (Value.scalar_like input 0.) ~dims
     | Sin -> Value.O.(Value.cos input * tangent)
     | Cos -> Value.O.(-Value.sin input * tangent)
     | Sqrt -> Value.div tangent (Value.scale primal 2.)

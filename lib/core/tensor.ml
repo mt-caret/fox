@@ -975,6 +975,20 @@ let along_axis indices ~dim ~size =
     Iarray.set position dim (Int64.to_int_exn i)
 ;;
 
+let round_e4m3fn x =
+  let value = Float32.to_float x in
+  if Float.is_nan value
+  then x
+  else (
+    let value = Float.clamp_exn value ~min:(-448.) ~max:448. in
+    (* Three fraction bits, plus a leading bit for normal values. The smallest positive
+       subnormal is 2^-9. *)
+    let _, exponent = Float.frexp value in
+    let quantum = Int.max (-9) (exponent - 4) in
+    let units = Float.round_nearest_half_to_even (Float.ldexp value (-quantum)) in
+    Float32.of_float (Float.ldexp units quantum))
+;;
+
 let eval_unchecked (op : t Op.t) =
   let reduce value ~kind ~dims ~keep_dims =
     let rank = num_dims value in
@@ -1058,6 +1072,10 @@ let eval_unchecked (op : t Op.t) =
       | Cos -> F.cos
       | Tanh -> F.tanh
       | Erf -> F.erf
+      | Round_e4m3fn ->
+        (match F.type_ with
+         | Float32 -> round_e4m3fn
+         | _ -> assert false)
       | Sqrt -> F.sqrt
       | Exp -> F.exp
       | Log -> F.log
