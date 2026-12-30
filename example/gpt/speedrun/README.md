@@ -28,6 +28,14 @@ The batch size counts 1,024-token sequences **per microbatch per device**.
 and validation counts shrink with the number of devices to keep the global
 batch and evaluation prefix fixed. Explicit counts override that adjustment.
 
+For a closer comparison to the [optimization track](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_3_optimization/results/20260503_normuon/e0d0185f-ccb8-426d-8265-a4e762ec69f6.txt),
+add `-shard-local -validation-f32`. With the first flag the loader takes 190
+whole updates of 524,288 targets per file, then starts the next update at the
+beginning of the next file. Normally Fox keeps the tail and continues into
+the next file. The second flag computes the validation loss in Float32 without
+rounding the bounded logits to Bfloat16. Both options leave the held-out
+tokens, model and optimizer unchanged. Training still uses the online loss.
+
 ## What to compare
 
 Use the same data, context, validation prefix and reduction when comparing

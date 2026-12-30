@@ -23,6 +23,13 @@ val load_fineweb : shards:int -> t
 val vocabulary : t -> int
 val length : t -> split:[ `Train | `Validation ] -> int
 
+(** Return a view of the training shard containing zero-based [update] and the
+    corresponding update number within that shard. The modded-nanoGPT loader skips the
+    tail of each file unless it contains strictly more than [targets_per_update + 1]
+    tokens. Count targets across all replicas and microbatches. Validation data is
+    unchanged. *)
+val training_shard : t -> targets_per_update:int -> update:int -> t * int
+
 (** Draw [batch_size] independent windows with replacement. The returned Int64 tensor has
     shape [[batch_size / replicas; context + 1]]. Consecutive columns provide the inputs
     and next-token labels in a single upload. A given [seed], [step] and [split] always
