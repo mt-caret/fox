@@ -3,8 +3,8 @@ open! Ox
 open! Fox_core
 
 type t =
-  { train : Bigstring.t
-  ; validation : Bigstring.t
+  { train : Bigstring.t iarray
+  ; validation : Bigstring.t iarray
   ; vocabulary : int
   }
 
@@ -19,8 +19,8 @@ let of_text text =
   String.iteri text ~f:(fun i c ->
     Bigstring.set_uint16_le_exn tokens ~pos:(2 * i) encode.(Char.to_int c));
   let boundary = 2 * (n * 9 / 10) in
-  { train = Bigstring.sub_shared tokens ~len:boundary
-  ; validation = Bigstring.sub_shared tokens ~pos:boundary
+  { train = [: Bigstring.sub_shared tokens ~len:boundary :]
+  ; validation = [: Bigstring.sub_shared tokens ~pos:boundary :]
   ; vocabulary = Set.length chars
   }
 ;;
@@ -50,7 +50,42 @@ let load_tokens ~directory =
   in
   let train = map "train.bin" in
   let validation = map "val.bin" in
-  { train; validation; vocabulary = 50_304 }
+  { train = [: train :]; validation = [: validation :]; vocabulary = 50_304 }
+;;
+
+let payload ~index data =
+  let bytes = Bigstring.length data in
+  if bytes <= 1024
+     || bytes % 2 <> 0
+     || Bigstring.get_int32_le data ~pos:0 <> 20_240_520
+     || Bigstring.get_int32_le data ~pos:4 <> 1
+     || Bigstring.get_int32_le data ~pos:8 <> (bytes - 1024) / 2
+  then raise_s [%message "Invalid FineWeb shard header" (index : int) (bytes : int)];
+  Bigstring.sub_shared data ~pos:1024
+;;
+
+let load_fineweb ~shards =
+  let module D = Fox_datasets.Datasets in
+  if shards < 1 || shards > D.fineweb_train_shards
+  then
+    raise_s
+      [%message
+        "Invalid number of FineWeb training shards"
+          (shards : int)
+          ~maximum:(D.fineweb_train_shards : int)];
+  let map index =
+    let path = D.fineweb_shard ~index in
+    Core_unix.with_file path ~mode:[ O_RDONLY ] ~f:(fun fd ->
+      let bytes = (Core_unix.fstat fd).st_size |> Int64.to_int_exn in
+      let shard = payload ~index (Bigstring_unix.map_file ~shared:false fd bytes) in
+      if index < D.fineweb_train_shards && Bigstring.length shard <> 200_000_000
+      then raise_s [%message "Unexpected FineWeb shard size" (index : int) (bytes : int)];
+      shard)
+  in
+  { train = Iarray.init shards ~f:(fun i -> map (i + 1))
+  ; validation = [: map 0 :]
+  ; vocabulary = 50_304
+  }
 ;;
 
 let tokens t = function
@@ -58,9 +93,14 @@ let tokens t = function
   | `Validation -> t.validation
 ;;
 
-let length t ~split = Bigstring.length (tokens t split) / 2
+let length t ~split =
+  let shards = tokens t split in
+  let last = Iarray.length shards - 1 in
+  ((last * Bigstring.length shards.:(0)) + Bigstring.length shards.:(last)) / 2
+;;
 
 let batch
+  ?(sequential = false)
   ?(replicas = 1)
   ?(replica = 0)
   ?(count = 1)
@@ -111,7 +151,25 @@ let batch
     draw
   in
   let draw =
-    if count = 1
+    if sequential
+    then (
+      (* No wraparound or partial final batches. Count predictions, leaving the final
+         source token available as a next-token target. *)
+      let available = (n - 1) / context / batch_size in
+      if step < 0 || step > available - count
+      then
+        raise_s
+          [%message
+            "Sequential nanoGPT batch outside the stream"
+              (split : [ `Train | `Validation ])
+              (step : int)
+              (count : int)
+              (available : int)];
+      fun ~row ->
+        let batch = step + (row / local_size) in
+        let within = (replica * local_size) + (row % local_size) in
+        ((batch * batch_size) + within) * context)
+    else if count = 1
     then (
       let draw = draw_batch 0 in
       fun ~row:_ -> draw ())
@@ -119,29 +177,124 @@ let batch
       let draws = Iarray.init count ~f:draw_batch in
       fun ~row -> draws.:(row / local_size) ())
   in
-  let data = tokens t split in
+  let shards = tokens t split in
+  let stride = Bigstring.length shards.:(0) / 2 in
   let width = context + 1 in
   (* Fill contiguous rows directly so that decoding a token needs no division or
      remainder. *)
   Tensor.Typed.I64.init_rows ~rows:(count * local_size) ~columns:width ~f:(fun ~row ->
     let start = draw ~row in
+    let index = start / stride in
+    let offset = start % stride in
+    let data = shards.:(index) in
     fun ~column ->
-      let pos = start + column in
-      let id = Bigstring.get_uint16_le data ~pos:(2 * pos) in
+      let local = offset + column in
+      let id =
+        if local < stride
+        then Bigstring.get_uint16_le data ~pos:(2 * local)
+        else (
+          (* A row can span a shard boundary. Continue at the next payload, skipping its
+             header without dropping or duplicating a target. *)
+          let pos = start + column in
+          Bigstring.get_uint16_le shards.:(pos / stride) ~pos:(2 * (pos % stride)))
+      in
       if id > 50_256
-      then
+      then (
+        let pos = start + column in
         raise_s
           [%message
             "Invalid GPT-2 token"
               (split : [ `Train | `Validation ])
               (pos : int)
-              (id : int)];
+              (id : int)]);
       I64.of_int id)
   |> Value.of_typed_tensor
 ;;
 
 module%test _ = struct
   open! Expect_test_helpers_core
+
+  let%expect_test "one continuous stream across headers and a short final shard" =
+    let shard index ids =
+      let n = List.length ids in
+      let data = Bigstring.create (1024 + (2 * n)) in
+      Bigstring.set_int32_le_exn data ~pos:0 20_240_520;
+      Bigstring.set_int32_le_exn data ~pos:4 1;
+      Bigstring.set_int32_le_exn data ~pos:8 n;
+      List.iteri ids ~f:(fun i id ->
+        Bigstring.set_uint16_le_exn data ~pos:(1024 + (2 * i)) id);
+      payload ~index data
+    in
+    let train = [: shard 1 [ 1; 2; 3; 4 ]; shard 2 [ 5; 6; 7; 8 ]; shard 3 [ 9; 10 ] :] in
+    let t =
+      { train; validation = [: shard 0 [ 11; 12; 13; 14 ] :]; vocabulary = 50_304 }
+    in
+    let show split ~batch_size =
+      batch ~sequential:true t ~split ~batch_size ~context:3 ~seed:0 ~step:0
+      |> Value.to_tensor_exn
+      |> fun x -> print_s [%sexp (x : Tensor.t)]
+    in
+    show `Train ~batch_size:3;
+    [%expect {|
+      ((1 2 3 4)
+       (4 5 6 7)
+       (7 8 9 10))
+      |}];
+    show `Validation ~batch_size:1;
+    [%expect {| ((11 12 13 14)) |}];
+    require_does_raise (fun () -> payload ~index:2 (Bigstring.create 14));
+    [%expect
+      {|
+      ("Invalid FineWeb shard header"
+        (index 2)
+        (bytes 14))
+      |}]
+  ;;
+
+  let%expect_test "sequential windows overlap only at the next target" =
+    let t = of_text "abcdefghijklmnopqrstuvwxyz" in
+    let sample ~count ~step ~replicas ~replica =
+      batch
+        ~sequential:true
+        ~replicas
+        ~replica
+        ~count
+        t
+        ~split:`Train
+        ~batch_size:2
+        ~context:3
+        ~seed:7
+        ~step
+      |> Value.to_tensor_exn
+    in
+    let show ~count ~step ~replicas ~replica =
+      print_s [%sexp (sample ~count ~step ~replicas ~replica : Tensor.t)]
+    in
+    show ~count:2 ~step:0 ~replicas:1 ~replica:0;
+    [%expect
+      {|
+      ((0 1  2  3)
+       (3 4  5  6)
+       (6 7  8  9)
+       (9 10 11 12))
+      |}];
+    show ~count:2 ~step:0 ~replicas:2 ~replica:1;
+    [%expect {|
+      ((3 4  5  6)
+       (9 10 11 12))
+      |}];
+    show ~count:1 ~step:2 ~replicas:2 ~replica:0;
+    [%expect {| ((12 13 14 15)) |}];
+    require_does_raise (fun () -> sample ~count:2 ~step:2 ~replicas:2 ~replica:1);
+    [%expect
+      {|
+      ("Sequential nanoGPT batch outside the stream"
+       (split     Train)
+       (step      2)
+       (count     2)
+       (available 3))
+      |}]
+  ;;
 
   let%expect_test "shards partition the original windows in order" =
     let t = of_text "bacbacbacbacbacbacad" in

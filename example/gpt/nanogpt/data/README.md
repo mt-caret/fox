@@ -72,3 +72,51 @@ PY
 
 The resulting `corpus/` directory holds 111,993,191 training tokens
 and 1,164,533 validation tokens.
+
+## Train on a stream in order
+
+`-tokens DIR` is an alias for `-openwebtext DIR`. It accepts the same pair
+of headerless GPT-2 files, including other corpora with the same encoding.
+
+Pass `-sequential` to take the first training window from token zero and
+advance by exactly one context per row across devices, microbatches
+and updates. A window's last target is the next window's first input.
+The trainer checks that both files are long enough before allocating
+the model. It never wraps to the start of the training stream.
+
+Every evaluation uses the same prefix of each split. With context
+1,024, `-batch-size 32 -eval-iters 320` scores 10,485,760 next-token targets
+from each file. Each split needs at least one more token for the last label.
+Grouping evaluation batches keeps the same positions. The model starts
+a fresh context at each row, even if a document continues into it.
+
+Use the same data, order, batch size and accumulation when resuming. The
+checkpoint stores the completed step, and the trainer calculates the file
+offset from that step and the current batch settings.
+
+## Use the nanoGPT speedrun's FineWeb data
+
+`-fineweb-shards N` fetches the validation file and the first N training
+files from [the pinned token release](https://huggingface.co/datasets/kjj0/fineweb10B-gpt2/tree/889765ea1f903759787add96995d81171b632d0c).
+Each contains 100 million GPT-2 token IDs (about 200 MB), except for
+the shorter final training shard. N ranges from 1 to 103. The cache lives
+at `$XDG_CACHE_HOME/fox` or `~/.cache/fox`. Cached files are checked
+against their SHA-256 digests. The trainer maps the payloads directly,
+so no second copy of the corpus is needed. The download is opt-in.
+
+For a short GPU check after following the [setup](../README.md), run
+
+```sh
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- \
+  _build/default/example/gpt/nanogpt/run/train.exe \
+  -cuda -fineweb-shards 1 -sequential -batch-size 8 \
+  -gradient-accumulation-steps 4 -steps 20 -eval-iters 8 \
+  -fused-attention -fused-layer-norm -online-loss
+```
+
+This scores a small prefix. Set `-eval-iters 1280` at that batch size to
+score [the full 10,485,760 validation targets](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/config.py#L21).
+Keep `-sequential` to fix the positions across runs. Omitting it uses the
+ordinary nanoGPT random windows. The speedrun uses different context
+boundaries, training stages and model architecture. Its record time also
+excludes compilation and warmup. Report these choices with results.

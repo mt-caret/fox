@@ -31,3 +31,10 @@ val mnist : unit -> mnist
 
 (** The complete [cora.content] and [cora.cites] files. *)
 val cora : unit -> content:string * cites:string
+
+(** Number of available training shards in the pinned FineWeb 10B GPT-2 dataset. *)
+val fineweb_train_shards : int
+
+(** Local path to one file including its header. Index zero is for validation. Training
+    indices start at one. Each download is about 200 MB, except for the shorter last file. *)
+val fineweb_shard : index:int -> string

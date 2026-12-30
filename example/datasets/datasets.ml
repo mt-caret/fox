@@ -90,6 +90,22 @@ let fetch ~url ~digest ~name =
        : string))
 ;;
 
+let fineweb_train_shards = Iarray.length Fineweb_hashes.digests - 1
+
+let fineweb_shard ~index =
+  if index < 0 || index > fineweb_train_shards
+  then
+    raise_s [%message "Invalid FineWeb shard" (index : int) (fineweb_train_shards : int)];
+  let split = if index = 0 then "val" else "train" in
+  let name = sprintf "fineweb_%s_%06d.bin" split index in
+  let revision = "889765ea1f903759787add96995d81171b632d0c" in
+  let url =
+    [%string
+      "https://huggingface.co/datasets/kjj0/fineweb10B-gpt2/resolve/%{revision}/%{name}"]
+  in
+  fetch ~url ~digest:Fineweb_hashes.digests.:(index) ~name
+;;
+
 let shakespeare () =
   fetch
     ~name:"tinyshakespeare.txt"
