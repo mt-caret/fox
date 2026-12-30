@@ -112,9 +112,50 @@ let check client ~time ~heads ~depth =
   compare_result "tangent" ~expected:tangent ~actual:dy
 ;;
 
+(* The combined pullback may overwrite the cuDNN gradient. In the separate calls that
+   gradient is supplied by the caller, so it cannot be reused. *)
+let check_attention_pullback client =
+  let batch = 2 in
+  let time = 64 in
+  let heads = 6 in
+  let depth = 128 in
+  let table = Fox_nn.Rotary.create ~time ~depth () in
+  let prepare = Fox_nn.Rotary.fused_qkv ~eps:0x1p-23 ~query_scale:1.25 table in
+  let%fox attend (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
+    : (Value.t[@shape [ batch; time; heads; depth ]])
+    =
+    (Fox_nn.fused_causal_attention ~dropout:0. [@fox]) qkv
+  in
+  let%fox together (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
+    : (Value.t[@shape [ batch; time; heads; depth ]])
+    =
+    (attend [@fox]) ((prepare [@fox]) qkv)
+  in
+  let sample dims =
+    Tensor.init Bfloat16 ~dims ~f:(fun i ->
+      let v = Iarray.fold i ~init:3 ~f:(fun a b -> ((a * 11) + b) % 17) in
+      Bfloat16.of_float (Float.of_int (v - 8) /. 16.))
+    |> Value.of_tensor
+  in
+  let input = sample [: batch; time; 3; heads; depth :] in
+  let cotangents = sample [: batch; time; heads; depth :] in
+  let packed = Fox.jit ~client ~result:`Host prepare input in
+  let ~value:_, ~cotangent:gradient =
+    Fox.jit ~client ~result:`Host (Fox.vjp attend) packed ~cotangents
+  in
+  let ~value:_, ~cotangent:expected =
+    Fox.jit ~client ~result:`Host (Fox.vjp prepare) input ~cotangents:gradient
+  in
+  let ~value:_, ~cotangent:actual =
+    Fox.jit ~client ~result:`Host (Fox.vjp together) input ~cotangents
+  in
+  compare_result "attention pullback" ~expected ~actual
+;;
+
 let run client =
   check client ~time:1 ~heads:1 ~depth:8;
   check client ~time:3 ~heads:3 ~depth:32;
   check client ~time:13 ~heads:6 ~depth:128;
-  check client ~time:3 ~heads:4 ~depth:256
+  check client ~time:3 ~heads:4 ~depth:256;
+  check_attention_pullback client
 ;;

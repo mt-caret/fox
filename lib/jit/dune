@@ -47,6 +47,8 @@
     (cat %{dep:kernels/qkv.mlir})
     (echo "|ttir}\nlet rotate = {ttir|")
     (cat %{dep:kernels/qkv_rotate.mlir})
+    (echo "|ttir}\nlet copy = {ttir|")
+    (cat %{dep:kernels/qkv_copy.mlir})
     (echo "|ttir}\nlet direction = {ttir|")
     (cat %{dep:kernels/qkv_direction.mlir})
     (echo "|ttir}\nlet tangent = {ttir|")
