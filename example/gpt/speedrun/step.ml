@@ -37,6 +37,9 @@ module State = struct
     ; velocity : Matrices.t
     ; first : Auxiliary.t
     ; second : Auxiliary.t
+    ; moment :
+        (Ngram.Moment.t option
+        [@fox.spec Fox.Spec.option (Fox.Spec.tree (module Ngram.Moment))])
     ; gradients : Model.t
     ; loss : Value.t [@shape []]
     }
@@ -59,6 +62,7 @@ module State = struct
     ; velocity = zeros.matrices
     ; first = zeros.auxiliary
     ; second = zeros.auxiliary
+    ; moment = Option.map params.memory ~f:(Ngram.Moment.zeros [@fox])
     ; gradients = zeros
     ; loss
     }
@@ -68,18 +72,18 @@ end
 let%fox evaluate
   ~(config : (Model.Config.t[@static]))
   (params : Model.t)
-  (windows : (Value.t[@shape [ batch; window ]]))
+  ({ windows; hashes } : Ngram.Batch.t)
   : (Value.t[@shape []])
   =
   let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
-  (Model.loss ~config [@fox]) params ~inputs ~targets
+  (Model.loss ~config [@fox]) ?hashes params ~inputs ~targets
 ;;
 
 let%fox accumulate
   ~(config : (Model.Config.t[@static]))
   ~(count : (int[@static]))
   ~(carry : State.t)
-  ~(input : (Value.t[@shape [ batch; window ]]))
+  ~(input : Ngram.Batch.t)
   : carry:State.t * output:unit
   =
   let%fox objective (params : Model.t) : (Value.t[@shape []]) =
@@ -157,7 +161,8 @@ let%fox auxiliary
 ;;
 
 let%fox finish
-  ({ params; velocity; first; second; gradients; loss } : State.t)
+  ~(config : (Model.Config.t[@static]))
+  ({ params; velocity; first; second; moment; gradients; loss } : State.t)
   (schedule : Schedule.t)
   : state:State.t * loss:(Value.t[@shape []])
   =
@@ -179,13 +184,32 @@ let%fox finish
       ~second
       ~gradients:gradients.auxiliary
   in
-  let params = { Model.matrices; auxiliary } in
+  let memory, moment =
+    match config.ngram, params.memory, gradients.memory, moment with
+    | None, None, None, None -> None, None
+    | ( Some { peak; channels = _; rows_per_channel = _; signs = _ }
+      , Some memory
+      , Some gradients
+      , Some moment ) ->
+      let ~table, ~moment =
+        (Ngram.update ~peak [@fox])
+          ~rate:schedule.rate
+          ~correction:schedule.correction2
+          ~gradients
+          memory
+          moment
+      in
+      Some table, Some moment
+    | _ -> invalid_arg "Ngram: inconsistent optimizer state"
+  in
+  let params = { Model.matrices; auxiliary; memory } in
   let gradients = (State.empty [@fox]) params in
   let state =
     { State.params
     ; velocity
     ; first
     ; second
+    ; moment
     ; gradients
     ; loss = Value.of_float ~type_:Float32 0.
     }

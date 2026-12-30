@@ -52,3 +52,35 @@ logits. Hidden matrices use five iterations of the Polar Express approximation
 in Muon. Embeddings, classifier and normalization gains use AdamW. These
 choices affect the learning curve. Compare against a rerun of this recipe
 when measuring an optimization.
+
+## Signed bigrams and trigrams
+
+Give the decoder a small trainable memory of local token combinations. For a
+CPU run on two virtual devices, use
+
+```sh
+dune exec example/gpt/speedrun/train.exe -- \
+  -tiny -devices 2 -ngram-rows 16 -ngram-width 8 -ngram-lr 0.56
+```
+
+For an ablation, add `-ngram-rows 32768 -ngram-width 192 -ngram-lr 0.56` to
+the short CUDA command above. Keep the seed and validation prefix fixed.
+Omit all three flags for the control. With memory enabled, the default
+width is the smaller of 192 and the model width. The default peak rate is 0.2.
+
+The [speedrun hash functions](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/track_1_short/ngram_table.py#L95-L118)
+inspire the row lookup. Each input window starts with fresh history. The
+first bigram uses the actual first two tokens. Positions with insufficient
+history use a reserved row. The host builds indices from input tokens only.
+A second hash selects a fixed sign vector for each order so that collisions
+can contribute different gradients. We add the two signed embeddings, scale
+by 0.05 and add the result to the first channels of each block's input.
+All trainable rows start at zero, preserving the initial decoder.
+
+Each replica keeps a dense table with one half per order. At the CUDA sizes
+above this is 12,582,912 Float32 weights (48 MiB), plus 256 KiB for one
+running second moment per row and 6 MiB of fixed signs. The weights and
+signs are each capped at 64 MiB. Per-token row and sign indices add four
+Int64 values to the batch. Replicas average the full table gradient before
+updating. The row RMS optimizer uses second-moment decay 0.95, no momentum,
+and applies weight decay 0.025 only where it agrees with the gradient.

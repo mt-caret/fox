@@ -11,6 +11,7 @@ module Config = struct
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool
+    ; ngram : Ngram.Config.t option
     }
   [@@deriving sexp_of]
 
@@ -22,6 +23,7 @@ module Config = struct
     ; fused = true
     ; bf16 = true
     ; online_loss = true
+    ; ngram = None
     }
   ;;
 
@@ -33,10 +35,13 @@ module Config = struct
     ; fused = false
     ; bf16 = false
     ; online_loss = false
+    ; ngram = None
     }
   ;;
 
-  let validate ({ width; depth; vocabulary; layers; fused; bf16; online_loss } as t) =
+  let validate
+    ({ width; depth; vocabulary; layers; fused; bf16; online_loss; ngram } as t)
+    =
     if depth < 8
        || depth % 4 <> 0
        || width <= 0
@@ -45,6 +50,7 @@ module Config = struct
        || vocabulary <= 0
        || layers <= 0
        || layers > Int.max_value / 4
+       || Option.exists ngram ~f:(fun cfg -> cfg.channels > width)
        || ((fused || online_loss) && not bf16)
     then raise_s [%message "Invalid speedrun architecture" (t : t)]
   ;;
@@ -71,6 +77,9 @@ end
 type t =
   { matrices : Matrices.t
   ; auxiliary : Auxiliary.t
+  ; memory :
+      (Ngram.Table.t option
+      [@fox.spec Fox.Spec.option (Fox.Spec.tree (module Ngram.Table))])
   }
 [@@deriving fox]
 
@@ -85,6 +94,7 @@ let create ~(config : Config.t) ~seed =
       ; fused = _
       ; bf16 = _
       ; online_loss = _
+      ; ngram
       }
     =
     config
@@ -104,7 +114,8 @@ let create ~(config : Config.t) ~seed =
   let embedding = sample ~std:1. ~dims:[: vocabulary; width :] 3 in
   let head = fill [: vocabulary; width :] 0.s in
   let gains = fill [: (2 * layers) + 2; width :] 1.s in
-  { matrices = { attention; up; down }; auxiliary = { embedding; head; gains } }
+  let memory = Option.map ngram ~f:Ngram.Table.create in
+  { matrices = { attention; up; down }; auxiliary = { embedding; head; gains }; memory }
 ;;
 
 (* Frequencies are negative for clockwise rotations. The remaining pairs carry content
@@ -146,7 +157,16 @@ let%fox attention
   (qkv : (Value.t[@shape [ batch; time; 3 * width ]]))
   : (Value.t[@shape [ batch; time; width ]])
   =
-  let { Config.depth; width; layers = _; vocabulary = _; fused; bf16; online_loss = _ } =
+  let { Config.depth
+      ; width
+      ; layers = _
+      ; vocabulary = _
+      ; fused
+      ; bf16
+      ; online_loss = _
+      ; ngram = _
+      }
+    =
     config
   in
   let heads = width / depth in
@@ -192,15 +212,26 @@ let%fox attention
 
 let%fox features
   ~(config : (Config.t[@static]))
+  ?(hashes : Ngram.Hashes.t option)
   ({ matrices = { attention = projections; up; down }
    ; auxiliary = { embedding; head = _; gains }
+   ; memory
    } :
     t)
   (ids : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape [ batch; time; width ]])
   =
   Config.validate config;
-  let { Config.width; depth; vocabulary = _; layers; fused = _; bf16; online_loss = _ } =
+  let { Config.width
+      ; depth
+      ; vocabulary = _
+      ; layers
+      ; fused = _
+      ; bf16
+      ; online_loss = _
+      ; ngram
+      }
+    =
     config
   in
   let time = (Value.dims ids).:(1) in
@@ -214,7 +245,25 @@ let%fox features
     let gain = slice gains ~start:i ~dims:[: width :] in
     (Fox_nn.rms_norm ~eps:0x1p-23 () [@fox]) ~weight:gain (Value.cast x Float32) |> round
   in
+  let inject =
+    match ngram, memory, hashes with
+    | None, None, None -> Fn.id
+    | ( Some { signs; channels; rows_per_channel = _; peak = _ }
+      , Some { weights }
+      , Some hashes ) ->
+      let unchanged = ~before:0, ~after:0 in
+      let padding = [: unchanged; unchanged; ~before:0, ~after:(width - channels) :] in
+      let residual =
+        (Ngram.read [@fox]) ~signs ~weights hashes
+        |> (fun x -> Value.scale x 0.05)
+        |> round
+        |> Value.pad ~padding
+      in
+      Value.add residual
+    | _ -> invalid_arg "Ngram: training inputs and parameters must use the same table"
+  in
   let block i x =
+    let x = inject x in
     let qkv = slice projections ~start:(3 * i) ~length:3 ~dims:[: 3 * width; width :] in
     let project = slice projections ~start:((3 * layers) + i) ~dims:[: width; width :] in
     let expand = slice up ~start:i ~dims:[: 4 * width; width :] in
@@ -243,22 +292,24 @@ let%fox cap (logits : (Value.t[@shape [ batch; time; classes ]]))
 
 let%fox forward
   ~(config : (Config.t[@static]))
+  ?(hashes : Ngram.Hashes.t option)
   (params : t)
   (inputs : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape [ batch; time; vocabulary ]])
   =
-  let x = (features ~config [@fox]) params inputs in
+  let x = (features ~config [@fox]) ?hashes params inputs in
   (linear ~bf16:config.bf16 [@fox]) ~weight:params.auxiliary.head x |> (cap [@fox])
 ;;
 
 let%fox loss
   ~(config : (Config.t[@static]))
+  ?(hashes : Ngram.Hashes.t option)
   (params : t)
   ~(inputs : (Value.t[@shape [ batch; time ]]))
   ~(targets : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape []])
   =
-  let logits = (forward ~config [@fox]) params inputs in
+  let logits = (forward ~config [@fox]) ?hashes params inputs in
   match config.online_loss with
   | true ->
     (Fox_loss.Sparse.online_cross_entropy () [@fox]) ~targets (Value.cast logits Bfloat16)

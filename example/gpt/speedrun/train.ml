@@ -30,6 +30,9 @@ let run
   ~validation
   ~seed
   ~shards
+  ~ngram_rows
+  ~ngram_width
+  ~ngram_lr
   =
   let started = now () in
   if devices < 1 then invalid_arg "Expected at least one local device";
@@ -44,6 +47,19 @@ let run
     Option.value value ~default:(if tiny then small else reference)
   in
   let config = if tiny then Model.Config.tiny else Model.Config.reference in
+  let ngram =
+    match ngram_rows with
+    | None ->
+      if Option.is_some ngram_width || Option.is_some ngram_lr
+      then invalid_arg "-ngram-width and -ngram-lr require -ngram-rows";
+      None
+    | Some rows_per_channel ->
+      let channels = Option.value ngram_width ~default:(Int.min config.width 192) in
+      if channels > config.width then invalid_arg "-ngram-width exceeds the model width";
+      let peak = Option.value ngram_lr ~default:0.2 in
+      Some (Ngram.Config.create ~rows_per_channel ~channels ~peak ~seed)
+  in
+  let config = { config with ngram } in
   let batch = choose batch ~small:2 ~reference:64 in
   let count =
     Option.value_or_thunk accumulation ~default:(fun () ->
@@ -105,6 +121,9 @@ let run
           I64.of_int (((i * time) + column) % config.vocabulary))
       |> Value.of_typed_tensor
   in
+  let batch_data ~step ~replica ~split ~count =
+    windows ~step ~replica ~split ~count |> Ngram.Batch.create ~config:ngram
+  in
   let client =
     match cuda with
     | true ->
@@ -126,6 +145,7 @@ let run
     eval_tokens
     steps
     seed;
+  Option.iter ngram ~f:(fun table -> print_s [%message (table : Ngram.Config.t)]);
   let state =
     let params = Model.create ~config ~seed in
     let init = Fox.pmap ~client State.create in
@@ -143,7 +163,7 @@ let run
       (Step.accumulate ~config ~count)
   in
   let finish =
-    Fox.pmap ~client ~donate:(fun (state, _) -> State.leaves state) Step.finish
+    Fox.pmap ~client ~donate:(fun (state, _) -> State.leaves state) (Step.finish ~config)
   in
   let training = ref 0. in
   let validate state ~step =
@@ -151,7 +171,7 @@ let run
     for i = 0 to validation - 1 do
       let inputs =
         Iarray.mapi state ~f:(fun replica (s : State.t) ->
-          State.params s, windows ~step:i ~replica ~count:1 ~split:`Validation)
+          State.params s, batch_data ~step:i ~replica ~count:1 ~split:`Validation)
       in
       total := !total +. mean_and_release (evaluate inputs)
     done;
@@ -178,10 +198,8 @@ let run
         let inputs =
           Iarray.mapi !state ~f:(fun replica init ->
             let inputs =
-              windows ~step:((step - 1) * count) ~replica ~count ~split:`Train
-              |> Value.to_tensor_exn
-              |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
-              |> Value.of_tensor
+              batch_data ~step:((step - 1) * count) ~replica ~count ~split:`Train
+              |> Ngram.Batch.stack ~count
             in
             ~init, ~inputs)
         in
@@ -234,6 +252,21 @@ let command =
      and validation =
        flag "-validation" (optional int) ~doc:"N Global microbatches to score"
      and seed = flag "-seed" (optional_with_default 1337 int) ~doc:"N Initialization seed"
+     and ngram_rows =
+       flag
+         "-ngram-rows"
+         (optional int)
+         ~doc:"N Enable N rows each for bigram and trigram context"
+     and ngram_width =
+       flag
+         "-ngram-width"
+         (optional int)
+         ~doc:"N Number of context features per row (default 192, capped at model width)"
+     and ngram_lr =
+       flag
+         "-ngram-lr"
+         (optional float)
+         ~doc:"RATE Peak row RMS learning rate (default 0.2)"
      and shards =
        flag "-shards" (optional_with_default 18 int) ~doc:"N Training shards"
      in
@@ -250,7 +283,10 @@ let command =
          ~gap
          ~validation
          ~seed
-         ~shards)
+         ~shards
+         ~ngram_rows
+         ~ngram_width
+         ~ngram_lr)
 ;;
 
 let () = Command_unix.run command

@@ -13,6 +13,7 @@ module Config : sig
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool
+    ; ngram : Ngram.Config.t option
     }
   [@@deriving sexp_of]
 
@@ -47,15 +48,21 @@ end
 type t =
   { matrices : Matrices.t
   ; auxiliary : Auxiliary.t
+  ; memory :
+      (Ngram.Table.t option
+      [@fox.spec Fox.Spec.option (Fox.Spec.tree (module Ngram.Table))])
   }
 [@@deriving fox]
 
-(** Initialize the residual projections and untied output classifier to zero. *)
+(** Initialize the residual projections, untied output classifier and optional signed
+    n-gram table to zero. *)
 val create : config:Config.t -> seed:int -> t
 
-(** Hidden states after the final RMS normalization. [ids] contains Int64 token IDs. *)
+(** Hidden states after the final RMS normalization. [ids] contains Int64 token IDs. When
+    the memory is enabled, pass [hashes] from the corresponding [Ngram.Batch]. *)
 val%fox features
   :  config:(Config.t[@static])
+  -> ?hashes:Ngram.Hashes.t
   -> t
   -> (Value.t[@shape [ batch; time ]])
   -> (Value.t[@shape [ batch; time; width ]])
@@ -64,6 +71,7 @@ val%fox features
     vocabulary, including padding. *)
 val%fox forward
   :  config:(Config.t[@static])
+  -> ?hashes:Ngram.Hashes.t
   -> t
   -> (Value.t[@shape [ batch; time ]])
   -> (Value.t[@shape [ batch; time; vocabulary ]])
@@ -72,6 +80,7 @@ val%fox forward
     one token. Bound the logits smoothly before normalization. *)
 val%fox loss
   :  config:(Config.t[@static])
+  -> ?hashes:Ngram.Hashes.t
   -> t
   -> inputs:(Value.t[@shape [ batch; time ]])
   -> targets:(Value.t[@shape [ batch; time ]])
