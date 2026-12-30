@@ -82,6 +82,154 @@ let%expect_test "replica IDs and results follow local device order" =
     |}]
 ;;
 
+let%expect_test "all-gather and directed sends use global replica order" =
+  let x =
+    Op.parameter (Builder.create "exchange") ~index:0 (Shape.create_iarray F32 [: 2 :])
+  in
+  let gather = Op.all_gather x ~axis:(-1) ~replicas:2 in
+  let shard = Op.reduce_scatter_sum x ~axis:(-1) ~replicas:2 in
+  let swap = Op.collective_permute x ~targets:[: Some 1; Some 0 :] in
+  let send = Op.collective_permute x ~targets:[: Some 1; None :] in
+  let e =
+    Computation.tuple_iarray [: gather; swap; send; shard :]
+    |> Executable.compile_replicated client
+  in
+  Buffer.with_scope (fun scope ->
+    let x = Buffer.of_bigarray_in scope client (host [| 1.; -3. |]) in
+    let y = Buffer.of_bigarray_in ~device:1 scope client (host [| 10.; 4. |]) in
+    let results = Executable.run_replicated e (stack_ [: [: x :]; [: y :] :]) in
+    Array.iter results ~f:(fun row ->
+      let gather = read row.(0) in
+      let swap = read row.(1) in
+      let send = read row.(2) in
+      let shard = read row.(3) in
+      print_s
+        [%message
+          (gather : float array)
+            (swap : float array)
+            (send : float array)
+            (shard : float array)]));
+  [%expect
+    {|
+    ((gather (1 -3 10 4))
+     (swap (10 4))
+     (send (0  0))
+     (shard (11)))
+    ((gather (1 -3 10 4))
+     (swap (1 -3))
+     (send (1 -3))
+     (shard (1)))
+    |}]
+;;
+
+let%expect_test "three replicas exchange non-leading slices and rotate IDs" =
+  let client = Client.cpus ~count:3 in
+  let id = Op.replica_id (Builder.create "rotate") in
+  let row = Op.reshape_iarray id [: 1; 1 :] in
+  let gathered = Op.all_gather row ~axis:1 ~replicas:3 in
+  let shard = Op.reduce_scatter_sum gathered ~axis:1 ~replicas:3 in
+  let rotated = Op.collective_permute id ~targets:[: Some 1; Some 2; Some 0 :] in
+  let e =
+    Computation.tuple_iarray [: gathered; rotated; shard :]
+    |> Executable.compile_replicated client
+  in
+  let results = Executable.run_replicated e [: [::]; [::]; [::] :] in
+  Array.iter results ~f:(fun row ->
+    let ids = Buffer.to_bigarray row.(0) ~kind:int64 in
+    let ids = Array.init 3 ~f:(fun i -> Genarray.get ids [| 0; i |]) in
+    let previous = Genarray.get (Buffer.to_bigarray row.(1) ~kind:int64) [||] in
+    let shard = Genarray.get (Buffer.to_bigarray row.(2) ~kind:int64) [| 0; 0 |] in
+    print_s [%message (ids : int64 array) (previous : int64) (shard : int64)]);
+  [%expect
+    {|
+    ((ids (0 1 2))
+     (previous 2)
+     (shard    0))
+    ((ids (0 1 2))
+     (previous 0)
+     (shard    3))
+    ((ids (0 1 2))
+     (previous 1)
+     (shard    6))
+    |}]
+;;
+
+let%expect_test "one replica gathers and scatters locally, missing sends return zeros" =
+  let x = Op.constant (Builder.create "one") (host [| 2.; -3. |]) in
+  let gathered = Op.all_gather x ~axis:0 ~replicas:1 in
+  let shard = Op.reduce_scatter_sum gathered ~axis:0 ~replicas:1 in
+  let absent = Op.collective_permute shard ~targets:[: None :] in
+  let program = Computation.tuple_iarray [: shard; absent :] in
+  let results = Executable.run (Executable.compile client program) [||] in
+  let shard = read results.(0) in
+  let absent = read results.(1) in
+  print_s [%message (shard : float array) (absent : float array)];
+  [%expect {|
+    ((shard  (2 -3))
+     (absent (0 0)))
+    |}]
+;;
+
+let%expect_test "a branch's replica count is checked at compilation" =
+  let builder = Builder.create "branch" in
+  let x = Op.parameter builder ~index:0 (Shape.create_iarray F32 [: 2 :]) in
+  let branch =
+    Computation.tuple_iarray [: Op.reduce_scatter_sum x ~axis:0 ~replicas:2 :]
+  in
+  let outer = Builder.create "choose" in
+  let x = Op.constant outer (host [| 1.; 2. |]) in
+  let roots =
+    Computation.conditional
+      ~predicate:(Op.scalar_pred outer true)
+      ~on_true:(branch, [: x :])
+      ~on_false:(branch, [: x :])
+  in
+  let program = Computation.tuple_iarray roots in
+  require_does_raise (fun () -> Executable.compile client program);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: The computation requires a different number of replicas\")") |}]
+;;
+
+let%expect_test "reject invalid exchanges before launching a collective" =
+  let x =
+    Op.parameter
+      (Builder.create "invalid_exchange")
+      ~index:0
+      (Shape.create_iarray F32 [: 0 :])
+  in
+  require_does_raise (fun () -> Op.all_gather x ~axis:0 ~replicas:0);
+  [%expect
+    {| (Invalid_argument "Openxla.Op: expected a positive 32-bit replica count") |}];
+  require_does_raise (fun () -> Op.all_gather x ~axis:1 ~replicas:2);
+  [%expect {| (Invalid_argument "Openxla.Op: axis out of range") |}];
+  let xs = Op.constant (Builder.create "odd") (host [| 1.; 2.; 3. |]) in
+  require_does_raise (fun () -> Op.reduce_scatter_sum xs ~axis:0 ~replicas:2);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Reduce-scatter dimension must be divisible by the replica count\")") |}];
+  let mask = Op.eq xs xs in
+  require_does_raise (fun () -> Op.reduce_scatter_sum mask ~axis:0 ~replicas:1);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Reduce-scatter sum requires a numeric operand\")") |}];
+  require_does_raise (fun () -> Op.collective_permute x ~targets:[::]);
+  [%expect {| (Invalid_argument "Openxla: invalid replica count") |}];
+  require_does_raise (fun () -> Op.collective_permute x ~targets:[: Some (-1); None :]);
+  [%expect {| ("Openxla.Error(\"INVALID_ARGUMENT: Replica target out of range\")") |}];
+  require_does_raise (fun () -> Op.collective_permute x ~targets:[: Some 1; Some 1 :]);
+  [%expect {| ("Openxla.Error(\"INVALID_ARGUMENT: Duplicate replica target\")") |}];
+  let empty =
+    Op.all_gather x ~axis:0 ~replicas:2 |> Op.reduce_scatter_sum ~axis:0 ~replicas:2
+  in
+  print_endline (Shape.to_string (Op.shape empty));
+  [%expect {| f32[0] |}];
+  require_does_raise (fun () -> Op.collective_permute x ~targets:[: Some 0 :]);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Collectives require different replica counts\")") |}];
+  let program = Computation.build empty in
+  require_does_raise (fun () -> Executable.compile client program);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: The computation requires a different number of replicas\")") |}]
+;;
+
 let%expect_test "donated and retained inputs across consecutive collectives" =
   let e = build_sum client in
   let a = upload client ~device:0 [| 1.; -3. |] in

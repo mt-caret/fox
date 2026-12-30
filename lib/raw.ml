@@ -637,6 +637,46 @@ let replica_id builder =
      : op value)]
 ;;
 
+let all_gather operand ~axis ~replicas =
+  [%c.alloc
+    ({|
+    RETURN_OP(all_gather, OP(%{operand:op value}), Int_val(%{axis:int value}),
+              Int_val(%{replicas:int value}));
+  |}
+     : op value)]
+;;
+
+let reduce_scatter_sum operand ~axis ~replicas =
+  [%c.alloc
+    ({|
+    RETURN_OP(reduce_scatter_sum, OP(%{operand:op value}), Int_val(%{axis:int value}),
+              Int_val(%{replicas:int value}));
+  |}
+     : op value)]
+;;
+
+let collective_permute operand ~(targets @ local) =
+  [%c.alloc
+    ({|
+    CAMLlocal1(result);
+    mlsize_t count = Wosize_val(%{targets:int option iarray local_value});
+    if (!count || count > INT_MAX) caml_invalid_argument("Openxla: invalid replica count");
+    result = allocate_handle(OX_OP, 1024);
+    void *input = OP(%{operand:op value});
+    int64_t *ids = malloc(count * sizeof(int64_t));
+    if (!ids) caml_raise_out_of_memory();
+    for (mlsize_t i = 0; i < count; ++i) {
+      value target = Field(%{targets}, i);
+      ids[i] = Is_block(target) ? Long_val(Field(target, 0)) : INT64_MIN;
+    }
+    int status = api->collective_permute(input, ids, count, &Handle(result)->pointer);
+    free(ids);
+    check(status);
+    CAMLreturn(result);
+  |}
+     : op value)]
+;;
+
 let iota builder dtype (dims @ local) axis =
   [%c.alloc
     ({|

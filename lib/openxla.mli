@@ -423,6 +423,22 @@ module Op : sig
       and loops. *)
   val all_reduce_sum : t -> t
 
+  (** Concatenate the operand from every replica in global replica order along [axis].
+      [replicas] is the global device count, needed to infer the result shape. Negative
+      axes count from the end. *)
+  val all_gather : t -> axis:int -> replicas:int -> t
+
+  (** Sum all numeric operands, split the sum into [replicas] equal slices along [axis]
+      and give replica [i] slice [i]. The axis length must be divisible by the global
+      replica count. This is the transpose of [all_gather] for the same axis. *)
+  val reduce_scatter_sum : t -> axis:int -> replicas:int -> t
+
+  (** [targets] has one entry per global replica. Source [i] sends its operand to
+      [targets.:(i)] when present. A replica with no incoming value receives zeros. Each
+      destination may occur at most once. For example, [[: Some 1; Some 0 :]] exchanges
+      the operands of two replicas. *)
+  val collective_permute : t -> targets:int option iarray @ local -> t
+
   (** Fill a numeric array with the zero-based coordinate along [axis], converted to the
       element type of the shape. Negative axes count from the end. *)
   val iota : Builder.t -> axis:int -> Shape.t -> t

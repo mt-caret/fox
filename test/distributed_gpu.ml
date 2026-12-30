@@ -23,15 +23,17 @@ let results =
   | _ -> failwith "Distributed GPU worker failed"
 ;;
 
-let%expect_test "both processes see their own replica ID and the same global sums" =
+let%expect_test "global sums, peer values and ordering across two processes" =
   List.iter results ~f:print_s;
   [%expect
     {|
     ((process_id 0) (local_devices 1) (global_devices 2)
-     (first ((replica 0) (total 21))) (second ((replica 0) (total 41)))
+     (first ((replica 0) (total 21) (peer 11) (values (10 11)) (shard 20)))
+     (second ((replica 0) (total 41) (peer 21) (values (20 21)) (shard 40)))
      (after_shutdown "FAILED_PRECONDITION: Distributed client has shut down"))
     ((process_id 1) (local_devices 1) (global_devices 2)
-     (first ((replica 1) (total 21))) (second ((replica 1) (total 41)))
+     (first ((replica 1) (total 21) (peer 10) (values (10 11)) (shard 22)))
+     (second ((replica 1) (total 41) (peer 20) (values (20 21)) (shard 42)))
      (after_shutdown "FAILED_PRECONDITION: Distributed client has shut down"))
     |}]
 ;;

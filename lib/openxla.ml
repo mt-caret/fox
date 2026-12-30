@@ -479,6 +479,7 @@ module Op = struct
 
   let optimization_barrier = Raw.unary 15
   let all_reduce_sum = Raw.unary 16
+  let collective_permute = Raw.collective_permute
   let replica_id = Raw.replica_id
   let optimization_barrier_many = Raw.optimization_barrier_many
 
@@ -571,6 +572,32 @@ module Op = struct
     let axis = if axis < 0 then axis + rank else axis in
     if axis < 0 || axis >= rank then invalid_arg "Openxla.Op: axis out of range";
     axis
+  ;;
+
+  let check_replicas replicas =
+    if replicas < 1 || replicas > 0x7fff_ffff
+    then invalid_arg "Openxla.Op: expected a positive 32-bit replica count"
+  ;;
+
+  let all_gather operand ~axis ~replicas =
+    check_replicas replicas;
+    let input = shape operand in
+    let axis = normalize_axis input axis in
+    let width = Shape.dim input axis in
+    if width > Int.max_value / replicas
+    then invalid_arg "Openxla.Op.all_gather: output dimension overflows";
+    let dims =
+      Iarray.mapi (Shape.dims_iarray input) ~f:(fun i d ->
+        if i = axis then d * replicas else d)
+    in
+    ignore (check_dims (Shape.element_type input) dims : int);
+    Raw.all_gather operand ~axis ~replicas
+  ;;
+
+  let reduce_scatter_sum operand ~axis ~replicas =
+    check_replicas replicas;
+    let axis = normalize_axis (shape operand) axis in
+    Raw.reduce_scatter_sum operand ~axis ~replicas
   ;;
 
   let iota builder ~axis shape =
