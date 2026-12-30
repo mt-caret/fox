@@ -173,7 +173,7 @@ memory also depends on how many temporary casts and activations XLA
 would otherwise keep. The flag works with either checkpoint policy.
 
 Each objective is measured **before** the corresponding update, on
-the same sequence each time. The last objective must beat the first.
+the same batch each time. The last objective must beat the first.
 This checks whether the full architecture trains on one batch. It
 does not measure held-out quality or reproduce DeepSeek's pretraining.
 `update_s` includes compilation on the first step. Transfer and donation
@@ -186,7 +186,7 @@ Use `-epoch` in place of `-steps` to train on consecutive windows and
 measure generalization. Split the original token stream 90/10 before
 making windows. Each window advances by the context length, so targets
 never repeat and no example spans the split. Both splits discard an
-incomplete final window. At 4,096 tokens per update this gives 72
+incomplete final window. At 4,096 tokens per window this gives 72
 training windows and 8 validation windows on Tiny Shakespeare.
 
 ```sh
@@ -200,6 +200,25 @@ every validation window before training, every `-eval-interval` updates
 (default 12) and at the end. `validation_ce` excludes the router loss and
 is measured in nats per DeepSeek token. It uses a different tokenization
 from the tiny character model, so their losses cannot be compared directly.
+
+`-batch-size` sets the number of independent training windows per update.
+The default is one. Larger batches spread the cost of reading and updating
+the expert weights over more tokens, at the expense of activation memory.
+Training drops the last batch if incomplete. Validation always scores
+every complete window individually. The learning rate stays fixed unless
+you change it explicitly.
+
+These trials cover the same 294,912 training targets and evaluate after
+every 49,152 targets. They double the learning rate when doubling the batch
+size as an experiment. The resulting updates can differ because the model
+uses gradient clipping and takes fewer steps.
+
+```sh
+set -- -tokens /tmp/deepseek.ids -layers 28 -time 4096 -epoch -keep-activations -cache-experts
+"$full" "$@" -batch-size 1 -eval-interval 12 -learning-rate 0.01
+"$full" "$@" -batch-size 2 -eval-interval 6 -learning-rate 0.02
+"$full" "$@" -batch-size 4 -eval-interval 3 -learning-rate 0.04
+```
 
 `wall_s` includes loading IDs, device initialization, compilation, training
 and validation. `training_s` covers only the updates, including the first
