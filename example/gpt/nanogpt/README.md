@@ -115,8 +115,9 @@ the optimizer states directly.
 
 The sampler constructs Shakespeare IDs from the same alphabet as the embedding.
 For GPT-2 it checks every sampled ID, including each final target, before upload.
-The distributed trainer relies on these checks to skip a second synchronization
-per microbatch. If you replace the sampler, keep index checks enabled in
+The trainer uses these bounds to avoid copying and scanning the windows a second
+time or waiting for a device check. If you replace the sampler, set
+`check_indices` to `true` in
 [`train.ml`](run/train.ml) unless the replacement enforces the same bounds.
 
 Before the first validation, workers compare the model, precision and sharding flags,
