@@ -37,6 +37,7 @@ module Config = struct
     }
   ;;
 
+  let scaled = { reference with heads = 4; kv_heads = 1 }
   let width t = t.heads * t.depth
   let kv_width t = t.kv_heads * t.depth
 

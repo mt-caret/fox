@@ -7,6 +7,7 @@ module Preset : sig
   type t =
     | Tiny
     | Probe
+    | Scaled
     | Reference
   [@@deriving enumerate, sexp]
 end

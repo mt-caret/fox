@@ -5,6 +5,7 @@ module Preset = struct
   type t =
     | Tiny
     | Probe
+    | Scaled
     | Reference
   [@@deriving enumerate, sexp]
 end
@@ -43,6 +44,16 @@ let create ?batch_size ?micro_batch_size ?(climbmix = false) preset =
       ; cooldown = 5
       ; validate_every = 5
       ; save_every = 20
+      }
+    | Scaled ->
+      { config = Clover_model.Config.scaled
+      ; batch_size = 8
+      ; micro_batch_size = 1
+      ; updates = 200
+      ; warmup = 20
+      ; cooldown = 20
+      ; validate_every = 20
+      ; save_every = 200
       }
     | Reference ->
       { config = Clover_model.Config.reference

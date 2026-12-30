@@ -11,6 +11,7 @@ uses 28 query heads sharing 7 key/value heads.
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `tiny` | 2 | 32 | 4 / 1 | 16 | 64 |
 | `probe` | 1 | 512 | 4 / 1 | 128 | 32,000 |
+| `scaled` | 29 | 512 | 4 / 1 | 1,024 | 32,000 |
 | `reference` | 29 | 3,584 | 28 / 7 | 1,024 | 32,000 |
 
 The reference configuration has 4,026,219,820 trainable parameters. Each block
@@ -42,6 +43,10 @@ For a quick GPU run on real tokens, use the directory described below.
 dune exec example/clover/run/train.exe -- -preset probe -data /path/to/climbmix \
   -cuda -fused-attention -online-loss -remat -micro-batch-size 8 -batch-size 32
 ```
+
+To exercise the full layer count and context length on a smaller GPU, use
+`-preset scaled` and omit both batch-size flags. This runs 200 updates of 8,192
+tokens each at width 512.
 
 The trainer averages gradients across microbatches and replicas. It uses Adam
 with betas 0.9 and 0.95, epsilon 0.000001, zero weight decay and no clipping.

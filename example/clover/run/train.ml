@@ -235,7 +235,7 @@ let command =
            match data, preset with
            | Some directory, _ -> Climbmix.load ~directory
            | None, Reference -> invalid_arg "The reference run needs -data"
-           | None, (Tiny | Probe) ->
+           | None, (Tiny | Probe | Scaled) ->
              Climbmix.synthetic ~vocabulary:recipe.config.vocabulary
          in
          let cuda = cuda || distributed || Option.is_some devices in
@@ -243,7 +243,7 @@ let command =
            match precision, preset with
            | Some precision, _ -> precision
            | None, Tiny -> Precision.Float32
-           | None, (Probe | Reference) -> Precision.Bfloat16
+           | None, (Probe | Scaled | Reference) -> Precision.Bfloat16
          in
          (match precision with
           | Float32 when fused_attention || online_loss ->

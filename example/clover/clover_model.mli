@@ -21,6 +21,9 @@ module Config : sig
   (** One block with projection dimensions divisible by 128. *)
   val probe : t
 
+  (** The full layer count, head depth and context, at width 512. *)
+  val scaled : t
+
   (** The published 29-block model. *)
   val reference : t
 
