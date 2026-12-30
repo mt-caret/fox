@@ -19,7 +19,9 @@ val%fox cross_entropy
     Bfloat16 to Float32, up to reduction order. A CUDA jit reads each row once to compute
     its maximum and scaled sum of exponentials. The loss is Float32 and gradients with
     respect to the logits are Bfloat16. Label checks and [ignore_index] are the same as
-    for [cross_entropy]. Logits may span more than 2^31 elements. The row count and the
+    for [cross_entropy]. For up to 65,536 classes, reverse mode can compute the selected
+    log probabilities and the gradient together when the incoming cotangent is independent
+    of those probabilities. Logits may span more than 2^31 elements. The row count and the
     class count rounded up to a multiple of 4096 must each fit in a signed 32-bit integer. *)
 val%fox online_cross_entropy
   :  ?ignore_index:(int[@static])

@@ -240,6 +240,11 @@ let to_list = function
   | Concat { values; dim = _ } -> Nonempty_list.to_list values
 ;;
 
+let is_collective = function
+  | Psum _ | Pmean _ | All_gather _ | Psum_scatter _ -> true
+  | _ -> false
+;;
+
 let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
   let check_axis_size replicas =
     let actual = M.Parallel.axis_size () in

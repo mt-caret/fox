@@ -40,7 +40,7 @@ let check client ~classes ~targets ~logit =
   let logits = values logit in
   let tangents = values (fun ~row ~col -> Float.of_int (((row + col) % 7) - 3)) in
   let targets = Value.indices targets in
-  let run ~online =
+  let objective ~online =
     let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
       match online with
       | true -> (Sparse.online_cross_entropy ~ignore_index:(-1) () [@fox]) ~targets x
@@ -49,7 +49,23 @@ let check client ~classes ~targets ~logit =
           ~targets
           (Value.cast x Float32)
     in
-    let push = Fox.jit ~client ~result:`Host (Fox.jvp (Fox.grad_and_value loss)) in
+    loss
+  in
+  let pull ~online =
+    let%fox scaled (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+      Value.div ((objective ~online [@fox]) x) (Value.of_float ~type_:Float32 40.)
+    in
+    let run = Fox.jit ~client ~result:`Host (Fox.grad_and_value scaled) in
+    run logits
+  in
+  let ~value, ~gradient = pull ~online:true in
+  let ~value:y, ~gradient:g = pull ~online:false in
+  compare_result "scaled loss" ~expected:y ~actual:value;
+  compare_result "scaled gradient" ~expected:g ~actual:gradient;
+  let run ~online =
+    let push =
+      Fox.jit ~client ~result:`Host (Fox.jvp (Fox.grad_and_value (objective ~online)))
+    in
     push logits ~tangents
   in
   let ~value:(~value, ~gradient), ~tangent:(~value:slope, ~gradient:hvp) =
@@ -64,8 +80,35 @@ let check client ~classes ~targets ~logit =
   compare_result "Hessian-vector product" ~expected:dg ~actual:hvp
 ;;
 
+let check_indices client =
+  let%fox run
+    ~(targets : (Value.t[@shape [ rows ]]))
+    (x : (Value.t[@shape [ rows; classes ]]))
+    : value:(Value.t[@shape []]) * gradient:(Value.t[@shape [ rows; classes ]])
+    =
+    let%fox loss (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
+      (Sparse.online_cross_entropy () [@fox]) ~targets x
+    in
+    (Fox.grad_and_value loss [@fox]) x
+  in
+  let run = Fox.jit ~client ~result:`Host run in
+  let logits =
+    Tensor.Typed.create Bfloat16 ~dims:[: 2; 3 :] (Bfloat16.of_float 0.)
+    |> Value.of_typed_tensor
+  in
+  Device.check_invalid_argument ~message:"Fox: index out of bounds" (fun () ->
+    ignore (run ~targets:(Value.indices [: 0; 3 :]) logits));
+  let ~value, ~gradient:_ = run ~targets:(Value.indices [: 1; 2 :]) logits in
+  compare_result
+    "valid loss after invalid labels"
+    ~expected:(Value.of_float ~type_:Float32 (Float.log 3.))
+    ~actual:value
+;;
+
 let run client =
+  check_indices client;
   let tied ~row:_ ~col:_ = 1e30 in
+  check client ~classes:1 ~targets:[: 0 :] ~logit:tied;
   check client ~classes:3 ~targets:[: 2; -1; 0 :] ~logit:tied;
   check client ~classes:65 ~targets:[: -1; -1 :] ~logit:tied;
   check client ~classes:3 ~targets:[: -1; -1; -1; 1 :] ~logit:(fun ~row ~col ->
