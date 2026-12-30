@@ -204,7 +204,7 @@ module Typed = struct
 
     let of_lit x = create ~dims:[::] x
 
-    let init_flat ~dims ~f =
+    let init_flat ~dims ~(f @ local) =
       let t = create_uninitialized S.type_ (Iarray.to_array dims) in
       let flat = S.flat t in
       for i = 0 to Bigarray.Array1.dim flat - 1 do
@@ -213,7 +213,11 @@ module Typed = struct
       t
     ;;
 
-    let[@inline always] init_rows ~rows ~columns ~f =
+    let[@inline always] init_rows
+      ~rows
+      ~columns
+      ~(f : (row:int -> (column:int -> elt) @ local) @ local)
+      =
       let t = create_uninitialized S.type_ [| rows; columns |] in
       let flat = S.flat t in
       for row = 0 to rows - 1 do
