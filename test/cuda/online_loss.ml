@@ -68,6 +68,12 @@ let run client =
   let tied ~row:_ ~col:_ = 1e30 in
   check client ~classes:3 ~targets:[: 2; -1; 0 :] ~logit:tied;
   check client ~classes:65 ~targets:[: -1; -1 :] ~logit:tied;
+  check client ~classes:3 ~targets:[: -1; -1; -1; 1 :] ~logit:(fun ~row ~col ->
+    match row, col with
+    | 0, 0 -> Float.nan
+    | 1, 1 -> Float.infinity
+    | 2, _ -> Float.neg_infinity
+    | _ -> 0.);
   check client ~classes:7 ~targets:[: 1; 0; 2 :] ~logit:(fun ~row ~col ->
     match row, col with
     | 0, 0 -> Float.infinity

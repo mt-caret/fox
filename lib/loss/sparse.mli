@@ -5,8 +5,9 @@ open! Fox_core
 
 (** For logits of shape [...; classes] and labels of shape [...], compute the mean
     negative log probability of the target classes. [ignore_index] excludes rows from both
-    the numerator and the count. An empty or fully masked batch has zero loss and
-    gradient. Other out-of-range labels raise as in gather. *)
+    the numerator and the count. Ignored rows have zero gradient even when their logits
+    are nonfinite. An empty or fully masked batch has zero loss and gradient. Other
+    out-of-range labels raise as in gather. *)
 val%fox cross_entropy
   :  ?ignore_index:(int[@static])
   -> (unit[@static])
