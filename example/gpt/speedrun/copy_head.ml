@@ -133,6 +133,7 @@ let%fox bonus
    training. *)
 let%fox joint_loss
   ~(online : (bool[@static]))
+  ?(raw : (Value.t[@shape [ batch; time; classes ]]) option)
   ~(probability : (Value.t[@shape [ batch; time ]]))
   ~(labels : (Value.t[@shape [ batch; time; n ]]))
   ~(weights : (Value.t[@shape [ batch; time; n ]]))
@@ -147,7 +148,15 @@ let%fox joint_loss
     Value.slice labels ~dim:2 ~start:0 ~stop:1
     |> Value.reshape ~dims:(Value.dims probability)
   in
-  let diff = (gap ~online [@fox]) ~targets (Value.stop_gradient logits) |> column in
+  (* The sampled denominator may add a log weight to negative classes. The primary label
+     and gate are both exact. Reading these two scores before correction leaves the dense
+     adjusted logits private to the sparse loss. *)
+  let diff =
+    match raw with
+    | None -> (gap ~online [@fox]) ~targets (Value.stop_gradient logits)
+    | Some raw -> (gap ~online:true [@fox]) ~targets (Value.stop_gradient raw)
+  in
+  let diff = column diff in
   let ratio = Value.mul (column probability) (Value.exp diff) in
   let one = Value.broadcast (Value.scalar_like diff 1.) ~dims:unit_column in
   let total = Value.add one ratio in
@@ -282,4 +291,67 @@ let%expect_test "the pointer gradient moves mass to earlier occurrences of the l
   let logits = twelfths logits in
   print_s [%message (loss : float) (scores : int list list) (logits : int list list)];
   [%expect {| ((loss 0.89588) (scores ((0 0) (-1 1))) (logits ((2 -4 2) (-2 2 0)))) |}]
+;;
+
+let%expect_test "correcting a negative preserves the raw target and gate pullback" =
+  let labels =
+    Tensor.indices [: 0 :] |> Tensor.reshape ~dims:[: 1; 1; 1 :] |> Value.of_tensor
+  in
+  let weights =
+    Tensor.Typed.F32.create ~dims:[: 1; 1; 1 :] #1.s |> Value.of_typed_tensor
+  in
+  let offsets =
+    Tensor.init Float32 ~dims:[: 3 :] ~f:(fun i -> if i.:(0) = 1 then 2.s else 0.s)
+    |> Value.of_tensor
+  in
+  let%fox loss
+    ~(read_raw : (bool[@static]))
+    ~(probability : (Value.t[@shape [ 1; 1 ]]))
+    (raw : (Value.t[@shape [ 1; 1; 3 ]]))
+    : (Value.t[@shape []])
+    =
+    let scores =
+      Value.cast (Value.For_backend.soft_cap raw ~limit:15. ~part:`Value) Float32
+    in
+    let logits = Value.add scores (Value.broadcast offsets ~dims:(Value.dims scores)) in
+    let raw = Option.some_if read_raw raw in
+    (joint_loss ~online:false [@fox]) ?raw ~probability ~labels ~weights logits
+  in
+  let show ~read_raw =
+    let probability =
+      Tensor.Typed.F32.create ~dims:[: 1; 1 :] #0.5s |> Value.of_typed_tensor
+    in
+    let raw =
+      Tensor.init Bfloat16 ~dims:[: 1; 1; 3 :] ~f:(fun i ->
+        Bfloat16.of_float
+          (match i.:(2) with
+           | 0 -> 20.
+           | 1 -> 14.
+           | _ -> 19.))
+      |> Value.of_tensor
+    in
+    let ~value, ~gradient:(~probability, logits) =
+      Fox.jit ~result:`Host (Fox.grad_and_value (loss ~read_raw)) ~probability raw
+    in
+    let loss = Float.round_decimal (Value.to_float_exn value) ~decimal_digits:5 in
+    let pointer =
+      Tensor.get_exn Float32 (Value.to_tensor_exn probability) [: 0; 0 :]
+      |> Float32.to_float
+      |> Float.round_decimal ~decimal_digits:5
+    in
+    let logits = Value.to_tensor_exn logits in
+    let classifier =
+      List.init 3 ~f:(fun i ->
+        Tensor.get_exn Bfloat16 logits [: 0; 0; i :]
+        |> Bfloat16.to_float
+        |> Float.round_decimal ~decimal_digits:5)
+    in
+    print_s [%message (loss : float) (pointer : float) (classifier : float list)]
+  in
+  show ~read_raw:false;
+  [%expect
+    {| ((loss 0.79047) (pointer -0.56053) (classifier (-0.08496 0.16406 -0.0062))) |}];
+  show ~read_raw:true;
+  [%expect
+    {| ((loss 0.79047) (pointer -0.56053) (classifier (-0.08496 0.16406 -0.0062))) |}]
 ;;

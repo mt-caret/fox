@@ -32,9 +32,13 @@ val%fox bonus
 
 (** Combine the first target and the gate into one weighted loss. [online] has the same
     meaning as in [bonus]. Use only for first-order training. This holds the posterior
-    over the two predictions fixed during differentiation. *)
+    over the two predictions fixed during differentiation. With an adjusted denominator
+    pass [raw] to compute the posterior from the original Bfloat16 projection. Both the
+    primary target and the final gate must have zero log correction. Omit [raw] for
+    Float32 logits. *)
 val%fox joint_loss
   :  online:(bool[@static])
+  -> ?raw:(Value.t[@shape [ batch; time; classes ]])
   -> probability:(Value.t[@shape [ batch; time ]])
   -> labels:(Value.t[@shape [ batch; time; n ]])
   -> weights:(Value.t[@shape [ batch; time; n ]])
