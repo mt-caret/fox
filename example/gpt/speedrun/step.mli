@@ -68,6 +68,7 @@ module Batch : sig
       across all updates. Prediction weights depend on the optimizer update [step]. *)
   val stack
     :  step:int
+    -> copy_head:bool
     -> mtp_schedule_steps:int option
     -> vocabulary:int
     -> classes:int option

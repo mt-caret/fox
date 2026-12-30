@@ -16,7 +16,7 @@ let%fox loss (params : Model.t) : (Value.t[@shape []]) =
 ;;
 
 let%expect_test "the sampled bias gradient goes back to the original token IDs" =
-  let params = Model.create ~config ~seed:42 ~bias:true in
+  let params = Model.create ~copy_head:false ~config ~seed:42 ~bias:true in
   let classes = Tensor.indices [: 5; 0; 3; 2 :] |> Value.of_tensor in
   let targets = tokens [: 0; 0; 2; 1; 0; 0; 1; 0; 2; 2; 0; 1 :] in
   let%fox objective (params : Model.t) : (Value.t[@shape []]) =
@@ -50,7 +50,7 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
       |> Float.round_decimal ~decimal_digits:4
     in
     let { Model.matrices = { attention; narrow = _; up; down }
-        ; auxiliary = { embedding; head; gains; bias = _ }
+        ; auxiliary = { embedding; head; gains; bias = _; pointer = _ }
         }
       =
       gradient
@@ -66,7 +66,7 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
           ~head:(norm head : float)
           ~gains:(norm gains : float)]
   in
-  let init = Model.create ~config ~seed:109 ~bias:false in
+  let init = Model.create ~copy_head:false ~config ~seed:109 ~bias:false in
   show init;
   [%expect
     {|
@@ -129,7 +129,7 @@ let perturb params =
 let%expect_test "an eleven-block model with seven attention sublayers has no unused slots"
   =
   let gradient config =
-    let params = Model.create ~config ~seed:42 ~bias:true |> perturb in
+    let params = Model.create ~copy_head:false ~config ~seed:42 ~bias:true |> perturb in
     let%fox objective (params : Model.t) : (Value.t[@shape []]) =
       (Model.loss ~config [@fox]) params ~inputs ~targets
     in
@@ -185,8 +185,8 @@ let%expect_test "zero biases preserve features and all projections learn a bias"
   let tokens values = Tensor.of_list2_exn Int64 [ values ] |> Value.of_tensor in
   let inputs = tokens [ 1L; 2L; 5L; 2L; 17L; 11L; 24L; 30L ] in
   let targets = tokens [ 2L; 1L; 0L; 3L; 1L; 2L; 0L; 1L ] in
-  let params = Model.create ~config ~seed:42 ~bias:true in
-  let plain = Model.create ~config ~seed:42 ~bias:false in
+  let params = Model.create ~copy_head:false ~config ~seed:42 ~bias:true in
+  let plain = Model.create ~copy_head:false ~config ~seed:42 ~bias:false in
   let features = Fox.jit ~result:`Host (Model.features ~config) in
   let difference =
     let enabled = features params inputs in
@@ -237,7 +237,9 @@ let%expect_test "training keeps QKV packed around CUDA attention when the depth 
       }
     in
     let in_tree_def =
-      Model.create ~config ~seed:109 ~bias:true |> Model.tree_of_t |> Value_tree.to_def
+      Model.create ~copy_head:false ~config ~seed:109 ~bias:true
+      |> Model.tree_of_t
+      |> Value_tree.to_def
     in
     let%fox objective (params : Model.t) : (Value.t[@shape []]) =
       (Model.loss ~config [@fox]) params ~inputs ~targets

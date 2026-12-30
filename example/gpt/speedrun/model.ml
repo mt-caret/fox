@@ -199,6 +199,8 @@ module Auxiliary = struct
     { embedding : Value.t [@shape [ vocabulary; width ]]
     ; head : Value.t [@shape [ vocabulary; width ]]
     ; gains : Value.t [@shape [ norms; width ]]
+    ; pointer :
+        (Copy_head.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Copy_head))])
     ; bias : (Bias.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Bias))])
     }
   [@@deriving fox]
@@ -212,7 +214,7 @@ type t =
 
 let fill dims x = Tensor.Typed.F32.create ~dims (F32.unbox x) |> Value.of_typed_tensor
 
-let create ~(config : Config.t) ~seed ~bias =
+let create ~(config : Config.t) ~seed ~bias ~copy_head =
   Config.validate config;
   let { Config.width
       ; depth = _
@@ -228,6 +230,11 @@ let create ~(config : Config.t) ~seed ~bias =
       }
     =
     config
+  in
+  let pointer =
+    match copy_head with
+    | false -> None
+    | true -> Some (Copy_head.create ~width ~depth:config.depth ~seed)
   in
   let attention_layers = Config.wide_count config in
   let narrow_layers = Config.narrow_count config in
@@ -274,7 +281,7 @@ let create ~(config : Config.t) ~seed ~bias =
         }
   in
   { matrices = { attention; narrow; up; down }
-  ; auxiliary = { embedding; head; gains; bias }
+  ; auxiliary = { embedding; head; gains; bias; pointer }
   }
 ;;
 
@@ -493,7 +500,7 @@ let%fox features_and_peaks
   ~(config : (Config.t[@static]))
   ?(post_steps : (Value.t[@shape [ layers ]]) option)
   ({ matrices = { attention = projections; narrow; up; down }
-   ; auxiliary = { embedding; head = _; gains; bias }
+   ; auxiliary = { embedding; head = _; gains; bias; pointer = _ }
    } :
     t)
   (ids : (Value.t[@shape [ batch; time ]]))
@@ -750,6 +757,32 @@ let%fox loss_and_peaks
         ~targets:labels
         ~weights
         logits
+  in
+  let loss =
+    match params.auxiliary.pointer with
+    | None -> loss
+    | Some head ->
+      let observed =
+        match classes with
+        | None -> targets
+        | Some rows -> Value.gather rows ~dim:0 ~indices:targets
+      in
+      let probability =
+        (Copy_head.probability ~bf16:config.bf16 [@fox]) ~inputs ~observed head hidden
+      in
+      let bonus =
+        (Copy_head.bonus ~online:config.online_loss [@fox]) ~targets ~probability logits
+      in
+      let bonus =
+        match prediction with
+        | None -> bonus
+        | Some schedule ->
+          let primary =
+            Value.slice schedule ~dim:0 ~start:0 ~stop:1 |> Value.reshape ~dims:[::]
+          in
+          Value.mul bonus primary
+      in
+      Value.sub loss bonus
   in
   ~loss, ~peaks
 ;;

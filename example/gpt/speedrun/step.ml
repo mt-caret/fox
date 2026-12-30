@@ -10,6 +10,7 @@ module Betas = struct
 end
 
 module Adam = Fox_optim.Make_with_betas (Value) (Betas)
+module Pointer_adam = Fox_optim.Make_with_betas (Copy_head) (Betas)
 module Bias_adam = Fox_optim.Make_with_betas (Model.Bias) (Betas)
 
 module Candidate_schedule = struct
@@ -294,9 +295,10 @@ let%fox evaluate
   : (Value.t[@shape []])
   =
   let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
-  match config.online_loss with
-  | true -> (Model.loss ~config [@fox]) params ~inputs ~targets
-  | false ->
+  (* Only [Model.loss] includes the probability from the pointer. *)
+  match config.online_loss, params.auxiliary.pointer with
+  | true, _ | false, Some _ -> (Model.loss ~config [@fox]) params ~inputs ~targets
+  | false, None ->
     (Model.forward ~config [@fox]) params inputs |> (relative_loss [@fox]) ~targets
 ;;
 
@@ -339,6 +341,7 @@ module Batch = struct
 
   let stack
     ~step
+    ~copy_head
     ~mtp_schedule_steps
     ~vocabulary
     ~classes
@@ -357,13 +360,25 @@ module Batch = struct
         let slices =
           Iarray.init count ~f:(fun i ->
             let rows = Tensor.left_slice windows ~indices:[: i :] |> Value.of_tensor in
-            Candidate_set.create
-              ~vocabulary
-              ~classes
-              ~replica
-              ~replicas
-              ~step:(first_microbatch + i)
-              rows)
+            let draw ~vocabulary ~classes =
+              Candidate_set.create
+                ~vocabulary
+                ~classes
+                ~replica
+                ~replicas
+                ~step:(first_microbatch + i)
+                rows
+            in
+            match copy_head with
+            | false -> draw ~vocabulary ~classes
+            | true ->
+              let last = vocabulary - 1 in
+              let { Candidate_set.ids; targets } =
+                draw ~vocabulary:last ~classes:(classes - 1)
+              in
+              let gate = Tensor.indices [: last :] |> Value.of_tensor in
+              let ids = eval ~f:(fun () -> Value.concat [ ids; gate ] ~dim:0) in
+              { Candidate_set.ids; targets })
         in
         let stack f =
           Iarray.map slices ~f:(fun s -> Value.to_tensor_exn (f s))
@@ -573,9 +588,35 @@ let%fox auxiliary
       , ~second_bias:(Some second_moment) )
     | _ -> invalid_arg "Mismatched projection-bias state"
   in
-  ( ~params:{ embedding; head; gains; bias }
-  , ~first:{ embedding = em; head = hm; gains = gm; bias = first_bias }
-  , ~second:{ embedding = ev; head = hv; gains = gv; bias = second_bias } )
+  let ~pointer, ~first_pointer, ~second_pointer =
+    match params.pointer, first.pointer, second.pointer, gradients.pointer with
+    | None, None, None, None -> ~pointer:None, ~first_pointer:None, ~second_pointer:None
+    | Some params, Some first_moment, Some second_moment, Some gradients ->
+      let ~params, ~first_moment, ~second_moment =
+        (Pointer_adam.adamw ~weight_decay ~eps:1e-10 () [@fox])
+          ~learning_rate:(Value.scale schedule.rate head_lr)
+          ~corrections
+          ~gradients
+          (~params, ~first_moment, ~second_moment)
+      in
+      ( ~pointer:(Some params)
+      , ~first_pointer:(Some first_moment)
+      , ~second_pointer:(Some second_moment) )
+    | _ -> invalid_arg "Mismatched copy-head state"
+  in
+  ( ~params:{ embedding; head; gains; bias; pointer }
+  , ~first:{ embedding = em
+           ; head = hm
+           ; gains = gm
+           ; bias = first_bias
+           ; pointer = first_pointer
+           }
+  , ~second:{ embedding = ev
+            ; head = hv
+            ; gains = gv
+            ; bias = second_bias
+            ; pointer = second_pointer
+            } )
 ;;
 
 let%fox finish

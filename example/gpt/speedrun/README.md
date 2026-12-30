@@ -36,7 +36,8 @@ the next file. The second flag computes the validation loss in Float32 without
 rounding the bounded logits to Bfloat16. Both options leave the held-out
 tokens, model and optimizer unchanged. Training still uses the online loss.
 
-Float32 validation uses the target logit as the reference for each row.
+Without the copy head, Float32 validation uses the target logit as the
+reference for each row.
 The loss is `log(sum(exp(z - z_target)))`. Since the decoder bounds every
 score between −15 and 15, even the largest exponential fits in Float32.
 This saves a maximum reduction over the vocabulary. The summation order
@@ -356,3 +357,35 @@ stream. This tests a variant of ANVIL2 within the packed cuDNN interface,
 where Q, K and V share a head dimension. ANVIL2 retains 128-dimensional
 values in blocks 0, 2 and 5. Fox stores each geometry in its own bank and
 keeps the output projections in their optimizer orientation.
+
+## Reusing earlier tokens
+
+Add `-copy-head` to give the decoder two ways to predict the next token.
+It can generate the token directly or copy it from the visible part of
+the current row. The idea comes from the
+[copy language model experiment](https://github.com/KellerJordan/modded-nanogpt/pull/379).
+This version uses one attention head with the same head width as the
+decoder. It uses the existing softmax for the gate and has no additional
+sink. The pointer never crosses the GPT-2 document boundary token, 50,256.
+
+For example, an identifier may appear several times before the model
+has to predict it again. The pointer adds the attention probabilities of
+all matching occurrences, including the current input. Call this sum
+`C(y)` for token `y`. The final padding class of the classifier is reserved
+for copying. If its probability is `p(copy)`, the probability assigned to
+`y` is `p(y) + p(copy) C(y)`. The copy distribution sums to one because
+every query can see at least its own input. The true label enters only
+when scoring the resulting distribution.
+
+The sampler reserves the final slot for the copy gate and draws ordinary
+tokens for the rest. With multiple prediction horizons the mixture applies
+to the next token. Auxiliary predictions still use classifier scores.
+Validation uses all classes and the same pointer and context as training.
+The pointer materializes a square attention matrix per row, which can
+be expensive at long contexts. Compare time to a common validation loss.
+
+On the synthetic task, try
+
+```sh
+dune exec example/gpt/speedrun/train.exe -- -tiny -copy-head -context 40
+```
