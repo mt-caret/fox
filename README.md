@@ -382,7 +382,9 @@ packed input per local device. The result has the same outer structure.
 For equal-sized batches, average gradients across replicas before clipping
 and updating the replicated weights. [The regression example](example/data_parallel)
 runs on two CPU devices, two GPUs in one process, or one GPU per process
-with `openxla-run`.
+with `openxla-run`. [The nanoGPT trainer](example/gpt/nanogpt/README.md#train-on-several-gpus)
+also supports both GPU modes with local accumulation, global gradient averaging
+and one checkpoint shared by all workers.
 
 Use `Fox.Parallel.psum x` to sum corresponding elements across replicas or
 `Fox.Parallel.pmean x` to average floating-point values, for example a

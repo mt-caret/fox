@@ -27,9 +27,20 @@ val%fox objective
   -> (Value.t[@shape [ batch; window ]])
   -> (Value.t[@shape []])
 
-(** Compile a training step for a device-resident [initial] state. Each update consumes
-    the old state, returning its replacement and a scalar mean loss. [batch] draws one
-    fresh window tensor per microbatch, numbered from one across updates. Run all updates
+(** Evaluate without dropout. [batch] supplies one shard for each local replica, indexed
+    by its global number. The result is the mean loss across all replicas. *)
+val make_evaluate
+  :  client:Openxla.Client.t
+  -> config:Network.Config.t
+  -> bf16:bool
+  -> State.t iarray
+  -> batch:(replica:int -> Value.t)
+  -> Value.t
+
+(** Compile a training step for a device-resident copy of [initial] per local device. Each
+    update consumes the old states, returning their replacements and one global mean loss.
+    [batch] draws one fresh window tensor per replica per microbatch. Replica numbers are
+    global and start at zero. Microbatches count from one across updates. Run all updates
     inside [f] so the gradient buffers can be released promptly. *)
 val with_update
   :  ?transfers:Fox_jit.Transfers.t
@@ -39,8 +50,8 @@ val with_update
   -> bf16:bool
   -> microbatches:int
   -> seed:int
-  -> batch:(step:int -> Value.t)
-  -> initial:State.t
-  -> f:(update:(State.t -> step:int -> state:State.t * loss:Value.t) -> 'a)
+  -> batch:(step:int -> replica:int -> Value.t)
+  -> initial:State.t iarray
+  -> f:(update:(State.t iarray -> step:int -> state:State.t iarray * loss:Value.t) -> 'a)
   -> unit
   -> 'a

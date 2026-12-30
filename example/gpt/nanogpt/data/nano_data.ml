@@ -49,7 +49,7 @@ let tokens t = function
 
 let length t ~split = Bigstring.length (tokens t split) / 2
 
-let batch t ~split ~batch_size ~context ~seed ~step =
+let batch ?(replicas = 1) ?(replica = 0) t ~split ~batch_size ~context ~seed ~step =
   let n = length t ~split in
   if batch_size <= 0 || context <= 0 || context >= n
   then
@@ -60,6 +60,15 @@ let batch t ~split ~batch_size ~context ~seed ~step =
           (context : int)
           (split : [ `Train | `Validation ])
           ~available_tokens:(n : int)];
+  if replicas < 1 || replica < 0 || replica >= replicas || batch_size % replicas <> 0
+  then
+    raise_s
+      [%message
+        "Expected equal nonempty nanoGPT shards"
+          (batch_size : int)
+          (replicas : int)
+          (replica : int)];
+  let local_size = batch_size / replicas in
   let rng = Splittable_random.of_int seed in
   let rng =
     match split with
@@ -67,13 +76,16 @@ let batch t ~split ~batch_size ~context ~seed ~step =
     | `Validation -> Splittable_random.split rng
   in
   Splittable_random.perturb rng step;
-  let starts =
-    Iarray.init batch_size ~f:(fun _ ->
-      Splittable_random.int rng ~lo:0 ~hi:(n - context - 1))
-  in
+  (* Consume exactly the same draws as the unsharded sampler. Only the local windows need
+     to touch the token file. *)
+  let draw () = Splittable_random.int rng ~lo:0 ~hi:(n - context - 1) in
+  for _ = 1 to replica * local_size do
+    ignore (draw () : int)
+  done;
+  let starts = Iarray.init local_size ~f:(fun _ -> draw ()) in
   let data = tokens t split in
   let width = context + 1 in
-  Tensor.Typed.I64.init_flat ~dims:[: batch_size; width :] ~f:(fun i ->
+  Tensor.Typed.I64.init_flat ~dims:[: local_size; width :] ~f:(fun i ->
     let pos = starts.:(i / width) + (i % width) in
     let id = Bigstring.get_uint16_le data ~pos:(2 * pos) in
     if id > 50_256
@@ -87,6 +99,34 @@ let batch t ~split ~batch_size ~context ~seed ~step =
 
 module%test _ = struct
   open! Expect_test_helpers_core
+
+  let%expect_test "shards partition the original windows in order" =
+    let t = of_text "bacbacbacbacbacbacad" in
+    let sample ~replicas ~replica =
+      batch ~replicas ~replica t ~split:`Train ~batch_size:2 ~context:3 ~seed:7 ~step:0
+    in
+    print_s [%sexp (sample ~replicas:1 ~replica:0 : Value.t)];
+    [%expect
+      {|
+      (Tensor
+        ((0 2 1 0)
+         (2 1 0 2))
+        (dims (2 4))
+        (type_ Int64))
+      |}];
+    print_s [%sexp (sample ~replicas:2 ~replica:0 : Value.t)];
+    [%expect {| (Tensor ((0 2 1 0)) (dims (1 4)) (type_ Int64)) |}];
+    print_s [%sexp (sample ~replicas:2 ~replica:1 : Value.t)];
+    [%expect {| (Tensor ((2 1 0 2)) (dims (1 4)) (type_ Int64)) |}];
+    require_does_raise (fun () -> sample ~replicas:3 ~replica:0);
+    [%expect
+      {|
+      ("Expected equal nonempty nanoGPT shards"
+        (batch_size 2)
+        (replicas   3)
+        (replica    0))
+      |}]
+  ;;
 
   let%expect_test "the alphabet includes characters found only in validation" =
     let t = of_text "bacbacbacbacbacbacad" in
