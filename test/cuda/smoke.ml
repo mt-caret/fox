@@ -7,6 +7,37 @@ let check value ~expected =
   then raise_s [%message "CUDA result mismatch" (expected : Tensor.t) (actual : Tensor.t)]
 ;;
 
+let check_integer_sorts client =
+  let sample table =
+    Value.indices (Iarray.init 2048 ~f:(fun i -> table.:(i % Iarray.length table)))
+  in
+  let indices = sample [: 3; 1; 0; 2 :] in
+  List.iter [ false; true ] ~f:(fun descending ->
+    let check_order table =
+      let table = Option.map table ~f:Value.indices in
+      let%fox sort (keys : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+        let values =
+          match table with
+          | None -> keys
+          | Some table -> Value.gather table ~dim:0 ~indices:keys
+        in
+        Value.argsort values ~dim:0 ~descending
+      in
+      let compiled = Fox.jit ~client ~result:`Host sort in
+      fun keys ->
+        let expected = eval ~f:(fun () -> (sort [@fox]) keys) |> Value.to_tensor_exn in
+        check (compiled keys) ~expected
+    in
+    (* Repeated keys require stable ordering. Only the first table fits unsigned bytes. *)
+    List.iter
+      [ [: 0; 255; 255; 0 :]; [: 0; 256; 255; 0 :]; [: 0; -1; 255; 0 :] ]
+      ~f:(fun table -> check_order (Some table) indices);
+    (* A small first batch gives no guarantee about later inputs of the same shape. *)
+    let dynamic = check_order None in
+    dynamic indices;
+    dynamic (sample [: -1; 256; 0; 255 :]))
+;;
+
 let check_row_orders client =
   let%fox scatter
     ~(batched : (bool[@static]))
@@ -315,6 +346,7 @@ let () =
   Gelu.run client;
   Layer_norm.run client;
   Ragged.run client;
+  check_integer_sorts client;
   check_row_orders client;
   Online_loss.run client;
   check_collectives client;

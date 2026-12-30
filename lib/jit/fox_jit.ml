@@ -107,16 +107,50 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
         { Openxla.Computation.parameter; output }))
 ;;
 
-(* The same IDs may occur in a gather and its transpose. Check them once against the
-   smallest axis size, including on cache hits. *)
-let gather_index_bounds ~replicas (expr : Value.t Expr.t) =
+(* A limit [n] proves that every element lies in [0, n). Runtime inputs have no
+   static limit, even if the values on the first invocation happen to fit. *)
+let known_index_limits ~replicas ~literal =
   (* Argsort and argmax produce indices into their input axis. Even a one-element slice
      can contain any index from that original range. *)
   let limits = Hashtbl.create (module Expr.Var) in
+  let lookup (atom : Value.t Expr.Atom.t) =
+    match atom with
+    | Var var -> Hashtbl.find limits var
+    | Value v -> literal v
+  in
+  let record ~var (op : Value.t Expr.Atom.t Op.t) =
+    let limit =
+      match op with
+      | Axis_index -> Some replicas
+      | Argsort { value; dim; descending = _ } | Argmax { value; dim; keep_dims = _ } ->
+        let dims = Expr.Atom.dims value in
+        let axis = Op.normalize_dim dims dim |> ok_exn in
+        Some dims.:(axis)
+      | Slice { value; dim = _; start = _; stop = _ }
+      | Reshape { value; dims = _ }
+      | Broadcast { value; dims = _ }
+      | Permute { value; axes = _ }
+      | Transpose value
+      | Take_along_axis { value; indices = _; dim = _ }
+      | Gather { value; indices = _; dim = _ } -> lookup value
+      | Concat { values = first :: rest; dim = _ } ->
+        List.fold rest ~init:(lookup first) ~f:(fun n v ->
+          Option.map2 n (lookup v) ~f:Int.max)
+      | _ -> None
+    in
+    Option.iter limit ~f:(fun n -> Hashtbl.set limits ~key:var ~data:n)
+  in
+  ~lookup, ~record
+;;
+
+(* The same IDs may occur in a gather and its transpose. Check them once against the
+   smallest axis size, including on cache hits. *)
+let gather_index_bounds ~replicas (expr : Value.t Expr.t) =
+  let ~lookup, ~record = known_index_limits ~replicas ~literal:(Fn.const None) in
   let add bounds indices size =
     match (indices : Value.t Expr.Atom.t) with
     | Var var ->
-      (match Hashtbl.find limits var with
+      (match lookup indices with
        | Some limit when limit <= size -> bounds
        | _ ->
          Map.update bounds var ~f:(function
@@ -127,17 +161,7 @@ let gather_index_bounds ~replicas (expr : Value.t Expr.t) =
       bounds
   in
   List.fold expr.equations ~init:Expr.Var.Map.empty ~f:(fun bounds { op; var } ->
-    let record limit = Hashtbl.set limits ~key:var ~data:limit in
-    (match op with
-     | Axis_index -> record replicas
-     | Argsort { value; dim; descending = _ } | Argmax { value; dim; keep_dims = _ } ->
-       let dims = Expr.Atom.dims value in
-       let axis = Op.normalize_dim dims dim |> ok_exn in
-       record dims.:(axis)
-     | Slice { value = Var source; dim = _; start = _; stop = _ }
-     | Reshape { value = Var source; dims = _ } ->
-       Option.iter (Hashtbl.find limits source) ~f:record
-     | _ -> ());
+    record ~var op;
     match Op.index_bound op ~dims:Expr.Atom.dims with
     | Some (indices, size) -> add bounds indices size
     | None -> bounds)
@@ -366,16 +390,40 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
     |> Map.merge_disjoint_exn const_ops
   in
   let literals = ref Value.On_id.Map.empty in
+  (* XLA can use CUB's stable radix sort for byte keys paired with Int64 positions. Limit
+     this to long vectors, where the conversion pays for itself. *)
+  let sort_keys (op : Value.t Expr.Atom.t Op.t) =
+    match op with
+    | Argsort { value; dim = _; descending = _ } when cuda ->
+      (match Expr.Atom.shape value with
+       | { type_ = T Int64; dims = [: n :] } when n >= 1024 -> Some value
+       | _ -> None)
+    | _ -> None
+  in
+  let narrow_sorts =
+    cuda
+    && List.exists equations ~f:(fun { op; var = _ } -> Option.is_some (sort_keys op))
+  in
+  let ~lookup, ~record =
+    known_index_limits ~replicas ~literal:(fun value ->
+      Option.bind (Map.find !literals value) ~f:(fun (~literal:_, ~limit) -> limit))
+  in
   let read_atom (atom : Value.t Expr.Atom.t) ~env =
     match atom with
     | Var var -> Map.find_exn env var
     | Value value ->
       (match Map.find !literals value with
-       | Some literal -> literal
+       | Some (~literal, ~limit:_) -> literal
        | None ->
-         let tensor = Value.to_tensor_exn value in
+         (* The proof and XLA literal must use the same private snapshot, even when the
+            caller retains a mutable alias to an embedded tensor. *)
+         let snapshot, maximum =
+           if narrow_sorts then Runtime.snapshot_indices value else value, None
+         in
+         let tensor = Value.to_tensor_exn snapshot in
+         let limit = Option.map maximum ~f:Int.succ in
          let literal = constant builder tensor, Tensor.shape tensor in
-         literals := Map.add_exn !literals ~key:value ~data:literal;
+         literals := Map.add_exn !literals ~key:value ~data:(~literal, ~limit);
          literal)
   in
   let reduction_axes shape = function
@@ -495,7 +543,9 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
           Hash_set.mem permutations indices
         | _ -> false
       in
+      let original = op in
       let op = Op.map op ~f:(read_operand ~env var) in
+      if narrow_sorts then record ~var original;
       let xla_op =
         match op with
         | Axis_index ->
@@ -553,7 +603,12 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
            | `Matmul_transposed -> R.matmul_transposed partition ~lhs ~rhs
            | `Outer_sum -> R.outer_sum partition ~lhs ~rhs)
         | Argsort { value = value, _; dim; descending } ->
-          Openxla.Op.argsort value ~axis:dim ~descending
+          let keys =
+            match Option.bind (sort_keys original) ~f:lookup with
+            | Some limit when limit <= 256 -> Openxla.Op.convert value U8
+            | _ -> value
+          in
+          Openxla.Op.argsort keys ~axis:dim ~descending
         | Cast ((value, _), type_) -> Openxla.Op.convert value (element_type type_)
         | Argmax { value; dim; keep_dims } -> xla_argmax builder value ~dim ~keep_dims
         | Take_along_axis { value = value, shape; dim; indices } ->
