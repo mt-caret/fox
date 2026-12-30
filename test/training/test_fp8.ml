@@ -119,3 +119,75 @@ let%expect_test "scales must be invertible in Float32" =
      "Fox_nn.fp8_linear: weight_scale and its reciprocal must be positive finite Float32 values")
     |}]
 ;;
+
+let compressed = Fox_nn.fp8_linear ~input_scale:8. ~weight_scale:16. ~gradient_scale:8. ()
+
+let%expect_test "round the product cotangent, preserving the full bias contribution" =
+  let%fox objective
+    ~(weight : (Value.t[@shape [ 2; 1 ]]))
+    ~(bias : (Value.t[@shape [ 1 ]]))
+    (x : (Value.t[@shape [ 1; 2; 2 ]]))
+    : (Value.t[@shape []])
+    =
+    let y = (compressed [@fox]) ~weight ~bias x in
+    Value.scale (Value.sum y) 1.0625
+  in
+  let show (~weight:dw, ~bias:db, dx) =
+    let tensor = Value.to_tensor_exn in
+    print_s
+      [%message
+        ""
+          ~dw:(tensor dw : Tensor.t)
+          ~db:(tensor db : Tensor.t)
+          ~dx:(tensor dx : Tensor.t)]
+  in
+  show (eval ~f:(fun () -> (Fox.grad objective [@fox]) ~weight ~bias features));
+  [%expect
+    {|
+    ((dw (
+       (1)
+       (-1.25)))
+     (db (2.125))
+     (dx ((
+       (1.25 -1)
+       (1.25 -1)))))
+    |}];
+  show (Fox.jit ~result:`Host (Fox.grad (Fox.remat objective)) ~weight ~bias features);
+  [%expect
+    {|
+    ((dw (
+       (1)
+       (-1.25)))
+     (db (2.125))
+     (dx ((
+       (1.25 -1)
+       (1.25 -1)))))
+    |}]
+;;
+
+let%expect_test "compressed reverse products reject forward and higher derivatives" =
+  let%fox objective (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let x = Value.reshape x ~dims:[: 1; 1 :] in
+    Value.sum ((compressed [@fox]) ?bias:None ~weight:x x)
+  in
+  let x = bf16 ~dims:[::] [ 1.0625 ] in
+  require_does_raise (fun () ->
+    eval ~f:(fun () -> (Fox.jvp objective [@fox]) x ~tangents:x));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox_nn.fp8_linear: gradient_scale supports only first-order reverse mode. Omit gradient_scale for forward or higher derivatives.")
+    |}];
+  require_does_raise (fun () -> Fox.jit ~result:`Host (Fox.jvp objective) x ~tangents:x);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox_nn.fp8_linear: gradient_scale supports only first-order reverse mode. Omit gradient_scale for forward or higher derivatives.")
+    |}];
+  require_does_raise (fun () -> Fox.jit ~result:`Host (Fox.grad (Fox.grad objective)) x);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox_nn.fp8_linear: gradient_scale supports only first-order reverse mode. Omit gradient_scale for forward or higher derivatives.")
+    |}]
+;;

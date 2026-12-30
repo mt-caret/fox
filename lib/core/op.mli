@@ -47,6 +47,10 @@ type 'value t =
       { value : 'value
       ; replicas : int
       }
+  | Fp8_pullback of
+      { value : 'value
+      ; scale : float
+      }
   | Online_log_softmax of 'value
   | Fused_attention of
       { qkv : 'value

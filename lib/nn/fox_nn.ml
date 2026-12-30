@@ -36,11 +36,7 @@ let%fox linear
 ;;
 
 let check_fp8_scale ~name scale =
-  let valid x =
-    let x = Float32.of_float x in
-    Float32.is_finite x && Float32.(x > 0.s)
-  in
-  if not (valid scale && valid (1. /. scale))
+  if not (Operators_intf.Fp8.valid_scale scale)
   then
     invalid_arg
       (sprintf
@@ -56,17 +52,14 @@ let%fox fp8_operand ~(scale : (float[@static])) (x : (Value.t[@shape dims]))
    | _ -> invalid_arg "Fox_nn.fp8_linear: expected Bfloat16 input and weight");
   Fox_effect.Private.custom_jvp
     x
-    ~primal:(fun x ->
-      (* XLA recognizes the Float32 inverse scale followed by a Bfloat16 cast as
-         dequantization. A cast between the rounding and the scale prevents fusion. *)
-      let rounded = Value.round_e4m3fn (Value.scale (Value.cast x Float32) scale) in
-      Value.cast (Value.scale rounded (1. /. scale)) Bfloat16)
+    ~primal:(fun x -> Value.For_backend.scaled_e4m3fn x ~factor:scale)
     ~tangent:(fun ~input:_ ~primal:_ dx -> dx)
 ;;
 
 let%fox fp8_linear
   ~(input_scale : (float[@static]))
   ~(weight_scale : (float[@static]))
+  ?(gradient_scale : (float option[@static]))
   ?(precision : (Matmul_precision.t[@static]) = `Highest)
   (() : (unit[@static]))
   ?(bias : (Value.t[@shape [ outputs ]]) option)
@@ -78,7 +71,21 @@ let%fox fp8_linear
   check_fp8_scale ~name:"weight_scale" weight_scale;
   let x = (fp8_operand ~scale:input_scale [@fox]) x in
   let weight = (fp8_operand ~scale:weight_scale [@fox]) weight in
-  (linear ~precision () [@fox]) ?bias ~weight x
+  let y = (linear ~precision () [@fox]) ?bias:None ~weight x in
+  let y =
+    match gradient_scale with
+    | None -> y
+    | Some scale ->
+      check_fp8_scale ~name:"gradient_scale" scale;
+      (* Use the identity in an ordinary evaluation. Inside a derivative, its own
+         derivative must reject nesting before we record any pullback equations. *)
+      let reject ~input:_ ~primal:_ _ = Operators_intf.Fp8.unsupported () in
+      let primal = Fox_effect.Private.custom_jvp ~primal:Fn.id ~tangent:reject in
+      let tangent ~input:_ ~primal:_ dy = Value.For_backend.fp8_pullback dy ~scale in
+      Fox_effect.Private.forward_jvp { primal; tangent } y |> Option.value ~default:y
+  in
+  (* Keep the bias outside the rounded pullback. *)
+  affine y bias ~f:Value.add
 ;;
 
 let%fox embedding

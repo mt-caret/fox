@@ -128,6 +128,7 @@ module Eval = struct
     | All_gather { value; replicas = _ } | Psum_scatter { value; replicas = _ } ->
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
       Tt.reshape value ~shape:(Iarray.to_list out.dims)
+    | Fp8_pullback _ -> Operators_intf.Fp8.unsupported ()
     | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
     | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
     | Fused_layer_norm { kind; input = _; weight = _; eps = _; pass = _ } ->

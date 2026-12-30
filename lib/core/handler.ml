@@ -465,6 +465,16 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
               ~ct_env
               var
               (transpose_matmul ~precision ~side:`Right var (materialize v) cotangent)
+          | Fp8_pullback { value = Var var; scale } ->
+            (* The approximation belongs to the backward computation only. There is no
+               linear JVP whose transpose rounds its incoming cotangent. *)
+            let rounded =
+              Fox_effect.Private.custom_jvp
+                cotangent
+                ~primal:(fun dy -> Value.For_backend.scaled_e4m3fn dy ~factor:scale)
+                ~tangent:(fun ~input:_ ~primal:_ _ -> Operators_intf.Fp8.unsupported ())
+            in
+            accum_gradient ~ct_env var rounded
           (* Both replica reductions have symmetric matrices. Their adjoints communicate
              the incoming cotangents across the same replicas. *)
           | Psum (Var var) -> accum_gradient ~ct_env var (Value.Parallel.psum cotangent)
@@ -556,6 +566,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
           | Pmean _
           | All_gather _
           | Psum_scatter _
+          | Fp8_pullback _
           | Online_log_softmax _
           | Fused_attention _
           | Fused_layer_norm _

@@ -158,6 +158,7 @@ let handle t ~f =
         Option.map value.tangent ~f:Value.Parallel.all_gather
       | Psum_scatter { value; replicas = _ } ->
         Option.map value.tangent ~f:Value.Parallel.psum_scatter
+      | Fp8_pullback _ -> Operators_intf.Fp8.unsupported ()
       | Online_log_softmax input ->
         Option.map input.tangent ~f:(fun dx ->
           let dx = Value.cast dx Float32 in

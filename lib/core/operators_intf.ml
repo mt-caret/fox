@@ -37,6 +37,22 @@ module Layer_norm = struct
   ;;
 end
 
+module Fp8 = struct
+  let valid_scale scale =
+    let valid x =
+      let x = Float32.of_float x in
+      Float32.is_finite x && Float32.(x > 0.s)
+    in
+    valid scale && valid (1. /. scale)
+  ;;
+
+  let unsupported () =
+    invalid_arg
+      "Fox_nn.fp8_linear: gradient_scale supports only first-order reverse mode. Omit \
+       gradient_scale for forward or higher derivatives."
+  ;;
+end
+
 module type S = sig
   type t
 
@@ -82,6 +98,11 @@ module type S = sig
 
   (** Backend-specific primitives used by higher-level layers and transformations. *)
   module For_backend : sig
+    val scaled_e4m3fn : t -> factor:float -> t
+
+    (** A marker in a linearized program. Only the transpose interprets this request. *)
+    val fp8_pullback : t -> scale:float -> t
+
     val online_log_softmax : t -> t
 
     val fused_attention
