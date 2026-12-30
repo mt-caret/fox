@@ -99,6 +99,23 @@ let length t ~split =
   ((last * Bigstring.length shards.:(0)) + Bigstring.length shards.:(last)) / 2
 ;;
 
+let training_shard t ~targets_per_update ~update =
+  if targets_per_update <= 0 || update < 0
+  then
+    raise_s [%message "Invalid training update" (targets_per_update : int) (update : int)];
+  let rec find i remaining =
+    if i >= Iarray.length t.train
+    then raise_s [%message "Too few training shards for whole updates" (update : int)];
+    let data = t.train.:(i) in
+    (* Upstream advances to the next file when pos + targets + 1 >= length. *)
+    let available = Int.max 0 ((Bigstring.length data / 2) - 2) / targets_per_update in
+    if remaining < available
+    then { t with train = [: data :] }, remaining
+    else find (i + 1) (remaining - available)
+  in
+  find 0 update
+;;
+
 let batch
   ?(sequential = false)
   ?(replicas = 1)
@@ -242,6 +259,17 @@ module%test _ = struct
       |}];
     show `Validation ~batch_size:1;
     [%expect {| ((11 12 13 14)) |}];
+    let first_window update =
+      let data, step = training_shard t ~targets_per_update:2 ~update in
+      batch ~sequential:true data ~split:`Train ~batch_size:1 ~context:2 ~seed:0 ~step
+      |> Value.to_tensor_exn
+    in
+    print_s [%sexp (first_window 0 : Tensor.t)];
+    [%expect {| ((1 2 3)) |}];
+    print_s [%sexp (first_window 1 : Tensor.t)];
+    [%expect {| ((5 6 7)) |}];
+    require_does_raise (fun () -> first_window 2);
+    [%expect {| ("Too few training shards for whole updates" (update 2)) |}];
     require_does_raise (fun () -> payload ~index:2 (Bigstring.create 14));
     [%expect
       {|
