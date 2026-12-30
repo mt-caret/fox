@@ -23,6 +23,7 @@ let run
   ~fp8_head
   ~fp8_mlp
   ~fp8_dscale
+  ~fp8_updates
   ~unbounded_down
   ~optimizer:optimizer_name
   ~record_rates
@@ -101,11 +102,17 @@ let run
   then invalid_arg "-fp8-dscale requires -fp8-mlp full";
   if not (Operators_intf.Fp8.valid_scale (gradient_scale *. local_tokens))
   then invalid_arg "Expected a finite positive MLP gradient scale";
-  let config =
-    if Option.is_some fp8_head || Option.is_some fp8_mlp
-    then { config with bf16 = true }
-    else config
+  let use_fp8 = Option.is_some fp8_head || Option.is_some fp8_mlp in
+  let fp8_updates =
+    match fp8_updates with
+    | None -> if use_fp8 then schedule_steps else 0
+    | Some _ when not use_fp8 -> invalid_arg "-fp8-updates requires -fp8-head or -fp8-mlp"
+    | Some n ->
+      if n < 0 || n > schedule_steps
+      then invalid_arg "-fp8-updates is outside the schedule";
+      n
   in
+  let config = if use_fp8 then { config with bf16 = true } else config in
   let training =
     { config with
       fp8_head = precision fp8_head ~scale:256.
@@ -161,7 +168,7 @@ let run
   printf
     "speedrun batch=%d accumulation=%d replicas=%d tokens_per_update=%d eval_tokens=%d \
      steps=%d seed=%d optimizer=%s record_rates=%b bias=%b fp8_head=%s fp8_mlp=%s \
-     dscale=%g unbounded_down=%b\n\
+     dscale=%g unbounded_down=%b fp8_updates=%d\n\
      %!"
     batch
     count
@@ -176,7 +183,8 @@ let run
     (Option.value fp8_head ~default:"off")
     (Option.value fp8_mlp ~default:"off")
     gradient_scale
-    unbounded_down;
+    unbounded_down
+    fp8_updates;
   let state =
     let params = Model.create ~config ~seed ~bias in
     let init = Fox.pmap ~client (State.create ~optimizer) in
@@ -185,14 +193,18 @@ let run
   (* Nano_data checks every token while decoding it. The tiny counter wraps at the
      vocabulary size. *)
   let evaluate = Fox.pmap ~client ~check_indices:false (Step.evaluate ~config) in
-  let accumulate =
+  let make_accumulator config =
     Fox.pmap_scan
       ~client
       ~check_indices:false
       ~dispatch:`Async
       ~donate:State.leaves
-      (Step.accumulate ~config:training ~count)
+      (Step.accumulate ~config ~count)
   in
+  (* Retain one accumulation graph. The new graph consumes the existing state, including
+     the optimizer moments, through the same donation interface. *)
+  let initial = if fp8_updates = 0 then config else training in
+  let accumulate = ref (make_accumulator initial) in
   let finish =
     Fox.pmap
       ~client
@@ -239,7 +251,9 @@ let run
             in
             ~init, ~inputs)
         in
-        let accumulated = accumulate inputs in
+        if fp8_updates > 0 && step - 1 = fp8_updates
+        then accumulate := make_accumulator config;
+        let accumulated = !accumulate inputs in
         let updated =
           Iarray.map accumulated ~f:(fun (~carry, ~outputs:()) -> carry, schedule)
           |> finish
@@ -286,6 +300,13 @@ let command =
          "-fp8-mlp"
          (optional string)
          ~doc:"MODE ste or full for the feed-forward projections"
+     and fp8_updates =
+       flag
+         "-fp8-updates"
+         (optional int)
+         ~doc:
+           "N Use the selected FP8 projections for updates 1 through N, then return to \
+            Bfloat16"
      and unbounded_down =
        flag
          "-fp8-unbounded-down"
@@ -332,6 +353,7 @@ let command =
          ~fp8_head
          ~fp8_mlp
          ~fp8_dscale
+         ~fp8_updates
          ~unbounded_down
          ~optimizer
          ~record_rates
