@@ -117,6 +117,7 @@ struct Builder {
   explicit Builder(const char* name) : value(name) {}
   xla::XlaBuilder value;
   bool built = false;
+  bool uses_ragged_dot = false;
   int required_replicas = 0;
   int64_t parameter_count = 0;
   int64_t max_parameter = -1;
@@ -124,11 +125,13 @@ struct Builder {
 using BuilderRef = std::shared_ptr<Builder>;
 struct Op { BuilderRef builder; xla::XlaOp value; };
 struct Computation {
-  Computation(xla::XlaComputation c, std::vector<ox_alias> a, int replicas)
-      : value(std::move(c)), aliases(std::move(a)), required_replicas(replicas) {}
+  Computation(xla::XlaComputation c, std::vector<ox_alias> a, int replicas, bool ragged)
+      : value(std::move(c)), aliases(std::move(a)), required_replicas(replicas),
+        uses_ragged_dot(ragged) {}
   xla::XlaComputation value;
   const std::vector<ox_alias> aliases;
   const int required_replicas;
+  const bool uses_ragged_dot;
   std::mutex mutex;
   std::string hlo;
 };
@@ -386,6 +389,13 @@ int ClientInfo(void* client, char* platform, char* device, size_t size) {
     return absl::OkStatus();
   });
 }
+const std::string* CudaCapability(xla::PjRtDevice* device) {
+  const auto& attributes = device->Attributes();
+  auto it = attributes.find("compute_capability");
+  if (it == attributes.end()) return nullptr;
+  return std::get_if<std::string>(&it->second);
+}
+
 // Return a common CUDA capability only when every device in the global
 // topology reports the same value. All ranks must make the same decision.
 int ClientCudaCapability(void* client, char* out, size_t size) {
@@ -397,10 +407,7 @@ int ClientCudaCapability(void* client, char* out, size_t size) {
     if (platform != "cuda" && platform != "CUDA") return absl::OkStatus();
     const std::string* common = nullptr;
     for (auto* device : c->value->devices()) {
-      const auto& attributes = device->Attributes();
-      auto it = attributes.find("compute_capability");
-      if (it == attributes.end()) return absl::OkStatus();
-      const auto* cc = std::get_if<std::string>(&it->second);
+      const auto* cc = CudaCapability(device);
       if (!cc || (common && *common != *cc)) return absl::OkStatus();
       common = cc;
     }
@@ -738,6 +745,37 @@ int Nvfp4Dot(void* lhs, void* rhs, void* lhs_scales, void* rhs_scales,
                                 Narrow(sb.value, xla::F8E4M3FN), alpha.value},
                                shape);
     return SaveOp(a.builder, dot, out);
+  });
+}
+
+int RaggedDot(int mode, void* sizes, void* lhs, void* rhs, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& a = *static_cast<Op*>(lhs);
+    auto& b = *static_cast<Op*>(rhs);
+    auto& groups = *static_cast<Op*>(sizes);
+    if (a.builder != b.builder || a.builder != groups.builder)
+      return Invalid("Ragged dot operands belong to different builders");
+    CHECK_STATUS(Active(a.builder));
+    xla::RaggedDotDimensionNumbers dims;
+    dims.add_lhs_ragged_dimensions(0);
+    auto* dot = dims.mutable_dot_dimension_numbers();
+    switch (mode) {
+      case OX_GROUPED_MATMUL:
+      case OX_GROUPED_MATMUL_TRANSPOSED:
+        // The leading dimension of rhs chooses a matrix for a run of rows.
+        dims.add_rhs_group_dimensions(0);
+        dot->add_lhs_contracting_dimensions(1);
+        dot->add_rhs_contracting_dimensions(mode == OX_GROUPED_MATMUL ? 1 : 2);
+        break;
+      case OX_GROUPED_OUTER_SUM:
+        // Contract within each run, retaining one result matrix per group.
+        dot->add_lhs_contracting_dimensions(0);
+        dot->add_rhs_contracting_dimensions(0);
+        break;
+      default: return Invalid("Unknown ragged dot mode");
+    }
+    a.builder->uses_ragged_dot = true;
+    return SaveOp(a.builder, xla::RaggedDot(a.value, b.value, groups.value, dims), out);
   });
 }
 
@@ -1090,7 +1128,8 @@ int ComputationBuild(void* const* roots, int count, int tuple,
     }
     TRY(computation, b->value.Build(root));
     b->built = true;
-    *out = new Computation(std::move(computation), std::move(checked), b->required_replicas);
+    *out = new Computation(std::move(computation), std::move(checked),
+                           b->required_replicas, b->uses_ragged_dot);
     return absl::OkStatus();
   });
 }
@@ -1128,6 +1167,7 @@ absl::StatusOr<Wrapped> Wrap(const BuilderRef& builder, const char* name,
   for (int i = 0; i < branch.count; ++i) args.push_back(xla::GetTupleElement(tuple, i));
   TRY(callee, wrapper.Build(xla::Call(&wrapper, computation->value, args)));
   CHECK_STATUS(RequireReplicas(builder, computation->required_replicas));
+  builder->uses_ragged_dot |= computation->uses_ragged_dot;
   return Wrapped{std::move(callee), std::move(input), shape.result(), std::move(operands)};
 }
 
@@ -1364,6 +1404,21 @@ int Compile(void* client, void* computation, int replicated, void** out) {
     const auto* program = static_cast<Computation*>(computation);
     TRY(shape, program->value.GetProgramShape());
     xla::CompileOptions options;
+    // cuDNN handles only some ragged products. In particular the weight
+    // gradient would expand to a dense [groups, rows, width] intermediate
+    // on our CUDA toolchain. Allow Triton for these programs alone.
+    if (program->uses_ragged_dot) {
+      auto platform = c->value->platform_name();
+      if (platform != "cuda" && platform != "CUDA")
+        return Invalid("Ragged dot requires CUDA");
+      for (auto* device : c->value->devices()) {
+        const auto* cc = CudaCapability(device);
+        int major = 0;
+        if (!cc || std::sscanf(cc->c_str(), "%d", &major) != 1 || major < 8)
+          return Invalid("Ragged dot requires compute capability 8.0 or newer");
+      }
+      options.env_option_overrides.emplace_back("xla_gpu_experimental_triton_ragged_dot", true);
+    }
     const int local = replicated ? c->value->addressable_device_count() : 1;
     const int total = replicated ? c->value->device_count() : 1;
     if (program->required_replicas && program->required_replicas != total)
@@ -1523,7 +1578,7 @@ const ox_api api = {
     Broadcast, Reduce, Convert, Bitcast, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
     WhileLoop, TupleSize, Conditional, DynamicUpdateSlice, CudnnAttention, TritonCall,
-    Nvfp4Dot};
+    Nvfp4Dot, RaggedDot};
 }  // namespace
 
 extern "C" const ox_api* ocaml_openxla_get_api(int version) {

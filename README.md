@@ -14,6 +14,11 @@ bfloat16 matrices or vectors and keeps the result in float32.
 It supports predicates, signed and unsigned 8- and 16-bit integers, signed
 32- and 64-bit integers, float16, bfloat16, float32, and float64.
 
+Experimental [ragged matrix products](test/ragged.ml) operate on consecutive
+runs of rows with a different weight matrix per run. The forward and both
+backward products support float32 and bfloat16. They require CUDA compute
+capability 8.0 or later. XLA can use cuDNN or Triton for these operations.
+
 `Op.nvfp4_dot` builds a CUDA product between rows of two matrices, with
 one E4M3 scale per 16 E2M1 values. Pass ordinary float32 arrays for the
 values and scales. XLA selects the native cuDNN path on supported Blackwell

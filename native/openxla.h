@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 20
+#define OX_ABI_VERSION 21
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -26,6 +26,7 @@ static inline int ox_width(int dtype) {
   }
 }
 enum ox_precision { OX_DEFAULT, OX_HIGH, OX_HIGHEST };
+enum ox_ragged_dot { OX_GROUPED_MATMUL, OX_GROUPED_MATMUL_TRANSPOSED, OX_GROUPED_OUTER_SUM };
 enum ox_binary {
   OX_ADD, OX_SUB, OX_MUL, OX_DIV, OX_MIN, OX_MAX,
   OX_EQ, OX_NE, OX_LT, OX_LE, OX_GT, OX_GE, OX_AND, OX_OR, OX_XOR, OX_POW
@@ -130,6 +131,7 @@ typedef struct {
                      const ox_alias *aliases, int alias_count, void **out);
   int (*nvfp4_dot)(void *lhs, void *rhs, void *lhs_scales, void *rhs_scales,
                    void *scale, void **out);
+  int (*ragged_dot)(int mode, void *sizes, void *lhs, void *rhs, void **out);
 } ox_api;
 
 #ifdef __cplusplus
