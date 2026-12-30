@@ -449,7 +449,13 @@ module Op = struct
     Stdlib.Buffer.contents out
   ;;
 
+  type alias = Raw.alias =
+    { parameter : int
+    ; output : int
+    }
+
   let unsafe_triton_call
+    ?(aliases @ local = [::])
     ~name
     ~ir
     ~grid:(~x, ~y, ~z)
@@ -491,7 +497,7 @@ module Op = struct
       Iarray.map results ~f:(fun shape ->
         Element_type.to_int (Shape.element_type shape), Shape.dims_iarray shape)
     in
-    Raw.triton_call config operands outputs
+    Raw.triton_call config operands outputs aliases
   ;;
 
   let optimization_barrier = Raw.unary 15
@@ -923,7 +929,7 @@ end
 module Computation = struct
   type t = Raw.computation
 
-  type alias = Raw.alias =
+  type alias = Op.alias =
     { parameter : int
     ; output : int
     }

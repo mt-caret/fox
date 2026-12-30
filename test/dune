@@ -104,7 +104,7 @@
 
 (library
  (name replicas)
- (modules replicas distributed)
+ (modules replicas distributed triton)
  (inline_tests
   (enabled_if
    (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))

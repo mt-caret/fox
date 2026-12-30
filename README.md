@@ -15,8 +15,11 @@ It supports predicates, signed and unsigned 8- and 16-bit integers, signed
 
 The experimental [`Op.unsafe_triton_call`](lib/openxla.mli) stages trusted
 Triton IR for XLA to compile on CUDA. See the [two-output example](test/bindings.ml)
-for the pointer order and launch configuration. The caller is responsible
-for all device memory accesses.
+for the pointer order and launch configuration. Kernels that safely overwrite
+an input can pair it with a result using `~aliases`. XLA can reuse a temporary
+buffer or copy an input that still has other users. The caller is responsible
+for all device memory accesses and synchronization within the kernel.
+Reusing a caller's input also requires [buffer donation](docs/building.md#buffer-donation).
 
 ## Build
 

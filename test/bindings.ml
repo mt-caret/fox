@@ -69,18 +69,25 @@ module {
 |}
 ;;
 
-let triton_program () =
+let triton_program ?(aliases @ local = [::]) () =
   let shape = Shape.create_iarray F32 [: 3 :] in
   let x = Op.parameter (Builder.create "triton") ~index:0 shape in
-  let call ?(grid_x = 3) ?(num_warps = 1) ?(ir = triton_ir) (inputs @ local) =
+  let call
+    ?(aliases @ local = [::])
+    ?(grid_x = 3)
+    ?(num_warps = 1)
+    ?(ir = triton_ir)
+    (inputs @ local)
+    =
     Op.unsafe_triton_call
+      ~aliases
       ~name:"pair"
       ~ir
       ~grid:(~x:grid_x, ~y:1, ~z:1)
       ~num_warps
       ~num_stages:1
       ~results:[: shape; shape :]
-      inputs
+      inputs [@nontail]
   in
   expect_error (fun () -> ignore (call ~grid_x:0 [: x :]));
   expect_error (fun () -> ignore (call ~num_warps:3 [: x :]));
@@ -88,16 +95,24 @@ let triton_program () =
   expect_error (fun () -> ignore (call [::]));
   let other = Op.parameter (Builder.create "other") ~index:0 shape in
   expect_error (fun () -> ignore (call [: x; other :]));
-  let results = call (stack_ [: x :]) in
-  Computation.tuple_iarray results
+  let results = call ~aliases (stack_ [: x :]) in
+  (* A live input must keep its original contents even when the kernel overwrites its
+     private copy. Each program loads its own element before either store. *)
+  Computation.tuple_iarray [: results.:(0); results.:(1); x :]
 ;;
 
 let triton_run client =
-  let executable = Executable.compile client (triton_program ()) in
   let input = Buffer.of_bigarray client (f32 [| -1.; 2.; 3. |]) in
-  let result = Executable.run executable [| input |] in
-  check32 result.(0) [| -2.; 4.; 6. |];
-  check32 result.(1) [| 1.; 4.; 9. |]
+  let run (aliases @ local) =
+    let executable = Executable.compile client (triton_program ~aliases ()) in
+    let result = Executable.run executable [| input |] in
+    check32 result.(0) [| -2.; 4.; 6. |];
+    check32 result.(1) [| 1.; 4.; 9. |];
+    check32 result.(2) [| -1.; 2.; 3. |];
+    check32 input [| -1.; 2.; 3. |]
+  in
+  run [::];
+  run (stack_ [: { Op.parameter = 0; output = 1 } :]) [@nontail]
 ;;
 
 let add_program client =

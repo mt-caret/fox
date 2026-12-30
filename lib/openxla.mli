@@ -387,18 +387,35 @@ module Op : sig
       same builder. Empty input returns an empty array. *)
   val optimization_barrier_many : t iarray @ local -> t iarray
 
+  (** A pair of zero-based input and output indices. [Computation.alias] uses the same
+      type. *)
+  type alias =
+    { parameter : int
+    ; output : int
+    }
+
   (** [unsafe_triton_call ~name ~ir ... operands] stages a pure CUDA kernel compiled by
       XLA from Triton IR. No Python or Triton installation is needed at runtime. [ir] must
       define the public [tt.func] named [name]. It receives one pointer per operand
       followed by one per result in the given order. All tensors are dense and row-major.
       At least one input and one output are required.
 
+      Each [aliases] entry requires the indicated input and result to share storage during
+      the call. Each index may appear once, and paired shapes and element types must
+      match. XLA may copy a live input before the call. Donating an input to the whole
+      computation requires separate permission at execution time. Aliases default to the
+      empty array.
+
       Use only trusted source. The caller must ensure that pointer types, dimensions and
-      grid agree, that every output is fully initialized, and that the kernel never writes
-      inputs or accesses memory outside these tensors. A mistake can corrupt device
-      memory. TTIR and this experimental custom call depend on the pinned XLA revision. *)
+      grid agree, that every output is fully initialized, and that the kernel writes only
+      through result pointers and stays within bounds. When using aliases, finish reading
+      each input element before any thread overwrites it, including through repeated
+      operands. Different thread blocks cannot synchronize through a block barrier. A
+      mistake can corrupt device memory. TTIR and this experimental custom call depend on
+      the pinned XLA revision. *)
   val unsafe_triton_call
-    :  name:string
+    :  ?aliases:alias iarray @ local
+    -> name:string
     -> ir:string
     -> grid:(x:int * y:int * z:int)
     -> num_warps:int
@@ -549,7 +566,7 @@ module Computation : sig @@ portable
   (** A possible input/output alias. Indices start at zero. Each index can appear once,
       and paired arrays must have identical types and dimensions. [build] has one output
       at index zero. *)
-  type alias =
+  type alias = Op.alias =
     { parameter : int
     ; output : int
     }
