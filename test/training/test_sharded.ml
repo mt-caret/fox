@@ -156,6 +156,35 @@ let%expect_test "save a three-way state and reload with two replicas" =
     |}]
 ;;
 
+let%expect_test "check checkpoint shard placement before downloading any moments" =
+  let first_moment = params ~matrix:[ 1.; 2.; 3.; 4.; 5. ] ~bias:6. in
+  let ~params, ~second_moment, .. = initial in
+  let state = ~params, ~first_moment, ~second_moment in
+  let transfers = Fox_jit.Transfers.create () in
+  let shards =
+    Fox_jit.device_put_sharded (module State) ~client ~transfers (fun ~replica ->
+      Adam.Sharded.of_state state ~replica ~replicas:3)
+  in
+  require_does_raise (fun () -> collect [: shards.:(2); shards.:(1); shards.:(0) :]);
+  [%expect {| (Invalid_argument "Fox: expected local device 0, got 2") |}];
+  let ~params, ~first_moment, .. = shards.:(1) in
+  let ~second_moment, .. = shards.:(0) in
+  let mixed = ~params, ~first_moment, ~second_moment in
+  require_does_raise (fun () -> collect [: shards.:(0); mixed; shards.:(2) :]);
+  [%expect {| (Invalid_argument "Fox: expected local device 1, got 0") |}];
+  let other = Openxla.Client.cpus ~count:3 in
+  require_does_raise (fun () -> Adam.Sharded.gather ~client:other shards);
+  [%expect
+    {| (Invalid_argument "Fox: device value belongs to a different OpenXLA client") |}];
+  print_s [%sexp (Fox_jit.Transfers.downloads transfers : int)];
+  [%expect {| 0 |}];
+  let ~first_moment, .. = collect shards in
+  print_s [%sexp (first_moment.matrix : Value.t)];
+  [%expect {| (Tensor ((1 2 3 4 5)) (dims (1 5)) (type_ Float)) |}];
+  Iarray.iter shards ~f:(fun state ->
+    State.tree_of_t state |> Value_tree.flatten |> List.iter ~f:Fox_jit.release)
+;;
+
 let%expect_test "reject a nonexistent replica" =
   require_does_raise (fun () -> Adam.Sharded.of_state initial ~replica:2 ~replicas:2);
   [%expect

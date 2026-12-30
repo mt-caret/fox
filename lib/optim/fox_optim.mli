@@ -91,10 +91,12 @@ module Make_with_betas (Params : Treeable.S) (_ : Betas) : sig
     val of_state : replica:int -> replicas:int -> State.t -> State.t
 
     (** Reconstruct a full host state for a portable checkpoint. Call this on all
-        processes with one shard per local device. Only process zero receives [Some]. A
-        single process assembles all pieces on the host. Distributed workers gather one
-        moment leaf at a time, releasing its device buffers before the next one. Reuse
-        [let save = gather ~client] across checkpoints to share compiled collectives. *)
+        processes with one shard per local device in client order. Device values must
+        belong to that client and device. Host shards are identified by position alone.
+        Only process zero receives [Some]. A single process assembles all pieces on the
+        host. Distributed workers gather one moment leaf at a time, releasing its device
+        buffers before the next one. Reuse [let save = gather ~client] across checkpoints
+        to share compiled collectives. *)
     val gather : client:Openxla.Client.t -> State.t iarray -> State.t option
 
     (** Supply the local full-size gradients to each replica. This step averages gradients

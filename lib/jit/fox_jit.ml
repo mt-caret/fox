@@ -1627,6 +1627,7 @@ let pmap_scan
 ;;
 
 module Private = struct
+  let check_placement = Runtime.check_placement
   let scan_pair = scan_pair
 end
 
