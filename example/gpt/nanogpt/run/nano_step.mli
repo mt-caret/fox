@@ -6,9 +6,17 @@ module Preset : sig
   type t =
     | Shakespeare
     | Gpt2
+    | Gpt2_short of
+        { steps : int
+        ; warmup_steps : int
+        ; peak : float
+        }
   [@@deriving sexp_of]
 
   val steps : t -> int
+  val warmup_steps : t -> int
+  val peak : t -> float
+  val rate : t -> step:int -> float
 end
 
 module State : sig

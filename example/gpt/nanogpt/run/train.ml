@@ -29,6 +29,11 @@ let train
   ~shard_optimizer
   ~bf16
   ~openwebtext
+  ~fineweb_shards
+  ~sequential
+  ~schedule_steps
+  ~warmup_steps
+  ~peak_lr
   ~fused_attention
   ~fused_layer_norm
   ~bf16_residual
@@ -48,15 +53,31 @@ let train
   ~eval_only
   =
   let preset =
-    match openwebtext with
-    | None -> Preset.Shakespeare
-    | Some _ -> Preset.Gpt2
+    match openwebtext, fineweb_shards with
+    | None, None -> Preset.Shakespeare
+    | Some _, None | None, Some _ -> Preset.Gpt2
+    | Some _, Some _ -> invalid_arg "Choose one of -tokens and -fineweb-shards"
+  in
+  let preset =
+    match preset, schedule_steps, warmup_steps, peak_lr with
+    | _, None, None, None -> preset
+    | Gpt2, Some steps, warmup, peak ->
+      let warmup_steps = Option.value warmup ~default:(steps / 50) in
+      let peak = Option.value peak ~default:(Preset.peak Gpt2) in
+      if steps < 2 || warmup_steps < 0 || warmup_steps >= steps - 1
+      then
+        invalid_arg
+          "A short schedule needs a nonnegative warmup and at least two more updates";
+      if not (Float.is_finite peak && Float.(peak > 0.))
+      then invalid_arg "Expected a finite positive -peak-lr";
+      Gpt2_short { steps; warmup_steps; peak }
+    | _ -> invalid_arg "Schedule overrides require GPT-2 tokens and -schedule-steps"
   in
   let choose override ~shakespeare ~gpt2 =
     let default =
       match preset with
       | Shakespeare -> shakespeare
-      | Gpt2 -> gpt2
+      | Gpt2 | Gpt2_short _ -> gpt2
     in
     Option.value override ~default
   in
@@ -116,14 +137,15 @@ let train
           (batch_size : int)
           (replicas : int)];
   let data =
-    match openwebtext with
-    | None -> Nano_data.load_shakespeare ()
-    | Some directory -> Nano_data.load_tokens ~directory
+    match fineweb_shards, openwebtext with
+    | Some shards, _ -> Nano_data.load_fineweb ~shards
+    | None, Some directory -> Nano_data.load_tokens ~directory
+    | None, None -> Nano_data.load_shakespeare ()
   in
   let vocabulary = Nano_data.vocabulary data in
   let config : Network.Config.t =
     match preset with
-    | Gpt2 ->
+    | Gpt2 | Gpt2_short _ ->
       { context = 1024
       ; width = 768
       ; heads = 12
@@ -150,6 +172,20 @@ let train
       ; vocabulary
       }
   in
+  let train_tokens = Nano_data.length data ~split:`Train in
+  let validation_tokens = Nano_data.length data ~split:`Validation in
+  if sequential
+  then (
+    let available n = (n - 1) / config.context / batch_size in
+    let max_steps = available train_tokens / microbatches in
+    let max_eval_iters = available (Int.min train_tokens validation_tokens) in
+    if ((not eval_only) && steps > max_steps) || eval_iters > max_eval_iters
+    then
+      raise_s
+        [%message
+          "Not enough tokens for a sequential run"
+            (max_steps : int)
+            (max_eval_iters : int)]);
   let tokens_per_update = batch_size * microbatches * config.context in
   let params = Network.create ~config ~seed in
   let parameters =
@@ -165,8 +201,6 @@ let train
   in
   let steps = if eval_only then start else steps in
   if start > steps then invalid_arg "-steps is earlier than the saved update";
-  let train_tokens = Nano_data.length data ~split:`Train in
-  let validation_tokens = Nano_data.length data ~split:`Validation in
   if distributed
   then (
     let int = Int64.of_int in
@@ -177,7 +211,11 @@ let train
        ; ( "preset"
          , match preset with
            | Shakespeare -> 0L
-           | Gpt2 -> 1L )
+           | Gpt2 -> 1L
+           | Gpt2_short _ -> 2L )
+       ; "schedule_steps", int (Preset.steps preset)
+       ; "warmup_steps", int (Preset.warmup_steps preset)
+       ; "peak_lr", Int64.bits_of_float (Preset.peak preset)
        ; "context", int config.context
        ; "width", int config.width
        ; "layers", int config.layers
@@ -190,6 +228,8 @@ let train
        ; "bf16_residual", flag bf16_residual
        ; "tanh_gelu", flag tanh_gelu
        ; "online_loss", flag online_loss
+       ; "sequential", flag sequential
+       ; "fineweb_shards", int (Option.value fineweb_shards ~default:0)
        ; "batch_size", int batch_size
        ; "microbatches", int microbatches
        ; "train_tokens", int train_tokens
@@ -214,6 +254,8 @@ let train
         "nanoGPT"
           (preset : Preset.t)
           (config : Network.Config.t)
+          (sequential : bool)
+          (fineweb_shards : (int option[@sexp.option]))
           (train_tokens : int)
           (validation_tokens : int)
           (parameters : int)
@@ -238,6 +280,7 @@ let train
   let state = ref (State.upload ~client ~shard_optimizer state) in
   let batch ~count ~seed ~split ~step ~replica =
     Nano_data.batch
+      ~sequential
       ~count
       ~replicas
       ~replica
@@ -272,7 +315,7 @@ let train
     let batch = batch ~seed:(seed + 2) ~split in
     for i = 0 to (eval_iters - 1) / eval_batches_per_call do
       let offset = i * eval_batches_per_call in
-      let first = (round * eval_iters) + offset in
+      let first = if sequential then offset else (round * eval_iters) + offset in
       let count = Int.min eval_batches_per_call (eval_iters - offset) in
       let windows = batch ~step:first ~count in
       submit (evaluate !state ~batch:windows) ~f:(fun loss ->
@@ -353,7 +396,11 @@ let train
       let origin = ref (now ()) in
       if start < steps
       then (
-        let train_batch = batch ~count:1 ~seed ~split:`Train in
+        let train_batch ~step ~replica =
+          (* Update callbacks are one-based, the sequential sampler is zero-based. *)
+          let step = if sequential then step - 1 else step in
+          batch ~count:1 ~seed ~split:`Train ~step ~replica
+        in
         let train update =
           let previous = ref start in
           let last = ref 0. in
@@ -429,7 +476,7 @@ let train
 
 let command =
   Command.basic
-    ~summary:"Train nanoGPT on Tiny Shakespeare or GPT-2 on OpenWebText"
+    ~summary:"Train nanoGPT on Tiny Shakespeare or GPT-2 tokens"
     (let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Use GPU 0"
      and devices =
        flag
@@ -458,8 +505,36 @@ let command =
      and openwebtext =
        flag
          "-openwebtext"
+         ~aliases:[ "-tokens" ]
          (optional string)
          ~doc:"DIR Use GPT-2 (124M) with train.bin and val.bin"
+     and fineweb_shards =
+       flag
+         "-fineweb-shards"
+         (optional int)
+         ~doc:
+           "N Download N FineWeb training shards and one for validation (about 200 MB \
+            each)"
+     and sequential =
+       flag
+         "-sequential"
+         no_arg
+         ~doc:" Read nonrepeating targets in order and evaluate a fixed prefix"
+     and schedule_steps =
+       flag
+         "-schedule-steps"
+         (optional int)
+         ~doc:"N Set a short GPT-2 cosine schedule ending at update N"
+     and warmup_steps =
+       flag
+         "-warmup-steps"
+         (optional int)
+         ~doc:"N Warm up for N updates (default 2% of the short schedule)"
+     and peak_lr =
+       flag
+         "-peak-lr"
+         (optional float)
+         ~doc:"R Peak GPT-2 learning rate for the short schedule (default 0.0006)"
      and log_interval =
        flag "-log-interval" (optional int) ~doc:"N Updates between training reports"
      and steps =
@@ -510,6 +585,11 @@ let command =
          ~shard_optimizer
          ~bf16:(not float32)
          ~openwebtext
+         ~fineweb_shards
+         ~sequential
+         ~schedule_steps
+         ~warmup_steps
+         ~peak_lr
          ~log_interval
          ~fused_attention
          ~fused_layer_norm

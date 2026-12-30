@@ -15,6 +15,11 @@ val load_shakespeare : unit -> t
     including nanoGPT's padding for the output projection. *)
 val load_tokens : directory:string -> t
 
+(** Download and map the first [shards] training shards and the validation shard of
+    FineWeb 10B. The files remain in the [fox_datasets] cache. Windows can cross training
+    shard boundaries. *)
+val load_fineweb : shards:int -> t
+
 val vocabulary : t -> int
 val length : t -> split:[ `Train | `Validation ] -> int
 
@@ -24,9 +29,14 @@ val length : t -> split:[ `Train | `Validation ] -> int
     reproduce the same windows. [replica] selects a contiguous, equal share of the global
     batch, numbered from zero. By default return the whole batch. With [count > 1],
     concatenate this shard of [count] consecutive batches starting at [step] along the row
-    axis. This multiplies the number of rows by [count]. *)
+    axis. This multiplies the number of rows by [count].
+
+    With [~sequential:true], read consecutive windows starting at the zero-based global
+    microbatch [step]. Each window's last target is the next window's first input. The
+    seed is ignored. Reject a batch that would overrun the file. *)
 val batch
-  :  ?replicas:int
+  :  ?sequential:bool
+  -> ?replicas:int
   -> ?replica:int
   -> ?count:int
   -> t

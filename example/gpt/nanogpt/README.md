@@ -299,3 +299,24 @@ a B300. On an RTX 4090 the rate was closer to 0.2, but the kernel shared
 some mask decisions across query rows. Use the default attention path for
 independent dropout decisions per entry. Evaluation disables attention
 dropout in both paths.
+
+## Choose a short GPT-2 schedule
+
+The standard GPT-2 run warms up for 2,000 updates and decays over the
+original 600,000-step schedule. Using `-steps` alone stops at a given
+update and keeps those rates. For a complete shorter schedule, try
+
+```sh
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- \
+  _build/default/example/gpt/nanogpt/run/train.exe \
+  -cuda -fineweb-shards 1 -sequential -batch-size 16 \
+  -gradient-accumulation-steps 4 -schedule-steps 1000 \
+  -warmup-steps 40 -peak-lr 0.0006 -eval-interval 200 -eval-iters 16 \
+  -fused-attention -fused-layer-norm -online-loss
+```
+
+This trains on 65,536,000 next-token targets. With a short schedule,
+warmup defaults to 2% of the updates rounded down. AdamW reaches its
+peak rate (default 0.0006) on the next update. Cosine decay reaches
+one tenth of the peak at the final update. Use the same schedule flags
+when resuming. Set `-steps` separately to stop partway through.
