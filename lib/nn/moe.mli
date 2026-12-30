@@ -63,8 +63,11 @@ val%fox linear
 (** Experimental CUDA alternative to [linear]. Use the [blocks] and [expert_ids] from
     [dispatch ~block_size:1] together. Rows must already be sorted by expert. The
     histogram of [expert_ids] determines where each contiguous group ends. Each expert
-    matrix is stored once, even for an expert selected by every token. Requires a CUDA
-    jit, compute capability 8.0 or later and Float32 or Bfloat16 matrices. *)
+    matrix is stored once, even for an expert selected by every token. The CUDA jit can
+    tile Bfloat16 weight gradients for 64 experts when [inputs] is a multiple of 128,
+    [outputs] is a multiple of 64 and all offsets fit in signed 32 bits. Other shapes use
+    the standard OpenXLA grouped product. Requires a CUDA jit, compute capability 8.0 or
+    later and Float32 or Bfloat16 matrices. *)
 val%fox ragged_linear
   :  expert_ids:(Value.t[@shape [ rows ]])
   -> weight:(Value.t[@shape [ experts; inputs; outputs ]])

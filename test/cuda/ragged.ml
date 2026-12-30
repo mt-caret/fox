@@ -45,11 +45,8 @@ let compare name ~expected ~actual =
           (actual : Tensor.t)]
 ;;
 
-let check client ~bf16 =
-  let rows = 37 in
-  let inputs = 32 in
-  let outputs = 48 in
-  let experts = 4 in
+let check client ~bf16 ~experts ~inputs ~outputs =
+  let rows = 71 in
   let init dims ~seed =
     (* Products and sums of these small integers are exactly representable. *)
     let t =
@@ -80,12 +77,17 @@ let check client ~bf16 =
     compare "weight gradient" ~expected:dw ~actual:d_weight;
     compare "JVP" ~expected:t ~actual:tangent
   in
-  (* The same JIT sees uneven, empty and fully skewed groups. *)
-  run (Iarray.init rows ~f:(fun i -> if i < 1 then 0 else if i < 17 then 2 else 3));
+  (* Runs of 1, 32 and 38 cross both sides of a row tile boundary. Reuse the executable
+     with all rows in the final expert, leaving every earlier run empty. *)
+  run
+    (Iarray.init rows ~f:(fun i -> if i < 1 then 0 else if i < 33 then 2 else experts - 1));
   run (Iarray.init rows ~f:(fun _ -> 2))
 ;;
 
 let run client =
-  check client ~bf16:false;
-  check client ~bf16:true
+  check client ~bf16:false ~experts:4 ~inputs:32 ~outputs:48;
+  check client ~bf16:true ~experts:4 ~inputs:32 ~outputs:48;
+  check client ~bf16:true ~experts:4 ~inputs:128 ~outputs:64;
+  (* Multiple tiles along both axes of each Bfloat16 weight gradient. *)
+  check client ~bf16:true ~experts:64 ~inputs:256 ~outputs:128
 ;;
