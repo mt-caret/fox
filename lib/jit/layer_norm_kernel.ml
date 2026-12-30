@@ -83,17 +83,21 @@ let lower builder input ~kind ~weight ~eps ~(pass : X.t Operators_intf.Layer_nor
   let dims = Shape.dims_iarray shape in
   let width = Iarray.last_exn dims in
   let rows = Shape.num_elements shape / width in
-  (* Op.infer_shape checks signed 32-bit offsets and alignment. One warp owns two complete
-     rows, or one when the row count is odd. Keeping each reduction within a warp avoids
-     synchronization through shared memory. *)
-  let height = if rows % 2 = 0 then 2 else 1 in
+  (* Each warp owns two complete rows. For RMSNorm, grouping four warps per program also
+     reduces the number of partial gain gradients by a factor of four. Smaller tiles
+     handle row counts that do not divide evenly. *)
+  let ~height, ~num_warps =
+    match kind with
+    | Rms when rows % 8 = 0 -> ~height:8, ~num_warps:4
+    | Layer | Rms -> ~height:(if rows % 2 = 0 then 2 else 1), ~num_warps:1
+  in
   let call ~suffix ~template ~skip ~results operands =
     let name = [%string "%{Operators_intf.Layer_norm.name kind}_%{suffix}"] in
     X.unsafe_triton_call
       ~name
       ~ir:(source template ~name ~width ~height ~eps ~skip ~bf16 ~center)
       ~grid:(~x:(rows / height), ~y:1, ~z:1)
-      ~num_warps:1
+      ~num_warps
       ~num_stages:1
       ~results
       operands

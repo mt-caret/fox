@@ -110,7 +110,10 @@ let run client =
       let check = check ~kind ~bf16 in
       check client ~width:8 ~rows:1 ~residual:false;
       check client ~width:24 ~rows:3 ~residual:true;
+      check client ~width:128 ~rows:24 ~residual:true;
       check client ~width:384 ~rows:8 ~residual:true;
       check client ~width:768 ~rows:16 ~residual:false;
-      check client ~width:1024 ~rows:4 ~residual:true))
+      check client ~width:768 ~rows:8 ~residual:true;
+      check client ~width:1024 ~rows:4 ~residual:true;
+      check client ~width:1024 ~rows:8 ~residual:true))
 ;;
