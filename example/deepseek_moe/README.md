@@ -228,7 +228,8 @@ set -- -tokens /tmp/deepseek.ids -layers 28 -time 4096 -epoch -keep-activations 
 and validation. `training_s` covers only the updates, including the first
 compilation and batch uploads. `steady_s` also excludes the first update.
 For a time-to-loss comparison, use `wall_s` at the first validation pass
-that reaches the same target for both runs.
+that reaches the same target for both runs. The [B300 epoch benchmark](../../benchmarks/deepseek_moe/b300.md)
+shows how to compare runs on the 28-layer network.
 
 ## Architecture
 
