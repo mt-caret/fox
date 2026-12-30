@@ -30,6 +30,9 @@ average. The updates compiled four distinct shapes (`first_uses`).
 
 ## Compare with a byte Transformer
 
+See the [three-seed B300 comparison](results/README.md) for the validation
+curves and timing of all four configurations.
+
 Use the same file, seed, split, batch and context for every model.
 The example below uses the first 32,768 documents from the pinned
 [ClimbMix10M shard](https://huggingface.co/datasets/gvlassis/ClimbMix10M/blob/4973e91b605ed0ba184b309b69f3952ebb391036/data/train-00000-of-00060.parquet).
