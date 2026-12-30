@@ -218,6 +218,11 @@ module Calibration = struct
   ;;
 end
 
+(* The input embedding starts at unit standard deviation. The output projection starts at
+   0.005. Parameterize a tied pair by the projection, keeping both uses in their natural
+   units. *)
+let embedding_scale = 200.
+
 module State = struct
   type t =
     { params : Model.t
@@ -247,9 +252,19 @@ module State = struct
   let%fox create
     ~(optimizer : (optimizer[@static]))
     ~(lagged : (bool[@static]))
+    ~(tied : (bool[@static]))
     (params : Model.t)
     : t
     =
+    let params =
+      match tied with
+      | false -> params
+      | true ->
+        let auxiliary = params.auxiliary in
+        let head = Value.scale auxiliary.embedding (1. /. embedding_scale) in
+        let embedding = Value.scale head embedding_scale in
+        { params with auxiliary = { auxiliary with head; embedding } }
+    in
     let calibration =
       match lagged with
       | false -> None
@@ -636,6 +651,7 @@ let%fox normuon
 
 let%fox auxiliary
   ~(record_rates : (bool[@static]))
+  ~(tied : (bool[@static]))
   ~(schedule : Schedule.t)
   ~(params : Auxiliary.t)
   ~(first : Auxiliary.t)
@@ -660,11 +676,33 @@ let%fox auxiliary
       ~gradients:(get gradients)
       (~params:(get params), ~first_moment:(get first), ~second_moment:(get second))
   in
-  let ~params:embedding, ~first_moment:em, ~second_moment:ev =
-    update ~peak:embedding_lr (fun t -> t.embedding)
-  in
-  let ~params:head, ~first_moment:hm, ~second_moment:hv =
-    update ~peak:head_lr (fun t -> t.head)
+  let ~embedding, ~em, ~ev, ~head, ~hm, ~hv =
+    match tied with
+    | false ->
+      let ~params:embedding, ~first_moment:em, ~second_moment:ev =
+        update ~peak:embedding_lr (fun t -> t.embedding)
+      in
+      let ~params:head, ~first_moment:hm, ~second_moment:hv =
+        update ~peak:head_lr (fun t -> t.head)
+      in
+      ~embedding, ~em, ~ev, ~head, ~hm, ~hv
+    | true ->
+      (* Differentiate E = factor * H before applying Adam. Store both moments in
+         embedding units so a later independent update inherits this history. *)
+      let factor = embedding_scale in
+      let ~params:head, ~first_moment:hm, ~second_moment:hv =
+        step
+          ~learning_rate:(Value.scale schedule.rate head_lr)
+          ~corrections
+          ~gradients:(Value.add gradients.head (Value.scale gradients.embedding factor))
+          (~params:params.head, ~first_moment:first.head, ~second_moment:second.head)
+      in
+      ( ~embedding:(Value.scale head factor)
+      , ~em:(Value.scale hm (1. /. factor))
+      , ~ev:(Value.scale hv (1. /. (factor *. factor)))
+      , ~head
+      , ~hm
+      , ~hv )
   in
   let ~params:gains, ~first_moment:gm, ~second_moment:gv =
     update ~peak:gains_lr (fun t -> t.gains)
@@ -716,9 +754,79 @@ let%fox auxiliary
             } )
 ;;
 
+let%expect_test "combine gradients before Adam and transfer both moments when untying" =
+  let table x =
+    Tensor.Typed.F32.create ~dims:[: 1; 1 :] (F32.unbox x) |> Value.of_typed_tensor
+  in
+  let pair ~embedding ~head : Auxiliary.t =
+    { embedding = table embedding
+    ; head = table head
+    ; gains = table 0.s
+    ; pointer = None
+    ; bias = None
+    }
+  in
+  let display ({ embedding; head; gains = _; pointer = _; bias = _ } : Auxiliary.t) =
+    let number x =
+      let scalar = Tensor.get_exn Float32 (Value.to_tensor_exn x) [: 0; 0 :] in
+      Float.round_significant (Float32.to_float scalar) ~significant_digits:5
+    in
+    print_s
+      [%message "" ~embedding:(number embedding : float) ~head:(number head : float)]
+  in
+  let initial = pair ~embedding:200.s ~head:1.s in
+  let zero = pair ~embedding:0.s ~head:0.s in
+  let update ~step ~tied =
+    let schedule = Schedule.create ~step ~steps:10 ~rate_scale:1. in
+    Fox.jit ~result:`Host (auxiliary ~record_rates:true ~tied) ~schedule
+  in
+  let ~params, ~first, ~second =
+    update
+      ~tied:true
+      ~step:1
+      ~params:initial
+      ~first:zero
+      ~second:zero
+      ~gradients:(pair ~embedding:1.s ~head:(-200.s))
+  in
+  display params;
+  display first;
+  display second;
+  [%expect
+    {|
+    ((embedding 200) (head 1))
+    ((embedding 0) (head 0))
+    ((embedding 0) (head 0))
+    |}];
+  let ~params, ~first, ~second =
+    update
+      ~tied:true
+      ~step:1
+      ~params:initial
+      ~first:zero
+      ~second:zero
+      ~gradients:(pair ~embedding:1.s ~head:(-100.s))
+  in
+  display params;
+  display first;
+  display second;
+  [%expect
+    {|
+    ((embedding 199.38) (head 0.99687))
+    ((embedding 0.1) (head 20))
+    ((embedding 0.0125) (head 500))
+    |}];
+  let ~params, ~first:_, ~second:_ =
+    update ~tied:false ~step:2 ~params ~first ~second ~gradients:zero
+  in
+  display params;
+  [%expect {| ((embedding 199.18) (head 0.99489)) |}]
+;;
+
 let%fox finish
   ~(optimizer : (optimizer[@static]))
   ~(record_rates : (bool[@static]))
+  ~(tied : (bool[@static]))
   ({ params; velocity; variance; first; second; gradients; calibration; loss } : State.t)
   (schedule : Schedule.t)
   : state:State.t * loss:(Value.t[@shape []])
@@ -751,7 +859,7 @@ let%fox finish
       invalid_arg "Optimizer state does not match the selected optimizer"
   in
   let ~params:auxiliary, ~first, ~second =
-    (auxiliary ~record_rates [@fox])
+    (auxiliary ~record_rates ~tied [@fox])
       ~schedule
       ~params:params.auxiliary
       ~first

@@ -46,10 +46,13 @@ module State : sig
   val leaves : t -> Value.t list
   val params : t -> Model.t
 
-  (** With [lagged], calibrate each squared ReLU separately on each replica. *)
+  (** With [lagged], calibrate each squared ReLU separately on each replica. With [tied],
+      initialize the output table from the input embeddings at one two-hundredth of their
+      scale. *)
   val%fox create
     :  optimizer:(optimizer[@static])
     -> lagged:(bool[@static])
+    -> tied:(bool[@static])
     -> Model.t
     -> t
 end
@@ -101,10 +104,13 @@ val%fox accumulate
 
 (** Average gradients across replicas, update the projection banks and auxiliary
     parameters, then clear the accumulators. Use the optimizer passed to [State.create].
-    [record_rates] selects the NorMuon record's AdamW rates and disables auxiliary decay. *)
+    [record_rates] selects the NorMuon record's AdamW rates and disables auxiliary decay.
+    [tied] combines the embedding and head gradients into one projection update. It may
+    switch from true to false once. Pass the initial setting to [State.create]. *)
 val%fox finish
   :  optimizer:(optimizer[@static])
   -> record_rates:(bool[@static])
+  -> tied:(bool[@static])
   -> State.t
   -> Schedule.t
   -> state:State.t * loss:(Value.t[@shape []])

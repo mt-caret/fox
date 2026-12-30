@@ -113,6 +113,7 @@ let run
   ~lagged
   ~optimizer:optimizer_name
   ~record_rates
+  ~tie_steps
   ~shard_local
   ~validation_f32
   ~sampling
@@ -231,6 +232,8 @@ let run
   let global_batch = product batch devices in
   let microbatch = product global_batch time in
   let plan = Batch_schedule.create ~initial_count:count ~steps ~schedule_steps stages in
+  if tie_steps < 0 || tie_steps > schedule_steps
+  then invalid_arg "-tie-steps must fit within the training schedule";
   Option.iter tail_window ~f:(fun n ->
     if n <= 0 || n > schedule_steps
     then invalid_arg "-tail-window must fit within the training schedule");
@@ -379,6 +382,7 @@ let run
     fp8_updates;
   Option.iter mtp_schedule_steps ~f:(fun steps ->
     printf "mtp_schedule_steps=%d\n%!" steps);
+  if tie_steps > 0 then printf "tie_steps=%d\n%!" tie_steps;
   let state =
     if copy_head then printf "copy_head=true depth=%d\n%!" config.depth;
     let params = Model.create ~config ~seed ~bias ~copy_head in
@@ -404,7 +408,12 @@ let run
         (Iarray.to_list positions |> List.map ~f:Int.to_string |> String.concat ~sep:",")
         (factor * width));
     let init =
-      Fox.pmap ~client (State.create ~optimizer ~lagged:(lagged && fp8_updates > 0))
+      Fox.pmap
+        ~client
+        (State.create
+           ~optimizer
+           ~tied:(tie_steps > 0)
+           ~lagged:(lagged && fp8_updates > 0))
     in
     init (Iarray.init devices ~f:(fun _ -> params))
   in
@@ -459,12 +468,14 @@ let run
         ~donate:State.leaves
         (Step.accumulate ~config ~count))
   in
-  let finish =
+  let finish ~tied =
     Fox.pmap
       ~client
       ~donate:(fun (state, _) -> State.leaves state)
-      (Step.finish ~optimizer ~record_rates)
+      (Step.finish ~optimizer ~record_rates ~tied)
   in
+  let untied = finish ~tied:false in
+  let tied = finish ~tied:true in
   let tail =
     Option.map tail_window ~f:(fun n ->
       Tail.create ~client ~first:(schedule_steps - n + 1))
@@ -540,7 +551,7 @@ let run
         let accumulated = accumulate ~count ~fp8_active:(step <= fp8_updates) inputs in
         let updated =
           Iarray.map accumulated ~f:(fun (~carry, ~outputs:()) -> carry, schedule)
-          |> finish
+          |> if step <= tie_steps then tied else untied
         in
         state := Iarray.map updated ~f:(fun (~state, ~loss:_) -> state);
         let loss =
@@ -660,6 +671,11 @@ let command =
          "-optimizer"
          (optional_with_default "muon" string)
          ~doc:"NAME muon (default), normuon (Polar Express) or normuon12 (Newton-Schulz)"
+     and tie_steps =
+       flag
+         "-tie-steps"
+         (optional_with_default 0 int)
+         ~doc:"N Share embedding and classifier weights for the first N updates"
      and record_rates =
        flag
          "-record-rates"
@@ -745,6 +761,7 @@ let command =
          ~lagged
          ~optimizer
          ~record_rates
+         ~tie_steps
          ~shard_local
          ~validation_f32
          ~sampling
