@@ -38,11 +38,11 @@ val%fox layer_norm
   -> (Value.t[@shape prefix @ [ width ]])
   -> (Value.t[@shape prefix @ [ width ]])
 
-(** CUDA JIT only. Normalize Float32 rows with a Float32 gain, then round the result to
-    Bfloat16. This fuses [layer_norm () ~weight] and [Value.cast ... Bfloat16] and uses
-    the same centered variance. Parallel reductions may round differently. Supports first
-    derivatives, including gradients of the gain. The input must be nonempty, with 32-bit
-    element offsets and a width divisible by eight in [8, 1024]. *)
+(** CUDA JIT only. Normalize Float32 or Bfloat16 rows with a Float32 gain. This widens
+    inputs to Float32 for [layer_norm () ~weight] and rounds the result to Bfloat16. Input
+    gradients have the input type. Parallel reductions may round differently. Supports
+    first derivatives, including gradients of the gain. The input must be nonempty, with
+    32-bit element offsets and a width divisible by eight in [8, 1024]. *)
 val%fox fused_layer_norm
   :  ?eps:(float[@static])
   -> (unit[@static])

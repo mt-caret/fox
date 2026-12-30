@@ -607,7 +607,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     in
     let eps = Float32.to_float (Float32.of_float eps) in
     (match input.type_, weight.type_, weight.dims with
-     | T Float32, T Float32, [: width :]
+     | (T Float32 | T Bfloat16), T Float32, [: width :]
        when (not (Iarray.is_empty input.dims))
             && Iarray.last_exn input.dims = width
             && width >= 8
@@ -632,8 +632,8 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
          | Tangent _ | Backward _ -> invalid "direction shape or type mismatch")
      | _ ->
        invalid
-         "expected a nonempty Float32 input with 32-bit offsets and a Float32 gain \
-          matching its final axis (a multiple of 8 up to 1024)")
+         "expected a nonempty Float32 or Bfloat16 input with 32-bit offsets and a \
+          Float32 gain matching its final axis (a multiple of 8 up to 1024)")
   | Random_bits { key; dims } ->
     (match key.type_, key.dims with
      | T Int64, [::] ->

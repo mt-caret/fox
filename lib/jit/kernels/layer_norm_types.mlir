@@ -11,5 +11,6 @@
 !mask = tensor<$Rx$Cxi1>
 !row_ptrs = tensor<$Rx!tt.ptr<f32>>
 !column_ptrs = tensor<$Cx!tt.ptr<f32>>
-!tile_ptrs = tensor<$Rx$Cx!tt.ptr<f32>>
+!input_tile = tensor<$Rx$Cx$TYPE>
+!tile_ptrs = tensor<$Rx$Cx!tt.ptr<$TYPE>>
 !half_ptrs = tensor<$Rx$Cx!tt.ptr<bf16>>
