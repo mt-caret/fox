@@ -39,7 +39,9 @@ In this example, process zero sees GPUs 0 and 1. Process one sees GPUs 2 and 3
 as local devices 0 and 1. Every group must have the same size. The launcher
 sets `CUDA_VISIBLE_DEVICES` and `OPENXLA_LOCAL_DEVICE_COUNT` on each worker.
 Omit `~devices` when creating the client to use the whole group. An explicit
-list must include each assigned device.
+list must include every local ordinal in increasing order starting at zero.
+In this example, both workers would pass `~devices:[: 0; 1 :]`. Choose the
+physical GPU order with `openxla-run --devices`.
 
 Process zero hosts XLA's coordinator on a loopback port selected at startup.
 Use `--port 12345`

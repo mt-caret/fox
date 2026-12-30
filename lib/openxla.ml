@@ -249,7 +249,8 @@ module Client = struct
          | None -> Iarray.init count ~f:Fn.id
          | Some ids ->
            if Iarray.length ids <> count
-           then invalid_arg "Openxla: use every GPU assigned by the launcher";
+              || Iarray.Local.existsi ids ~f:(fun local ordinal -> local <> ordinal)
+           then invalid_arg "Openxla: list all launcher GPUs in local order starting at 0";
            ids)
     in
     distributed_gpus

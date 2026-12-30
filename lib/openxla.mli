@@ -1,4 +1,4 @@
-(** Build and execute OpenXLA computations on one CPU or NVIDIA GPU.
+(** Build and execute OpenXLA computations on CPU devices or NVIDIA GPUs.
 
     Host arrays use C layout and static shapes of rank at most 16. Operations retain their
     builder, and buffers and executables retain their client. Builders must not be used
@@ -136,9 +136,9 @@ module Client : sig @@ portable
       and [OPENXLA_NUM_PROCESSES] from the environment.
       [openxla-run --devices 0,1,2,3 --devices-per-process 2 -- program] runs two workers.
       It sets [CUDA_VISIBLE_DEVICES] and [OPENXLA_LOCAL_DEVICE_COUNT] for each worker.
-      Omit [devices] to use all assigned GPUs. An explicit selection must use the whole
-      group. With a custom launcher that omits the count, [devices] defaults to device
-      zero. *)
+      Omit [devices] to use all assigned GPUs. An explicit selection must list the whole
+      group in local order starting at zero, here [[: 0; 1 :]] on both workers. With a
+      custom launcher that omits the count, [devices] defaults to device zero. *)
   val distributed_gpus_from_env
     :  ?plugin:string
     -> ?memory_fraction:float
