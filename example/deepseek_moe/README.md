@@ -72,6 +72,9 @@ parameters alone need 61 GiB.
 
 ## Compare training with dense layers
 
+See the [matched runs on one RTX 4090](../../benchmarks/deepseek_moe)
+for validation curves, time to the same loss and a script to repeat the sweep.
+
 Replace each sparse layer's router and experts with one dense SwiGLU.
 `-dense active` matches the parameter count used per token and
 `-dense total` matches the full parameter count, including the router
