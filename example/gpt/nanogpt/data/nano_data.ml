@@ -35,7 +35,18 @@ let load_tokens ~directory =
       then
         raise_s
           [%message "Expected a nonempty uint16 token file" (file : string) (bytes : int)];
-      Bigstring_unix.map_file ~shared:false fd bytes)
+      let data = Bigstring_unix.map_file ~shared:false fd bytes in
+      (* The benchmark makes a separate copy for llm.c. Its 1 KiB header would shift the
+         sampler by 512 tokens even when a draw never hits the header. *)
+      if bytes >= 1024
+         && Bigstring.get_int32_le data ~pos:0 = 20_240_520
+         && Bigstring.get_int32_le data ~pos:4 = 1
+         && Bigstring.get_int32_le data ~pos:8 = (bytes - 1024) / 2
+      then
+        raise_s
+          [%message
+            "Found an llm.c header. Use the original nanoGPT tokens" (file : string)];
+      data)
   in
   let train = map "train.bin" in
   let validation = map "val.bin" in
@@ -254,6 +265,22 @@ module%test _ = struct
          (4109 4110 4111 4112))
         (dims (3 4))
         (type_ Int64))
+      |}]
+  ;;
+
+  let%expect_test "catch an llm.c file before sampling its header" =
+    let validation = Bytes.make 1028 '\000' in
+    Stdlib.Bytes.set_int32_le validation 0 20_240_520l;
+    Stdlib.Bytes.set_int32_le validation 4 1l;
+    Stdlib.Bytes.set_int32_le validation 8 2l;
+    require_does_raise (fun () ->
+      with_tokens
+        ~train:"\x00\x00"
+        ~validation:(Bytes.to_string validation)
+        ~f:load_tokens);
+    [%expect
+      {|
+      ("Found an llm.c header. Use the original nanoGPT tokens" (file val.bin))
       |}]
   ;;
 
