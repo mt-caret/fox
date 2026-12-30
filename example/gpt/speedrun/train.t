@@ -279,3 +279,28 @@ from the learned model's loss, even when both use the copy head.
   validation 3 3.3183
   suffix 6 3.1393
   validation 6 3.2302
+
+Combine a compact block, an exact copy gate, two extra horizons and a
+sampled classifier. Cross the switch to full vocabulary and then use a
+Bfloat16 tail. Report both scores without adding predictions to the count
+of training targets.
+
+  $ ./train.exe -tiny -width 32 -batch 2 -context 9 -devices 2 -steps 9 -gap 3 \
+  >   -accumulation 1 -stage 4,2 -architecture mixed -compact-mlp 3 -compact-factor 2 \
+  >   -copy-head -validation-f32 -score-suffix -sampled-stage 1,22 -sampled-stage 4,full \
+  >   -sampling corrected -mtp-schedule-steps 9 -optimizer normuon12 -record-rates -bias \
+  >   -fp8-head full -fp8-mlp full -fp8-lagged -fp8-qkv full -fp8-attention-output full \
+  >   -fp8-updates 6 -seed 1337 >combined.log
+  $ awk -F'[ =]' '
+  >   /^(suffix|validation) / {printf "%s %d %.4f\n", $1,$3,$5}
+  >   /^update step=9 / {print $6,$7}
+  > ' combined.log
+  suffix 0 3.4965
+  validation 0 3.4965
+  suffix 3 3.2564
+  validation 3 3.2564
+  suffix 6 3.0251
+  validation 6 3.0251
+  tokens 540
+  suffix 9 2.9287
+  validation 9 2.9287

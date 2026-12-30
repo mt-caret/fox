@@ -492,3 +492,30 @@ full vocabulary. Each evaluation uses one model forward pass. Elapsed
 time includes CPU matching on the first pass and the transfer of the
 two cached Float32 values per target on every pass. At 10,485,760
 targets, the cache occupies 80 MiB of host memory.
+
+## Try the options together
+
+This short experiment exercises three prediction horizons, a learned
+copy distribution, five smaller feed-forward layers and two vocabulary
+sizes. It consumes 65,536,000 training targets on one GPU. Use a machine
+with a CUDA backend that supports FP8. The two evaluation lines use the
+same full vocabulary even when the training classifier is sampled.
+
+```sh
+XLA_FLAGS=--xla_gpu_enable_triton_gemm=false \
+  dune exec --profile release example/gpt/speedrun/train.exe -- \
+    -cuda -devices 1 -batch 16 -accumulation 4 -steps 1000 -shards 1 \
+    -gap 200 -validation 80 -validation-f32 -score-suffix -seed 1337 \
+    -architecture mixed -width 512 -compact-factor 2 \
+    -compact-mlp 1 -compact-mlp 3 -compact-mlp 5 -compact-mlp 6 -compact-mlp 8 \
+    -copy-head -bias -optimizer normuon12 -record-rates -shard-local \
+    -mtp-schedule-steps 1000 -sampled-classes 8192 -sampled-updates 650 \
+    -sampling corrected -fp8-head full -fp8-mlp full -fp8-lagged \
+    -fp8-qkv full -fp8-attention-output full -fp8-updates 800
+```
+
+The sampler always includes the observed targets and the copy gate.
+The inclusion correction therefore cancels in the ratio of gate and
+target probabilities. Compute that ratio from the two bounded scores,
+leaving the CUDA loss free to fuse the correction with normalization
+over the sampled vocabulary.
