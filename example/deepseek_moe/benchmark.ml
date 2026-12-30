@@ -214,6 +214,7 @@ let run
   ~cuda
   ~memory_fraction
   ~bf16
+  ~fused_attention
   ~reference
   ~mode
   ~batch_size
@@ -228,6 +229,7 @@ let run
     | false -> Model.Config.tiny ~vocabulary:65
     | true -> Model.Config.deepseek_moe_16b
   in
+  let config = { config with fused_attention } in
   let batch_size = Option.value batch_size ~default:(if reference then 1 else 128) in
   let time = Option.value time ~default:config.context in
   let routing =
@@ -238,10 +240,14 @@ let run
       ~default:(if reference then 128 else 64)
   in
   let block_size = Model.Routing.block_size routing in
+  if fused_attention && not (cuda && bf16 && time >= 2)
+  then invalid_arg "-fused-attention requires -cuda, -bf16 and at least two tokens";
   if List.exists [ batch_size; time; block_size; iterations ] ~f:(fun n -> n <= 0)
      || time > config.context
   then invalid_arg "Expected positive counts and time within the configured context";
   (match mode with
+   | (`Sparse | `Dense | `Compare) when fused_attention ->
+     invalid_arg "-fused-attention requires -mode layer"
    | `Dense when ragged -> invalid_arg "-ragged requires a sparse path"
    | `Layer when skewed -> invalid_arg "-skewed applies only to isolated routed paths"
    | `Layer | `Sparse | `Dense | `Compare -> ());
@@ -258,7 +264,7 @@ let run
   let experts = config.routed_experts in
   printf
     "%s batch=%d time=%d width=%d expert_width=%d k=%d experts=%d bf16=%b skewed=%b \
-     ragged=%b\n\
+     ragged=%b fused_attention=%b\n\
      %!"
     (Openxla.Client.device_kind client)
     batch_size
@@ -269,7 +275,8 @@ let run
     experts
     bf16
     skewed
-    ragged;
+    ragged
+    fused_attention;
   (match routing with
    | Ragged ->
      printf
@@ -366,6 +373,8 @@ let command =
       ~doc:"MODE compare (default), sparse, dense or layer"
   and batch_size = flag "-batch-size" (optional int) ~doc:"N Sequences per call"
   and time = flag "-time" (optional int) ~doc:"N Tokens per sequence"
+  and fused_attention =
+    flag "-fused-attention" no_arg ~doc:" Use packed BF16 causal attention on CUDA"
   and ragged = flag "-ragged" no_arg ~doc:" Use unpadded CUDA grouped products"
   and block_size = flag "-block-size" (optional int) ~doc:"N Routed rows per matrix"
   and skewed = flag "-skewed" no_arg ~doc:" Route every token to the same experts"
@@ -377,6 +386,7 @@ let command =
       ~cuda
       ~memory_fraction
       ~bf16
+      ~fused_attention
       ~reference
       ~mode
       ~batch_size
