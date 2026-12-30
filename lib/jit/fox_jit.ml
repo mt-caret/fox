@@ -784,19 +784,24 @@ let checks_by_source (expr : Value.t Expr.t) bounds =
       | _ -> checks)
 ;;
 
-let check_host_indices checks remaining var value =
+let check_host_indices ~direct checks remaining var value =
   match Map.find checks var with
   | None -> value
   | Some views ->
+    let validate =
+      match direct with
+      | `Snapshot -> false
+      | `Validate -> true
+    in
     (* Return the same snapshot whose range discharges the view checks. Captures can
        become literals, while arguments and retraced captures are uploaded at runtime. *)
     let value, maximum =
-      if List.exists views ~f:(fun (v, _) -> not (Expr.Var.equal v var))
+      if (not validate) || List.exists views ~f:(fun (v, _) -> not (Expr.Var.equal v var))
       then Runtime.snapshot_indices value
       else value, None
     in
     List.iter views ~f:(fun (checked, size) ->
-      if Expr.Var.equal var checked && not (is_device value)
+      if validate && Expr.Var.equal var checked && not (is_device value)
       then (
         Tensor.check_indices_exn (Value.to_tensor_exn value) ~size;
         remaining := Map.remove !remaining checked)
@@ -934,7 +939,7 @@ let specialize
   =
   let bounds = index_bounds ~check_indices expr in
   let checks = checks_by_source expr bounds in
-  let check_host_indices = check_host_indices checks in
+  let check_host_indices = check_host_indices ~direct:`Validate checks in
   let expr, after_captures =
     if Map.is_empty bounds
     then expr, bounds
@@ -1029,6 +1034,37 @@ let jit
       raise exn)
 ;;
 
+(* Choose a single executable for the group. A process cannot know whether remote shards
+   satisfy a bound. Keep the collective check in that case, even if every local input is
+   known to be valid. *)
+let replica_checks ~all_local (expr : Value.t Expr.t) ~bounds ~consts =
+  if Map.is_empty bounds
+  then fun inputs -> inputs, false
+  else if not all_local
+  then fun inputs -> inputs, true
+  else (
+    let checks = checks_by_source expr bounds in
+    let snapshot = check_host_indices ~direct:`Snapshot checks in
+    let keys = Map.keys expr.consts in
+    let after_captures =
+      Iarray.map consts ~f:(fun row ->
+        let remaining = ref bounds in
+        List.iter2_exn keys row ~f:(fun var value ->
+          ignore (snapshot remaining var value : Value.t));
+        !remaining)
+    in
+    fun inputs ->
+      let checked = ref false in
+      let inputs =
+        Iarray.map2_exn inputs after_captures ~f:(fun row bounds ->
+          let remaining = ref bounds in
+          let row = List.map2_exn expr.parameters row ~f:(snapshot remaining) in
+          if not (Map.is_empty !remaining) then checked := true;
+          row)
+      in
+      inputs, !checked)
+;;
+
 let pmap
   (type in_ out)
   (module In : Treeable_intf.S with type t = in_)
@@ -1057,12 +1093,14 @@ let pmap
     if Map.exists expr.consts ~f:is_device
     then invalid_arg "Fox.pmap: pass device values as inputs instead of capturing them";
     let consts = replicate ~client ~transfers (Map.data expr.consts) in
-    let module Donors = struct
-      type t = int list [@@deriving hash, compare, sexp_of]
-    end
+    let prepare =
+      replica_checks ~all_local:(local_devices = replicas) expr ~bounds ~consts
     in
-    let cache = Hashtbl.create (module Donors) in
-    let compile donors =
+    let cache = Hashtbl.create (module Cache_key) in
+    let compile
+      ({ donor_positions = donors; device_index_checks = checked } : Cache_key.t)
+      =
+      let bounds = if checked then bounds else Expr.Var.Map.empty in
       let ~computation, ~out_shapes =
         build_computation
           ~client
@@ -1077,12 +1115,14 @@ let pmap
         ~client
         ~dispatch
         ~out_shapes
-        ~checked:(not (Map.is_empty bounds))
+        ~checked
         ~donors
         computation
     in
     fun ~donors inputs ->
-      let run = Hashtbl.find_or_add cache donors ~default:(fun () -> compile donors) in
+      let inputs, device_index_checks = prepare inputs in
+      let key : Cache_key.t = { donor_positions = donors; device_index_checks } in
+      let run = Hashtbl.find_or_add cache key ~default:(fun () -> compile key) in
       let outputs = run ~transfers ~result ~inputs ~consts in
       unpack_replicas (module Out) ~def:expr.out_tree_def outputs
   in
