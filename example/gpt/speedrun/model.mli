@@ -23,6 +23,8 @@ module Config : sig
     ; bf16 : bool
     ; online_loss : bool
     ; fp8_head : fp8
+    ; fp8_qkv : fp8 (** Packed projection into queries, keys and values. *)
+    ; fp8_project : fp8 (** Projection from attention channels back to model width. *)
     ; fp8_mlp : fp8
     ; saturated_down_gradient : [ `Zero | `Straight_through ]
     (** The FP8 contraction stops the input gradient at saturation by default. *)
