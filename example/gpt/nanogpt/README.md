@@ -46,10 +46,18 @@ evenly among the GPUs. For example, `-batch-size 24 -gradient-accumulation-steps
 on two GPUs gives each one 12 windows per microbatch and still trains on
 491,520 tokens per update. Throughput counts the global tokens once.
 
-Each replica holds the whole model and both Adam moments. It sums gradients
-locally across microbatches. [The update](run/nano_step.ml) averages those
-gradients across GPUs **before** clipping and AdamW. Training and validation
-report mean losses across the same replicas.
+By default each replica holds the whole model and both Adam moments. It sums
+gradients locally across microbatches. [The update](run/nano_step.ml) averages
+those gradients across GPUs **before** clipping and AdamW. Training and
+validation report mean losses across the same replicas.
+
+Add `-shard-optimizer` to either launch to split both Adam moments across GPUs.
+Each GPU still holds the weights and any accumulated gradients. On two GPUs,
+the weights and moments together take about a third less space per GPU.
+Each device updates its slice of the averaged gradients using one global
+clipping factor. Gathering the updated weights can slow training, especially
+over PCIe. See the [small example](../../data_parallel/README.md) to compare
+the optimizer states directly.
 
 The sampler constructs Shakespeare IDs from the same alphabet as the embedding.
 For GPT-2 it checks every sampled ID, including each final target, before upload.
@@ -57,23 +65,32 @@ The distributed trainer relies on these checks to skip a second synchronization
 per microbatch. If you replace the sampler, keep index checks enabled in
 [`train.ml`](run/train.ml) unless the replacement enforces the same bounds.
 
-Before the first validation, workers compare the model and precision flags,
+Before the first validation, workers compare the model, precision and sharding flags,
 batch and accumulation sizes, token counts, sampling seed, saved step and
 training schedule. A mismatch stops the job and names the differing field.
 This runs once per multi-process launch. Use the same binary, the same
 corpus and, when resuming, the same checkpoint on every worker. The check
 does not compare file contents, local paths or environment variables.
 
-Only process zero reports progress and writes checkpoints. Sampling preserves
-the original global windows. Dropout uses separate streams per replica.
-Keep the replica count, batch size and accumulation settings fixed to reproduce
-the same windows and masks on resume. Collective reductions can change rounding.
+Pass `-checkpoint` on every worker or omit it everywhere. Process zero reports
+progress, decides when validation improved and writes the checkpoint. Workers
+reassemble sharded moments one tensor at a time. Process zero needs enough
+host memory for the full model and both moments. The file includes them all,
+so a job can resume with a different number of GPUs or with sharding turned off.
+
+Sampling preserves the original global windows. Dropout uses separate streams
+per replica. Keep the replica count, batch size and accumulation settings fixed
+to reproduce the same windows and masks on resume. Changing sharding or
+collective reductions can change rounding.
 
 For a repeatability check on the same GPUs, set
 `XLA_FLAGS=--xla_gpu_deterministic_ops=true` before launching both jobs.
 Rebuild the CUDA plugin at the pinned revision. An older plugin can fail
 when two attention layers need the same deterministic backward graph.
-The flag can change kernel selection and throughput.
+On Blackwell GPUs such as the B300, omit `-fused-attention` for a
+deterministic Shakespeare run. With the pinned cuDNN, deterministic
+attention with dropout fails at compile time on this hardware. The GPT-2
+preset has no dropout. The flag can change kernel selection and throughput.
 
 ## GELU approximation
 

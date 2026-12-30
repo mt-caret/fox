@@ -24,6 +24,7 @@ let train
   ~cuda
   ~devices
   ~distributed
+  ~shard_optimizer
   ~bf16
   ~openwebtext
   ~fused_attention
@@ -151,7 +152,7 @@ let train
     let flag b = int (Bool.to_int b) in
     check_worker_settings
       ~client
-      [: "version", 1L
+      [: "version", 2L
        ; ( "preset"
          , match preset with
            | Shakespeare -> 0L
@@ -173,6 +174,8 @@ let train
        ; "validation_tokens", int validation_tokens
        ; "seed", int seed
        ; "resume", flag (Option.is_some resume)
+       ; "shard_optimizer", flag shard_optimizer
+       ; "checkpoint", flag (Option.is_some checkpoint)
        ; "start", int start
        ; "steps", int steps
        ; "eval_only", flag eval_only
@@ -193,6 +196,7 @@ let train
           (seed : int)
           ~device:(Openxla.Client.device_kind client : string)
           (replicas : int)
+          (shard_optimizer : bool)
           (bf16 : bool)
           (batch_size : int)
           (microbatches : int)
@@ -201,7 +205,7 @@ let train
           (steps : int)
           (eval_interval : int)
           (eval_iters : int)];
-  let state = ref (Fox_jit.device_put_replicated (module State) ~client state) in
+  let state = ref (State.upload ~client ~shard_optimizer state) in
   let batch ~seed ~split ~step ~replica =
     Nano_data.batch
       ~replicas
@@ -240,10 +244,50 @@ let train
   in
   let training_s = ref 0. in
   let best = ref Float.infinity in
+  (* Every worker must enter checkpoint collectives together. Use process zero's
+     validation score for that decision and report save failures before continuing. *)
+  let exchange =
+    let%fox collect ~(replicas : (int[@static])) (x : (Value.t[@shape []]))
+      : (Value.t[@shape [ replicas ]])
+      =
+      Fox.Parallel.all_gather x
+    in
+    let run = Fox.pmap ~client ~result:`Host (collect ~replicas) in
+    fun x ->
+      let inputs =
+        Iarray.init (Openxla.Client.local_device_count client) ~f:(fun _ -> x)
+      in
+      Value.to_tensor_exn (run inputs).:(0)
+  in
+  let for_checkpoint = State.for_checkpoint ~client ~shard_optimizer in
+  let save path ~step =
+    let result =
+      Or_error.try_with (fun () ->
+        for_checkpoint !state
+        |> Option.iter ~f:(Fox_checkpoint.save (module State) ~path ~step ~seed))
+    in
+    let failed =
+      if not distributed
+      then false
+      else (
+        let errors =
+          exchange (Value.of_tensor (Tensor.of_lit Bool (Result.is_error result)))
+        in
+        Iarray.init replicas ~f:(fun i -> Tensor.get_exn Bool errors [: i :])
+        |> Iarray.exists ~f:Fn.id)
+    in
+    Or_error.ok_exn result;
+    if failed then failwith "nanoGPT: another worker failed to save the checkpoint"
+  in
   let validate ~step =
     let round = Int.round_up step ~to_multiple_of:eval_interval / eval_interval in
     let train = estimate `Train ~round in
     let validation = estimate `Validation ~round in
+    let validation =
+      if distributed
+      then Tensor.get_exn Float (exchange (Value.of_float validation)) [: 0 :]
+      else validation
+    in
     let elapsed = now () -. started in
     if primary
     then
@@ -257,10 +301,7 @@ let train
     if Float.(validation < !best)
     then (
       best := validation;
-      if primary && step > start
-      then
-        Option.iter checkpoint ~f:(fun path ->
-          Fox_checkpoint.save (module State) ~path ~step ~seed !state.:(0)))
+      if step > start then Option.iter checkpoint ~f:(save ~step))
   in
   Exn.protect
     ~finally:(fun () ->
@@ -273,6 +314,7 @@ let train
       then
         with_update
           ~check_indices
+          ~shard_optimizer
           ~preset
           ~client
           ~config
@@ -328,6 +370,8 @@ let command =
          "-distributed"
          no_arg
          ~doc:" Join the other GPU workers started by openxla-run"
+     and shard_optimizer =
+       flag "-shard-optimizer" no_arg ~doc:" Divide AdamW moments across replicas"
      and fused_attention =
        flag "-fused-attention" no_arg ~doc:" Use fused causal attention on CUDA"
      and fused_layer_norm =
@@ -378,6 +422,7 @@ let command =
          ~cuda
          ~devices
          ~distributed
+         ~shard_optimizer
          ~bf16:(not float32)
          ~openwebtext
          ~log_interval
