@@ -261,3 +261,61 @@ let%expect_test "the same program follows the current range of each operand" =
        (0 0))))
     |}]
 ;;
+
+let%expect_test "zeroing saturated input derivatives preserves both endpoints and the \
+                 weight pullback"
+  =
+  let layer =
+    Fox_nn.fp8_linear
+      ~input_scale:2.
+      ~weight_scale:16.
+      ~gradient_scale:1.
+      ~saturated_input_gradient:`Zero
+      ()
+  in
+  let%fox objective
+    ~(weight : (Value.t[@shape [ 6; 1 ]]))
+    (x : (Value.t[@shape [ 1; 6 ]]))
+    : (Value.t[@shape []])
+    =
+    Value.sum ((layer [@fox]) ?bias:None ~weight x)
+  in
+  let x = bf16 ~dims:[: 1; 6 :] [ -225.; -224.; 0x1p-13; 0.; 224.; 225. ] in
+  let weight = bf16 ~dims:[: 6; 1 :] [ 1.; 2.; 3.; 4.; 5.; 6. ] in
+  let ~value, ~gradient:(~weight:dw, dx) =
+    Fox.jit ~result:`Host (Fox.grad_and_value objective) ~weight x
+  in
+  let tensor = Value.to_tensor_exn in
+  print_s
+    [%message
+      ""
+        ~value:(tensor value : Tensor.t)
+        ~dx:(tensor dx : Tensor.t)
+        ~dw:(tensor dw : Tensor.t)];
+  [%expect
+    {|
+    ((value 1792)
+     (dx ((0 2 3 4 5 0)))
+     (dw (
+       (-224)
+       (-224)
+       (0)
+       (0)
+       (224)
+       (224))))
+    |}];
+  let%fox project (x : (Value.t[@shape [ 1; 6 ]])) : (Value.t[@shape [ 1; 1 ]]) =
+    let layer =
+      Fox_nn.fp8_linear
+        ~input_scale:2.
+        ~weight_scale:16.
+        ~saturated_input_gradient:`Zero
+        ()
+    in
+    (layer [@fox]) ?bias:None ~weight x
+  in
+  let tangents = bf16 ~dims:(Value.dims x) (List.init 6 ~f:(fun _ -> 1.)) in
+  let ~value:_, ~tangent = Fox.jit ~result:`Host (Fox.jvp project) x ~tangents in
+  print_s [%sexp (tensor tangent : Tensor.t)];
+  [%expect {| ((14)) |}]
+;;
