@@ -4,14 +4,20 @@ open! Expect_test_helpers_core
 open Stdlib.Bigarray
 open Openxla
 
+(* Keep CUDA's one-time device and compiler diagnostics outside the expectations. *)
 let client =
-  lazy
-    (Backend.load "../native/libopenxla.so";
-     match Sys.getenv "OPENXLA_TEST_REPLICAS_GPU" with
-     | Some "1" -> Client.gpus ~devices:[: 0; 1 :] ~memory_fraction:0.1 ()
-     | _ -> Client.cpus ~count:2)
+  Backend.load "../native/libopenxla.so";
+  match Sys.getenv "OPENXLA_TEST_REPLICAS_GPU" with
+  | Some "1" -> Client.gpus ~devices:[: 0; 1 :] ~memory_fraction:0.1 ()
+  | _ -> Client.cpus ~count:2
 ;;
 
+let id_program =
+  let id = Op.replica_id (Builder.create "replica_ids") in
+  Computation.tuple_iarray [: id; Op.all_reduce_sum id :]
+;;
+
+let id_executable = Executable.compile_replicated client id_program
 let host values = genarray_of_array1 (Array1.of_array float32 c_layout values)
 
 let upload client ~device values : Buffer.t @ unique =
@@ -39,7 +45,6 @@ let build_sum client =
 ;;
 
 let%expect_test "replica IDs and results follow local device order" =
-  let client = force client in
   print_s
     [%message (Client.local_device_count client : int) (Client.device_count client : int)];
   [%expect
@@ -47,20 +52,18 @@ let%expect_test "replica IDs and results follow local device order" =
     (("Client.local_device_count client" 2)
      ("Client.device_count client"       2))
     |}];
-  let builder = Builder.create "replica_ids" in
-  let id = Op.replica_id builder in
-  let program = Computation.tuple_iarray [: id; Op.all_reduce_sum id :] in
   let read_ids =
     Array.map ~f:(fun b -> Genarray.get (Buffer.to_bigarray b ~kind:int64) [||])
   in
-  let e = Executable.compile_replicated client program in
-  let ids = Executable.run_replicated e [: [::]; [::] :] |> Array.map ~f:read_ids in
+  let ids =
+    Executable.run_replicated id_executable [: [::]; [::] :] |> Array.map ~f:read_ids
+  in
   print_s [%sexp (ids : int64 array array)];
   [%expect {|
     ((0 1)
      (1 1))
     |}];
-  let single = Executable.compile client program in
+  let single = Executable.compile client id_program in
   print_s [%sexp (read_ids (Executable.run single [||]) : int64 array)];
   [%expect {| (0 0) |}];
   Buffer.with_scope (fun scope ->
@@ -80,7 +83,6 @@ let%expect_test "replica IDs and results follow local device order" =
 ;;
 
 let%expect_test "donated and retained inputs across consecutive collectives" =
-  let client = force client in
   let e = build_sum client in
   let a = upload client ~device:0 [| 1.; -3. |] in
   let b = upload client ~device:1 [| 10.; 4. |] in
@@ -112,7 +114,6 @@ let%expect_test "donated and retained inputs across consecutive collectives" =
 ;;
 
 let%expect_test "chaining pending outputs and borrowing a column" =
-  let client = force client in
   let e = build_sum client in
   let input = upload client ~device:0 [| 1.; -3. |] in
   let rec step count (rows @ unique) : Buffer.t list list @ unique =
@@ -143,7 +144,6 @@ let%expect_test "chaining pending outputs and borrowing a column" =
 ;;
 
 let%expect_test "multiple arguments, aliases and output order" =
-  let client = force client in
   let builder = Builder.create "paired" in
   let input index = Op.parameter builder ~index (Shape.create_iarray F32 [: 2 :]) in
   let x = input 0
@@ -184,7 +184,6 @@ let%expect_test "multiple arguments, aliases and output order" =
 ;;
 
 let%expect_test "validation checks all replicas before launching any collective" =
-  let client = force client in
   require_does_raise (fun () -> Client.cpus ~count:0);
   [%expect {| (Invalid_argument "Openxla: expected at least one CPU device") |}];
   require_does_raise (fun () -> Client.gpus ~devices:[: 0; 0 :] ());

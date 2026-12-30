@@ -39,8 +39,8 @@ The default uses the upstream toolchain so all builds use the same compiler.
 - CUDA adds the CUDA toolkit, CCCL, cuBLAS, cuDNN and its frontend, cuFFT,
   cuRAND, cuSOLVER, cuSPARSE, CUPTI, NVRTC, NVTX, nvJitLink, Triton, CUDA
   Tile, TensorIR, RAFT, RMM, RAPIDS Logger, fmt, spdlog, FlatBuffers,
-  BoringSSL and related support code. The workspace also contains NCCL
-  artifacts even though the plugin build disables NCCL collectives.
+  BoringSSL and related support code. The plugin loads the pinned NCCL 2
+  runtime for multi-GPU collectives through the CUDA launcher environment.
 
 Inspect the exact inputs for a particular configuration after preparation
 with `du -sh /path/to/work-dir/vendor/* | sort -hr`. Some entries are
