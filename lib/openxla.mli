@@ -158,6 +158,18 @@ module Client : sig @@ portable
   (** Device kind of the first local device. *)
   val device_kind : t -> string
 
+  module Cuda_capability : sig
+    type t =
+      { major : int
+      ; minor : int
+      }
+    [@@deriving sexp_of]
+  end
+
+  (** The CUDA compute capability reported by PJRT, or [None] on other platforms, when
+      unavailable, or when devices across the client disagree. *)
+  val cuda_capability : t -> Cuda_capability.t option
+
   (** Number of addressable devices in this process. *)
   val local_device_count : t -> int
 
@@ -529,6 +541,9 @@ module Op : sig
   val log_softmax : ?axis:int -> t -> t
 
   val convert : t -> Element_type.t -> t
+
+  (** Reinterpret each element as a value of the same bit width, preserving its bits. *)
+  val bitcast : t -> Element_type.t -> t
 
   (** {2 Immutable dimensions and axes}
 

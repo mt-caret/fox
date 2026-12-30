@@ -7,11 +7,16 @@ from the source pinned in [vendor/openxla](vendor/openxla).
 The [API](lib/openxla.mli) covers arithmetic, comparisons, masking, batched
 matrix products, slicing, dynamic updates, index selection,
 [stable argsort and iota](test/indexing.ml), reshaping, broadcasting,
-transposition, reductions, softmax, conversions, optimization barriers,
-and [loops and conditionals](test/control_flow.ml). `Op.matmul_f32` accepts
+transposition, reductions, softmax, conversions, [bitcasts](test/bitcast.ml),
+optimization barriers, and [loops and conditionals](test/control_flow.ml).
+`Op.matmul_f32` accepts
 bfloat16 matrices or vectors and keeps the result in float32.
 It supports predicates, signed and unsigned 8- and 16-bit integers, signed
 32- and 64-bit integers, float16, bfloat16, float32, and float64.
+
+`Client.cuda_capability` returns the common CUDA compute capability when
+PJRT reports one for every device. It returns `None` on CPU, when the
+capability is unavailable, or when devices have different capabilities.
 
 The experimental [`Op.unsafe_triton_call`](lib/openxla.mli) stages trusted
 Triton IR for XLA to compile on CUDA. See the [two-output example](test/bindings.ml)

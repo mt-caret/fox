@@ -150,6 +150,17 @@ let client_info client =
      : (string * string) value)]
 ;;
 
+let cuda_capability client =
+  [%c.alloc
+    ({|
+    char capability[32];
+    check(api->client_cuda_capability(get_handle(%{client:client value}, OX_CLIENT),
+                                       capability, sizeof(capability)));
+    CAMLreturn(caml_copy_string(capability));
+  |}
+     : string value)]
+;;
+
 let device_count client ~local_only =
   [%c.alloc
     ({|
@@ -779,6 +790,14 @@ let broadcast operand (dims @ local) (axes @ local) =
     int rank = dimensions(%{dims:int iarray local_value}, shape);
     int count = dimensions(%{axes:int iarray local_value}, mapping);
     RETURN_OP(broadcast, OP(%{operand:op value}), rank, shape, count, mapping);
+  |}
+     : op value)]
+;;
+
+let bitcast operand dtype =
+  [%c.alloc
+    ({|
+    RETURN_OP(bitcast, OP(%{operand:op value}), Int_val(%{dtype:int value}));
   |}
      : op value)]
 ;;

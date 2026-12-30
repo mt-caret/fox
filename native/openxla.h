@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 18
+#define OX_ABI_VERSION 19
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -64,6 +64,7 @@ typedef struct {
                     void **out);
   int (*client_shutdown)(void *client);
   int (*client_info)(void *client, char *platform, char *device, size_t size);
+  int (*client_cuda_capability)(void *client, char *out, size_t size);
   int (*client_device_count)(void *client, int local, int *out);
   int (*client_process_index)(void *client, int *out);
   int (*client_bytes_in_use)(void *client, int64_t *out);
@@ -104,6 +105,7 @@ typedef struct {
                    int axes_count, const int64_t *axes, void **out);
   int (*reduce)(int operation, void *operand, int count, const int64_t *axes, void **out);
   int (*convert)(void *operand, int dtype, void **out);
+  int (*bitcast)(void *operand, int dtype, void **out);
   int (*op_shape)(void *operand, ox_shape *out);
   int (*computation_build)(void *const *roots, int count, int tuple,
                            const ox_alias *aliases, int alias_count, void **out);
