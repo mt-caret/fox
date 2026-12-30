@@ -1,4 +1,4 @@
-/* Linux CUDA_INJECTION64_PATH collector for one visible GPU, CUPTI 13.0.
+/* Linux CUDA_INJECTION64_PATH collector for one GPU, CUPTI 13.0.
    Write the kernel rows of the six-column activity format read by summarize.py. */
 #include <cupti.h>
 #include <inttypes.h>
@@ -6,6 +6,7 @@
 #include <stdlib.h>
 
 static FILE *trace;
+static int first_gpu_only;
 
 static void check(CUptiResult result) {
     if (result == CUPTI_SUCCESS) return;
@@ -30,6 +31,7 @@ static void CUPTIAPI complete(CUcontext context, uint32_t stream, uint8_t *buffe
     while ((status = cuptiActivityGetNextRecord(buffer, used, &record)) == CUPTI_SUCCESS) {
         if (record->kind != CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL) continue;
         const CUpti_ActivityKernel10 *kernel = (const void *)record;
+        if (first_gpu_only && kernel->deviceId != 0) continue;
         fprintf(trace, "%" PRIu64 "\t%" PRIu64 "\t%u\tK\t0\t%s\n",
                 kernel->start, kernel->end, kernel->streamId, kernel->name);
     }
@@ -49,6 +51,7 @@ static void flush(void) {
 
 int InitializeInjection(void) {
     const char *path = getenv("TRACE_OUT");
+    first_gpu_only = getenv("TRACE_FIRST_GPU_ONLY") != NULL;
     if (!path || !(trace = fopen(path, "wx"))) {
         fprintf(stderr, "Set TRACE_OUT to a new, writable file\n");
         abort();

@@ -129,6 +129,10 @@ and CUPTI headers in `include` and `libcupti.so.13` in `lib64`. Adjust the
 library directory for installations using `lib`. Run the compiled executable
 directly so the collector attaches to the trainer.
 
+These comparisons use a single GPU. For a process driving several GPUs,
+set `TRACE_FIRST_GPU_ONLY=1` to record only device 0. The trace format
+does not distinguish kernels on different devices.
+
 ```sh
 profile=benchmarks/nanogpt/decoder-profile
 run=$(mktemp -d)
