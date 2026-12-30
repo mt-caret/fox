@@ -28,7 +28,10 @@ val create : config:Config.t -> seed:int -> t
 (** [key] is a scalar Int64 dropout key. Supply a fresh one at each training step. Omit it
     for evaluation. [bf16] uses Bfloat16 matrix products while preserving Float32
     normalization, logits and parameter gradients. [bf16_residual] also stores and adds
-    the activations between blocks in Bfloat16. By default they stay Float32. *)
+    the activations between blocks in Bfloat16. By default they stay Float32.
+
+    For gradients through a single token, set [config.fused_attention] to [false]. cuDNN
+    requires at least two time steps for the attention pullback. *)
 val%fox forward
   :  config:(Config.t[@static])
   -> bf16:(bool[@static])

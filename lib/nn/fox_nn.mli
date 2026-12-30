@@ -81,8 +81,9 @@ val%fox scaled_dot_product_attention
     visible entries on a B300. Some kernels share mask decisions across query rows, as
     observed on Ada.
 
-    Supports first-order reverse mode. Use ordinary attention for forward-mode
-    differentiation, higher derivatives or other backends. *)
+    The forward pass accepts a single time step. First-order reverse mode requires at
+    least two time steps, with or without dropout. Use ordinary attention for single-step
+    gradients, forward-mode differentiation, higher derivatives or other backends. *)
 val%fox fused_causal_attention
   :  dropout:(float[@static])
   -> ?key:(Value.t[@shape []])
