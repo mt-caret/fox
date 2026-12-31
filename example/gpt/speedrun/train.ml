@@ -114,6 +114,7 @@ let run
   ~unbounded_down
   ~lagged
   ~optimizer:optimizer_name
+  ~momentum
   ~record_rates
   ~tie_steps
   ~shard_local
@@ -152,6 +153,8 @@ let run
   let choose value ~small ~reference =
     Option.value value ~default:(if tiny then small else reference)
   in
+  if not Float.(0. <= momentum && momentum < 1.)
+  then invalid_arg "-momentum must be in [0, 1)";
   let optimizer : Step.optimizer =
     match optimizer_name with
     | "muon" -> Muon
@@ -399,6 +402,7 @@ let run
   Option.iter mtp_schedule_steps ~f:(fun steps ->
     printf "mtp_schedule_steps=%d\n%!" steps);
   if tie_steps > 0 then printf "tie_steps=%d\n%!" tie_steps;
+  if not (Float.equal momentum 0.95) then printf "momentum=%g\n%!" momentum;
   let state =
     if copy_head then printf "copy_head=true depth=%d\n%!" config.depth;
     let params = Model.create ~config ~seed ~bias ~copy_head in
@@ -488,7 +492,7 @@ let run
     Fox.pmap
       ~client
       ~donate:(fun (state, _) -> State.leaves state)
-      (Step.finish ~optimizer ~record_rates ~tied)
+      (Step.finish ~momentum ~optimizer ~record_rates ~tied)
   in
   let untied = finish ~tied:false in
   let tied = finish ~tied:true in
@@ -702,6 +706,11 @@ let command =
          "-tie-steps"
          (optional_with_default 0 int)
          ~doc:"N Share embedding and classifier weights for the first N updates"
+     and momentum =
+       flag
+         "-momentum"
+         (optional_with_default 0.95 float)
+         ~doc:"BETA Momentum for Muon and NorMuon, in [0, 1)"
      and record_rates =
        flag
          "-record-rates"
@@ -788,6 +797,7 @@ let command =
          ~unbounded_down
          ~lagged
          ~optimizer
+         ~momentum
          ~record_rates
          ~tie_steps
          ~shard_local

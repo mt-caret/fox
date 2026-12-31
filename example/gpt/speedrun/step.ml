@@ -529,13 +529,14 @@ let%fox accumulate
 ;;
 
 let%fox matrices
+  ~(momentum : (float[@static]))
   ~(rate : (Value.t[@shape []]))
   ~(params : Matrices.t)
   ~(velocity : Matrices.t)
   ~(gradients : Matrices.t)
   : params:Matrices.t * velocity:Matrices.t
   =
-  let step = Fox_optim.Muon.update ~momentum:0.95 ~weight_decay:0.05 [@fox] in
+  let step = Fox_optim.Muon.update ~momentum ~weight_decay:0.05 [@fox] in
   let learning_rate = Value.scale rate 0.025 in
   let update get =
     step
@@ -574,6 +575,7 @@ let%fox matrices
 ;;
 
 let%fox normuon
+  ~(momentum : (float[@static]))
   ~(orthogonalization : (Fox_optim.Muon.orthogonalization[@static]))
   ~(rate : (Value.t[@shape []]))
   ~(params : Matrices.t)
@@ -585,7 +587,7 @@ let%fox normuon
   let step =
     Fox_optim.Muon.normuon
       ~orthogonalization
-      ~momentum:0.95
+      ~momentum
       ~beta2:0.95
       ~weight_decay:0.025 [@fox]
   in
@@ -824,6 +826,7 @@ let%expect_test "combine gradients before Adam and transfer both moments when un
 ;;
 
 let%fox finish
+  ~(momentum : (float[@static]))
   ~(optimizer : (optimizer[@static]))
   ~(record_rates : (bool[@static]))
   ~(tied : (bool[@static]))
@@ -838,7 +841,7 @@ let%fox finish
     match optimizer, variance with
     | Muon, None ->
       let ~params, ~velocity =
-        (matrices [@fox])
+        (matrices ~momentum [@fox])
           ~rate:schedule.rate
           ~params:params.matrices
           ~velocity
@@ -847,7 +850,7 @@ let%fox finish
       ~params, ~velocity, ~variance:None
     | Normuon orthogonalization, Some variance ->
       let ~params, ~velocity, ~variance =
-        (normuon ~orthogonalization [@fox])
+        (normuon ~momentum ~orthogonalization [@fox])
           ~rate:schedule.rate
           ~params:params.matrices
           ~velocity

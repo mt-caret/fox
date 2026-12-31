@@ -21,6 +21,24 @@ the synthetic sequence. Compare losses after updating both optimizers.
   5 3.1596
   10 3.0098
 
+Reduce the momentum of NorMuon and Muon from 0.95 to 0.90.
+The auxiliary parameters keep the same AdamW settings.
+
+  $ train 1 4 -optimizer normuon12 -record-rates -momentum 0.9
+  0 3.4657
+  5 3.2266
+  10 3.1131
+
+  $ train 1 4 -optimizer muon -record-rates
+  0 3.4657
+  5 3.2265
+  10 3.1130
+
+  $ train 1 4 -optimizer muon -record-rates -momentum 0.9
+  0 3.4657
+  5 3.2264
+  10 3.1129
+
 Both NorMuon variants update the hidden projections. Select the auxiliary
 rates independently of the matrix optimizer.
 

@@ -104,11 +104,13 @@ val%fox accumulate
 
 (** Average gradients across replicas, update the projection banks and auxiliary
     parameters, then clear the accumulators. Use the optimizer passed to [State.create].
+    [momentum] sets the decay of the gradient history for the hidden matrices.
     [record_rates] selects the NorMuon record's AdamW rates and disables auxiliary decay.
     [tied] combines the embedding and head gradients into one projection update. It may
     switch from true to false once. Pass the initial setting to [State.create]. *)
 val%fox finish
-  :  optimizer:(optimizer[@static])
+  :  momentum:(float[@static])
+  -> optimizer:(optimizer[@static])
   -> record_rates:(bool[@static])
   -> tied:(bool[@static])
   -> State.t

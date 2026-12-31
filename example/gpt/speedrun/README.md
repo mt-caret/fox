@@ -100,6 +100,12 @@ Float32 values (432 KiB) per replica.
 Both versions use momentum 0.95, second-moment decay 0.95, peak learning rate
 0.035 and weight decay 0.025 on hidden matrices. The default remains Muon.
 
+`-momentum` sets the gradient history decay for the hidden matrices with
+either Muon or NorMuon. For example, `-momentum 0.9` gives each new gradient
+a weight of 0.1 in the velocity, twice its weight at the default of 0.95.
+The same coefficient sets the Nesterov lookahead. It leaves the second
+moment in NorMuon and the AdamW parameters unchanged.
+
 `-record-rates` separately selects the record's AdamW settings for the remaining
 parameters. Embeddings use 0.3, output weights use 0.003125 and normalization
 gains use 0.01, all without weight decay.
