@@ -95,7 +95,7 @@ stops the other workers if one fails.
 
 For a separate job supervisor, set `OPENXLA_COORDINATOR_ADDRESS`,
 `OPENXLA_NUM_PROCESSES` and `OPENXLA_PROCESS_ID` as described in the
-[OpenXLA guide](https://github.com/mt-caret/ocaml-openxla/blob/fb97ebea2c07457866c2eab353e70f672dcd8cf6/docs/distributed.md).
+[OpenXLA guide](https://github.com/mt-caret/ocaml-openxla/blob/96e1f958a08a6014158b87811c2cbfa0e18ec71f/docs/distributed.md).
 Use a trusted, isolated network. The coordinator is unauthenticated and
 the traffic is unencrypted. The local launcher uses loopback.
 
