@@ -3,11 +3,12 @@ open! Ox
 open! Fox_core
 open Speed_model
 
-let exercise client ~host =
+let exercise client ~host ~staging_rows =
   let table =
     Ngram.create
       ~client
       ~host
+      ~staging_rows
       ~rows_per_channel:7
       ~normal:None
       ~model_width:4
@@ -20,7 +21,7 @@ let exercise client ~host =
     ~f:(fun () ->
       let batch ~count ~offset =
         Tensor.Typed.I64.init_flat ~dims:[: count; 1; 5 :] ~f:(fun i ->
-          I64.of_int ((i + offset) % 5))
+          I64.of_int ((i + offset + (i / 5)) % 5))
         |> Tensor.of_typed
         |> Ngram.prepare table
       in
@@ -71,11 +72,16 @@ let () =
               (actual : Bfloat16.t)])
   in
   let ~forwarded, ~pending, ~committed =
+    (* The first layout fits exactly in five slots. The second needs seven and falls back
+       to its full capacity. Check forwarding in both directions. *)
     exercise
       client
+      ~staging_rows:(Some 5)
       ~host:(Some (Ngram.Host_config.create ~threads:3 ~prefer_huge_pages:false))
   in
-  let ~forwarded:first, ~pending:second, ~committed:last = exercise client ~host:None in
+  let ~forwarded:first, ~pending:second, ~committed:last =
+    exercise client ~host:None ~staging_rows:None
+  in
   check ~host:forwarded ~device:first;
   check ~host:pending ~device:second;
   check ~host:committed ~device:last

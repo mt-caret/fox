@@ -22,10 +22,13 @@ end
 module Dictionary = struct
   type t =
     { rows_per_channel : int
+    ; staging_rows : int option
     ; normal : int iarray
     }
 
-  let create ~rows_per_channel ~normal =
+  let create ~rows_per_channel ~staging_rows ~normal =
+    Option.iter staging_rows ~f:(fun n ->
+      if n <= 0 then invalid_arg "Expected a positive staging row count");
     if rows_per_channel < 2 || rows_per_channel > 1 lsl 28
     then invalid_arg "Expected between 2 and 268435456 n-gram rows per channel";
     let normal =
@@ -37,10 +40,10 @@ module Dictionary = struct
         Iarray.init 50304 ~f:(fun i ->
           Char.to_int bytes.[i * 2] lor (Char.to_int bytes.[(i * 2) + 1] lsl 8))
     in
-    { rows_per_channel; normal }
+    { rows_per_channel; staging_rows; normal }
   ;;
 
-  let prepare { rows_per_channel; normal } windows =
+  let prepare { rows_per_channel; staging_rows; normal } windows =
     let count, batch, time =
       match Tensor.dims windows with
       | [: count; batch; window :] when count > 0 && batch > 0 && window > 1 ->
@@ -110,8 +113,14 @@ module Dictionary = struct
     for row = 0 to (count * batch) - 1 do
       history row
     done;
-    (* Padding avoids recompilation as the number of unique rows changes. Spread padding
-       over a few empty rows to avoid a hot atomic address. *)
+    (* Keep at most two compiled sizes per batch shape. The slots still describe every
+       token. Only the final row list can shed padding. *)
+    let capacity =
+      match staging_rows with
+      | Some n when !used <= n -> Int.min n capacity
+      | Some _ | None -> capacity
+    in
+    (* Spread padding over a few empty rows to avoid a hot atomic address. *)
     let rows =
       Tensor.Typed.I64.init_flat ~dims:[: capacity :] ~f:(fun i ->
         I64.of_int
@@ -604,10 +613,20 @@ type t =
   ; write : schedule:Schedule.t -> gradient:Value.t -> Layout.t -> Table.t -> Table.t
   }
 
-let create ~client ~host ~rows_per_channel ~normal ~model_width ~width ~seed ~peak =
+let create
+  ~client
+  ~host
+  ~staging_rows
+  ~rows_per_channel
+  ~normal
+  ~model_width
+  ~width
+  ~seed
+  ~peak
+  =
   if not Float.(is_finite peak && peak > 0.)
   then invalid_arg "Expected positive learning rate";
-  let dictionary = Dictionary.create ~rows_per_channel ~normal in
+  let dictionary = Dictionary.create ~rows_per_channel ~staging_rows ~normal in
   let rows = (rows_per_channel * 2) + padding in
   if width <= 0 || width > Int.max_value / Int.max rows sign_rows
   then invalid_arg "Invalid n-gram row width";
@@ -763,8 +782,59 @@ let release t =
   Fox_jit.release t.signs
 ;;
 
+let%expect_test "staging rows keep all lookups when a batch barely fits or overflows" =
+  let open Expect_test_helpers_core in
+  let windows =
+    Tensor.of_list2_exn Int64 [ [ 1L; 2L; 3L; 4L ] ] |> Tensor.reshape ~dims:[: 1; 1; 4 :]
+  in
+  let show staging_rows =
+    let dictionary =
+      Dictionary.create
+        ~rows_per_channel:19
+        ~staging_rows:(Some staging_rows)
+        ~normal:None
+    in
+    let { Layout.rows; slots; codes } = Dictionary.prepare dictionary windows in
+    let flat x = Value.to_tensor_exn x |> Tensor.reshape ~dims:[: 6 :] in
+    print_s
+      [%message
+        (staging_rows : int)
+          ~rows:(Value.to_tensor_exn rows : Tensor.t)
+          ~slots:(flat slots : Tensor.t)
+          ~codes:(flat codes : Tensor.t)]
+  in
+  show 4;
+  [%expect
+    {|
+    ((staging_rows 4)
+     (rows (36 37 14 9))
+     (slots (0 1 2 1 2 3))
+     (codes (0 0 3109 0 8155 4502)))
+    |}];
+  show 3;
+  [%expect
+    {|
+    ((staging_rows 3)
+     (rows (36 37 14 9 42 43))
+     (slots (0 1 2 1 2 3))
+     (codes (0 0 3109 0 8155 4502)))
+    |}];
+  show 7;
+  [%expect
+    {|
+    ((staging_rows 7)
+     (rows (36 37 14 9 42 43))
+     (slots (0 1 2 1 2 3))
+     (codes (0 0 3109 0 8155 4502)))
+    |}];
+  require_does_raise (fun () -> show 0);
+  [%expect {| (Invalid_argument "Expected a positive staging row count") |}]
+;;
+
 let%expect_test "a row's final label and the next row cannot alter its hash" =
-  let dictionary = Dictionary.create ~rows_per_channel:19 ~normal:None in
+  let dictionary =
+    Dictionary.create ~rows_per_channel:19 ~staging_rows:None ~normal:None
+  in
   let show labels =
     let windows =
       Tensor.of_list2_exn Int64 labels |> Tensor.reshape ~dims:[: 1; 2; 4 :]
@@ -841,6 +911,7 @@ let%expect_test "a failed callback releases its embedding before another sparse 
     create
       ~client:(Openxla.Client.cpus ~count:1)
       ~host:None
+      ~staging_rows:None
       ~rows_per_channel:19
       ~normal:None
       ~model_width:2
@@ -926,6 +997,7 @@ let%expect_test "a zero-rate update forwards the moment to a larger batch after 
     create
       ~client:(Openxla.Client.cpus ~count:1)
       ~host:(Some Host_config.default)
+      ~staging_rows:None
       ~rows_per_channel:3
       ~normal:None
       ~model_width:1

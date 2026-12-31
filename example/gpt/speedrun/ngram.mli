@@ -23,10 +23,15 @@ end
     prefix of each sign vector from the [model_width] table. With [host:(Some config)],
     store the full table in host memory. The most recent update stays on the device until
     the next update or [wait]. Lookups see its new weights and optimizer state
-    immediately. *)
+    immediately.
+
+    [staging_rows] offers a second, smaller shape for the list of distinct rows. Use it
+    when all the rows fit. Otherwise retain the full two slots per target. The count must
+    be positive. *)
 val create
   :  client:Openxla.Client.t
   -> host:Host_config.t option
+  -> staging_rows:int option
   -> rows_per_channel:int
   -> normal:string option
   -> model_width:int

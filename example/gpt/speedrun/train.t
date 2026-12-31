@@ -394,6 +394,15 @@ initialization and the system page policy.
   5 3.1609
   10 3.0105
 
+Fewer staging slots leave all the lookups and the training curve intact.
+
+  $ train 1 4 -ngram-rows 256 -ngram-width 7 -validation-f32 -prefetch -ngram-prefetch -ngram-host -ngram-staging-rows 80
+  0 3.4657
+  5 3.1609
+  10 3.0105
+  $ grep '^ngram_staging_rows=' training.log
+  ngram_staging_rows=80
+
 Keeping the same table in host memory preserves the projected embeddings.
 Train with prefetched lookups and flush the pending writes before validation.
 

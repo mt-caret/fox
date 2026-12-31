@@ -101,6 +101,7 @@ let run
   ~ngram_width
   ~ngram_normal
   ~ngram_rate
+  ~ngram_staging_rows
   ~ngram_prefetch
   ~ngram_host
   ~ngram_host_threads
@@ -308,6 +309,10 @@ let run
   Option.iter ngram_width ~f:(fun d ->
     if Option.is_none ngram_rows then invalid_arg "-ngram-width requires -ngram-rows";
     if d <= 0 then invalid_arg "Expected positive -ngram-width");
+  Option.iter ngram_staging_rows ~f:(fun n ->
+    if Option.is_none ngram_rows
+    then invalid_arg "-ngram-staging-rows requires -ngram-rows";
+    if n <= 0 then invalid_arg "Expected positive -ngram-staging-rows");
   if ngram_host && Option.is_none ngram_rows
   then invalid_arg "-ngram-host requires -ngram-rows";
   let host_config =
@@ -409,9 +414,11 @@ let run
         ngram_rate;
       Option.iter ngram_width ~f:(fun d -> printf "ngram_projection=%dx%d\n%!" d width);
       if ngram_prefetch then printf "ngram_prefetch=true\n%!";
+      Option.iter ngram_staging_rows ~f:(fun n -> printf "ngram_staging_rows=%d\n%!" n);
       if ngram_host then printf "ngram_host=true\n%!";
       Ngram.create
         ~host:host_config
+        ~staging_rows:ngram_staging_rows
         ~client
         ~rows_per_channel
         ~normal:ngram_normal
@@ -744,6 +751,11 @@ let command =
          ~doc:"N Threads for initial weight fill, including the caller"
      and ngram_system_pages =
        flag "-ngram-system-pages" no_arg ~doc:" Leave the host page policy to the OS"
+     and ngram_staging_rows =
+       flag
+         "-ngram-staging-rows"
+         (optional int)
+         ~doc:"N Use N sparse row slots when all distinct rows fit"
      and ngram_rows =
        flag "-ngram-rows" (optional int) ~doc:"N Sparse rows per n-gram order"
      and ngram_width =
@@ -919,6 +931,7 @@ let command =
          ~ngram_width
          ~ngram_normal
          ~ngram_rate
+         ~ngram_staging_rows
          ~ngram_prefetch
          ~ngram_host
          ~ngram_host_threads

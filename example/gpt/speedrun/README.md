@@ -583,11 +583,24 @@ and before validation. The first pair of consecutive updates can compile
 an extra lookup, including when the accumulation count changes.
 
 Size the host table for `(2 × N + 256) × (2 × D + 8)` bytes with
-`N` rows per order and `D` coordinates per row. Each update transfers
+`N` rows per order and `D` coordinates per row. By default each update transfers
 a padded batch of two rows per target in each direction. At 262,144
 targets and width 256 that is 260 MiB each way. Allow room for a host
 staging buffer of this size and overlapping batches on the device.
 The transfers and random host accesses can make small tables slower.
+
+Repeated n-grams share slots. Try `-ngram-staging-rows 393216` to send
+195 MiB each way in this example when the batch fits. The count covers
+both orders and all microbatches in one training update. If there are
+more distinct rows, Fox keeps the full buffer. Leave room for that
+fallback. It can cause a second compilation for the same input shape.
+
+This option also works for a device table, where it reduces the number
+of gradient rows. The table size stays fixed. Smaller batches,
+including validation batches, keep their original shape when the full
+buffer already fits in the requested number of slots. All active rows
+participate in each update. As with other shape changes, floating-point
+reductions can round differently.
 
 By default, one thread clears the host weights. On Linux the trainer
 asks for transparent huge pages first. The OS may ignore the hint.
