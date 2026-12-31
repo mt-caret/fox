@@ -56,6 +56,8 @@
     (cat %{dep:kernels/contract_types.mlir})
     (echo "|ttir}\nlet contraction = {ttir|")
     (cat %{dep:kernels/contract_dot.mlir})
+    (echo "|ttir}\nlet bf16_contraction = {ttir|")
+    (cat %{dep:kernels/bf16_contraction.mlir})
     (echo "|ttir}\nlet pullback = {ttir|")
     (cat %{dep:kernels/squared_relu_gradient.mlir})
     (echo "|ttir}\nlet partial_sums = {ttir|")

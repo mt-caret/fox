@@ -109,6 +109,7 @@ let check ?(batch = 4) ?(bounded = false) client ~channels layer =
 ;;
 
 let%fox mlp
+  ~(contraction : ([ `Bfloat16 | `Fp8 ][@static]))
   ~(up : (Value.t[@shape [ hidden; width ]]))
   ~(up_bias : (Value.t[@shape [ hidden ]]))
   ~(down : (Value.t[@shape [ width; hidden ]]))
@@ -125,35 +126,46 @@ let%fox mlp
       ()
   in
   let expand = project ~input_scale:8. ~saturated_input_gradient:`Straight_through in
-  let contract = project ~input_scale:2. ~saturated_input_gradient:`Zero in
   let h = (expand [@fox]) ~weight:(Value.transpose up) ~bias:up_bias x in
   let y = (Fox_nn.relu [@fox]) h in
-  let down = Value.cast down Bfloat16 in
-  (contract [@fox]) ~weight:(Value.transpose down) ~bias:down_bias (Value.mul y y)
+  let weight = Value.transpose (Value.cast down Bfloat16) in
+  let square = Value.mul y y in
+  match contraction with
+  | `Fp8 ->
+    let contract = project ~input_scale:2. ~saturated_input_gradient:`Zero in
+    (contract [@fox]) ~weight ~bias:down_bias square
+  | `Bfloat16 ->
+    (Fox_nn.linear ~precision:`Highest () [@fox])
+      ~weight
+      ~bias:down_bias
+      (Value.cast square Bfloat16)
 ;;
 
 (* Vary the cotangent in both directions, using small integer multiples of powers of two.
-   After E4M3FN rounding every 768-term input gradient is an exact multiple of 2^-35 with
-   an integer coefficient no larger than 768 * 3 * 24. *)
-let check_contraction client =
+   Both the BF16 and E4M3FN contraction products are exactly representable in Float32
+   before rounding back to BF16. *)
+let check_contraction client ~contraction ~width =
+  let channels = 4 * width in
   let values = pattern ~modulus:7 in
-  let dims = [: 8; 2048; 768 :] in
+  let dims = [: 8; 2048; width :] in
   let x = values ~dims ~scale:0x1p-6 in
-  let up = values ~dims:[: 3072; 768 :] ~scale:0x1p-10 in
+  let up = values ~dims:[: channels; width :] ~scale:0x1p-10 in
   (* A Float32 master just above the E4M3FN midpoint 1.0625 rounds to the midpoint in
      Bfloat16. An inserted or removed intermediate rounding changes these codes. *)
   let down =
     let table = [: -3.; -2.; -1.0634765625; 0.; 1.0634765625; 2.; 3. :] in
-    Tensor.init Float32 ~dims:[: 768; 3072 :] ~f:(fun i ->
+    Tensor.init Float32 ~dims:[: width; channels :] ~f:(fun i ->
       let code = ((13 * i.:(0)) + i.:(1)) % Iarray.length table in
       Float32.of_float (table.:(code) *. 0x1p-10))
     |> Value.of_tensor
   in
-  let up_bias = boundary_bias ~channels:3072 in
-  let down_bias = values ~dims:[: 768 :] ~scale:0x1p-7 in
+  let up_bias = boundary_bias ~channels in
+  let down_bias = values ~dims:[: width :] ~scale:0x1p-7 in
   let cotangents = values ~dims ~scale:0x1p-22 in
   let run fp8_gradients =
-    let apply = Fox.jit ~client ~fp8_gradients ~result:`Host (Fox.vjp mlp) in
+    let apply =
+      Fox.jit ~client ~fp8_gradients ~result:`Host (Fox.vjp (mlp ~contraction))
+    in
     apply ~up ~up_bias ~down ~down_bias x ~cotangents
   in
   let ~value, ~cotangent:(~up, ~up_bias, ~down, ~down_bias, dx) = run `Packed in
@@ -184,7 +196,9 @@ let run client =
   | Some { major = 8; minor = 9 } ->
     check client ~channels:2048 (expansion ~bounded:false);
     check ~bounded:true client ~channels:2048 (expansion ~bounded:true);
-    check_contraction client;
+    check_contraction client ~contraction:`Fp8 ~width:768;
+    check_contraction client ~contraction:`Bfloat16 ~width:512;
+    check_contraction client ~contraction:`Bfloat16 ~width:768;
     let table = Fox_nn.Rotary.create ~time:2048 ~depth:64 () in
     check client ~channels:768 (attention table);
     check client ~batch:8 ~channels:768 (attention table);

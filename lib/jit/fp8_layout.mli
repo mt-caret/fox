@@ -46,4 +46,8 @@ module Contraction : sig
 
   (** Apply the masked squared ReLU pullback to six 128-term partial products. *)
   val fused : incoming:Op.t -> weight:Op.t -> pre:Op.t -> scale:Op.t -> t
+
+  (** Multiply a BF16 cotangent by the original row-major BF16 weights and apply the
+      unmasked squared ReLU pullback. Only the resulting expansion gradients use FP8. *)
+  val bf16 : incoming:Op.t -> weight:Op.t -> pre:Op.t -> scale:Op.t -> t
 end

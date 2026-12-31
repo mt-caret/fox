@@ -50,6 +50,11 @@ let weight_scale = 0x1p9
 
 (* The same conversion and pair of stores serve the ordinary pullback, the contraction
    inputs, and the pullback that computes its input tile directly. *)
+let columns_per_tile = function
+  | `Bf16_contraction -> 128
+  | `Contraction | `Operand | `Wide_operand | `Pullback _ -> 32
+;;
+
 let program ~name ~rows ~cols mode =
   let open Squared_relu_source in
   let wide = Poly.equal mode `Wide_operand in
@@ -66,6 +71,17 @@ let program ~name ~rows ~cols mode =
     match mode with
     | `Operand | `Wide_operand -> load_tile None
     | `Pullback bounded -> load_tile (Some bounded)
+    | `Bf16_contraction ->
+      ( ~types:{|!ai = tensor<128x32xi32>
+!bi = tensor<32x128xi32>
+!ap = tensor<128x32x!tt.ptr<bf16>>
+!bp = tensor<32x128x!tt.ptr<bf16>>
+!a_bf16 = tensor<128x32xbf16>
+!b_bf16 = tensor<32x128xbf16>|}
+      , ~inputs:{|      %upstream: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
+      %weights: !tt.ptr<bf16> {tt.divisibility = 16 : i32},|}
+      , ~load:bf16_contraction
+      , ~bounded:(Some false) )
     | `Contraction ->
       ( ~types:contraction_types
       , ~inputs:{|      %codes: !tt.ptr<i8> {tt.divisibility = 16 : i32},
@@ -97,6 +113,24 @@ let program ~name ~rows ~cols mode =
       , ~transform
       , ~sums:partial_sums )
   in
+  (* On SM89 the 128-channel tile reduces rows in a different order from the 32-channel
+     tile. Exchange row groups so the FP32 bias follows the old tree. Matrix and
+     preactivation loads and the token-major store use the same row. The channel-major
+     store undoes the permutation before transposing. *)
+  let ~permute, ~row, ~restore, ~bytes =
+    match mode with
+    | `Bf16_contraction ->
+      ( ~permute:{|    %lanes = tt.reshape %r : tensor<128xi32> -> tensor<8x2x2x4xi32>
+    %groups = tt.trans %lanes {order = array<i32: 2, 1, 0, 3>} : tensor<8x2x2x4xi32> -> tensor<2x2x8x4xi32>
+    %shuffled = tt.reshape %groups : tensor<2x2x8x4xi32> -> tensor<128xi32>|}
+      , ~row:"%shuffled"
+      , ~restore:{|    %lanes_bytes = tt.reshape %encoded : !bytes -> tensor<2x2x8x4x128xi8>
+    %ordered = tt.trans %lanes_bytes {order = array<i32: 2, 1, 0, 3, 4>} : tensor<2x2x8x4x128xi8> -> tensor<8x2x2x4x128xi8>
+    %sorted = tt.reshape %ordered : tensor<8x2x2x4x128xi8> -> !bytes|}
+      , ~bytes:"%sorted" )
+    | `Operand | `Wide_operand | `Contraction | `Pullback _ ->
+      ~permute:"", ~row:"%r", ~restore:"", ~bytes:"%encoded"
+  in
   List.fold
     [ "$PROGRAM", name
     ; "$ROWS", Int.to_string rows
@@ -110,6 +144,14 @@ let program ~name ~rows ~cols mode =
     ; "$RESCALE", sprintf "%.17g" (1. /. (incoming_scale *. weight_scale))
     ; "$TRANSFORM", transform
     ; "$PARTIAL_SUMS", sums
+    ; "$TN", Int.to_string (columns_per_tile mode)
+    ; "$HIDDEN", Int.to_string (cols / 4)
+    ; "$ROW_STRIDE", Int.to_string (128 * (cols / 4))
+    ; "$CHANNELS", Int.to_string cols
+    ; "$PERMUTE_ROWS", permute
+    ; "$ROW_NUMBER", row
+    ; "$RESTORE_ROWS", restore
+    ; "$BYTE_ORDER", bytes
     ]
     ~init:template
     ~f:(fun ir (pattern, with_) -> String.substr_replace_all ir ~pattern ~with_)
@@ -205,38 +247,76 @@ module Contraction = struct
     | _ -> assert false
   ;;
 
-  let fused ~incoming ~weight ~pre ~scale =
-    let tokens = 16384
-    and channels = 3072 in
-    matrix_size ~kind:U8 ~rows:tokens ~cols:768 incoming;
-    matrix_size ~kind:U8 ~rows:channels ~cols:768 weight;
+  let finish ~mode ~name ~channels ~incoming ~weight ~pre ~scale =
+    let tokens = 16384 in
     matrix_size ~kind:BF16 ~rows:tokens ~cols:channels pre;
     check_scale scale;
-    let name = "contraction_vjp" in
-    let ir = program ~name ~rows:tokens ~cols:channels `Contraction in
+    let ir = program ~name ~rows:tokens ~cols:channels mode in
     layouts ~tokens ~channels ~tile_rows:128 ~run:(fun ~results ->
       Op.unsafe_triton_call
         ~name
         ~ir
-        ~grid:(~x:(channels / 32), ~y:(tokens / 128), ~z:1)
+        ~grid:(~x:(channels / columns_per_tile mode), ~y:(tokens / 128), ~z:1)
         ~num_warps:4
         ~num_stages:3
         ~results
         [: incoming; weight; pre; scale :])
+  ;;
+
+  let fused ~incoming ~weight ~pre ~scale =
+    matrix_size ~kind:U8 ~rows:16384 ~cols:768 incoming;
+    matrix_size ~kind:U8 ~rows:3072 ~cols:768 weight;
+    finish
+      ~mode:`Contraction
+      ~name:"contraction_vjp"
+      ~channels:3072
+      ~incoming
+      ~weight
+      ~pre
+      ~scale
+  ;;
+
+  let bf16 ~incoming ~weight ~pre ~scale =
+    let width =
+      match Shape.dims_iarray (Op.shape incoming) with
+      | [: 16384; (512 | 768) as width :] -> width
+      | _ -> invalid_arg "Fox: unexpected BF16 contraction shape"
+    in
+    let channels = width * 4 in
+    matrix_size ~kind:BF16 ~rows:16384 ~cols:width incoming;
+    matrix_size ~kind:BF16 ~rows:width ~cols:channels weight;
+    finish
+      ~mode:`Bf16_contraction
+      ~name:"bf16_contraction_vjp"
+      ~channels
+      ~incoming
+      ~weight
+      ~pre
+      ~scale
   ;;
 end
 
 let%expect_test "both orientations retain the matrix extents and the bias reduces token \
                  tiles"
   =
-  let show ~bounded ~tokens ~channels =
+  let show kind ~tokens ~channels =
     let builder = Builder.create "pack_gradients" in
-    let input index =
-      Op.parameter builder ~index (Shape.create_iarray BF16 [: tokens; channels :])
+    let input index ~rows ~cols =
+      Op.parameter builder ~index (Shape.create_iarray BF16 [: rows; cols :])
     in
     let scale = Op.scalar_f32 builder #8192.s in
+    let pre = input 0 ~rows:tokens ~cols:channels in
     let { by_token; by_channel; bias_sums } =
-      squared_relu ~bounded ~pre:(input 0) ~cotangent:(input 1) ~scale
+      match kind with
+      | `Pullback bounded ->
+        squared_relu ~bounded ~pre ~cotangent:(input 1 ~rows:tokens ~cols:channels) ~scale
+      | `Bf16_contraction ->
+        let width = channels / 4 in
+        Contraction.bf16
+          ~incoming:(input 1 ~rows:tokens ~cols:width)
+          ~weight:(input 2 ~rows:width ~cols:channels)
+          ~pre
+          ~scale
     in
     let shape op = Op.shape op |> Shape.dims_iarray in
     let token_dims = shape by_token in
@@ -259,17 +339,23 @@ let%expect_test "both orientations retain the matrix extents and the bias reduce
           ~bias_sums:(bias_dims : int iarray)
           (decodes : int)]
   in
-  show ~bounded:false ~tokens:8192 ~channels:2048;
+  show (`Pullback false) ~tokens:8192 ~channels:2048;
   [%expect
     {|
     (Packed (by_token (8192 2048)) (by_channel (2048 8192)) (bias_sums (64 2048))
      (decodes 2))
     |}];
-  show ~bounded:true ~tokens:16384 ~channels:3072;
+  show (`Pullback true) ~tokens:16384 ~channels:3072;
   [%expect
     {|
     (Packed (by_token (16384 3072)) (by_channel (3072 16384))
      (bias_sums (128 3072)) (decodes 2))
+    |}];
+  show `Bf16_contraction ~tokens:16384 ~channels:2048;
+  [%expect
+    {|
+    (Packed (by_token (16384 2048)) (by_channel (2048 16384))
+     (bias_sums (128 2048)) (decodes 2))
     |}]
 ;;
 

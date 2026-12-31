@@ -200,6 +200,14 @@ in Float32, then rounds the result to Bfloat16 and applies the saturation
 mask. Changes to the dot product's accumulation order can affect rounding.
 Other cases behave like `-pack-fp8-gradients`.
 
+The Fox API also accepts an FP8 expansion followed by a Bfloat16
+contraction at width 512 or 768 with the same batch and sequence length.
+For this combination, use `Fox_nn.fp8_linear` for the expansion and
+`Fox_nn.linear` at the highest precision for the contraction. The
+contraction keeps its Bfloat16 operands. Its input gradient accumulates
+in Float32 and rounds to Bfloat16 before the activation pullback.
+The `-fp8-mlp full` setting selects FP8 for both projections.
+
 For a paired 65,536-token run, compare this command with
 a second run omitting the two FP8 options and `-fp8-dscale`.
 

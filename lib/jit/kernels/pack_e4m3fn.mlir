@@ -1,14 +1,14 @@
 // Write a token-major tile and its transpose from the same scaled E4M3FN codes.
 // Grid x covers contiguous feature tiles and y covers complete groups of 128 rows.
-!tile = tensor<128x32xf32>
-!bytes = tensor<128x32xi8>
-!indices = tensor<128x32xi32>
-!source_ptrs = tensor<128x32x!tt.ptr<$SCALAR>>
-!byte_ptrs = tensor<128x32x!tt.ptr<i8>>
-!transposed = tensor<32x128x!tt.ptr<i8>>
+!tile = tensor<128x$TNxf32>
+!bytes = tensor<128x$TNxi8>
+!indices = tensor<128x$TNxi32>
+!source_ptrs = tensor<128x$TNx!tt.ptr<$SCALAR>>
+!byte_ptrs = tensor<128x$TNx!tt.ptr<i8>>
+!transposed = tensor<$TNx128x!tt.ptr<i8>>
 
-!bf16_tile = tensor<128x32xbf16>
-!mask = tensor<128x32xi1>
+!bf16_tile = tensor<128x$TNxbf16>
+!mask = tensor<128x$TNxi1>
 
 $DOT_TYPES
 module {
@@ -19,7 +19,7 @@ $INPUTS
       %vertical: !tt.ptr<i8> {tt.divisibility = 16 : i32}$BIAS_PARAMETER) {
     %cols = arith.constant $COLS : i64
     %rows = arith.constant $ROWS : i64
-    %block_cols = arith.constant 32 : i64
+    %block_cols = arith.constant $TN : i64
     %block_rows = arith.constant 128 : i64
     %ix = tt.get_program_id x : i32
     %iy = tt.get_program_id y : i32
@@ -35,13 +35,14 @@ $INPUTS
     %v = tt.addptr %vertical, %other : !tt.ptr<i8>, i64
 
     %r = tt.make_range {start = 0 : i32, end = 128 : i32} : tensor<128xi32>
-    %c = tt.make_range {start = 0 : i32, end = 32 : i32} : tensor<32xi32>
+    %c = tt.make_range {start = 0 : i32, end = $TN : i32} : tensor<$TNxi32>
     %width = arith.constant dense<$COLS> : tensor<128xi32>
-    %rs = arith.muli %r, %width : tensor<128xi32>
+$PERMUTE_ROWS
+    %rs = arith.muli $ROW_NUMBER, %width : tensor<128xi32>
     %r1 = tt.expand_dims %rs {axis = 1 : i32} : tensor<128xi32> -> tensor<128x1xi32>
-    %c1 = tt.expand_dims %c {axis = 0 : i32} : tensor<32xi32> -> tensor<1x32xi32>
+    %c1 = tt.expand_dims %c {axis = 0 : i32} : tensor<$TNxi32> -> tensor<1x$TNxi32>
     %xr = tt.broadcast %r1 : tensor<128x1xi32> -> !indices
-    %xc = tt.broadcast %c1 : tensor<1x32xi32> -> !indices
+    %xc = tt.broadcast %c1 : tensor<1x$TNxi32> -> !indices
     %index = arith.addi %xr, %xc : !indices
 $LOAD
 $TRANSFORM
@@ -62,16 +63,17 @@ $TRANSFORM
     %hp = tt.addptr %hb, %index : !byte_ptrs, !indices
     tt.store %hp, %encoded : !byte_ptrs
 
-    %height = arith.constant dense<$ROWS> : tensor<32xi32>
-    %cs = arith.muli %c, %height : tensor<32xi32>
-    %vc = tt.expand_dims %cs {axis = 1 : i32} : tensor<32xi32> -> tensor<32x1xi32>
+    %height = arith.constant dense<$ROWS> : tensor<$TNxi32>
+    %cs = arith.muli %c, %height : tensor<$TNxi32>
+    %vc = tt.expand_dims %cs {axis = 1 : i32} : tensor<$TNxi32> -> tensor<$TNx1xi32>
     %vr = tt.expand_dims %r {axis = 0 : i32} : tensor<128xi32> -> tensor<1x128xi32>
-    %vb = tt.splat %v : !tt.ptr<i8> -> tensor<32x1x!tt.ptr<i8>>
-    %base = tt.addptr %vb, %vc : tensor<32x1x!tt.ptr<i8>>, tensor<32x1xi32>
-    %bases = tt.broadcast %base : tensor<32x1x!tt.ptr<i8>> -> !transposed
-    %offset = tt.broadcast %vr : tensor<1x128xi32> -> tensor<32x128xi32>
-    %vp = tt.addptr %bases, %offset : !transposed, tensor<32x128xi32>
-    %permuted = tt.trans %encoded {order = array<i32: 1, 0>} : !bytes -> tensor<32x128xi8>
+    %vb = tt.splat %v : !tt.ptr<i8> -> tensor<$TNx1x!tt.ptr<i8>>
+    %base = tt.addptr %vb, %vc : tensor<$TNx1x!tt.ptr<i8>>, tensor<$TNx1xi32>
+    %bases = tt.broadcast %base : tensor<$TNx1x!tt.ptr<i8>> -> !transposed
+    %offset = tt.broadcast %vr : tensor<1x128xi32> -> tensor<$TNx128xi32>
+    %vp = tt.addptr %bases, %offset : !transposed, tensor<$TNx128xi32>
+$RESTORE_ROWS
+    %permuted = tt.trans $BYTE_ORDER {order = array<i32: 1, 0>} : !bytes -> tensor<$TNx128xi8>
     tt.store %vp, %permuted : !transposed
 
 $PARTIAL_SUMS

@@ -120,12 +120,14 @@ val remat
     gradient for both FP8 products. This requires a private gradient, a fixed scale and
     supported matrix sizes. The Float32 bias reduction can change summation order.
 
-    [`Fused] also combines the contraction input gradient with the squared ReLU pullback
-    for an 8 by 2048 by 768 input, a 3072-wide expansion and fixed E4M3FN scales of 2 for
-    the activation, 512 for the weight and 2^24 for the output cotangent. It sums six
-    128-term matrix products in Float32 before rounding to Bfloat16. A different
-    accumulation order can affect rounding and training. Ineligible contractions retain
-    [`Packed] behavior.
+    [`Fused] can also combine the contraction input gradient with the squared ReLU
+    pullback. This requires eight rows of 2048 tokens, a fourfold FP8 expansion and
+    highest-precision products. An E4M3FN contraction at width 768 needs fixed scales of 2
+    for activations, 512 for weights and 2^24 for output cotangents. It sums six 128-term
+    products in Float32. A Bfloat16 contraction at width 512 or 768 instead uses the
+    original Bfloat16 operands and accumulates in Float32. Both paths round the result to
+    Bfloat16. Changes in accumulation order can affect training. Ineligible contractions
+    retain [`Packed] behavior.
 
     The trace retains captured constants across calls with compatible inputs. Pass
     [~retrace:true] to read changing captures on every call. As in [Fox_jit.jit], results

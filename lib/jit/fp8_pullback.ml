@@ -163,6 +163,9 @@ let squared_relu graph ~gradient ~dims =
   (* A fixed-scale FP8 contraction selects zero when the magnitude of the scaled square
      exceeds 448. Pass its ungated cotangent directly to the kernel. Leaving this select
      outside would retain a second full-size activation per layer. *)
+  let private_input =
+    Option.equal Var.equal (Graph.other_user graph cotangent ~known:left) (Some right)
+  in
   let selected = Graph.before_identity_cast graph cotangent in
   match get selected with
   | Some (Select { mask = Var stopped; on_true = Var off; on_false = Var incoming }) ->
@@ -171,13 +174,12 @@ let squared_relu graph ~gradient ~dims =
       then Some ()
       else Graph.private_to graph selected ~user:cotangent
     in
-    let%bind other = Graph.other_user graph cotangent ~known:left in
-    let%bind () = require (Var.equal other right) in
+    let%bind () = require private_input in
     let%bind () = zero off in
     let%map () = contraction_mask graph ~relu ~stopped ~dims in
-    ~pre, ~cotangent:incoming, ~bounded:true
+    ~pre, ~cotangent:incoming, ~bounded:true, ~private_input
   | Some (Select _) -> None
-  | _ -> Some (~pre, ~cotangent, ~bounded:false)
+  | _ -> Some (~pre, ~cotangent, ~bounded:false, ~private_input)
 ;;
 
 (* A private Round_e4m3fn between multiplication by a Float32 scale and by the inverse,
@@ -272,41 +274,34 @@ module Contraction = struct
     { Operand.source; result; scale; inverse }
   ;;
 
-  let detect graph ~cotangent =
+  let products graph ~cotangent ~width =
     let open Option.Let_syntax in
     let get = Graph.get graph in
-    let%bind () = require (bf16 cotangent [: 8; 2048; 3072 :]) in
+    let channels = 4 * width in
+    let%bind () = require (bf16 cotangent [: 8; 2048; channels :]) in
     let%bind product =
       match get cotangent with
-      | Some (Reshape { value = Var x; dims = _ }) when bf16 x [: 16384; 3072 :] -> Some x
+      | Some (Reshape { value = Var x; dims = _ }) when bf16 x [: 16384; channels :] ->
+        Some x
       | _ -> None
     in
     let%bind () = Graph.private_to graph product ~user:cotangent in
-    let%bind _ = Graph.only_user graph cotangent in
     let%bind ~lhs, ~rhs =
       match get product with
       | Some
           (Matmul { lhs = Var lhs; rhs = Var rhs; precision = `Highest; out_type = None })
-        when bf16 lhs [: 16384; 768 :] && bf16 rhs [: 768; 3072 :] -> Some (~lhs, ~rhs)
-      | _ -> None
-    in
-    let%bind incoming =
-      match get lhs with
-      | Some (Reshape { value = Var x; dims = _ }) ->
-        let%bind () = Graph.private_to graph x ~user:lhs in
-        let%map dy = operand graph ~role:Incoming ~result:x in
-        (* Replace the flat matrix to avoid a round trip through the batched view. *)
-        { dy with result = lhs }
+        when bf16 lhs [: 16384; width :] && bf16 rhs [: width; channels :] ->
+        Some (~lhs, ~rhs)
       | _ -> None
     in
     let%bind weight =
       match get rhs with
       | Some (Transpose (Var x)) ->
-        let%bind () = Graph.private_to graph rhs ~user:product in
-        operand graph ~role:Weight ~result:x
+        let%map () = Graph.private_to graph rhs ~user:product in
+        x
       | _ -> None
     in
-    let%bind forward = Graph.other_user graph weight.result ~known:rhs in
+    let%bind forward = Graph.other_user graph weight ~known:rhs in
     let%bind dw = Graph.other_user graph lhs ~known:product in
     let%map () =
       match get forward, get dw with
@@ -316,17 +311,54 @@ module Contraction = struct
         ) ->
         (match get xt with
          | Some (Transpose (Var y)) ->
-           require (Var.equal x y && Var.equal w weight.result && Var.equal dy lhs)
+           require (Var.equal x y && Var.equal w weight && Var.equal dy lhs)
          | _ -> None)
       | _ -> None
     in
+    ~lhs, ~weight
+  ;;
+
+  let detect graph ~cotangent =
+    let open Option.Let_syntax in
+    let get = Graph.get graph in
+    let%bind _ = Graph.only_user graph cotangent in
+    let%bind ~lhs, ~weight = products graph ~cotangent ~width:768 in
+    let%bind incoming =
+      match get lhs with
+      | Some (Reshape { value = Var x; dims = _ }) ->
+        let%bind () = Graph.private_to graph x ~user:lhs in
+        let%map dy = operand graph ~role:Incoming ~result:x in
+        (* Replace the flat matrix to avoid a round trip through the batched view. *)
+        { dy with result = lhs }
+      | _ -> None
+    in
+    let%map weight = operand graph ~role:Weight ~result:weight in
     { incoming; weight }
+  ;;
+
+  (* The BF16 contraction uses the transpose of the stored matrix directly. Accept only
+     the private reshape and an optional identity cast after its input gradient. *)
+  let bf16_inputs graph ~cotangent ~width =
+    let open Option.Let_syntax in
+    let%bind () = require (width = 512 || width = 768) in
+    let view = Graph.before_identity_cast graph cotangent in
+    let%bind () =
+      if Var.equal view cotangent
+      then Some ()
+      else Graph.private_to graph view ~user:cotangent
+    in
+    let%bind ~lhs, ~weight = products graph ~cotangent:view ~width in
+    match Graph.get graph weight with
+    | Some (Transpose (Var source)) when bf16 source [: width; 4 * width :] ->
+      Some (~incoming:lhs, ~weight:source)
+    | _ -> None
   ;;
 end
 
 type activation =
   | Squared_relu of { bounded : bool }
   | Fused_contraction of Contraction.t
+  | Bf16_contraction of { weight : Var.t }
   | Rotary of
       { cos : Value.t Atom.t
       ; sin : Value.t Atom.t
@@ -432,13 +464,21 @@ let projection graph ~fuse ~dw ~lhs ~matrix =
     match get gradient with
     | Some (Select _)
       when Fp8_layout.supports_squared_relu ~tokens ~channels && width = channels / 4 ->
-      let%map ~pre, ~cotangent, ~bounded = squared_relu graph ~gradient ~dims in
-      let activation =
-        match if fuse && bounded then Contraction.detect graph ~cotangent else None with
-        | Some pair -> Fused_contraction pair
-        | None -> Squared_relu { bounded }
+      let%map ~pre, ~cotangent, ~bounded, ~private_input =
+        squared_relu graph ~gradient ~dims
       in
-      ~activation, ~pre, ~cotangent
+      let packed = ~activation:(Squared_relu { bounded }), ~pre, ~cotangent in
+      (match fuse && private_input, bounded with
+       | false, _ -> packed
+       | true, true ->
+         (match Contraction.detect graph ~cotangent with
+          | Some pair -> ~activation:(Fused_contraction pair), ~pre, ~cotangent
+          | None -> packed)
+       | true, false ->
+         (match Contraction.bf16_inputs graph ~cotangent ~width with
+          | Some (~incoming, ~weight) ->
+            ~activation:(Bf16_contraction { weight }), ~pre, ~cotangent:incoming
+          | None -> packed))
     | Some (Reshape { value = Var packed; dims = _ }) ->
       rotary graph ~gradient ~packed ~tokens ~channels ~width ~dims
     | _ -> None
@@ -528,6 +568,13 @@ let add
           ~weight:(prepared_weight ())
           ~pre:(flat pre)
           ~scale
+    | Bf16_contraction { weight } ->
+      fun operand ~pre ~scale ->
+        Fp8_layout.Contraction.bf16
+          ~incoming:(operand (Atom.Var cotangent))
+          ~weight:(operand (Atom.Var weight))
+          ~pre:(flat pre)
+          ~scale
     | Squared_relu { bounded } ->
       fun operand ~pre ~scale ->
         Fp8_layout.squared_relu
@@ -593,24 +640,30 @@ let specialize ~client ~mode expr ~read ~f =
 ;;
 
 let%expect_test "fusion needs both native consumers and a private contraction gradient" =
-  let show kind =
+  let show ?(bf16 = false) ?(width = 768) ?(batch = 8) kind =
+    let channels = 4 * width in
+    let time = 16384 / batch in
     let type_ =
       if Poly.equal kind `Float32 then Type.Packed.T Float32 else Type.Packed.T Bfloat16
     in
-    let in_tree_def = Value_tree.Def.leaf_of_shape { dims = [: 8; 2048; 768 :]; type_ } in
+    let in_tree_def =
+      Value_tree.Def.leaf_of_shape { dims = [: batch; time; width :]; type_ }
+    in
     let expr =
       build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun dy ->
         let dy = Value.cast dy Bfloat16 in
         let fill dims = Value.broadcast (Value.scalar_like dy 1.) ~dims in
-        let codes = Value.For_backend.scaled_e4m3fn in
-        let x = fill [: 16384; 3072 :] in
+        let codes x ~factor =
+          if bf16 then x else Value.For_backend.scaled_e4m3fn x ~factor
+        in
+        let x = fill [: 16384; channels :] in
         let weight =
           let factor = if Poly.equal kind `Weight_scale then 256. else 512. in
-          codes (Value.transpose (fill [: 768; 3072 :])) ~factor
+          codes (Value.transpose (fill [: width; channels :])) ~factor
         in
         let incoming =
           let factor = if Poly.equal kind `Incoming_scale then 0x1p23 else 0x1p24 in
-          Value.reshape (codes dy ~factor) ~dims:[: 16384; 768 :]
+          Value.reshape (codes dy ~factor) ~dims:[: 16384; width :]
         in
         let dot = Value.matmul ~precision:`Highest in
         let forward = dot x weight in
@@ -619,7 +672,7 @@ let%expect_test "fusion needs both native consumers and a private contraction gr
         let precision = if Poly.equal kind `Other_precision then `Default else `Highest in
         let dh =
           Value.matmul ~precision incoming (Value.transpose weight)
-          |> Value.reshape ~dims:[: 8; 2048; 3072 :]
+          |> Value.reshape ~dims:[: batch; time; channels :]
         in
         let value =
           let both = Value.add (Value.sum forward) (Value.sum dw) in
@@ -629,7 +682,8 @@ let%expect_test "fusion needs both native consumers and a private contraction gr
           | `Exposed -> dh
           | _ -> both
         in
-        ~value, ~gradient:(Value.neg dh))
+        let cotangent = if bf16 then Value.cast dh Bfloat16 else dh in
+        ~value, ~gradient:(Value.neg cotangent))
       |> Expr.inline_consts ~f:Option.some
     in
     let graph = Graph.create expr in
@@ -644,14 +698,25 @@ let%expect_test "fusion needs both native consumers and a private contraction gr
     let shape = function
       | Contraction.Operand.Direct x | Wide x -> Var.shape x
     in
-    match Contraction.detect graph ~cotangent with
-    | None -> print_s [%message "Fallback"]
-    | Some { incoming; weight } ->
-      print_s
-        [%message
-          "Pack"
-            ~incoming:(shape incoming.source : Shape.t)
-            ~weight:(shape weight.source : Shape.t)]
+    if bf16
+    then (
+      match Contraction.bf16_inputs graph ~cotangent ~width with
+      | None -> print_s [%message "Fallback"]
+      | Some (~incoming, ~weight) ->
+        print_s
+          [%message
+            "BF16"
+              ~incoming:(Var.dims incoming : int iarray)
+              ~weight:(Var.dims weight : int iarray)])
+    else (
+      match Contraction.detect graph ~cotangent with
+      | None -> print_s [%message "Fallback"]
+      | Some { incoming; weight } ->
+        print_s
+          [%message
+            "Pack"
+              ~incoming:(shape incoming.source : Shape.t)
+              ~weight:(shape weight.source : Shape.t)])
   in
   show `Supported;
   [%expect
@@ -678,6 +743,20 @@ let%expect_test "fusion needs both native consumers and a private contraction gr
   show `Shared_weight;
   [%expect {| Fallback |}];
   show `Exposed;
+  [%expect {| Fallback |}];
+  show ~bf16:true ~width:512 `Supported;
+  [%expect {| (BF16 (incoming (16384 512)) (weight (512 2048))) |}];
+  show ~bf16:true `Supported;
+  [%expect {| (BF16 (incoming (16384 768)) (weight (768 3072))) |}];
+  show ~bf16:true ~width:256 `Supported;
+  [%expect {| Fallback |}];
+  show ~bf16:true ~batch:16 `Supported;
+  [%expect {| Fallback |}];
+  show ~bf16:true `Exposed;
+  [%expect {| Fallback |}];
+  show ~bf16:true `Other_precision;
+  [%expect {| Fallback |}];
+  show ~bf16:true `Other_input;
   [%expect {| Fallback |}]
 ;;
 
@@ -763,7 +842,7 @@ let%expect_test "only a private squared ReLU pullback with two quantized product
         match p.activation with
         | Squared_relu { bounded = true } -> `Bounded
         | Squared_relu { bounded = false } -> `Unbounded
-        | Fused_contraction _ -> `Fused
+        | Fused_contraction _ | Bf16_contraction _ -> `Fused
         | Rotary _ -> `Rotary)
     in
     print_s [%message (packed : [ `Bounded | `Unbounded | `Rotary | `Fused ] list)]
