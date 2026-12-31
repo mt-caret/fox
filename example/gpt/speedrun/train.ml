@@ -115,6 +115,7 @@ let run
   ~record_rates
   ~tie_steps
   ~shard_local
+  ~prefetch
   ~validation_f32
   ~sampling
   ~score_suffix
@@ -517,6 +518,28 @@ let run
       (now () -. started)
       !training
   in
+  let prepare ~step =
+    let index = step - 1 in
+    let { Batch_schedule.count; first_microbatch; rate_scale = _ } = plan.:(index) in
+    let classes = Step.Candidate_schedule.classes candidates ~step in
+    Iarray.init devices ~f:(fun replica ->
+      windows ~index ~replica ~split:`Train
+      |> Value.to_tensor_exn
+      |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
+      |> Step.Batch.stack
+           ~sampling
+           ~seed
+           ~step
+           ~copy_head
+           ~mtp_schedule_steps
+           ~replica
+           ~replicas:devices
+           ~vocabulary:config.vocabulary
+           ~classes
+           ~groups:sample_groups
+           ~first_microbatch:(first_microbatch + 1))
+  in
+  let pending = ref None in
   let state = ref state in
   let last_log = ref 0. in
   let previous_tokens = ref 0 in
@@ -531,31 +554,32 @@ let run
         let index = step - 1 in
         let { Batch_schedule.count; first_microbatch; rate_scale } = plan.:(index) in
         let schedule = Step.Schedule.create ~step ~steps:schedule_steps ~rate_scale in
-        let classes = Step.Candidate_schedule.classes candidates ~step in
+        let report = step % gap = 0 || step = steps in
+        let log = report || step = 1 || step % 25 = 0 in
+        let batch =
+          match !pending with
+          | None -> prepare ~step
+          | Some (Ok batch) -> batch
+          | Some (Error (exn, trace)) -> Exn.raise_with_original_backtrace exn trace
+        in
         let inputs =
-          Iarray.mapi !state ~f:(fun replica init ->
-            let inputs =
-              windows ~index ~replica ~split:`Train
-              |> Value.to_tensor_exn
-              |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
-              |> Step.Batch.stack
-                   ~sampling
-                   ~seed
-                   ~step
-                   ~copy_head
-                   ~mtp_schedule_steps
-                   ~replica
-                   ~replicas:devices
-                   ~vocabulary:config.vocabulary
-                   ~classes
-                   ~groups:sample_groups
-                   ~first_microbatch:(first_microbatch + 1)
-            in
-            ~init, ~inputs)
+          Iarray.map2_exn !state batch ~f:(fun init inputs -> ~init, ~inputs)
         in
         let accumulated = accumulate ~count ~fp8_active:(step <= fp8_updates) inputs in
+        state := Iarray.map accumulated ~f:(fun (~carry, ~outputs:()) -> carry);
+        (* The scan owns its uploaded inputs. Use the same host thread while it runs,
+           staying within the current timing interval. Defer any preparation error until
+           its step so the current update and its device checks always finish first. *)
+        (pending
+         := match prefetch, log with
+            | true, false ->
+              Some
+                (match prepare ~step:(step + 1) with
+                 | batch -> Ok batch
+                 | exception exn -> Error (exn, Backtrace.Exn.most_recent ()))
+            | false, _ | true, true -> None);
         let updated =
-          Iarray.map accumulated ~f:(fun (~carry, ~outputs:()) -> carry, schedule)
+          Iarray.map !state ~f:(fun carry -> carry, schedule)
           |> if step <= tie_steps then tied else untied
         in
         state := Iarray.map updated ~f:(fun (~state, ~loss:_) -> state);
@@ -566,8 +590,7 @@ let run
         then raise_s [%message "Nonfinite training loss" (step : int)];
         Option.iter tail ~f:(fun t -> Tail.observe t !state ~step);
         training := !training +. (now () -. before);
-        let report = step % gap = 0 || step = steps in
-        if report || step = 1 || step % 25 = 0
+        if log
         then (
           let tokens = (first_microbatch + count) * microbatch in
           let rate =
@@ -688,6 +711,11 @@ let command =
          ~doc:" Use the NorMuon record's AdamW rates and disable auxiliary weight decay"
      and shard_local =
        flag "-shard-local" no_arg ~doc:" Skip shard tails like modded-nanoGPT"
+     and prefetch =
+       flag
+         "-prefetch"
+         no_arg
+         ~doc:" Prepare the next host batch during device gradient accumulation"
      and score_suffix =
        flag
          "-score-suffix"
@@ -773,6 +801,7 @@ let command =
          ~record_rates
          ~tie_steps
          ~shard_local
+         ~prefetch
          ~validation_f32
          ~sampling
          ~score_suffix

@@ -52,6 +52,13 @@ includes initialization, data loading and evaluation. Cache the data before
 comparing cold processes. Report the first evaluation below the chosen loss
 and the time of that evaluation, alongside throughput after the first update.
 
+Add `-prefetch` to prepare one batch of host windows and sampled candidates
+while the device accumulates gradients. The same host thread prepares each
+update once, in order. It uses the upcoming batch size and sampling stage
+and stops at every timing or validation boundary. Both timers include all
+input preparation. The optimizer and the training loss still finish before
+the next update starts.
+
 ## Model
 
 The starting point is the [modded-nanoGPT optimization track](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_3_optimization/train_gpt_simple.py).
