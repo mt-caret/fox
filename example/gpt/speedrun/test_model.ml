@@ -235,8 +235,102 @@ let perturb params =
   |> Model.t_of_tree
 ;;
 
-let%expect_test "an eleven-block model with seven attention sublayers has no unused slots"
-  =
+let%expect_test "mixed9 keeps the active mixed blocks, including sparse gradients" =
+  let base = { config with narrow_window = Some 3 } in
+  let full = Model.Config.mixed base in
+  let nine = Model.Config.mixed9 base in
+  let create config = Model.create ~config ~bias:true ~copy_head:true ~seed:317 in
+  let params = create nine in
+  let slots = [: 0; 1; 2; 3; 4; 5; 7; 9; 10 :] in
+  let close ~expected actual =
+    Tensor.allclose (Value.to_tensor_exn expected) (Value.to_tensor_exn actual)
+  in
+  let expected =
+    let up = (create full).matrices.up in
+    eval ~f:(fun () -> Value.gather up ~dim:0 ~indices:(Value.indices slots))
+  in
+  print_s
+    [%message
+      ""
+        ~attention:
+          (nine.attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ])
+        ~initialization:(close ~expected params.matrices.up : bool)];
+  [%expect
+    {|
+    ((attention
+      (At
+       ((0 Narrow) (1 Narrow) (2 Narrow) (3 Wide) (5 Narrow) (6 Narrow) (7 Wide))))
+     (initialization true))
+    |}];
+  let params = perturb params in
+  let memory =
+    Tensor.Typed.F32.init_flat ~dims:[: 2; 6; 16 :] ~f:(fun i ->
+      F32.of_f64 (F64.unbox (Float.cos (Float.of_int i))))
+    |> Value.of_typed_tensor
+  in
+  (* Expand the live parameters into the original decoder. Zero rows in the omitted
+     projections and biases give identity residuals in blocks 6 and 8. Norms 12 and 15
+     belong to those branches. *)
+  let run ~expand =
+    let config = if expand then full else nine in
+    let%fox objective ~(memory : (Value.t[@shape [ 2; 6; 16 ]])) (params : Model.t)
+      : (Value.t[@shape []])
+      =
+      let params =
+        if not expand
+        then params
+        else (
+          let restore x =
+            Value.scatter_add x ~size:11 ~dim:0 ~indices:(Value.indices slots)
+          in
+          let { Model.matrices; auxiliary } = params in
+          let bias =
+            Option.map auxiliary.bias ~f:(fun b ->
+              { b with up = restore b.up; down = restore b.down })
+          in
+          let size = (Value.dims auxiliary.gains).:(0) + 2 in
+          let indices =
+            Iarray.init size ~f:Fn.id
+            |> Iarray.filter ~f:(fun i -> i <> 12 && i <> 15)
+            |> Value.indices
+          in
+          let gains = Value.scatter_add auxiliary.gains ~size ~dim:0 ~indices in
+          { Model.matrices =
+              { matrices with up = restore matrices.up; down = restore matrices.down }
+          ; auxiliary = { auxiliary with bias; gains }
+          })
+      in
+      let ~loss, ~peaks:_ =
+        (Model.loss_and_peaks ~config ~first_order:false [@fox])
+          ~memory
+          params
+          ~inputs
+          ~targets
+      in
+      loss
+    in
+    Fox.jit ~result:`Host (Fox.grad_and_value objective) ~memory params
+  in
+  let ~value:expected, ~gradient:(~memory:reference_memory, reference) =
+    run ~expand:true
+  in
+  let ~value, ~gradient:(~memory, gradient) = run ~expand:false in
+  let leaves model = Model.tree_of_t model |> Value_tree.flatten in
+  print_s
+    [%message
+      ""
+        ~loss:(close ~expected value : bool)
+        ~parameter_gradients:
+          (List.for_all2_exn
+             (leaves reference)
+             (leaves gradient)
+             ~f:(fun expected actual -> close ~expected actual)
+           : bool)
+        ~memory_gradient:(close ~expected:reference_memory memory : bool)];
+  [%expect {| ((loss true) (parameter_gradients true) (memory_gradient true)) |}]
+;;
+
+let%expect_test "the seven-attention models have no unused slots" =
   let gradient config =
     let params = Model.create ~copy_head:false ~config ~seed:42 ~bias:true |> perturb in
     let%fox objective (params : Model.t) : (Value.t[@shape []]) =
@@ -287,6 +381,26 @@ let%expect_test "an eleven-block model with seven attention sublayers has no unu
     ((name "narrow projection") (dims (5 16 8)) (receiving_gradients 5))
     ((name "narrow QKV bias") (dims (15 8)) (receiving_gradients 15))
     ((name "narrow projection bias") (dims (5 16)) (receiving_gradients 5))
+    |}];
+  let compact = Some { Model.Config.positions = [: 1; 3; 5; 6; 7 :]; factor = 2 } in
+  let nine = gradient (Model.Config.mixed9 { config with compact }) in
+  let narrow = Option.value_exn nine.matrices.narrow in
+  summarize "wide attention" nine.matrices.attention;
+  summarize "narrow QKV" narrow.qkv;
+  summarize "narrow projection" narrow.project;
+  summarize "up" nine.matrices.up;
+  summarize "down" nine.matrices.down;
+  summarize "compact" (Option.value_exn nine.matrices.compact);
+  summarize "gains" nine.auxiliary.gains;
+  [%expect
+    {|
+    ((name "wide attention") (dims (8 16 16)) (receiving_gradients 8))
+    ((name "narrow QKV") (dims (15 8 16)) (receiving_gradients 15))
+    ((name "narrow projection") (dims (5 16 8)) (receiving_gradients 5))
+    ((name up) (dims (4 64 16)) (receiving_gradients 4))
+    ((name down) (dims (4 16 64)) (receiving_gradients 4))
+    ((name compact) (dims (10 32 16)) (receiving_gradients 10))
+    ((name gains) (dims (18 16)) (receiving_gradients 18))
     |}]
 ;;
 

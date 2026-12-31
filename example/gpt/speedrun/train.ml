@@ -185,7 +185,8 @@ let run
     | "dense11" -> { base with layers = 11 }
     | "seven" -> Model.Config.seven base
     | "mixed" -> Model.Config.mixed base
-    | _ -> invalid_arg "Expected default, dense11, seven or mixed"
+    | "mixed9" -> Model.Config.mixed9 base
+    | _ -> invalid_arg "Expected default, dense11, seven, mixed or mixed9"
   in
   let config = { config with narrow_window } in
   let config =
@@ -708,7 +709,7 @@ let command =
        flag
          "-architecture"
          (optional_with_default "default" string)
-         ~doc:"NAME default, dense11, seven or mixed"
+         ~doc:"NAME default, dense11, seven, mixed or mixed9"
      and narrow_window =
        flag
          "-narrow-window"

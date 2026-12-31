@@ -26,6 +26,9 @@ module Config : sig
     { width : int
     ; depth : int
     ; vocabulary : int
+    ; block_layout : [ `Sequential | `Mixed9 ]
+    (** [`Mixed9] uses the original eleven-block positions for paired initialization and
+        sparse injection. Compact and attention indices always count physical blocks. *)
     ; layers : int
     ; compact : compact option
     ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
@@ -57,6 +60,9 @@ module Config : sig
 
   (** Halve the head depth for five of the seven attention sublayers. *)
   val mixed : t -> t
+
+  (** Omit mixed blocks 6 and 8, retaining all attention and sparse injection sites. *)
+  val mixed9 : t -> t
 
   val attention_count : t -> int
   val narrow_count : t -> int

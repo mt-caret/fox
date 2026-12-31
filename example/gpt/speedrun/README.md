@@ -435,6 +435,34 @@ in modded-nanoGPT. Training and validation use the same mask, including
 in the CPU implementation. Omitting the flag keeps full causal attention
 in every layer.
 
+### Nine feed-forward blocks
+
+`-architecture mixed9` removes blocks 6 and 8 from `mixed`. Both have only
+a feed-forward sublayer and neither receives a sparse embedding. All seven
+attention sublayers and all six optional sparse inputs remain in order.
+
+| Role | Original `mixed` indices | Physical `mixed9` indices |
+|---|---|---|
+| Retained blocks | 0 1 2 3 4 5 7 9 10 | 0 1 2 3 4 5 6 7 8 |
+| Narrow attention | 0 1 2 5 7 | 0 1 2 5 6 |
+| Full-width attention | 3 9 | 3 7 |
+| Sparse input | 0 1 4 5 9 10 | 0 1 4 5 7 8 |
+
+The same seed initializes retained projections from their original positions.
+Training allocates weights and optimizer slots only for retained blocks.
+Use **physical** zero-based indices with `-compact-mlp`. For example, these
+five compact layers use 1,024 hidden units at width 512. The other four
+use 2,048. `-narrow-window` still applies only to narrow attention.
+
+```sh
+dune exec --profile release example/gpt/speedrun/train.exe -- \
+  -cuda -architecture mixed9 -width 512 -narrow-window 256 \
+  -compact-factor 2 -compact-mlp 1 -compact-mlp 3 -compact-mlp 5 \
+  -compact-mlp 6 -compact-mlp 7 -optimizer normuon12 -record-rates -bias \
+  -batch 16 -accumulation 2 -steps 400 -shards 1 \
+  -validation 4 -gap 25 -validation-f32
+```
+
 ## Reusing earlier tokens
 
 Add `-copy-head` to give the decoder two ways to predict the next token.

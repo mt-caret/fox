@@ -226,6 +226,20 @@ the three most recent keys in the other five attention layers.
   $ grep '^narrow_window=' training.log
   narrow_window=3
 
+Use nine feed-forward blocks with five compact layers. Physical indices 6
+and 7 denote the last narrow and full-width attention blocks respectively.
+
+  $ train 1 4 -architecture mixed9 -narrow-window 3 -compact-factor 2 \
+  >   -compact-mlp 1 -compact-mlp 3 -compact-mlp 5 -compact-mlp 6 -compact-mlp 7 \
+  >   -optimizer normuon12 -record-rates -bias -ngram-rows 256 -validation-f32
+  0 3.4657
+  5 3.2294
+  10 3.1140
+  $ grep -E '^(architecture|narrow_window|compact_mlps)=' training.log
+  architecture=mixed9 mlps=9 attention=7 narrowed=5 parameters=19912 width=16 heads=2
+  narrow_window=3
+  compact_mlps=1,3,5,6,7 hidden=32
+
 A 24-wide tiny decoder has three heads, including in its narrow blocks.
 The hidden projection in each feed-forward sublayer is 96-wide.
 

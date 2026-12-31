@@ -19,6 +19,7 @@ module Config = struct
     { width : int
     ; depth : int
     ; vocabulary : int
+    ; block_layout : [ `Sequential | `Mixed9 ]
     ; layers : int
     ; compact : compact option
     ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
@@ -38,6 +39,7 @@ module Config = struct
     { width = 768
     ; depth = 128
     ; vocabulary = 50_304
+    ; block_layout = `Sequential
     ; layers = 12
     ; compact = None
     ; attention_layers = `All
@@ -57,6 +59,7 @@ module Config = struct
     { width = 16
     ; depth = 8
     ; vocabulary = 32
+    ; block_layout = `Sequential
     ; layers = 2
     ; compact = None
     ; attention_layers = `All
@@ -77,23 +80,38 @@ module Config = struct
   let seven t =
     { t with
       layers = 11
+    ; block_layout = `Sequential
     ; attention_layers = `At (Iarray.map [: 0; 1; 2; 3; 5; 7; 9 :] ~f:(fun i -> i, `Wide))
     }
+  ;;
+
+  let mixed_attention =
+    [: 0, `Narrow; 1, `Narrow; 2, `Narrow; 3, `Wide; 5, `Narrow; 7, `Narrow; 9, `Wide :]
   ;;
 
   let mixed t =
     { t with
       layers = 11
-    ; attention_layers =
-        `At
-          [: 0, `Narrow
-           ; 1, `Narrow
-           ; 2, `Narrow
-           ; 3, `Wide
-           ; 5, `Narrow
-           ; 7, `Narrow
-           ; 9, `Wide
-          :]
+    ; block_layout = `Sequential
+    ; attention_layers = `At mixed_attention
+    }
+  ;;
+
+  (* Omit the two MLP-only blocks that receive no sparse injection. *)
+  let mixed9_sources = [: 0; 1; 2; 3; 4; 5; 7; 9; 10 :]
+
+  let mixed9 t =
+    let slots =
+      Iarray.mapi mixed9_sources ~f:(fun i source -> source, i) |> Iarray.to_list
+    in
+    let attention =
+      Iarray.map mixed_attention ~f:(fun (source, kind) ->
+        List.Assoc.find_exn slots source ~equal:Int.equal, kind)
+    in
+    { t with
+      layers = Iarray.length mixed9_sources
+    ; block_layout = `Mixed9
+    ; attention_layers = `At attention
     }
   ;;
 
@@ -128,6 +146,7 @@ module Config = struct
     ({ width
      ; depth
      ; vocabulary
+     ; block_layout
      ; layers
      ; compact
      ; attention_layers
@@ -150,6 +169,9 @@ module Config = struct
        || vocabulary <= 0
        || layers <= 0
        || layers > Int.max_value / 4
+       || (match block_layout with
+           | `Sequential -> false
+           | `Mixed9 -> layers <> Iarray.length mixed9_sources)
        || ((fused
             || online_loss
             || List.exists [ fp8_head; fp8_qkv; fp8_project; fp8_mlp ] ~f:enabled)
@@ -198,7 +220,12 @@ module Config = struct
         | None -> ordinary + 1, `Mlp ordinary)
     in
     List.concat_mapi (Array.to_list slots) ~f:(fun layer slot ->
-      let inject = List.mem [ 0; 1; 4; 5; 9; 10 ] layer ~equal:Int.equal in
+      let source =
+        match t.block_layout with
+        | `Sequential -> layer
+        | `Mixed9 -> mixed9_sources.:(layer)
+      in
+      let inject = List.mem [ 0; 1; 4; 5; 9; 10 ] source ~equal:Int.equal in
       match slot with
       | Some slot -> [ layer = 0, slot; inject && layer <> 0, mlps.(layer) ]
       | None -> [ inject, mlps.(layer) ])
@@ -274,6 +301,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
   let { Config.width
       ; depth = _
       ; vocabulary
+      ; block_layout
       ; layers
       ; compact
       ; attention_layers = _
@@ -321,7 +349,15 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
   (* Pair initializations across experiments. Keep every untouched expansion unchanged,
      and take the first [hidden] rows of each compact expansion. *)
   let ordinary = Config.ordinary_count config in
-  let expansion = sample ~std ~dims:[: layers; 4 * width; width :] 2 in
+  let expansion =
+    let sample_up count = sample ~std ~dims:[: count; 4 * width; width :] 2 in
+    match block_layout with
+    | `Sequential -> sample_up layers
+    | `Mixed9 ->
+      let up = sample_up 11 in
+      eval ~f:(fun () ->
+        Value.gather up ~dim:0 ~indices:(Value.indices Config.mixed9_sources))
+  in
   let ~up, ~compact =
     match compact with
     | None -> ~up:expansion, ~compact:None
@@ -485,6 +521,7 @@ let%fox attention
   =
   let { Config.depth
       ; width
+      ; block_layout = _
       ; layers = _
       ; compact = _
       ; attention_layers = _
@@ -614,6 +651,7 @@ let%fox features_and_peaks
   let { Config.width
       ; depth
       ; vocabulary = _
+      ; block_layout = _
       ; layers = _
       ; compact = _
       ; attention_layers = _
@@ -722,8 +760,8 @@ let%fox features_and_peaks
   in
   let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> norm 0 in
   (* Keep the gain fixed at the initial value for the five gated injections and the
-     dynamic injection in layer 10. Layer 0 injects before attention, the others before
-     their feed-forward projection. *)
+     dynamic injection of the reference model. Both mixed layouts use the same six source
+     blocks. Block 0 injects before attention, the others before the MLP. *)
   let residual =
     Option.map memory ~f:(fun x ->
       Value.cast x Float32 |> fun x -> Value.scale x 0.05 |> round)
