@@ -26,6 +26,38 @@ let%expect_test "narrow finite values saturate and ties round to even" =
     |}]
 ;;
 
+let%expect_test "E5M2 has two fraction bits and saturates infinities" =
+  Backend.load "../native/libopenxla.so";
+  let client = Client.cpu () in
+  let round xs =
+    let input =
+      xs
+      |> Array1.of_array float32 c_layout
+      |> genarray_of_array1
+      |> Buffer.of_bigarray client
+    in
+    let x = Op.parameter (Builder.create "e5m2") ~index:0 (Buffer.shape input) in
+    let f = Computation.build (Op.round_f8e5m2 x) in
+    let output = (Executable.run_iarray (Executable.compile client f) [: input :]).(0) in
+    let a = array1_of_genarray (Buffer.to_bigarray output ~kind:float32) in
+    Array.init (Array1.dim a) ~f:(fun i -> a.{i})
+  in
+  let ties = round [| 1.125; 1.375; 1.625; 1.875; 500. |] in
+  print_s [%sexp (ties : float array)];
+  [%expect {| (1 1.5 1.5 2 512) |}];
+  let subnormals =
+    round [| 0x1p-17; 0x1p-16; 0x1.8p-16; 0x1.cp-15 |]
+    |> Array.map ~f:(fun x -> x *. 0x1p16)
+  in
+  print_s [%sexp (subnormals : float array)];
+  [%expect {| (0 1 2 4) |}];
+  let limits =
+    round [| Float.neg_infinity; -60_000.; 57_344.; 60_000.; Float.infinity; Float.nan |]
+  in
+  print_s [%sexp (limits : float array)];
+  [%expect {| (-57344 -57344 57344 57344 57344 NAN) |}]
+;;
+
 let%expect_test "each NVFP4 row has one scale per 16 columns" =
   Backend.load "../native/libopenxla.so";
   let b = Builder.create "blocked" in
