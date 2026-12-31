@@ -1,3 +1,9 @@
+Small differences in reciprocal square roots can change how later weights
+round to Bfloat16. Limit CPU code generation to AVX2 and use 1 / sqrt(x)
+in this transcript to compare validation loss to four decimal places.
+
+  $ export XLA_FLAGS="--xla_cpu_max_isa=AVX2 --xla_cpu_enable_platform_dependent_math=false"
+
 A pair of replicas reads the same batch as one, split across two devices.
 Use a context that does not divide the vocabulary so overlapping rows change
 the synthetic sequence. Compare losses after updating both optimizers.
@@ -67,4 +73,4 @@ Grow the sampled classifier twice. The final stage sees all 32 classes.
   $ train 2 2 -bias -sampled-stage 1,22 -sampled-stage 4,26 -sampled-stage 7,full
   0 3.4657
   5 3.1616
-  10 3.0125
+  10 3.0126
