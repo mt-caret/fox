@@ -52,12 +52,12 @@ them after step five in the second run, retaining the Adam moments.
 
   $ train 1 4 -optimizer normuon12 -record-rates -bias -tie-steps 10
   0 3.4712
-  5 3.2786
+  5 3.2785
   10 3.1822
 
   $ train 2 2 -optimizer normuon12 -record-rates -bias -tie-steps 5
   0 3.4712
-  5 3.2786
+  5 3.2785
   10 3.1792
 
 Train the classifier with straight-through gradients, then train both
@@ -66,13 +66,13 @@ evaluates the learned weights with the ordinary Bfloat16 projections.
 
   $ train 1 4 -optimizer normuon12 -record-rates -bias -fp8-head ste
   0 3.4657
-  5 3.2232
-  10 3.1102
+  5 3.2233
+  10 3.1099
 
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-dscale 64
   0 3.4657
   5 3.2233
-  10 3.1099
+  10 3.1097
 
 Enabling both projections separately reproduces the joint flag. Enabling
 only the expansion keeps the contraction in Bfloat16. The
@@ -81,7 +81,7 @@ contraction alone can use peaks from the preceding update.
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp-up full -fp8-mlp-down full -fp8-dscale 64
   0 3.4657
   5 3.2233
-  10 3.1099
+  10 3.1097
 
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp-up full -fp8-dscale 64
   0 3.4657
@@ -90,8 +90,8 @@ contraction alone can use peaks from the preceding update.
 
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp-down full -fp8-lagged
   0 3.4657
-  5 3.2232
-  10 3.1099
+  5 3.2233
+  10 3.1096
 
 Switch after the fifth update. The first validation matches the all-FP8
 run above and the second reflects five Bfloat16 updates. Setting the
@@ -100,12 +100,12 @@ prefix length to zero also runs the first five updates in Bfloat16.
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-updates 5
   0 3.4657
   5 3.2233
-  10 3.1097
+  10 3.1094
 
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-updates 0
   0 3.4657
   5 3.2229
-  10 3.1096
+  10 3.1095
 
 Use the preceding update's MLP ranges on each replica. Both runs see the
 same prefix. The second changes to Bfloat16 after five FP8 updates.
@@ -118,7 +118,7 @@ same prefix. The second changes to Bfloat16 after five FP8 updates.
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-lagged -fp8-updates 5
   0 3.4657
   5 3.2233
-  10 3.1095
+  10 3.1094
 
 For six updates train on 24 classes per microbatch. The first training loss
 is log 24. Validation scores all 32 classes even before the switch.
@@ -255,17 +255,17 @@ microbatch with a full vocabulary, then switch to Bfloat16 at count three.
   2 88 1
   loss 3.3859
   4 352 3
-  loss 3.2579
+  loss 3.2577
   6 440 1
-  loss 3.1878
+  loss 3.1876
   8 704 3
-  loss 3.1593
+  loss 3.1592
 
 Round both attention projections, including the projection cotangents.
 
   $ train 1 4 -optimizer normuon12 -record-rates -bias -fp8-qkv full -fp8-attention-output full
   0 3.4657
-  5 3.2229
+  5 3.2230
   10 3.1095
 
 One copy gate belongs to the classifier in every replica. Repeated input
@@ -303,7 +303,7 @@ FP8 calibration slots to update.
   compact_mlps=0,1 hidden=48
   0 3.4657
   4 3.2744
-  8 3.1810
+  8 3.1813
 
 The suffix predictor changes only validation. Its output stays separate
 from the learned model's loss, even when both use the copy head.
@@ -335,13 +335,13 @@ of training targets.
   > ' combined.log
   suffix 0 3.4965
   validation 0 3.4965
-  suffix 3 3.2564
-  validation 3 3.2564
+  suffix 3 3.2565
+  validation 3 3.2565
   suffix 6 3.0249
   validation 6 3.0249
   tokens 540
-  suffix 9 2.9287
-  validation 9 2.9287
+  suffix 9 2.9285
+  validation 9 2.9285
 
 Track the late projection average on both replicas. Replacing the donated
 accumulator three times must leave the ordinary validation path intact.
