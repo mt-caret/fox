@@ -131,6 +131,12 @@ type 'value t =
       ; dim : int
       ; indices : 'value
       }
+  | Index_add of
+      { base : 'value
+      ; dim : int
+      ; indices : 'value
+      ; updates : 'value
+      }
   | Scatter_add of
       { value : 'value
       ; dim : int
@@ -184,6 +190,8 @@ let map t ~f =
   | Slice { value; dim; start; stop } -> Slice { value = f value; dim; start; stop }
   | Concat { values; dim } -> Concat { values = Nonempty_list.map values ~f; dim }
   | Gather { value; dim; indices } -> Gather { value = f value; dim; indices = f indices }
+  | Index_add { base; dim; indices; updates } ->
+    Index_add { base = f base; dim; indices = f indices; updates = f updates }
   | Scatter_add { value; dim; indices; size } ->
     Scatter_add { value = f value; dim; indices = f indices; size }
 ;;
@@ -222,6 +230,7 @@ let to_list = function
   | Broadcast { value; dims = _ } -> [ value ]
   | Reshape { value; dims = _ } -> [ value ]
   | Slice { value; dim = _; start = _; stop = _ } -> [ value ]
+  | Index_add { base; dim = _; indices; updates } -> [ base; indices; updates ]
   | Gather { value; dim = _; indices } | Scatter_add { value; dim = _; indices; size = _ }
     -> [ value; indices ]
   | Concat { values; dim = _ } -> Nonempty_list.to_list values
@@ -284,6 +293,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
   | Slice { value; dim; start; stop } -> M.slice value ~dim ~start ~stop
   | Concat { values; dim } -> M.concat values ~dim
   | Gather { value; dim; indices } -> M.gather value ~dim ~indices
+  | Index_add { base; dim; indices; updates } -> M.index_add base ~dim ~indices ~updates
   | Scatter_add { value; dim; indices; size } -> M.scatter_add value ~dim ~indices ~size
 ;;
 
@@ -379,6 +389,9 @@ let to_string t ~f =
     [%string "concat %{values} dim=%{dim#Int}"]
   | Gather { value; dim; indices } ->
     [%string "gather %{f value} dim=%{dim#Int} indices=%{f indices}"]
+  | Index_add { base; dim; indices; updates } ->
+    [%string
+      "index_add %{f base} dim=%{dim#Int} indices=%{f indices} updates=%{f updates}"]
   | Scatter_add { value; dim; indices; size } ->
     [%string
       "scatter_add %{f value} dim=%{dim#Int} indices=%{f indices} size=%{size#Int}"]
@@ -397,7 +410,9 @@ let normalize_dim dims dim =
 
 let index_bound t ~dims =
   match t with
-  | Take_along_axis { value; dim; indices } | Gather { value; dim; indices } ->
+  | Index_add { base = value; dim; indices; updates = _ }
+  | Take_along_axis { value; dim; indices }
+  | Gather { value; dim; indices } ->
     let shape = dims value in
     let dim = normalize_dim shape dim |> ok_exn in
     Some (indices, shape.:(dim))
@@ -833,6 +848,16 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     let%bind.Or_error dim = normalize_dim dims dim in
     let%map.Or_error () = check_indices ~indices ~size:dims.:(dim) in
     { Shape.dims = replace_dims dims ~dim ~length:1 ~with_:indices.dims; type_ }
+  | Index_add { base; dim; indices; updates } ->
+    let%bind.Or_error dim = normalize_dim base.dims dim in
+    let%bind.Or_error () = require_float base.type_ in
+    let%bind.Or_error () = check_indices ~indices ~size:base.dims.:(dim) in
+    let dims = replace_dims base.dims ~dim ~length:1 ~with_:indices.dims in
+    if Shape.equal updates { base with dims }
+    then Ok base
+    else
+      Or_error.error_s
+        [%message "infer_shape: Index_add: invalid updates" ~op:(t : Shape.t t)]
   | Scatter_add { value = { dims; type_ }; dim; indices; size } ->
     let%bind.Or_error dim =
       normalize_scatter_dim ~updates:dims ~indices:indices.dims dim
@@ -973,6 +998,10 @@ module Make_operators (M : sig
   ;;
 
   let gather value ~dim ~indices = eval (Gather { value; dim = axis value dim; indices })
+
+  let index_add base ~dim ~indices ~updates =
+    eval (Index_add { base; dim = axis base dim; indices; updates })
+  ;;
 
   let scatter_add value ~dim ~indices ~size =
     let dim =
