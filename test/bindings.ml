@@ -421,6 +421,19 @@ let narrow_integers client =
   check int16_unsigned U16 [| 0; 32768; 65535 |]
 ;;
 
+let blit client =
+  let storage = Array1.of_array float32 c_layout [| -1.; 0.; 0.; -1. |] in
+  let dst = genarray_of_array1 (Array1.sub storage 1 2) in
+  List.iter
+    [ [| 1.; 2. |]; [| 3.; -4. |] ]
+    ~f:(fun values ->
+      Buffer.with_release
+        (Buffer.of_bigarray client (f32 values))
+        (fun buffer -> Buffer.blit_to_bigarray buffer ~dst);
+      let expected = [| -1.; values.(0); values.(1); -1. |] in
+      [%test_eq: float array] expected (Array.init 4 ~f:(fun i -> storage.{i})))
+;;
+
 let half_precision client =
   let bits =
     genarray_of_array1 (Array1.of_array int16_unsigned c_layout [| 0x3f80; 0xc020 |])
@@ -922,6 +935,7 @@ let () =
       ; ("constants and empty tensors", fun () -> constant_and_empty client)
       ; ("comparisons, predicates and selection", fun () -> predicates client)
       ; ("signed and unsigned integers", fun () -> narrow_integers client)
+      ; ("reuse a host buffer", fun () -> blit client)
       ; ("float16 and bfloat16", fun () -> half_precision client)
       ; ("E4M3FN byte decoding", fun () -> decode_e4m3fn client)
       ; ("saturating FP8 E5M2", fun () -> e5m2 client)

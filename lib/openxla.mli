@@ -202,6 +202,15 @@ module Buffer : sig @@ portable
     -> kind:('a, 'b) Bigarray.kind
     -> ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t
 
+  (** Copy into an existing C-layout array. This waits for the producer and validates the
+      destination dimensions and kind before copying. Do not access [dst] or its aliases
+      concurrently with a transfer. After a device error the destination contents are
+      unspecified. *)
+  val blit_to_bigarray
+    :  t @ local
+    -> dst:('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t @ local
+    -> unit
+
   val of_bf16_bits
     :  ?device:int
     -> Client.t
@@ -212,6 +221,13 @@ module Buffer : sig @@ portable
   val to_bf16_bits
     :  t @ local
     -> (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
+  (** As [blit_to_bigarray], copying raw BF16 bits to unsigned 16-bit storage. *)
+  val blit_to_bf16_bits
+    :  t @ local
+    -> dst:(int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
+       @ local
+    -> unit
 
   (** Zero-based local device index. *)
   val device : t @ local -> int

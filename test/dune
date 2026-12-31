@@ -112,7 +112,8 @@
   bitcast
   nvfp4
   ragged
-  attention_window)
+  attention_window
+  host_blit)
  (inline_tests
   (enabled_if
    (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))

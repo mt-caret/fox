@@ -314,6 +314,8 @@ module Buffer = struct
   let device = Raw.buffer_device
   let await_ready = Raw.buffer_await_ready
   let shape (t @ local) = Shape.of_raw (Raw.buffer_shape t)
+  let blit_to_bigarray (t @ local) ~(dst @ local) = Raw.buffer_copy t dst false
+  let blit_to_bf16_bits (t @ local) ~(dst @ local) = Raw.buffer_copy t dst true
 
   let copy (t @ local) kind ~bf16_bits =
     let s = shape t in
