@@ -138,25 +138,6 @@ module Table = struct
   let release t = List.iter (leaves t) ~f:Fox_jit.release
 end
 
-module Cache = struct
-  type t =
-    { weights : Value.t [@shape [ capacity; width ]]
-    ; state : Value.t [@shape [ capacity; 2 ]]
-    }
-  [@@deriving fox]
-
-  let leaves t = tree_of_t t |> Value_tree.flatten
-  let release t = List.iter (leaves t) ~f:Fox_jit.release
-end
-
-module Pull = struct
-  type t =
-    { cache : Cache.t
-    ; embedding : Value.t [@shape [ count; batch; time; width ]]
-    }
-  [@@deriving fox]
-end
-
 let%fox initialize
   ~(rows : (int[@static]))
   ~(width : (int[@static]))
@@ -176,20 +157,19 @@ let%fox signed
   Value.mul x (Value.gather signs ~dim:0 ~indices:codes)
 ;;
 
+(* Resolve compact slot IDs to physical rows before reading the table. Keep only the
+   signed sum across the decoder scan. The lookup needs neither the moment nor the
+   timestamp of any row. *)
 let%fox pull
   ~(signs : (Value.t[@shape [ pool; width ]]))
-  ({ weights; state } : Table.t)
+  ~(weights : (Value.t[@shape [ n; width ]]))
   ({ rows; slots; codes } : Layout.t)
-  : Pull.t
+  : (Value.t[@shape [ count; batch; time; width ]])
   =
-  let take x = Value.gather x ~dim:0 ~indices:rows in
-  let cache : Cache.t = { weights = take weights; state = take state } in
-  let embedding =
-    Value.gather cache.weights ~dim:0 ~indices:slots
-    |> (signed [@fox]) ~signs ~codes
-    |> Value.sum ~dims:(`Just [ 3 ])
-  in
-  { cache; embedding }
+  let physical = Value.gather rows ~dim:0 ~indices:slots in
+  Value.gather weights ~dim:0 ~indices:physical
+  |> (signed [@fox]) ~signs ~codes
+  |> Value.sum ~dims:(`Just [ 3 ])
 ;;
 
 module Schedule = struct
@@ -212,10 +192,10 @@ end
 (* Each row has one second moment and the last step at which it was active. No first
    moment or unguarded weight decay can change a sleeping row. *)
 let%fox update
-  ~(gradients : (Value.t[@shape [ capacity; width ]]))
-  ({ weights; state } : Cache.t)
+  ~(gradients : (Value.t[@shape [ rows; width ]]))
+  ({ weights; state } : Table.t)
   ({ step; learning_rate; correction } : Schedule.t)
-  : Cache.t
+  : Table.t
   =
   let expand x ~like = Value.broadcast x ~dims:(Value.dims like) in
   let column start = Value.slice state ~dim:1 ~start ~stop:(start + 1) in
@@ -276,7 +256,6 @@ let%fox replace
 let%fox push
   ~(signs : (Value.t[@shape [ pool; width ]]))
   ~(schedule : Schedule.t)
-  ~(cache : Cache.t)
   ~(gradient : (Value.t[@shape [ count; batch; time; width ]]))
   ({ rows; slots; codes } : Layout.t)
   ({ weights; state } : Table.t)
@@ -292,10 +271,14 @@ let%fox push
     |> fun x ->
     Value.cast x Float32 |> Value.scatter_add ~dim:0 ~indices:slots ~size:capacity
   in
-  let next = (update [@fox]) ~gradients cache schedule in
+  (* [with_rows] retains exclusive use of the table across the forward and backward
+     passes. These are still the weights that supplied the input embedding. *)
+  let take x = Value.gather x ~dim:0 ~indices:rows in
+  let current : Table.t = { weights = take weights; state = take state } in
+  let next = (update [@fox]) ~gradients current schedule in
   let assign = (replace [@fox]) ~indices:rows in
-  { weights = assign ~previous:cache.weights ~next:next.weights weights
-  ; state = assign ~previous:cache.state ~next:next.state state
+  { weights = assign ~previous:current.weights ~next:next.weights weights
+  ; state = assign ~previous:current.state ~next:next.state state
   }
 ;;
 
@@ -303,12 +286,11 @@ module Lookup = struct
   type t =
     { source : Layout.t
     ; device : Layout.t
-    ; result : Pull.t
+    ; embedding : Value.t
     }
 
-  let release { source = _; device; result = { cache; embedding } } =
+  let release { source = _; device; embedding } =
     Layout.release device;
-    Cache.release cache;
     Fox_jit.release embedding
   ;;
 
@@ -323,7 +305,7 @@ module Lookup = struct
       let device =
         Layout.tree_of_t source |> Value_tree.map ~f:upload |> Layout.t_of_tree
       in
-      { source; device; result = load device }
+      { source; device; embedding = load device }
     with
     | t -> t
     | exception exn ->
@@ -346,14 +328,8 @@ type t =
   ; mutable last_step : int
   ; signs : Value.t
   ; peak : float
-  ; load : Table.t -> Layout.t -> Pull.t
-  ; write :
-      schedule:Schedule.t
-      -> cache:Cache.t
-      -> gradient:Value.t
-      -> Layout.t
-      -> Table.t
-      -> Table.t
+  ; load : weights:Value.t -> Layout.t -> Value.t
+  ; write : schedule:Schedule.t -> gradient:Value.t -> Layout.t -> Table.t -> Table.t
   }
 
 let create ~client ~rows_per_channel ~normal ~model_width ~width ~seed ~peak =
@@ -394,8 +370,7 @@ let create ~client ~rows_per_channel ~normal ~model_width ~width ~seed ~peak =
       ~client
       ~check_indices:false
       ~dispatch:`Async
-      ~donate:(fun (~signs:_, ~schedule:_, ~cache:_, ~gradient:_, _, table) ->
-        Table.leaves table)
+      ~donate:(fun (~signs:_, ~schedule:_, ~gradient:_, _, table) -> Table.leaves table)
       push
       ~signs
   in
@@ -439,7 +414,10 @@ let lookup { owner; layout } =
   | Some pending when phys_equal pending.source layout -> pending
   | previous ->
     Option.iter previous ~f:Lookup.release;
-    Lookup.create ~client:owner.client ~load:(owner.load owner.table) layout
+    Lookup.create
+      ~client:owner.client
+      ~load:(owner.load ~weights:owner.table.weights)
+      layout
 ;;
 
 let with_table owner ~f =
@@ -456,15 +434,12 @@ let prefetch batch =
 let with_rows batch ~f =
   with_table batch.owner ~f:(fun () ->
     let rows = lookup batch in
-    let { Pull.cache; embedding } = rows.result in
     Exn.protect
       ~finally:(fun () -> Lookup.release rows)
-      ~f:(fun () -> f ~layout:rows.device ~cache ~embedding))
+      ~f:(fun () -> f ~layout:rows.device ~embedding:rows.embedding))
 ;;
 
-let with_embedding batch ~f =
-  with_rows batch ~f:(fun ~layout:_ ~cache:_ ~embedding -> f embedding)
-;;
+let with_embedding batch ~f = with_rows batch ~f:(fun ~layout:_ ~embedding -> f embedding)
 
 let update_table batch ~step ~rate ~f =
   let t = batch.owner in
@@ -473,12 +448,12 @@ let update_table batch ~step ~rate ~f =
   if not (Float.(rate >= 0.) && Float32.is_finite (Float32.of_float (t.peak *. rate)))
   then invalid_arg "Expected a finite nonnegative n-gram learning rate";
   let schedule = Schedule.create ~step ~peak:t.peak ~rate in
-  with_rows batch ~f:(fun ~layout ~cache ~embedding ->
+  with_rows batch ~f:(fun ~layout ~embedding ->
     let gradient = f embedding in
     Exn.protect
       ~finally:(fun () -> Fox_jit.release gradient)
       ~f:(fun () ->
-        t.table <- t.write ~schedule ~cache ~gradient layout t.table;
+        t.table <- t.write ~schedule ~gradient layout t.table;
         t.last_step <- step))
 ;;
 
@@ -531,9 +506,10 @@ let%expect_test "two signed lookups collide, a different row sleeps, and padding
   let ids data =
     Tensor.indices data |> Tensor.reshape ~dims:[: 1; 1; 2; 2 :] |> Value.of_tensor
   in
+  (* The compact slot and its table row must differ in this test. *)
   let layout : Layout.t =
-    { rows = Value.indices [: 0; 1; 3; 3 :]
-    ; slots = ids [: 0; 1; 0; 1 :]
+    { rows = Value.indices [: 1; 0; 3; 3 :]
+    ; slots = ids [: 1; 0; 1; 0 :]
     ; codes = ids [: 0; 0; 1; 0 :]
     }
   in
@@ -542,12 +518,12 @@ let%expect_test "two signed lookups collide, a different row sleeps, and padding
     let a = bf16 [ [ 1.s; 1.s ]; [ 1.s; 3.s ] ] in
     eval ~f:(fun () -> Value.reshape a ~dims:[: 1; 1; 2; 2 :])
   in
-  let { Pull.cache; embedding } = Fox.jit ~result:`Host pull ~signs table layout in
+  let embedding = Fox.jit ~result:`Host pull ~signs ~weights:table.weights layout in
   print_s [%sexp (Value.to_tensor_exn embedding : Tensor.t)];
   [%expect {| ((((1 -1) (-1 -1)))) |}];
   let schedule = Schedule.create ~step:5 ~peak:0.1 ~rate:1. in
   let { Table.weights; state } =
-    Fox.jit ~result:`Host push ~signs ~schedule ~cache ~gradient layout table
+    Fox.jit ~result:`Host push ~signs ~schedule ~gradient layout table
   in
   print_s
     [%message
@@ -561,7 +537,7 @@ let%expect_test "two signed lookups collide, a different row sleeps, and padding
     |}]
 ;;
 
-let%expect_test "a failed callback releases its cache before another sparse update" =
+let%expect_test "a failed callback releases its embedding before another sparse update" =
   let open Expect_test_helpers_core in
   let table =
     create
@@ -581,7 +557,7 @@ let%expect_test "a failed callback releases its cache before another sparse upda
     with_embedding batch ~f:(fun x -> print_s [%sexp (Value.to_tensor_exn x : Tensor.t)])
   in
   prefetch batch;
-  let previous = (Option.value_exn table.pending).result.embedding in
+  let previous = (Option.value_exn table.pending).embedding in
   with_embedding batch ~f:(fun x ->
     print_s [%sexp { reused = (phys_equal previous x : bool) }]);
   [%expect {| ((reused true)) |}];

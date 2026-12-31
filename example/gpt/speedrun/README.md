@@ -532,8 +532,10 @@ and updates the table on every model step.
 `-ngram-rows N` sets the capacity of **each** table. For example, at
 width 512, `-ngram-rows 2097152` adds 4 GiB of Bfloat16 weights plus
 32 MiB of optimizer state. The host compacts repeated row IDs across the
-accumulation window. The device gathers only these rows and sums their
-gradients in Float32. A row has one second moment and a timestamp.
+accumulation window. The device reads the table directly to form each
+signed embedding. Once it has summed the gradients in Float32, it
+reads the active weights again, together with their optimizer state.
+A row has one second moment and a timestamp.
 Missing rows stay untouched and decay their moment when next updated.
 `-ngram-rate` sets the peak learning rate for the table, initially 0.56.
 
@@ -550,10 +552,12 @@ square projection in this example. Omit the flag to inject directly.
 
 With `-prefetch`, add `-ngram-prefetch` to upload the next batch's row
 IDs and queue its embedding lookup after updating the current sparse
-weights. This overlaps submission with the current step. It can increase
-peak device memory by keeping the next batch's gathered rows and
-embeddings alive during the dense optimizer. The trainer still waits
-at reporting boundaries.
+weights. This can overlap the lookup with the dense optimizer. The
+queued lookup keeps its index arrays and summed embeddings on the
+device. Deferring the optimizer read avoids retaining a separate copy
+of the selected rows during gradient accumulation. At 262,144 targets
+and width 768, that saves 768 MiB of weights and 4 MiB of optimizer
+state. The trainer still waits at reporting boundaries.
 
 The default hashes raw token IDs. Supply `-ngram-normal PATH` to normalize
 only the hash keys with 50,304 little-endian uint16 IDs in vocabulary order.
