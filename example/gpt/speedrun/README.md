@@ -589,6 +589,11 @@ targets and width 256 that is 260 MiB each way. Allow room for a host
 staging buffer of this size and overlapping batches on the device.
 The transfers and random host accesses can make small tables slower.
 
+On Linux the trainer asks for transparent huge pages for the host weights
+before zeroing them. This can reduce page faults when initializing a large
+table. The hint is optional for the OS and needs no system configuration.
+The trainer uses the same allocation and initialization on other platforms.
+
 ### Hash keys and restrictions
 
 The default hashes raw token IDs. Supply `-ngram-normal PATH` to normalize

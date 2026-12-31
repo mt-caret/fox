@@ -7,6 +7,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static struct caml_ba_array *checked(value v, int rank, int kind) {
   struct caml_ba_array *a = Caml_ba_array_val(v);
@@ -14,6 +18,26 @@ static struct caml_ba_array *checked(value v, int rank, int kind) {
       (a->flags & (CAML_BA_KIND_MASK | CAML_BA_LAYOUT_MASK)) != kind)
     caml_invalid_argument("Ngram: invalid host row buffer");
   return a;
+}
+
+/* Before the first write, allow Linux to use transparent huge pages for the
+   table. Only advise pages entirely inside this allocation. Ordinary pages
+   work just as well if the system cannot honor the hint. */
+CAMLprim value fox_ngram_prefer_huge_pages(value weights) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+  struct caml_ba_array *w = checked(weights, 2, CAML_BA_UINT16);
+  size_t size = caml_ba_byte_size(w);
+  long page = sysconf(_SC_PAGESIZE);
+  if (page <= 0) return Val_unit;
+  size_t skip = (page - (uintptr_t)w->data % page) % page;
+  if (size > skip) {
+    size_t span = (size - skip) / page * page;
+    if (span) (void)madvise((char *)w->data + skip, span, MADV_HUGEPAGE);
+  }
+#else
+  (void)weights;
+#endif
+  return Val_unit;
 }
 
 static value transfer(value ids, value weights, value state, value batch_weights,

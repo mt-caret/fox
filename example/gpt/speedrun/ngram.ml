@@ -210,8 +210,11 @@ module Host_table = struct
     }
   ;;
 
+  external prefer_huge_pages : weights -> unit = "fox_ngram_prefer_huge_pages"
+
   let create ~client ~rows ~width =
     let t = allocate ~rows ~width in
+    prefer_huge_pages t.weights;
     Bigarray.Genarray.fill t.weights 0;
     Bigarray.Genarray.fill t.state 0.;
     let forward = Fox.jit ~client ~check_indices:false ~dispatch:`Async forward in
