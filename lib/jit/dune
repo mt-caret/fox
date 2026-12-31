@@ -37,6 +37,10 @@
     (cat %{dep:kernels/fused_sparse_loss.mlir})
     (echo "|ttir}\nlet bounded = {ttir|")
     (cat %{dep:kernels/bounded_loss.mlir})
+    (echo "|ttir}\nlet read_tile = {ttir|")
+    (cat %{dep:kernels/bounded_tile.mlir})
+    (echo "|ttir}\nlet write_tile = {ttir|")
+    (cat %{dep:kernels/bounded_gradient.mlir})
     (echo "|ttir}")))))
 
 (rule

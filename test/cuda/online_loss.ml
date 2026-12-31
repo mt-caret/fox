@@ -427,7 +427,80 @@ let check_group_offsets client ~classes =
   compare_result "group offset gradient" ~expected:gradient ~actual:pullback
 ;;
 
+let check_group_projection client ~classes =
+  (* A product just past a Bfloat16 boundary, followed by a half-ULP bias. Build the
+     reference explicitly so the compiler cannot merge the two roundings. Use different
+     biases and offsets per group, and repeat the last label. *)
+  let groups = 2 in
+  let rows = 3 in
+  let dims = [: groups; rows; classes :] in
+  let table = [: groups; 1; classes :] in
+  let matrix ~dims ~f =
+    Tensor.init Bfloat16 ~dims ~f:(fun i -> Bfloat16.of_float (f i)) |> Value.of_tensor
+  in
+  let scale = 1.03125 in
+  let basis =
+    matrix ~dims:[: groups; rows; rows :] ~f:(fun i ->
+      if i.:(1) = i.:(2) then scale else 0.)
+  in
+  let input i = 1. +. (Float.of_int ((i.:(1) + i.:(2)) % 4) /. 128.) in
+  let bias i = if i.:(0) = 0 then 1. /. 256. else -1. in
+  let reference =
+    matrix ~dims ~f:(fun i ->
+      let product = Bfloat16.to_float (Bfloat16.of_float (scale *. input i)) in
+      product +. bias i)
+  in
+  let offsets =
+    Tensor.init Float32 ~dims:table ~f:(fun i ->
+      let shift = if i.:(0) = 0 then 128.s else -128.s in
+      if i.:(2) = classes - 1 then Float32.(shift + 4.s) else shift)
+    |> Value.of_tensor
+  in
+  let targets =
+    Tensor.init Int64 ~dims:[: groups; rows; 3 :] ~f:(fun i ->
+      Int64.of_int (if i.:(2) = 0 then 4095 + i.:(1) else classes - 1))
+    |> Value.of_tensor
+  in
+  let%fox evaluate (raw : (Value.t[@shape [ groups; rows; classes ]]))
+    : value:(Value.t[@shape []]) * gradient:(Value.t[@shape [ groups; rows; classes ]])
+    =
+    let cap x =
+      Value.cast (Value.For_backend.soft_cap x ~limit:15. ~part:`Value) Float32
+    in
+    let gate = Value.slice raw ~dim:2 ~start:(classes - 1) ~stop:classes in
+    let weights = Value.broadcast (Value.sigmoid (cap gate)) ~dims:(Value.dims targets) in
+    let%fox objective (x : (Value.t[@shape [ groups; rows; classes ]]))
+      : (Value.t[@shape []])
+      =
+      let adjusted = Value.add (cap x) (Value.broadcast offsets ~dims) in
+      (Sparse.weighted_cross_entropy () [@fox]) ~targets ~weights adjusted
+    in
+    (Fox.grad_and_value objective [@fox]) raw
+  in
+  let%fox projected
+    ~(bias : (Value.t[@shape [ groups; 1; classes ]]))
+    ~(input : (Value.t[@shape [ groups; rows; classes ]]))
+    : value:(Value.t[@shape []]) * gradient:(Value.t[@shape [ groups; rows; classes ]])
+    =
+    let raw = Value.add (Value.matmul basis input) (Value.broadcast bias ~dims) in
+    (evaluate [@fox]) raw
+  in
+  let ~value:loss, ~gradient:pullback =
+    Fox.jit
+      ~client
+      ~result:`Host
+      projected
+      ~bias:(matrix ~dims:table ~f:bias)
+      ~input:(matrix ~dims ~f:input)
+  in
+  let ~value, ~gradient = Fox.jit ~client ~result:`Host evaluate reference in
+  compare_result "rounded grouped loss" ~expected:value ~actual:loss;
+  compare_result "rounded grouped gradient" ~expected:gradient ~actual:pullback
+;;
+
 let run client =
+  check_group_projection client ~classes:6144;
+  check_group_projection client ~classes:8192;
   check_group_offsets client ~classes:4099;
   check_group_offsets client ~classes:5;
   check_offsets client ~classes:4099 ~shift:128.;

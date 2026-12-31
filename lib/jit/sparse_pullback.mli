@@ -10,7 +10,11 @@ end
 (** Fold over the graph in dependency order. On CUDA the fused kernel inserts an eligible
     pair of outputs directly into the environment before the first checkpoint replay. Keep
     the entire suffix from that replay in order. All other equations, including every
-    collective in its original order, go through [f]. *)
+    collective in its original order, go through [f].
+
+    At 6,144 or 8,192 classes, a private batched Bfloat16 projection with a per-group
+    channel bias and sampling offsets can retain two tiles across the reduction. Round
+    after adding the bias, apply the smooth cap, then add the Float32 offsets. *)
 val fold
   :  cuda:bool
   -> Value.t Expr.t

@@ -8,6 +8,7 @@ module Shape = Openxla.Shape
 
 type t =
   { logits : Value.t Expr.Atom.t
+  ; pre_bias : Value.t Expr.Atom.t option
   ; offsets : Value.t Expr.Atom.t option
   ; indices : Value.t Expr.Atom.t
   ; update : Value.t Expr.Atom.t
@@ -228,6 +229,56 @@ let adjusted_normalizer ~(get : Var.t -> Value.t Expr.Atom.t Op.t option) normal
   Some (~normalizer, ~logits, ~offsets:(Some offsets), ~extra)
 ;;
 
+let row_tiles width =
+  let block = Int.clamp_exn (Int.ceil_pow2 width) ~min:32 ~max:4096 in
+  ~block, ~last_tile:((width - 1) / block)
+;;
+
+(* Two tiles of 4,096 columns fit across the reduction for these sampled vocabularies. A
+   separate projection per group is important here. A shared bias may be folded into a
+   GEMM epilogue, changing where the product is rounded. *)
+let retainable ~logits ~bias =
+  match logits, offset_layout ~logits ~offsets:bias with
+  | [: groups; _; (6144 | 8192) as width :], Some (Grouped { rows_per_group }) ->
+    let ~block:_, ~last_tile = row_tiles width in
+    groups > 1 && rows_per_group > 1 && last_tile = 1
+  | _ -> false
+;;
+
+(* Keep the copy head's early reads of the biased logits. Passing the product and channel
+   bias separately lets XLA avoid materializing the complete biased matrix or protecting
+   it with a copy before the gradient write. *)
+let grouped_projection (call : t) ~(get : Var.t -> Value.t Expr.Atom.t Op.t option) =
+  let rec per_group (atom : Value.t Expr.Atom.t) =
+    match atom with
+    | Value _ -> false
+    | Var x ->
+      (match get x with
+       | None | Some (Gather _) -> true
+       | Some (Reshape { value; dims = _ } | Cast (value, _)) -> per_group value
+       | _ -> false)
+  in
+  match call.logits, call.offsets, call.cap with
+  | Var sum, Some offsets, Some _ when call.reuse_logits ->
+    let dims = Var.dims sum in
+    let bias = Expr.Atom.dims offsets in
+    (match get sum with
+     | Some (Binary (Add, (Var product as logits), Var broadcast))
+       when retainable ~logits:dims ~bias ->
+       (match get product, get broadcast with
+        | Some (Matmul _), Some (Broadcast { value; dims = expanded })
+          when Iarray.equal Int.equal expanded dims
+               && Fox_core.Shape.equal (Var.shape product) { dims; type_ = T Bfloat16 }
+               && Fox_core.Shape.equal
+                    (Expr.Atom.shape value)
+                    { dims = bias; type_ = T Bfloat16 }
+               && per_group value ->
+          { call with logits; pre_bias = Some value; reuse_logits = false }
+        | _ -> call)
+     | _ -> call)
+  | _ -> call
+;;
+
 (* Sparse online cross entropy selects a few log probabilities per row. Transposing
    [take_along_axis (online_log_softmax x)] gives
 
@@ -355,8 +406,19 @@ let find (expr : Value.t Expr.t) =
       let reuse_logits =
         private_projection expr ~get ~capped:(Option.is_some cap) ~update logits
       in
-      ( { logits; offsets; indices; update; selected; gradient; reuse_logits; cap }
-      , internal )
+      let call =
+        { logits
+        ; pre_bias = None
+        ; offsets
+        ; indices
+        ; update
+        ; selected
+        ; gradient
+        ; reuse_logits
+        ; cap
+        }
+      in
+      grouped_projection call ~get, internal
     | _ -> None)
 ;;
 
@@ -365,6 +427,7 @@ let plan (expr : Value.t Expr.t) =
   let%bind ( ({ selected
               ; gradient
               ; logits
+              ; pre_bias
               ; offsets
               ; update
               ; indices
@@ -406,7 +469,9 @@ let plan (expr : Value.t Expr.t) =
     | Value _ -> false
   in
   let needs_hidden (eq : Value.t Expr.Eq.t) = List.exists (Op.to_list eq.op) ~f:hidden in
-  let arguments = [ logits; update; indices ] @ Option.to_list offsets in
+  let arguments =
+    [ logits; update; indices ] @ Option.to_list offsets @ Option.to_list pre_bias
+  in
   let%bind () =
     Option.some_if
       (not
@@ -449,7 +514,7 @@ let plan (expr : Value.t Expr.t) =
    finite data the maximum is then in [-limit, limit] up to Float32 rounding. Even a
    rounding error as large as the bound keeps both exp and the sum in range. XLA computes
    the shift once per vector of offsets. *)
-let adjusted_kernel layout ir =
+let adjusted_kernel layout ~biased ir =
   let adjusted = Option.is_some layout in
   let ~setup, ~table =
     match layout with
@@ -472,7 +537,38 @@ let adjusted_kernel layout ir =
   let optional key body text =
     String.substr_replace_all text ~pattern:key ~with_:(if adjusted then body else "")
   in
+  let bias key body fallback text =
+    String.substr_replace_all text ~pattern:key ~with_:(if biased then body else fallback)
+  in
   ir
+  |> bias "$BIAS_PARAMETER" "%pre_bias: !tt.ptr<bf16>," ""
+  |> bias
+       "$BIAS_SETUP"
+       {ttir|%pre_base = tt.addptr %pre_bias, %start_col : !tt.ptr<bf16>, i64
+    %bias_bases = tt.splat %pre_base : !tt.ptr<bf16> -> !ptrs|ttir}
+       ""
+  (* Preserve both BF16 rounding boundaries. Bias enters before the smooth cap, whereas a
+     sampling correction is added after the cap in Float32. *)
+  |> bias
+       "$ADD_TILE"
+       {ttir|%bias_ptr$ID = tt.addptr %bias_bases, %col$ID : !ptrs, !columns
+      %pre$ID = tt.load %bias_ptr$ID, %valid$ID, %pad : !ptrs
+      %float_pre$ID = arith.extf %pre$ID : !logits to !values
+      %float_x$ID = arith.extf %x$ID : !logits to !values
+      %pre_sum$ID = arith.addf %float_x$ID, %float_pre$ID : !values
+      %pre_round$ID = arith.truncf %pre_sum$ID : !values to !logits
+      %raw_x$ID = arith.extf %pre_round$ID : !logits to !values|ttir}
+       "%raw_x$ID = arith.extf %x$ID : !logits to !values"
+  |> bias
+       "$ADD_LABEL"
+       {ttir|%pre_address = tt.addptr %pre_base, %target : !tt.ptr<bf16>, i32
+      %pre_y = tt.load %pre_address : !tt.ptr<bf16>
+      %yf = arith.extf %label : bf16 to f32
+      %pre_yf = arith.extf %pre_y : bf16 to f32
+      %pre_add = arith.addf %yf, %pre_yf : f32
+      %pre_bf = arith.truncf %pre_add : f32 to bf16
+      %raw_y = arith.extf %pre_bf : bf16 to f32|ttir}
+       "%raw_y = arith.extf %label : bf16 to f32"
   |> optional "$EXTRA_PARAMETERS" "%offsets: !tt.ptr<f32>, %maximum: !tt.ptr<f32>,"
   |> optional
        "$SETUP"
@@ -481,10 +577,10 @@ let adjusted_kernel layout ir =
     %shifts = tt.splat %shift : f32 -> !values|ttir}
   |> optional
        "$ADJUST_TILE"
-       {ttir|%offset_ptr = tt.addptr %offset_bases, %col : !offset_ptrs, !columns
-      %bias = tt.load %offset_ptr, %valid, %zero : !offset_ptrs
-      %biased = arith.addf %z, %bias : !values
-      %adjusted = arith.subf %biased, %shifts : !values|ttir}
+       {ttir|%offset_ptr$ID = tt.addptr %offset_bases, %col$ID : !offset_ptrs, !columns
+      %bias$ID = tt.load %offset_ptr$ID, %valid$ID, %zero : !offset_ptrs
+      %biased$ID = arith.addf %z$ID, %bias$ID : !values
+      %adjusted$ID = arith.subf %biased$ID, %shifts : !values|ttir}
   |> optional
        "$ADJUST_LABEL"
        {ttir|%target_offset = tt.addptr $TABLE, %target : !tt.ptr<f32>, i32
@@ -495,14 +591,76 @@ let adjusted_kernel layout ir =
   |> String.substr_replace_all ~pattern:"$TABLE" ~with_:table
   |> String.substr_replace_all
        ~pattern:"$SCORE"
-       ~with_:(if adjusted then "%adjusted" else "%z")
+       ~with_:(if adjusted then "%adjusted$ID" else "%z$ID")
   |> String.substr_replace_all
        ~pattern:"$LABEL_SCORE"
        ~with_:(if adjusted then "%adjusted_y" else "%y")
 ;;
 
+(* Both scans visit the tail first when summing and the head first when writing. Hold the
+   two tiles across the reduction only when both fit, and share the exact loading,
+   rounding and repeated-label arithmetic with the general loop. [$ID] distinguishes the
+   local SSA names in the two unrolled copies. *)
+let bounded_kernel layout ~retained =
+  let open Online_log_softmax_source in
+  let read = adjusted_kernel layout ~biased:retained read_tile in
+  let tile ~id ~mass source =
+    source
+    |> String.substr_replace_all ~pattern:"$MASS" ~with_:mass
+    |> String.substr_replace_all ~pattern:"$ID" ~with_:id
+  in
+  let read ~id ~mass ~index =
+    tile read ~id ~mass |> String.substr_replace_all ~pattern:"$INDEX" ~with_:index
+  in
+  let write ~id ~mass = tile write_tile ~id ~mass in
+  let ~description, ~normalize, ~pullback =
+    if retained
+    then (
+      let description =
+        {ttir|// Both 4096-column halves are private to this block. Preserve the original sum
+// order and keep both probabilities and reciprocal square roots for the VJP.
+|ttir}
+      in
+      let normalize =
+        read ~id:"1" ~mass:"%probability1" ~index:"%tail"
+        ^ read ~id:"0" ~mass:"%probability0" ~index:"%begin"
+        ^ "    %partials = arith.addf %probability1, %probability0 : !values"
+      in
+      let pullback =
+        write ~id:"0" ~mass:"%probability0" ^ write ~id:"1" ~mass:"%probability1"
+      in
+      ~description, ~normalize, ~pullback)
+    else (
+      let description =
+        {ttir|// Reduce a row without holding all its logits across a block-wide barrier.
+// Revisit the tiles in reverse order for the sparse pullback.
+|ttir}
+      in
+      let normalize =
+        {ttir|    %partials = scf.for %i = %begin to %steps step %step
+        iter_args(%s = %zero) -> (!values) : i32 {
+      %j = arith.subi %tail, %i : i32
+|ttir}
+        ^ read ~id:"" ~mass:"%probability" ~index:"%j"
+        ^ {ttir|      %next_s = arith.addf %s, %probability : !values
+      scf.yield %next_s : !values
+    }|ttir}
+      in
+      let pullback =
+        "    scf.for %i = %begin to %steps step %step : i32 {\n"
+        ^ read ~id:"" ~mass:"%exp" ~index:"%i"
+        ^ write ~id:"" ~mass:"%exp"
+        ^ "    }"
+      in
+      ~description, ~normalize, ~pullback)
+  in
+  description ^ adjusted_kernel layout ~biased:retained bounded
+  |> String.substr_replace_all ~pattern:"$NORMALIZE" ~with_:normalize
+  |> String.substr_replace_all ~pattern:"$PULLBACK" ~with_:(String.rstrip pullback)
+;;
+
 let lower
-  { logits; offsets; indices; update; selected; gradient; reuse_logits; cap }
+  { logits; pre_bias; offsets; indices; update; selected; gradient; reuse_logits; cap }
   ~read
   env
   =
@@ -548,22 +706,33 @@ let lower
       let maximum = X.reduce_max_iarray terms ~axes:[: axis :] ~keep_dims:false in
       ~inputs:[: input; labels; cotangent; terms; maximum :], ~layout:(Some layout)
   in
+  let inputs =
+    match pre_bias with
+    | None -> inputs
+    | Some bias ->
+      let operand = op bias in
+      let input = X.shape operand in
+      let dims = Shape.dims_iarray input in
+      (match layout, cap, Shape.element_type input with
+       | Some (Grouped { rows_per_group }), Some _, BF16
+         when (not reuse_logits)
+              && rows_per_group = (Shape.dims_iarray shape).:(1)
+              && retainable ~logits:(Shape.dims_iarray shape) ~bias:dims ->
+         Iarray.append inputs [: operand :]
+       | _ -> invalid_arg "Fox: unexpected grouped classifier bias")
+  in
   let rows = Shape.num_elements shape / width in
   (* Keep a bounded tile of running statistics per block. Reverse the first scan so the
      first gradient stores revisit the most recently read columns. *)
-  let block = Int.clamp_exn (Int.ceil_pow2 width) ~min:32 ~max:4096 in
-  let last_tile = (width - 1) / block in
+  let ~block, ~last_tile = row_tiles width in
   let aliases = if reuse_logits then [: { X.parameter = 0; output = 1 } :] else [::] in
   let ir =
     (match cap with
      | None -> Online_log_softmax_source.loss
      | Some limit ->
        let bits = Float32.to_bits (Float32.of_float limit) in
-       String.substr_replace_all
-         Online_log_softmax_source.bounded
-         ~pattern:"$LIMIT"
-         ~with_:(sprintf "0x%08lX" bits)
-       |> adjusted_kernel layout)
+       let source = bounded_kernel layout ~retained:(Option.is_some pre_bias) in
+       String.substr_replace_all source ~pattern:"$LIMIT" ~with_:(sprintf "0x%08lX" bits))
     |> String.substr_replace_all
          ~pattern:"$LABELS"
          ~with_:(Int.to_string (Iarray.last_exn (Var.dims selected)))
@@ -666,6 +835,7 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
                 ; reuse_logits
                 ; cap
                 ; logits = _
+                ; pre_bias = _
                 ; offsets = _
                 ; indices = _
                 ; update = _
@@ -930,4 +1100,62 @@ let%expect_test "a captured label tensor can be embedded before the sparse rewri
        ~return_vals:expr.return_vals
        ~out_tree_def:expr.out_tree_def);
   [%expect {| (fused false) |}]
+;;
+
+let%expect_test "retaining two tiles requires a private grouped projection" =
+  let show ?(groups = 2) ?(returned = false) ?(shared = false) ~classes () =
+    let dims = [: groups; 3; classes :] in
+    let in_tree_def = Value_tree.Def.leaf_of_shape { dims; type_ = T Bfloat16 } in
+    let vector = [: groups; 1; classes :] in
+    let cap x = Value.For_backend.soft_cap x ~limit:15. ~part:`Value in
+    let indices =
+      Tensor.indices (Iarray.init (groups * 3) ~f:Fn.id)
+      |> Tensor.reshape ~dims:[: groups; 3; 1 :]
+      |> Value.of_tensor
+    in
+    let loss x =
+      let values = Value.cast (cap x) Float32 in
+      let prior = Value.broadcast (Value.scalar_like values 1.) ~dims:vector in
+      Value.add values (Value.broadcast prior ~dims)
+      |> Value.log_softmax ~dim:(-1)
+      |> Value.take_along_axis ~dim:2 ~indices
+      |> Value.sum
+    in
+    let expr =
+      build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun x ->
+        let left = Value.broadcast (Value.scalar_like x 1.) ~dims:[: groups; 3; 3 :] in
+        let projected = Value.matmul left x in
+        let bias =
+          match shared with
+          | true -> Value.broadcast (Value.scalar_like x 0.375) ~dims:vector
+          | false -> Value.gather x ~dim:1 ~indices:(Value.indices [: 0 :])
+        in
+        let raw = Value.add projected (Value.broadcast bias ~dims) in
+        let gate = Value.slice raw ~dim:2 ~start:(classes - 1) ~stop:classes in
+        let target = Value.take_along_axis raw ~dim:2 ~indices in
+        let upstream =
+          Value.sum (Value.cast (Value.sub (cap gate) (cap target)) Float32)
+        in
+        let value, pullback = vjp' ~primal:raw ~f:loss in
+        let gradient = pullback upstream in
+        let value = if returned then raw else value in
+        ~value, ~gradient)
+    in
+    let ~before:_, ~call, ~after:_ = Option.value_exn (plan expr) in
+    let pre_bias = Option.map call.pre_bias ~f:Expr.Atom.dims in
+    let alias = call.reuse_logits in
+    print_s [%message (alias : bool) (pre_bias : int iarray option)]
+  in
+  show ~classes:6144 ();
+  [%expect {| ((alias false) (pre_bias ((2 1 6144)))) |}];
+  show ~classes:8192 ();
+  [%expect {| ((alias false) (pre_bias ((2 1 8192)))) |}];
+  show ~classes:8193 ();
+  [%expect {| ((alias true) (pre_bias ())) |}];
+  show ~classes:6144 ~returned:true ();
+  [%expect {| ((alias false) (pre_bias ())) |}];
+  show ~classes:6144 ~shared:true ();
+  [%expect {| ((alias true) (pre_bias ())) |}];
+  show ~classes:6144 ~groups:1 ();
+  [%expect {| ((alias true) (pre_bias ())) |}]
 ;;
