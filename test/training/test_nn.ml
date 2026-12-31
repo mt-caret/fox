@@ -34,6 +34,35 @@ let%expect_test "a tied embedding matrix receives gradients from repeated row lo
     |}]
 ;;
 
+let%expect_test "a two-key window slides past its first two positions" =
+  let x = vector [ 2.; 6.; 16.; 16. ] in
+  let cotangents = vector [ 1.; 2.; 6.; 4. ] in
+  let query = Value.of_tensor (Tensor.zeros ~dims:[: 4; 1 :]) in
+  let run window =
+    let%fox average (x : (Value.t[@shape [ 4 ]])) : (Value.t[@shape [ 4 ]]) =
+      let value = Value.reshape x ~dims:[: 4; 1 :] in
+      (Fox_nn.scaled_dot_product_attention ~causal:true ~window () [@fox])
+        ~query
+        ~key:query
+        ~value
+      |> Value.reshape ~dims:[: 4 :]
+    in
+    let ~value, ~cotangent = Fox.jit ~result:`Host (Fox.vjp average) x ~cotangents in
+    check value (eval ~f:(fun () -> (average [@fox]) x));
+    print_s
+      [%message
+        ""
+          ~values:(Value.to_tensor_exn value : Tensor.t)
+          ~pullback:(Value.to_tensor_exn cotangent : Tensor.t)]
+  in
+  run 1;
+  [%expect {| ((values (2 6 16 16)) (pullback (1 2 6 4))) |}];
+  run 2;
+  [%expect {| ((values (2 4 11 16)) (pullback (2 4 5 2))) |}];
+  run 6;
+  [%expect {| ((values (2 4 8 10)) (pullback (5 4 3 1))) |}]
+;;
+
 let%expect_test "causal attention shares a mask but respects per-head values" =
   let dims = [: 1; 2; 2; 1 :] in
   let query = Value.of_tensor (Tensor.zeros ~dims) in

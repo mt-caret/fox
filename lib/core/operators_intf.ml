@@ -119,6 +119,7 @@ module type S = sig
       :  t
       -> seed:t
       -> rate:float
+      -> window:int option
       -> pass:[ `Forward | `Tangent of t | `Backward of t ]
       -> t
 

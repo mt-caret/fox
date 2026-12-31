@@ -149,10 +149,13 @@ val%fox fused_rms_norm
 module Rotary = Rotary
 
 (** Normalized attention weights before multiplying by the values. For Bfloat16 scores,
-    compute the softmax in Float32 and round the probabilities back to Bfloat16. *)
+    compute the softmax in Float32 and round the probabilities back to Bfloat16. For
+    causal self-attention [window] limits the number of visible keys as in
+    [scaled_dot_product_attention]. *)
 val%fox attention_weights
   :  ?precision:(Matmul_precision.t[@static])
   -> ?causal:(bool[@static])
+  -> ?window:(int[@static])
   -> (unit[@static])
   -> query:(Value.t[@shape batch @ [ queries; depth ]])
   -> key:(Value.t[@shape batch @ [ keys; depth ]])
@@ -161,10 +164,15 @@ val%fox attention_weights
 (** Attention over the penultimate axis. The leading dimensions, including any head
     dimension, must match. Query and key have the same depth. Key and value have the same
     sequence length. With [causal=true], query [i] attends to keys [0..i]. [precision]
-    applies to both matrix products. *)
+    applies to both matrix products.
+
+    A positive [window] requires [causal=true] and equal sequence lengths. Query [i] sees
+    keys [max 0 (i + 1 - window)] through [i]. The ordinary implementation still computes
+    the dense scores. *)
 val%fox scaled_dot_product_attention
   :  ?precision:(Matmul_precision.t[@static])
   -> ?causal:(bool[@static])
+  -> ?window:(int[@static])
   -> (unit[@static])
   -> query:(Value.t[@shape batch @ [ queries; depth ]])
   -> key:(Value.t[@shape batch @ [ keys; depth ]])
@@ -184,6 +192,16 @@ val%fox scaled_dot_product_attention
     gradients, forward-mode differentiation, higher derivatives or other backends. *)
 val%fox fused_causal_attention
   :  dropout:(float[@static])
+  -> ?key:(Value.t[@shape []])
+  -> (Value.t[@shape [ batch; time; 3; heads; depth ]])
+  -> (Value.t[@shape [ batch; time; heads; depth ]])
+
+(** Like [fused_causal_attention], with at most [window] visible keys including the
+    current one. The same window applies to the forward pass and its pullback. A window at
+    least as long as the input gives full causal attention. *)
+val%fox fused_sliding_attention
+  :  window:(int[@static])
+  -> dropout:(float[@static])
   -> ?key:(Value.t[@shape []])
   -> (Value.t[@shape [ batch; time; 3; heads; depth ]])
   -> (Value.t[@shape [ batch; time; heads; depth ]])
