@@ -196,6 +196,7 @@ module Op = struct
         { qkv : 'value
         ; seed : 'value
         ; rate : float
+        ; window : int option
         ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
         } [@quickcheck.do_not_generate]
     | Fused_layer_norm of

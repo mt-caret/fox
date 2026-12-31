@@ -70,6 +70,7 @@ type 'value t =
       { qkv : 'value
       ; seed : 'value
       ; rate : float
+      ; window : int option
       ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
       }
   | Fused_layer_norm of
@@ -192,14 +193,14 @@ let map t ~f =
       | `Backward x -> `Backward (f x)
     in
     Fused_qkv { qkv = f qkv; cos = f cos; sin = f sin; eps; query_scale; pass }
-  | Fused_attention { qkv; seed; rate; pass } ->
+  | Fused_attention { qkv; seed; rate; window; pass } ->
     let pass =
       match pass with
       | `Forward -> `Forward
       | `Tangent x -> `Tangent (f x)
       | `Backward x -> `Backward (f x)
     in
-    Fused_attention { qkv = f qkv; seed = f seed; rate; pass }
+    Fused_attention { qkv = f qkv; seed = f seed; rate; window; pass }
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     Fused_layer_norm
       { input = f input
@@ -246,7 +247,7 @@ let to_list = function
     (match pass with
      | `Forward -> [ qkv; cos; sin ]
      | `Tangent x | `Backward x -> [ qkv; cos; sin; x ])
-  | Fused_attention { qkv; seed; rate = _; pass } ->
+  | Fused_attention { qkv; seed; rate = _; window = _; pass } ->
     (match pass with
      | `Forward -> [ qkv; seed ]
      | `Tangent x | `Backward x -> [ qkv; seed; x ])
@@ -339,8 +340,8 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     f a b
   | Fused_qkv { qkv; cos; sin; eps; query_scale; pass } ->
     M.For_backend.fused_qkv qkv ~cos ~sin ~eps ~query_scale ~pass
-  | Fused_attention { qkv; seed; rate; pass } ->
-    M.For_backend.fused_attention qkv ~seed ~rate ~pass
+  | Fused_attention { qkv; seed; rate; window; pass } ->
+    M.For_backend.fused_attention qkv ~seed ~rate ~window ~pass
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     M.For_backend.fused_layer_norm input ~kind ~weight ~eps ~pass
   | Fp8_pullback { value; scale } -> M.For_backend.fp8_pullback value ~scale
@@ -384,14 +385,19 @@ let to_string t ~f =
     [%string
       "fused_qkv %{f qkv} cos=%{f cos} sin=%{f sin} eps=%{eps#Float} \
        query_scale=%{query_scale#Float}%{pass}"]
-  | Fused_attention { qkv; seed; rate; pass } ->
+  | Fused_attention { qkv; seed; rate; window; pass } ->
     let pass =
       match pass with
       | `Forward -> ""
       | `Tangent x -> [%string " tangent=%{f x}"]
       | `Backward x -> [%string " cotangent=%{f x}"]
     in
-    [%string "fused_attention %{f qkv} seed=%{f seed} rate=%{rate#Float}%{pass}"]
+    let limit =
+      match window with
+      | None -> ""
+      | Some n -> [%string " window=%{n#Int}"]
+    in
+    [%string "fused_attention %{f qkv} seed=%{f seed} rate=%{rate#Float}%{limit}%{pass}"]
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     let pass =
       match pass with
@@ -701,7 +707,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
        invalid
          "expected nonempty BF16 [batch, time, 3, heads, depth] with at most 2^31 - 1 \
           elements and power-of-two depth from 8 through 256")
-  | Fused_attention { qkv; seed; rate; pass } ->
+  | Fused_attention { qkv; seed; rate; window; pass } ->
     let invalid message =
       Or_error.error_s
         [%message [%string "fused_attention: %{message}"] ~op:(t : Shape.t t)]
@@ -712,7 +718,9 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
        let output =
          { Shape.dims = [: batch; time; heads; depth :]; type_ = T Bfloat16 }
        in
-       if not Float.(rate >= 0. && rate < 1.)
+       if Option.exists window ~f:(fun w -> w <= 0)
+       then invalid "expected a positive number of visible keys"
+       else if not Float.(rate >= 0. && rate < 1.)
        then invalid "expected a dropout rate in [0, 1)"
        else (
          match pass with
@@ -1215,8 +1223,8 @@ module Make_operators (M : sig
       eval (Fused_qkv { qkv; cos; sin; eps; query_scale; pass })
     ;;
 
-    let fused_attention qkv ~seed ~rate ~pass =
-      eval (Fused_attention { qkv; seed; rate; pass })
+    let fused_attention qkv ~seed ~rate ~window ~pass =
+      eval (Fused_attention { qkv; seed; rate; window; pass })
     ;;
 
     let fused_layer_norm input ~kind ~weight ~eps ~pass =

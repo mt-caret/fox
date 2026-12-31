@@ -33,6 +33,126 @@ let%expect_test "waiting for an upload does not copy the result or consume the o
   [%expect {| (Invalid_argument "Fox: device value has been released") |}]
 ;;
 
+let%expect_test "reuse a slice while a compiled function keeps its captured values" =
+  let storage = Tensor.of_list Float [ -1.; 2.; 3.; -1. ] in
+  let dst = Tensor.sub_left storage ~pos:1 ~len:2 in
+  let bias = Value.of_tensor dst in
+  let add = Staged.unstage (Fox_jit.jit' ~result:`Host ~f:(Value.add bias) ()) in
+  let input = vector [ 1.; 1. ] in
+  show (add input);
+  [%expect {| (3 4) |}];
+  let read values =
+    let device = Fox_jit.device_put (vector values) in
+    Fox_jit.blit_to_tensor device ~dst;
+    Fox_jit.release device;
+    print_s [%sexp (storage : Tensor.t)]
+  in
+  read [ 7.; 11. ];
+  [%expect {| (-1 7 11 -1) |}];
+  read [ 4.; 5. ];
+  [%expect {| (-1 4 5 -1) |}];
+  show bias;
+  [%expect {| (4 5) |}];
+  show (add input);
+  [%expect {| (3 4) |}]
+;;
+
+let%expect_test "a direct download preserves host representations, including BF16 bits" =
+  let transfers = Transfers.create () in
+  let copy src =
+    let dst = Tensor.zeros_of_shape (Tensor.shape src) in
+    let device = Fox_jit.device_put ~transfers (Value.of_tensor src) in
+    Fox_jit.blit_to_tensor device ~dst;
+    Fox_jit.release device;
+    dst
+  in
+  print_s [%sexp (copy (Tensor.of_lit Float32 1.25s) : Tensor.t)];
+  [%expect {| 1.25 |}];
+  print_s [%sexp (copy (Tensor.of_list Int64 [ Int64.min_value; 7L ]) : Tensor.t)];
+  [%expect {| (-9223372036854775808 7) |}];
+  print_s [%sexp (copy (Tensor.of_list Bool [ true; false ]) : Tensor.t)];
+  [%expect {| (true false) |}];
+  let bits =
+    copy (Tensor.of_list Bfloat16 (List.map [ 0x8000; 0x7fc3 ] ~f:Bfloat16.of_bits_exn))
+  in
+  Tensor.Typed.iter (Tensor.to_typed_exn Bfloat16 bits) ~f:(fun x ->
+    printf "%04x\n" (Bfloat16.to_bits x));
+  [%expect {|
+    8000
+    7fc3
+    |}];
+  print_s [%sexp (copy (Tensor.zeros ~dims:[: 2; 0 :]) : Tensor.t)];
+  [%expect {| ((dims (2 0))) |}];
+  print_s [%sexp (transfers : Transfers.t)];
+  [%expect
+    {|
+    ((uploads             5)
+     (downloads           5)
+     (uploaded_elements   7)
+     (downloaded_elements 7)
+     (donations           0))
+    |}]
+;;
+
+let%expect_test "failed downloads leave the destination and transfer counts unchanged" =
+  let transfers = Transfers.create () in
+  let host = vector [ 1.; 2. ] in
+  let device = Fox_jit.device_put ~transfers host in
+  let reject src ~dst =
+    require_does_raise (fun () -> Fox_jit.blit_to_tensor src ~dst);
+    print_s [%sexp (dst : Tensor.t)]
+  in
+  let dst = Tensor.of_list Float [ 3.; 4. ] in
+  reject host ~dst;
+  [%expect
+    {|
+    (Invalid_argument "Fox: blit_to_tensor requires a device value")
+    (3 4)
+    |}];
+  (* Both destinations have the right byte length. *)
+  reject device ~dst:(Tensor.of_list2_exn Float [ [ 5.; 6. ] ]);
+  [%expect
+    {|
+    (Invalid_argument "Openxla: destination shape or kind does not match buffer")
+    ((5 6))
+    |}];
+  reject device ~dst:(Tensor.of_list Int64 [ 7L; 8L ]);
+  [%expect
+    {|
+    (Invalid_argument "Openxla: destination shape or kind does not match buffer")
+    (7 8)
+    |}];
+  Fox_jit.blit_to_tensor device ~dst;
+  let negate =
+    Staged.unstage
+      (Fox_jit.jit' ~dispatch:`Async ~transfers ~donate:List.return ~f:Value.neg ())
+  in
+  let result = negate device in
+  reject device ~dst;
+  [%expect
+    {|
+    (Invalid_argument "Fox: device value has been donated")
+    (1 2)
+    |}];
+  Fox_jit.blit_to_tensor result ~dst;
+  Fox_jit.release result;
+  reject result ~dst;
+  [%expect
+    {|
+    (Invalid_argument "Fox: device value has been released")
+    (-1 -2)
+    |}];
+  print_s [%sexp (transfers : Transfers.t)];
+  [%expect
+    {|
+    ((uploads             1)
+     (downloads           2)
+     (uploaded_elements   2)
+     (downloaded_elements 4)
+     (donations           1))
+    |}]
+;;
+
 let%expect_test "only the descriptor that wrapped a buffer can recover its payload" =
   let shape = Value.shape (vector [ 0. ]) in
   let backend () =
