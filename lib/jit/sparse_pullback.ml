@@ -17,6 +17,26 @@ type t =
   ; cap : float option
   }
 
+type offset_layout =
+  | Shared
+  | Grouped of { rows_per_group : int }
+
+(* The CUDA grid flattens all axes except the vocabulary. A grouped table repeats each
+   vector of offsets over a contiguous run of rows. Other broadcasts use ordinary XLA
+   operations. The same test protects the buffers at the unsafe boundary. *)
+let offset_layout ~logits ~offsets =
+  match logits, offsets with
+  | dims, [: width :] when (not (Iarray.is_empty dims)) && Iarray.last_exn dims = width ->
+    Some Shared
+  | [: groups; rows; width :], [: g; 1; columns :]
+    when g = groups
+         && columns = width
+         && groups > 0
+         && rows > 0
+         && rows <= 0x7fff_ffff / groups -> Some (Grouped { rows_per_group = rows })
+  | _ -> None
+;;
+
 (* A Triton alias requires a shared buffer. XLA would have to copy a borrowed argument or
    a live intermediate first. Restrict reuse to a private projection and the single-use
    views and conversions between it and the normalizer. *)
@@ -38,7 +58,10 @@ let private_projection (expr : Value.t Expr.t) ~get ~capped ~update logits =
     | Var var ->
       (match get var with
        | Some (Op.Broadcast { value; dims }) when Iarray.length dims >= 2 ->
-         Iarray.equal Int.equal (Expr.Atom.shape value).dims [: Iarray.last_exn dims :]
+         (match offset_layout ~logits:dims ~offsets:(Expr.Atom.shape value).dims with
+          | Some Shared -> true
+          | Some (Grouped { rows_per_group }) -> rows_per_group > 1
+          | None -> false)
        | _ -> false)
   in
   let rec projection expected (atom : Value.t Expr.Atom.t) =
@@ -174,9 +197,10 @@ let adjusted_normalizer ~(get : Var.t -> Value.t Expr.Atom.t Op.t option) normal
   let%bind ~logits, ~offsets =
     match get wide, get rows with
     | Some (Cast (logits, T Float32)), Some (Broadcast { value; dims = _ })
-      when Fox_core.Shape.equal
-             (Expr.Atom.shape value)
-             { dims = [: dims.:(axis) :]; type_ = T Float32 }
+      when (match Expr.Atom.shape value with
+            | { type_ = T Float32; dims = offsets } ->
+              Option.is_some (offset_layout ~logits:dims ~offsets)
+            | _ -> false)
            && Fox_core.Shape.equal (Expr.Atom.shape logits) { dims; type_ = T Bfloat16 }
       -> Some (~logits, ~offsets:value)
     | _ -> None
@@ -424,8 +448,27 @@ let plan (expr : Value.t Expr.t) =
 (* Subtract the largest column offset after adding the offsets to the rounded logits. For
    finite data the maximum is then in [-limit, limit] up to Float32 rounding. Even a
    rounding error as large as the bound keeps both exp and the sum in range. XLA computes
-   the shared shift once for all rows. *)
-let adjusted_kernel ~adjusted ir =
+   the shift once per vector of offsets. *)
+let adjusted_kernel layout ir =
+  let adjusted = Option.is_some layout in
+  let ~setup, ~table =
+    match layout with
+    | None | Some Shared ->
+      ~setup:"%shift = tt.load %maximum : !tt.ptr<f32>", ~table:"%offsets"
+    | Some (Grouped { rows_per_group }) ->
+      let setup =
+        sprintf
+          {ttir|%%group_size = arith.constant %d : i32
+    %%group = arith.divui %%row, %%group_size : i32
+    %%group64 = arith.extui %%group : i32 to i64
+    %%start_col = arith.muli %%group64, %%width : i64
+    %%table = tt.addptr %%offsets, %%start_col : !tt.ptr<f32>, i64
+    %%peak = tt.addptr %%maximum, %%group : !tt.ptr<f32>, i32
+    %%shift = tt.load %%peak : !tt.ptr<f32>|ttir}
+          rows_per_group
+      in
+      ~setup, ~table:"%table"
+  in
   let optional key body text =
     String.substr_replace_all text ~pattern:key ~with_:(if adjusted then body else "")
   in
@@ -433,8 +476,8 @@ let adjusted_kernel ~adjusted ir =
   |> optional "$EXTRA_PARAMETERS" "%offsets: !tt.ptr<f32>, %maximum: !tt.ptr<f32>,"
   |> optional
        "$SETUP"
-       {ttir|%offset_bases = tt.splat %offsets : !tt.ptr<f32> -> !offset_ptrs
-    %shift = tt.load %maximum : !tt.ptr<f32>
+       {ttir|$READ_SHIFT
+    %offset_bases = tt.splat $TABLE : !tt.ptr<f32> -> !offset_ptrs
     %shifts = tt.splat %shift : f32 -> !values|ttir}
   |> optional
        "$ADJUST_TILE"
@@ -444,10 +487,12 @@ let adjusted_kernel ~adjusted ir =
       %adjusted = arith.subf %biased, %shifts : !values|ttir}
   |> optional
        "$ADJUST_LABEL"
-       {ttir|%target_offset = tt.addptr %offsets, %target : !tt.ptr<f32>, i32
+       {ttir|%target_offset = tt.addptr $TABLE, %target : !tt.ptr<f32>, i32
       %target_bias = tt.load %target_offset : !tt.ptr<f32>
       %label_score = arith.addf %y, %target_bias : f32
       %adjusted_y = arith.subf %label_score, %shift : f32|ttir}
+  |> String.substr_replace_all ~pattern:"$READ_SHIFT" ~with_:setup
+  |> String.substr_replace_all ~pattern:"$TABLE" ~with_:table
   |> String.substr_replace_all
        ~pattern:"$SCORE"
        ~with_:(if adjusted then "%adjusted" else "%z")
@@ -484,17 +529,24 @@ let lower
           && matches label_shape selected
           && matches update_shape selected -> ()
    | _ -> invalid_arg "Fox: unexpected sparse pullback operands");
-  let inputs =
+  let ~inputs, ~layout =
     match offsets with
-    | None -> [: input; labels; cotangent :]
+    | None -> ~inputs:[: input; labels; cotangent :], ~layout:None
     | Some offsets ->
       let terms = op offsets in
       let terms_shape = X.shape terms in
-      (match Shape.element_type terms_shape with
-       | F32 when Iarray.equal Int.equal (Shape.dims_iarray terms_shape) [: width :] -> ()
-       | _ -> invalid_arg "Fox: expected one Float32 offset per class");
-      let maximum = X.reduce_max_iarray terms ~axes:[: 0 :] ~keep_dims:false in
-      [: input; labels; cotangent; terms; maximum :]
+      let dims = Shape.dims_iarray terms_shape in
+      let layout =
+        match
+          ( Shape.element_type terms_shape
+          , offset_layout ~logits:(Shape.dims_iarray shape) ~offsets:dims )
+        with
+        | F32, Some layout -> layout
+        | _ -> invalid_arg "Fox: expected one Float32 offset per class in each group"
+      in
+      let axis = Iarray.length dims - 1 in
+      let maximum = X.reduce_max_iarray terms ~axes:[: axis :] ~keep_dims:false in
+      ~inputs:[: input; labels; cotangent; terms; maximum :], ~layout:(Some layout)
   in
   let rows = Shape.num_elements shape / width in
   (* Keep a bounded tile of running statistics per block. Reverse the first scan so the
@@ -511,7 +563,7 @@ let lower
          Online_log_softmax_source.bounded
          ~pattern:"$LIMIT"
          ~with_:(sprintf "0x%08lX" bits)
-       |> adjusted_kernel ~adjusted:(Option.is_some offsets))
+       |> adjusted_kernel layout)
     |> String.substr_replace_all
          ~pattern:"$LABELS"
          ~with_:(Int.to_string (Iarray.last_exn (Var.dims selected)))
@@ -703,6 +755,40 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
   show ~limit:15. `Input ~classes:50_304 ~labels:5 ~f:scaled;
   [%expect {| separate |}];
   show `Input ~classes:65_537 ~labels:1 ~f:scaled;
+  [%expect {| separate |}]
+;;
+
+let%expect_test "a classifier can share one vector of offsets per group" =
+  let show dims =
+    let in_tree_def =
+      Value_tree.Def.leaf_of_shape { dims = [: 3; 5; 17 :]; type_ = T Bfloat16 }
+    in
+    let indices = Value.indices (Iarray.init 15 ~f:Fn.id) in
+    let loss logits =
+      let capped = Value.For_backend.soft_cap logits ~limit:15. ~part:`Value in
+      let x = Value.cast capped Float32 in
+      let offsets = Value.broadcast (Value.scalar_like x 1.) ~dims in
+      let indices = Value.reshape indices ~dims:[: 3; 5; 1 :] in
+      Value.add x (Value.broadcast offsets ~dims:(Value.dims x))
+      |> Value.log_softmax ~dim:(-1)
+      |> Value.take_along_axis ~indices ~dim:(-1)
+      |> Value.sum
+    in
+    let expr =
+      build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun x ->
+        grad_and_value' ~x ~f:loss)
+    in
+    match plan expr with
+    | None -> print_endline "separate"
+    | Some (~before:_, ~call, ~after:_) ->
+      let offsets = (Expr.Atom.shape (Option.value_exn call.offsets)).dims in
+      print_s [%message "fused" (offsets : int iarray)]
+  in
+  show [: 3; 1; 17 :];
+  [%expect {| (fused (offsets (3 1 17))) |}];
+  show [: 1; 5; 17 :];
+  [%expect {| separate |}];
+  show [: 3; 5; 17 :];
   [%expect {| separate |}]
 ;;
 

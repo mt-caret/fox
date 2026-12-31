@@ -363,7 +363,73 @@ let check_offsets client ~classes ~shift =
   compare_result "offset gradient" ~expected ~actual:gradient
 ;;
 
+let check_group_offsets client ~classes =
+  (* A single shift would underflow one group. A non-power-of-two group size and a
+     different winning column in each group also exercise table and label indexing. *)
+  let groups = 3 in
+  let rows = 5 in
+  let data ~dims ~f = Tensor.init Float32 ~dims ~f |> Value.of_tensor in
+  let targets =
+    Tensor.init Int64 ~dims:[: groups; rows; 3 :] ~f:(fun i ->
+      if i.:(2) = 0 then Int64.of_int i.:(1) else Int64.of_int (classes - 1))
+    |> Value.of_tensor
+  in
+  let weights =
+    data ~dims:[: groups; rows; 3 :] ~f:(fun i -> if i.:(2) = 0 then 1.s else 0.25s)
+  in
+  let dims = [: groups; rows; classes :] in
+  let logits =
+    Tensor.init Bfloat16 ~dims ~f:(fun _ -> Bfloat16.of_float 0.) |> Value.of_tensor
+  in
+  let winner group = if group = 0 then classes - 1 else group in
+  let offsets =
+    data ~dims:[: groups; 1; classes :] ~f:(fun i ->
+      let group = i.:(0) in
+      let shift =
+        match group with
+        | 0 -> 128.s
+        | 1 -> -128.s
+        | _ -> 32.s
+      in
+      if i.:(2) = winner group then Float32.(shift + 4.s) else shift)
+  in
+  let%fox objective (x : (Value.t[@shape [ groups; rows; classes ]]))
+    : (Value.t[@shape []])
+    =
+    let capped =
+      Value.cast (Value.For_backend.soft_cap x ~limit:15. ~part:`Value) Float32
+    in
+    let adjusted = Value.add capped (Value.broadcast offsets ~dims:(Value.dims x)) in
+    (Sparse.weighted_cross_entropy () [@fox]) ~targets ~weights adjusted
+  in
+  let ~value:loss, ~gradient:pullback =
+    Fox.jit ~client ~result:`Host (Fox.grad_and_value objective) logits
+  in
+  (* The cap has unit slope at zero. Each row selects its own column once and the final
+     column twice with weight 0.25. The final column is a winner only in group zero. *)
+  let count = Float.of_int (groups * rows) in
+  let partition = Float.of_int (classes - 1) +. Float.exp 4. in
+  let first_hits = groups - 1 + Bool.to_int (classes = rows) in
+  let mass = Float.of_int first_hits +. (0.5 *. Float.of_int rows) in
+  let value =
+    Value.of_float ~type_:Float32 ((1.5 *. Float.log partition) -. (4. *. mass /. count))
+  in
+  let gradient =
+    Tensor.init Bfloat16 ~dims ~f:(fun i ->
+      let column = i.:(2) in
+      let p = (if column = winner i.:(0) then Float.exp 4. else 1.) /. partition in
+      let first = if column = i.:(1) then 1. else 0. in
+      let last = if column = classes - 1 then 0.5 else 0. in
+      Bfloat16.of_float (((1.5 *. p) -. first -. last) /. count))
+    |> Value.of_tensor
+  in
+  compare_result "group offset loss" ~expected:value ~actual:loss;
+  compare_result "group offset gradient" ~expected:gradient ~actual:pullback
+;;
+
 let run client =
+  check_group_offsets client ~classes:4099;
+  check_group_offsets client ~classes:5;
   check_offsets client ~classes:4099 ~shift:128.;
   check_offsets client ~classes:5 ~shift:(-128.);
   check_weighted client ~classes:1 ~choices:2;
