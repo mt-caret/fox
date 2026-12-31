@@ -313,20 +313,27 @@ module Op : sig
     type dropout = rate:float * seed:op
     type t
 
-    (** A dropout rate strictly between zero and one masks attention probabilities before
+    (** [window] counts visible keys including the query's own position. With [window:w],
+        query [i] sees keys from [max 0 (i - w + 1)] through [i]. The window must be
+        positive. Omitting it or specifying at least the sequence length gives full causal
+        attention. Combining a restricted window with dropout requires cuDNN 9.10.2 or
+        later.
+
+        A dropout rate strictly between zero and one masks attention probabilities before
         multiplication by the values. A scalar S64 [seed] supplies a new cuDNN random
         stream. Reusing the seed reproduces the mask within the same executable. Dropout
         requires the matching CUDA plugin. The cuDNN engine controls the probability
         resolution and can share mask decisions across query rows. For example, a rate of
         [0.2] gave about [51. /. 256.] on a B300 with cuDNN 9.29. *)
-    val forward : ?dropout:dropout -> op -> t
+    val forward : ?window:int -> ?dropout:dropout -> op -> t
 
     val output : t -> op
 
-    (** Differentiate the forward call, reusing its softmax statistics and dropout seed.
-        The cotangent must match the output. The result is the packed gradient with the
-        same shape and type as the argument to [forward]. cuDNN requires at least two time
-        steps for the backward pass, with or without dropout. *)
+    (** Differentiate the forward call, reusing its window, softmax statistics and dropout
+        seed. The cotangent must match the output. The result is the packed gradient with
+        the same shape and type as the argument to [forward]. cuDNN requires at least two
+        time steps for the backward pass, with or without dropout. On SM10 GPUs,
+        deterministic backward requires cuDNN 9.18 or later and disallows dropout. *)
     val backward : t -> cotangent:op -> op
   end
 

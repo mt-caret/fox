@@ -81,7 +81,13 @@ val packed_nvfp4_dot
   -> scale:op
   -> op
 
-val cudnn_attention : backward:bool -> rate:float -> op iarray @ local -> op iarray
+val cudnn_attention
+  :  window:int
+  -> backward:bool
+  -> rate:float
+  -> op iarray @ local
+  -> op iarray
+
 val unary : int -> op -> op
 
 val triton_call

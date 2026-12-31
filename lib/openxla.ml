@@ -536,34 +536,44 @@ module Op = struct
     type t =
       { qkv : op
       ; dropout : dropout option
+      ; window : int
       ; output : op
       ; stats : op
       }
 
-    let forward ?dropout qkv =
+    let forward ?window ?dropout qkv =
+      let window =
+        match window with
+        | None -> 0
+        | Some w ->
+          if w <= 0 then invalid_arg "Openxla: attention window must be positive";
+          w
+      in
       let results =
         match dropout with
-        | None -> Raw.cudnn_attention ~backward:false ~rate:0. (stack_ [: qkv :])
+        | None -> Raw.cudnn_attention ~window ~backward:false ~rate:0. (stack_ [: qkv :])
         | Some (~rate, ~seed) ->
           if not Float.(rate > 0. && rate < 1.)
           then invalid_arg "Openxla: dropout rate must be strictly between zero and one";
-          Raw.cudnn_attention ~backward:false ~rate (stack_ [: qkv; seed :])
+          Raw.cudnn_attention ~window ~backward:false ~rate (stack_ [: qkv; seed :])
       in
-      { qkv; dropout; output = results.:(0); stats = results.:(1) }
+      { qkv; dropout; window; output = results.:(0); stats = results.:(1) }
     ;;
 
     let output t = t.output
 
-    let backward { qkv; dropout; output; stats } ~cotangent =
+    let backward { qkv; dropout; window; output; stats } ~cotangent =
       let results =
         match dropout with
         | None ->
           Raw.cudnn_attention
+            ~window
             ~backward:true
             ~rate:0.
             (stack_ [: qkv; stats; cotangent; output :])
         | Some (~rate, ~seed) ->
           Raw.cudnn_attention
+            ~window
             ~backward:true
             ~rate
             (stack_ [: qkv; stats; cotangent; output; seed :])
