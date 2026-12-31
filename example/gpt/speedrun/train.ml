@@ -142,6 +142,7 @@ let run
   ~gap
   ~validation
   ~validation_context
+  ~late_validation
   ~seed
   ~shards
   =
@@ -299,6 +300,7 @@ let run
     }
   in
   let eval_tokens = product validation microbatch in
+  let first_eligible = if late_validation then steps - (steps / 4) else 1 in
   let validation_time = Option.value validation_context ~default:time in
   if validation_time <= 0 || local_targets % validation_time <> 0
   then invalid_arg "-validation-context must be a positive divisor of -batch * -context";
@@ -446,8 +448,13 @@ let run
     fp8_updates;
   Option.iter mtp_schedule_steps ~f:(fun steps ->
     printf "mtp_schedule_steps=%d\n%!" steps);
-  Option.iter validation_context ~f:(fun time ->
-    printf "validation_plan context=%d batch=%d\n%!" time validation_batch);
+  if late_validation || Option.is_some validation_context
+  then
+    printf
+      "validation_plan context=%d batch=%d first_eligible=%d\n%!"
+      validation_time
+      validation_batch
+      first_eligible;
   if tie_steps > 0 then printf "tie_steps=%d\n%!" tie_steps;
   let state =
     if copy_head then printf "copy_head=true depth=%d\n%!" config.depth;
@@ -690,7 +697,10 @@ let run
         let index = step - 1 in
         let { Batch_schedule.count; first_microbatch; rate_scale } = plan.:(index) in
         let schedule = Step.Schedule.create ~step ~steps:schedule_steps ~rate_scale in
+        (* Keep logging, prefetch stops and sparse updates on their usual boundaries. A
+           validation pass always starts after the current update has finished. *)
         let report = step % gap = 0 || step = steps in
+        let score = report && step >= first_eligible in
         let log = report || step = 1 || step % 25 = 0 in
         let batch =
           match !pending with
@@ -764,7 +774,7 @@ let run
             !training;
           previous_tokens := tokens;
           last_log := !training);
-        if report then validate (Iarray.map !state ~f:State.params) ~step ~averaged:false
+        if score then validate (Iarray.map !state ~f:State.params) ~step ~averaged:false
       done;
       if steps = schedule_steps
       then
@@ -950,6 +960,11 @@ let command =
          (optional int)
          ~doc:"N Enable early multi-token prediction over an N-update schedule"
      and gap = flag "-gap" (optional int) ~doc:"N Updates per validation"
+     and late_validation =
+       flag
+         "-late-validation"
+         no_arg
+         ~doc:" Score startup, final-quarter multiples of -gap and the last step"
      and validation_context =
        flag
          "-validation-context"
@@ -1009,6 +1024,7 @@ let command =
          ~gap
          ~validation
          ~validation_context
+         ~late_validation
          ~seed
          ~shards)
 ;;

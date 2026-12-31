@@ -57,6 +57,19 @@ long rows and scores sixteen shorter rows per device. Each path handles
 comparing losses because shorter rows reset attention and n-gram history
 more often.
 
+## Validation cadence
+
+Use `-late-validation` to keep the initial and final scores and run the
+intermediate checks only in the last quarter of `-steps`. The first
+eligible step is 75% of `-steps`, rounded up. The cadence still uses
+multiples of `-gap`. With `-steps 10 -gap 4`, this scores steps 0, 8 and 10.
+An explicit `-schedule-steps` sets the learning rate schedule independently.
+
+Skipped checks save elapsed time. Training logs, prefetch boundaries and
+sparse update waits stay on their usual schedule. Use the same validation
+cadence when comparing time to a target loss. Fewer checks can miss an
+earlier crossing.
+
 ## What to compare
 
 Use the same data, context, validation prefix and reduction when comparing

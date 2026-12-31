@@ -336,7 +336,7 @@ or scoring targets. Each invocation scores two global microbatches.
 
   $ score_context -context 40 -devices 2 -batch 1 -validation-context 20
   tokens_per_update 160 eval_tokens 160
-  validation_plan context=20 batch=2
+  validation_plan context=20 batch=2 first_eligible=1
   validation 0 3.4965
   update 2 3.4357 tokens 320
   validation 2 3.4139
@@ -345,7 +345,7 @@ Build fresh n-gram histories for the longer validation rows on one device.
 
   $ score_context -context 40 -devices 1 -batch 2 -ngram-rows 256 -validation-context 80
   tokens_per_update 160 eval_tokens 160
-  validation_plan context=80 batch=1
+  validation_plan context=80 batch=1 first_eligible=1
   validation 0 3.4774
   update 2 3.4384 tokens 320
   validation 2 3.3555
@@ -355,7 +355,7 @@ are fine when validation uses eighteen. Only the pointer spans each pair.
 
   $ score_context -context 9 -devices 2 -batch 4 -copy-rows 2 -validation-context 18 -score-overlap
   tokens_per_update 144 eval_tokens 144
-  validation_plan context=18 batch=2
+  validation_plan context=18 batch=2 first_eligible=1
   overlap 0 3.4887
   validation 0 3.4912
   update 2 3.4466 tokens 288
@@ -378,6 +378,39 @@ needs two complete rows on each replica.
   $ reject_context -batch 2 -copy-head -copy-rows 2
   (Invalid_argument
    "-validation-context leaves an incomplete copy window on each device")
+
+On a ten-step run check the start of the last quarter at update eight,
+even when the learning rate schedule is longer. Keep all update logs and
+the final score between multiples of the gap.
+
+  $ cadence () {
+  >   ./train.exe -tiny -steps 10 -schedule-steps 40 -gap 4 -validation 2 \
+  >     -devices 1 -batch 4 -context 8 -accumulation 2 -validation-f32 \
+  >     -ngram-rows 256 -prefetch -ngram-prefetch "$@" >cadence.log &&
+  >   awk -F'[ =]' '
+  >     /^validation_plan / {print}
+  >     /^(update|validation) / {printf "%s %d %.4f\n", $1, $3, $5}
+  >   ' cadence.log
+  > }
+  $ cadence
+  validation 0 3.4657
+  update 1 3.4657
+  update 4 3.2794
+  validation 4 3.2133
+  update 8 3.0070
+  validation 8 2.9363
+  update 10 2.8638
+  validation 10 2.7877
+
+  $ cadence -late-validation
+  validation_plan context=8 batch=4 first_eligible=8
+  validation 0 3.4657
+  update 1 3.4657
+  update 4 3.2794
+  update 8 3.0070
+  validation 8 2.9363
+  update 10 2.8638
+  validation 10 2.7877
 
 Train with every MLP compact. There are no ordinary projections or
 FP8 calibration slots to update.
