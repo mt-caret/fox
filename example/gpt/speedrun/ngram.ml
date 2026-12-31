@@ -356,21 +356,29 @@ type t =
       -> Table.t
   }
 
-let create ~client ~rows_per_channel ~normal ~width ~seed ~peak =
+let create ~client ~rows_per_channel ~normal ~model_width ~width ~seed ~peak =
   if not Float.(is_finite peak && peak > 0.)
   then invalid_arg "Expected positive learning rate";
   let dictionary = Dictionary.create ~rows_per_channel ~normal in
   let rows = (rows_per_channel * 2) + padding in
+  if width <= 0 || width > Int.max_value / Int.max rows sign_rows
+  then invalid_arg "Invalid n-gram row width";
   let ~weights, ~state =
     Fox.jit ~client (initialize ~rows ~width) (Value.of_float32 0.s)
   in
   let table = { Table.weights; state } in
   let signs =
-    (* Model.create uses streams 1 through 4 and Copy_head.create uses 5 and 6. *)
-    Fox_random.fold_in (Fox_random.key seed) 7
-    |> Fox_random.normal ~type_:Float32 ~dims:[: sign_rows; width :]
-    |> Value.to_typed_tensor_exn Float32
-    |> Tensor.Typed.F32.map ~f:(fun x ->
+    (* Preserve the common coordinates of each sign vector when narrowing the table.
+       Streams 1 through 6 initialize the model and copy head, and 8 the projection. *)
+    let stride = Int.max model_width width in
+    let samples =
+      Fox_random.fold_in (Fox_random.key seed) 7
+      |> Fox_random.normal ~type_:Float32 ~dims:[: sign_rows; stride :]
+      |> Value.to_typed_tensor_exn Float32
+      |> Tensor.Typed.F32.to_iarray
+    in
+    Tensor.Typed.F32.init_rows ~rows:sign_rows ~columns:width ~f:(fun ~row ~column ->
+      let x = samples.:((row * stride) + column) in
       if F32.O.(x < #0.s) then F32.unbox (-1.s) else #1.s)
     |> Value.of_typed_tensor
     |> Fox.jit
@@ -561,6 +569,7 @@ let%expect_test "a failed callback releases its cache before another sparse upda
       ~client:(Openxla.Client.cpus ~count:1)
       ~rows_per_channel:19
       ~normal:None
+      ~model_width:2
       ~width:2
       ~seed:0
       ~peak:0.1

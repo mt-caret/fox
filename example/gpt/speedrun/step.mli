@@ -67,7 +67,7 @@ val%fox evaluate_memory
   :  config:(Model.Config.t[@static])
   -> Model.t
   -> (Value.t[@shape [ batch; window ]])
-  -> (Value.t[@shape [ 1; batch; window - 1; width ]])
+  -> (Value.t[@shape [ 1; batch; window - 1; memory_width ]])
   -> (Value.t[@shape []])
 
 (** Compare both predictors on the same bounded Float32 logits. Only the mixture uses the
@@ -84,7 +84,8 @@ module Embedding : sig
     { value :
         (Value.t option
         [@fox.spec
-          Fox.Spec.option (Fox.Spec.tensor [ Var "batch"; Var "time"; Var "width" ])])
+          Fox.Spec.option
+            (Fox.Spec.tensor [ Var "batch"; Var "time"; Var "memory_width" ])])
     }
   [@@deriving fox]
 end

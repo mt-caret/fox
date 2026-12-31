@@ -309,7 +309,7 @@ let%fox relative_nll
 
 let%fox score_model
   ~(config : (Model.Config.t[@static]))
-  ?(memory : (Value.t[@shape [ batch; time; width ]]) option)
+  ?(memory : (Value.t[@shape [ batch; time; memory_width ]]) option)
   (params : Model.t)
   (windows : (Value.t[@shape [ batch; window ]]))
   : model:(Value.t[@shape []]) * nll:(Value.t[@shape [ batch; window - 1 ]])
@@ -357,7 +357,7 @@ let%fox evaluate_memory
   ~(config : (Model.Config.t[@static]))
   (params : Model.t)
   (windows : (Value.t[@shape [ batch; window ]]))
-  (memory : (Value.t[@shape [ 1; batch; window - 1; width ]]))
+  (memory : (Value.t[@shape [ 1; batch; window - 1; memory_width ]]))
   : (Value.t[@shape []])
   =
   let memory = Value.reshape memory ~dims:(Iarray.subo (Value.dims memory) ~pos:1) in
@@ -413,7 +413,8 @@ module Embedding = struct
     { value :
         (Value.t option
         [@fox.spec
-          Fox.Spec.option (Fox.Spec.tensor [ Var "batch"; Var "time"; Var "width" ])])
+          Fox.Spec.option
+            (Fox.Spec.tensor [ Var "batch"; Var "time"; Var "memory_width" ])])
     }
   [@@deriving fox]
 end
@@ -799,17 +800,30 @@ let%fox auxiliary
       , ~second_pointer:(Some second_moment) )
     | _ -> invalid_arg "Mismatched copy-head state"
   in
-  ( ~params:{ embedding; head; gains; bias; pointer }
+  let ~ngram_projection, ~projection_m, ~projection_v =
+    match params.ngram_projection with
+    | None -> ~ngram_projection:None, ~projection_m:None, ~projection_v:None
+    | Some _ ->
+      let ~params, ~first_moment, ~second_moment =
+        update ~peak:head_lr (fun t -> Option.value_exn t.ngram_projection)
+      in
+      ( ~ngram_projection:(Some params)
+      , ~projection_m:(Some first_moment)
+      , ~projection_v:(Some second_moment) )
+  in
+  ( ~params:{ embedding; head; gains; bias; pointer; ngram_projection }
   , ~first:{ embedding = em
            ; head = hm
            ; gains = gm
            ; bias = first_bias
+           ; ngram_projection = projection_m
            ; pointer = first_pointer
            }
   , ~second:{ embedding = ev
             ; head = hv
             ; gains = gv
             ; bias = second_bias
+            ; ngram_projection = projection_v
             ; pointer = second_pointer
             } )
 ;;
@@ -822,11 +836,15 @@ let%expect_test "combine gradients before Adam and transfer both moments when un
     { embedding = table embedding
     ; head = table head
     ; gains = table 0.s
+    ; ngram_projection = None
     ; pointer = None
     ; bias = None
     }
   in
-  let display ({ embedding; head; gains = _; pointer = _; bias = _ } : Auxiliary.t) =
+  let display
+    ({ embedding; head; gains = _; pointer = _; bias = _; ngram_projection = _ } :
+      Auxiliary.t)
+    =
     let number x =
       let scalar = Tensor.get_exn Float32 (Value.to_tensor_exn x) [: 0; 0 :] in
       Float.round_significant (Float32.to_float scalar) ~significant_digits:5

@@ -24,6 +24,9 @@ module Config : sig
 
   type t =
     { width : int
+    ; ngram_width : int option
+    (** [Some d] projects the signed sum of [d]-wide rows to the residual width. With
+        [None] the table already has residual width and there is no projection. *)
     ; depth : int
     ; vocabulary : int
     ; layers : int
@@ -116,6 +119,9 @@ module Auxiliary : sig
     { embedding : Value.t [@shape [ vocabulary; width ]]
     ; head : Value.t [@shape [ vocabulary; width ]]
     ; gains : Value.t [@shape [ norms; width ]]
+    ; ngram_projection :
+        (Value.t option
+        [@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Var "width"; Var "memory_width" ])])
     ; pointer :
         (Copy_head.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Copy_head))])
     ; bias : (Bias.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Bias))])
@@ -134,10 +140,11 @@ type t =
     final vocabulary slot is reserved for copying a visible input. *)
 val create : config:Config.t -> seed:int -> bias:bool -> copy_head:bool -> t
 
-(** Hidden states after the final RMS normalization. [ids] contains Int64 token IDs. *)
+(** Hidden states after the final RMS normalization. [ids] contains Int64 token IDs.
+    [memory] is the signed sum of the two n-gram lookups, before any projection. *)
 val%fox features
   :  config:(Config.t[@static])
-  -> ?memory:(Value.t[@shape [ batch; time; width ]])
+  -> ?memory:(Value.t[@shape [ batch; time; memory_width ]])
   -> t
   -> (Value.t[@shape [ batch; time ]])
   -> (Value.t[@shape [ batch; time; width ]])
@@ -187,7 +194,7 @@ val%fox loss
 val%fox loss_and_peaks
   :  config:(Config.t[@static])
   -> first_order:(bool[@static])
-  -> ?memory:(Value.t[@shape [ batch; time; width ]])
+  -> ?memory:(Value.t[@shape [ batch; time; memory_width ]])
   -> ?post_steps:(Value.t[@shape [ layers ]])
   -> ?classes:(Value.t[@shape [ groups; selected ]])
   -> ?log_inverse:(Value.t[@shape [ groups; selected ]])
