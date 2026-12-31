@@ -1,3 +1,9 @@
+Small differences in reciprocal square roots can change how later weights
+round to Bfloat16. Limit CPU code generation to AVX2 and use 1 / sqrt(x)
+in this transcript to compare validation loss to four decimal places.
+
+  $ export XLA_FLAGS="--xla_cpu_max_isa=AVX2 --xla_cpu_enable_platform_dependent_math=false"
+
 A pair of replicas reads the same batch as one, split across two devices.
 Use a context that does not divide the vocabulary so overlapping rows change
 the synthetic sequence. Compare losses after updating both optimizers.
@@ -61,7 +67,7 @@ evaluates the learned weights with the ordinary Bfloat16 projections.
   $ train 1 4 -optimizer normuon12 -record-rates -bias -fp8-head ste
   0 3.4657
   5 3.2232
-  10 3.1101
+  10 3.1102
 
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-dscale 64
   0 3.4657
@@ -80,7 +86,7 @@ contraction alone can use peaks from the preceding update.
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp-up full -fp8-dscale 64
   0 3.4657
   5 3.2234
-  10 3.1099
+  10 3.1098
 
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp-down full -fp8-lagged
   0 3.4657
@@ -98,8 +104,8 @@ prefix length to zero also runs the first five updates in Bfloat16.
 
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-updates 0
   0 3.4657
-  5 3.2230
-  10 3.1097
+  5 3.2229
+  10 3.1096
 
 Use the preceding update's MLP ranges on each replica. Both runs see the
 same prefix. The second changes to Bfloat16 after five FP8 updates.
@@ -107,12 +113,12 @@ same prefix. The second changes to Bfloat16 after five FP8 updates.
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-lagged
   0 3.4657
   5 3.2233
-  10 3.1097
+  10 3.1098
 
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-lagged -fp8-updates 5
   0 3.4657
   5 3.2233
-  10 3.1096
+  10 3.1095
 
 For six updates train on 24 classes per microbatch. The first training loss
 is log 24. Validation scores all 32 classes even before the switch.
@@ -151,7 +157,7 @@ Grow the sampled classifier twice. The final stage sees all 32 classes.
   $ train 2 2 -bias -sampled-stage 1,22 -sampled-stage 4,26 -sampled-stage 7,full
   0 3.4657
   5 3.1616
-  10 3.0125
+  10 3.0126
 
 Change the accumulation count and rate on the same updates with one or
 two replicas. Each row of the report shows the cumulative token count.
@@ -201,7 +207,7 @@ Narrow attention in five of the blocks, keeping the same feed-forward widths.
 
   $ train 1 4 -architecture mixed
   0 3.4657
-  5 3.1605
+  5 3.1604
   10 3.0112
 
 A 24-wide tiny decoder has three heads, including in its narrow blocks.
@@ -253,7 +259,7 @@ microbatch with a full vocabulary, then switch to Bfloat16 at count three.
   6 440 1
   loss 3.1878
   8 704 3
-  loss 3.1592
+  loss 3.1593
 
 Round both attention projections, including the projection cotangents.
 
@@ -331,8 +337,8 @@ of training targets.
   validation 0 3.4965
   suffix 3 3.2564
   validation 3 3.2564
-  suffix 6 3.0251
-  validation 6 3.0251
+  suffix 6 3.0249
+  validation 6 3.0249
   tokens 540
   suffix 9 2.9287
   validation 9 2.9287
