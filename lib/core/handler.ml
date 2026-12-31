@@ -567,6 +567,19 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
               ~indices:(materialize indices)
               ~size:(Expr.Var.dims var).:(dim)
             |> accum_gradient ~ct_env var
+          | Index_add { base; dim; indices = Value indices; updates } ->
+            (* Either tangent may be a known zero. Only replay the indices when the update
+               needs its cotangent. *)
+            let ct_env =
+              match base with
+              | Value _ -> ct_env
+              | Var var -> accum_gradient ~ct_env var cotangent
+            in
+            (match updates with
+             | Value _ -> ct_env
+             | Var var ->
+               Value.gather cotangent ~dim ~indices:(materialize indices)
+               |> accum_gradient ~ct_env var)
           | Scatter_add { value = Var var; dim; indices = Value indices; size = _ } ->
             Value.gather cotangent ~dim ~indices:(materialize indices)
             |> accum_gradient ~ct_env var
@@ -604,6 +617,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
           | Reshape _
           | Slice _
           | Gather _
+          | Index_add _
           | Scatter_add _ ->
             raise_s
               [%message

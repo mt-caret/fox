@@ -68,6 +68,9 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     then offer var parameter);
   List.iter expr.equations ~f:(fun { var; op } ->
     match op with
+    | Index_add { base = Var input; dim = _; indices = _; updates = _ } ->
+      Option.iter (Hashtbl.find donors input) ~f:(offer var)
+    | Index_add { base = Value _; dim = _; indices = _; updates = _ } -> ()
     | Unary _ | Binary _ | Select _ ->
       List.find_map (Op.to_list op) ~f:(function
         | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
@@ -673,9 +676,11 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
           let vector, _ = index_vector indices in
           let slices = Openxla.Op.index_select value ~axis:dim ~indices:vector in
           Openxla.Op.reshape_iarray slices (Expr.Var.dims var)
-        | Scatter_add { value = updates, _; dim; indices; size } ->
+        | Scatter_add { value = updates, _; dim; indices; size = _ }
+        | Index_add { base = _; updates = updates, _; dim; indices } ->
           let dims = Expr.Var.dims var in
           let dim = Op.normalize_dim dims dim |> ok_exn in
+          let size = dims.:(dim) in
           let vector, length = index_vector indices in
           (* XLA gathers clamp, while XLA scatters discard out-of-range updates. Clamp
              before scattering to make the operations adjoints. *)
@@ -685,10 +690,12 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
             | _ -> clamp_indices builder ~dims:[: length :] ~size vector
           in
           let updates = Openxla.Op.reshape_iarray updates (Iarray.set dims dim length) in
-          let zeros =
-            Openxla.Op.broadcast_in_dim_iarray (scalar var #0.0) ~dims ~axes:[::]
+          let base =
+            match op with
+            | Index_add { base = base, _; dim = _; indices = _; updates = _ } -> base
+            | _ -> Openxla.Op.broadcast_in_dim_iarray (scalar var #0.0) ~dims ~axes:[::]
           in
-          Openxla.Op.index_add zeros ~axis:dim ~indices:clamped ~updates
+          Openxla.Op.index_add base ~axis:dim ~indices:clamped ~updates
       in
       let shape = Op.map op ~f:snd |> Op.infer_shape_exn in
       Map.add_exn env ~key:var ~data:(xla_op, shape))

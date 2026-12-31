@@ -159,11 +159,12 @@ let%expect_test "check direct and computed bounds on cache hits across all backe
   let updates = Value.of_tensor (Tensor.of_list Float [ 1.; 2. ]) in
   let row = Value.of_tensor (Tensor.of_list Float [ 1.; 2.; 3.; 4. ]) in
   let scatter indices = Value.scatter_add updates ~dim:0 ~indices ~size:4 in
+  let add indices = Value.index_add row ~dim:0 ~indices ~updates in
   let take indices = Value.take_along_axis row ~dim:0 ~indices in
   let scatter_along indices =
     Value.scatter_add_along_axis updates ~dim:0 ~indices ~size:4
   in
-  List.iter [ gather; scatter; take; scatter_along ] ~f:(fun f ->
+  List.iter [ gather; scatter; add; take; scatter_along ] ~f:(fun f ->
     check ~computed:false f;
     check ~computed:true (fun ids -> f (Value.reshape ids ~dims:[: 2 :])))
 ;;
@@ -264,5 +265,99 @@ let%expect_test "unchecked per-row indices clamp within their own row in both di
   [%expect {|
     (((2 2 5) (9  7  8))
      ((3 0 4) (16 32 8)))
+    |}]
+;;
+
+let%expect_test "add slices into a nonzero base and differentiate both operands" =
+  let indices = ids [ [ 1L; 3L ]; [ 1L; 0L ] ] in
+  let apply base =
+    let updates = Value.gather base ~dim:0 ~indices in
+    Value.index_add base ~dim:(-2) ~indices ~updates
+  in
+  let eager = eval ~f:(fun () -> apply table) |> Value.to_tensor_exn in
+  let jit = Staged.unstage (Fox_jit.jit' ~f:apply ()) table |> Value.to_tensor_exn in
+  let torch =
+    Fox_torch.Pytorch.handle ~f:(fun () -> apply table) |> Value.to_tensor_exn
+  in
+  print_s [%message (eager : Tensor.t) (jit : Tensor.t) (torch : Tensor.t)];
+  [%expect
+    {|
+    ((eager (
+       (2 20)
+       (6 60)
+       (3 30)
+       (8 80)))
+     (jit (
+       (2 20)
+       (6 60)
+       (3 30)
+       (8 80)))
+     (torch (
+       (2 20)
+       (6 60)
+       (3 30)
+       (8 80))))
+    |}];
+  let loss x = apply x |> Value.sum in
+  let gradient = eval ~f:(fun () -> grad' ~x:table ~f:loss) |> Value.to_tensor_exn in
+  let compiled =
+    Staged.unstage (Fox_jit.jit' ~f:(fun x -> grad' ~x ~f:loss) ()) table
+    |> Value.to_tensor_exn
+  in
+  print_s [%message (gradient : Tensor.t) (compiled : Tensor.t)];
+  [%expect
+    {|
+    ((gradient (
+       (2 2)
+       (3 3)
+       (1 1)
+       (2 2)))
+     (compiled (
+       (2 2)
+       (3 3)
+       (1 1)
+       (2 2))))
+    |}]
+;;
+
+let%expect_test "the base receives the full cotangent and each update receives its slice" =
+  let indices = Value.indices [: 2; 0; 2 :] in
+  let updates =
+    Value.of_tensor (Tensor.of_list2_exn Float [ [ 0.; 1. ]; [ 1.; 2. ]; [ 3.; 4. ] ])
+  in
+  let loss base ~updates =
+    Value.index_add base ~dim:0 ~indices ~updates |> Value.mul table |> Value.sum
+  in
+  let show x ~f =
+    let derivative input = grad' ~x:input ~f in
+    let eager = eval ~f:(fun () -> derivative x) |> Value.to_tensor_exn in
+    let jit = Staged.unstage (Fox_jit.jit' ~f:derivative ()) x |> Value.to_tensor_exn in
+    print_s [%message (eager : Tensor.t) (jit : Tensor.t)]
+  in
+  show table ~f:(loss ~updates);
+  [%expect
+    {|
+    ((eager (
+       (1 10)
+       (2 20)
+       (3 30)
+       (4 40)))
+     (jit (
+       (1 10)
+       (2 20)
+       (3 30)
+       (4 40))))
+    |}];
+  show updates ~f:(fun updates -> loss table ~updates);
+  [%expect
+    {|
+    ((eager (
+       (3 30)
+       (1 10)
+       (3 30)))
+     (jit (
+       (3 30)
+       (1 10)
+       (3 30))))
     |}]
 ;;

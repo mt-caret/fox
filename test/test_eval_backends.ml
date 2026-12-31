@@ -293,6 +293,12 @@ module Op = struct
         ; dim : int
         ; indices : 'value
         }
+    | Index_add of
+        { base : 'value
+        ; dim : int
+        ; indices : 'value
+        ; updates : 'value
+        } [@quickcheck.do_not_generate]
     | Scatter_add of
         { value : 'value
         ; dim : int
@@ -487,6 +493,9 @@ let op_generator ~values_by_shape =
         let%bind dims = choose [ [::]; [: length :]; [: 2; length :] ] in
         let%map indices = index_tensor ~dims ~size in
         Some (Op.Gather { value; dim; indices }))
+    (* A dedicated generator below covers permutations and duplicate indices while
+       respecting the backend-dependent accumulation order of index_add. *)
+    | Index_add _ -> return None
     | Scatter_add _ ->
       (* An index tensor consumes a contiguous span of the update shape. A scalar consumes
          no axes and inserts one, even for a scalar update. *)
@@ -697,6 +706,53 @@ let%test_unit "random expressions across eager, JIT and Torch" =
   test_programs ~type_:Float ~trials:100 ~gradients:false;
   test_programs ~type_:Float32 ~trials:30 ~gradients:false;
   test_programs ~type_:Bfloat16 ~trials:30 ~gradients:false
+;;
+
+let%test_unit "index_add permutations and repeated rows across eager, JIT and Torch" =
+  let cases =
+    let open Generator.Let_syntax in
+    let entries n =
+      Generator.list_with_length ~length:n (Generator.float_inclusive (-8.) 8.)
+    in
+    let%map base = entries 4
+    and updates = entries 6
+    and indices = Generator.list_with_length ~length:6 (Generator.int_inclusive 0 3)
+    and permutation = Generator.list_permutations (List.range 0 4) in
+    ~base, ~updates, ~indices, ~permutation
+  in
+  Quickcheck.test
+    cases
+    ~trials:20
+    ~sexp_of:
+      [%sexp_of:
+        base:float list * updates:float list * indices:int list * permutation:int list]
+    ~f:(fun (~base, ~updates, ~indices, ~permutation) ->
+      let check ~base ~indices ~updates =
+        let indices = Value.indices (Iarray.of_list indices) in
+        let updates = Value.of_tensor updates in
+        let f x = Value.index_add x ~dim:0 ~indices ~updates in
+        ignore (compare_backends (Value.of_tensor base) ~f : Tensor.t)
+      in
+      let vector values =
+        Tensor.of_list Bfloat16 (List.map values ~f:Bfloat16.of_float)
+      in
+      (* A permutation admits arbitrary Bfloat16 values. *)
+      check
+        ~base:(vector base)
+        ~indices:permutation
+        ~updates:(vector (List.take updates 4));
+      (* Six updates into four rows guarantee a repeat. Integer partial sums are bounded
+         by 56, exact in any accumulation order at all three precisions. *)
+      let as_int x = Float.round_nearest x in
+      let base = List.map base ~f:as_int in
+      let updates = List.map updates ~f:as_int in
+      let single values = Tensor.of_list Float32 (List.map values ~f:Float32.of_float) in
+      check ~base:(vector base) ~indices ~updates:(vector updates);
+      check ~base:(single base) ~indices ~updates:(single updates);
+      check
+        ~base:(Tensor.of_list Float base)
+        ~indices
+        ~updates:(Tensor.of_list Float updates))
 ;;
 
 let%test_unit "random gradients across eager, JIT and Torch" =

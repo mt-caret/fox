@@ -290,13 +290,20 @@ module type S = sig
       the nearest valid position on a nonempty axis. *)
   val scatter_add : t -> dim:int -> indices:t -> size:int -> t
 
+  (** [index_add base ~dim ~indices ~updates] adds slices to a copy of [base]. [updates]
+      has the shape and type of [gather base ~dim ~indices], with the same bounds checks
+      and clamping as [gather]. Backends may combine repeated updates in different orders
+      or use wider accumulators. For many repeated Bfloat16 contributions, reduce them in
+      Float32 first. *)
+  val index_add : t -> dim:int -> indices:t -> updates:t -> t
+
   (** Inclusive cumulative sums along one axis, preserving shape and dtype. Prefixes are
       computed in parallel stages, so floating-point rounding can differ from a
       left-to-right scan. *)
   val cumsum : t -> dim:int -> t
 
-  (** Bfloat16 [sum], [mean], [var] and both scatter-add operations accumulate in Float32,
-      rounding the result to Bfloat16. *)
+  (** Bfloat16 [sum], [mean], [var], [scatter_add] and [scatter_add_along_axis] accumulate
+      in Float32, rounding the result to Bfloat16. *)
   val sum : ?dims:[ `Just of int Nonempty_list.t | `All ] -> ?keep_dims:bool -> t -> t
 
   (** Reduce numeric tensors over the specified dimensions (all by default). Ties split

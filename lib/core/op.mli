@@ -157,6 +157,12 @@ type 'value t =
       ; dim : int
       ; indices : 'value
       }
+  | Index_add of
+      { base : 'value
+      ; dim : int
+      ; indices : 'value
+      ; updates : 'value
+      }
   | Scatter_add of
       { value : 'value
       ; dim : int
