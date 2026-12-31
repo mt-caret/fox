@@ -242,12 +242,18 @@ module Eval = struct
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
       let index = clamped_indices indices ~size:(dims value).:(dim) in
       Tt.index_select value ~dim ~index |> Tt.reshape ~shape:(Iarray.to_list out.dims)
-    | Scatter_add { value; dim; indices; size } ->
+    | Scatter_add { value; dim; indices; size = _ }
+    | Index_add { base = _; updates = value; dim; indices } ->
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
-      let index = clamped_indices indices ~size in
+      let index = clamped_indices indices ~size:out.dims.:(dim) in
       let update_dims = Iarray.set out.dims dim (List.hd_exn (Tt.shape index)) in
+      let base =
+        match op with
+        | Index_add { base; dim = _; indices = _; updates = _ } -> base
+        | _ -> Tt.zeros ~kind:(Tt.kind value) (Iarray.to_list out.dims)
+      in
       Tt.index_add
-        (Tt.zeros ~kind:(Tt.kind value) (Iarray.to_list out.dims))
+        base
         ~dim
         ~index
         ~source:(Tt.reshape value ~shape:(Iarray.to_list update_dims))

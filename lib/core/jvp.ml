@@ -243,6 +243,14 @@ let handle t ~f =
         |> Option.map ~f:(Value.concat ~dim)
       | Gather { value; dim; indices } ->
         Option.map value.tangent ~f:(Value.gather ~dim ~indices:indices.primal)
+      | Index_add { base; dim; indices; updates } ->
+        (match base.tangent, updates.tangent with
+         | dx, None -> dx
+         | None, Some du ->
+           let size = (Value.dims base.primal).:(dim) in
+           Some (Value.scatter_add du ~dim ~indices:indices.primal ~size)
+         | Some dx, Some du ->
+           Some (Value.index_add dx ~dim ~indices:indices.primal ~updates:du))
       | Scatter_add { value; dim; indices; size } ->
         Option.map value.tangent ~f:(Value.scatter_add ~dim ~indices:indices.primal ~size)
     in
