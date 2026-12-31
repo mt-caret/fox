@@ -115,6 +115,11 @@ val remat
     [false] because moving a scalar to the device can otherwise trigger another
     compilation.
 
+    [~pack_fp8_gradients:true] lets Fox combine a squared ReLU pullback with packing its
+    gradient for both FP8 products on CUDA compute capability 8.9. This requires a private
+    gradient, a fixed scale and supported matrix sizes. The Float32 bias reduction can sum
+    terms in a different order. This option defaults to [false].
+
     The trace retains captured constants across calls with compatible inputs. Pass
     [~retrace:true] to read changing captures on every call. As in [Fox_jit.jit], results
     stay on the device unless [~result:`Host] is requested. [donate] receives the packed
@@ -135,6 +140,7 @@ val jit
   -> ?print_hlo:bool
   -> ?retrace:bool
   -> ?pack_scalars:bool
+  -> ?pack_fp8_gradients:bool
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
@@ -150,6 +156,7 @@ val jit_uncurried
   -> ?print_hlo:bool
   -> ?retrace:bool
   -> ?pack_scalars:bool
+  -> ?pack_fp8_gradients:bool
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
@@ -172,12 +179,14 @@ val jit_uncurried
     Device results can be passed directly to the next step. The donation selector is
     applied to each packed input and must choose the same positions. [~pack_scalars:true]
     packs host scalars per device as in [jit], using the same layout for all replicas. All
-    processes must then agree on scalar placement at each call. See [Fox_jit.pmap] for
-    placement, capture and index checking rules. *)
+    processes must then agree on scalar placement at each call. [pack_fp8_gradients] has
+    the same meaning as in [jit]. See [Fox_jit.pmap] for placement, capture and index
+    checking rules. *)
 val pmap
   :  client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?pack_scalars:bool
+  -> ?pack_fp8_gradients:bool
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
@@ -254,12 +263,13 @@ val scan
     its tree, shapes and types. The output tree gains a leading axis for the steps. Use
     [output:unit] when only the final carry is needed.
 
-    Placement, dispatch and capture rules follow [pmap]. Only the initial carry may be
-    donated. A run containing dynamic index checks waits for one shared validity flag at
-    the end of the loop. *)
+    Placement, dispatch, capture and [pack_fp8_gradients] follow [pmap]. Only the initial
+    carry may be donated. A run containing dynamic index checks waits for one shared
+    validity flag at the end of the loop. *)
 val pmap_scan
   :  client:Openxla.Client.t
   -> ?print_hlo:bool
+  -> ?pack_fp8_gradients:bool
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]

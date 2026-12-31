@@ -173,6 +173,16 @@ projection, and `-fp8-attention-output` for the projection back to model width.
 All four accept `ste` or `full`. Omit a flag to keep that projection at its
 ordinary precision.
 
+With `-fp8-mlp full -bias`, add `-pack-fp8-gradients` to try packing
+the squared ReLU gradient for both backward matrix products in one kernel.
+It applies on devices with CUDA compute capability 8.9 at width 512 with
+8,192 or 16,384 tokens per microbatch and width 768 with 16,384 tokens.
+Only ordinary 4× expansions with a fixed gradient scale qualify. For the
+fixed-scale FP8 contraction it applies the same saturation mask inside
+the kernel. Other cases retain the standard lowering. The bias reduction
+still sums the unscaled Bfloat16 values in Float32, but the order can
+change the last bits and lead to different training trajectories.
+
 For a paired 65,536-token run, compare this command with
 a second run omitting the two FP8 options and `-fp8-dscale`.
 

@@ -1,7 +1,12 @@
 (library
  (name fox_jit)
  (public_name fox.jit)
- (private_modules qkv_kernel qkv_sources)
+ (private_modules
+  qkv_kernel
+  qkv_sources
+  fp8_layout
+  fp8_pullback
+  squared_relu_source)
  (inline_tests)
  (libraries core core_unix fox_core openxla ox.kernel unique)
  (preprocess
@@ -37,6 +42,16 @@
     (cat %{dep:kernels/fused_sparse_loss.mlir})
     (echo "|ttir}\nlet bounded = {ttir|")
     (cat %{dep:kernels/bounded_loss.mlir})
+    (echo "|ttir}")))))
+
+(rule
+ (target squared_relu_source.ml)
+ (action
+  (with-stdout-to
+   %{target}
+   (progn
+    (echo "let program = {ttir|")
+    (cat %{dep:kernels/squared_relu_vjp.mlir})
     (echo "|ttir}")))))
 
 (rule
