@@ -397,15 +397,16 @@ Train with prefetched lookups and flush the pending writes before validation.
   ngram_host=true
 
 Score three validation batches at every check. Each pass starts at the
-first window and prepares one window ahead. The table on the host and
-the table on the device see the same labels after each update.
+first window and queues one lookup ahead. The table on the host and
+the table on the device see the same labels after each update, including
+when training also prefetches rows.
 
   $ train 1 4 -ngram-rows 256 -ngram-width 7 -validation-f32 -validation 3
   0 3.4657
   5 3.1612
   10 3.0108
 
-  $ train 1 4 -ngram-rows 256 -ngram-width 7 -validation-f32 -validation 3 -ngram-host
+  $ train 1 4 -ngram-rows 256 -ngram-width 7 -validation-f32 -validation 3 -ngram-host -prefetch -ngram-prefetch
   0 3.4657
   5 3.1612
   10 3.0108
