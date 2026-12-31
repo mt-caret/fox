@@ -739,13 +739,13 @@ let command =
          ~doc:" Use the NorMuon record's AdamW rates and disable auxiliary weight decay"
      and shard_local =
        flag "-shard-local" no_arg ~doc:" Skip shard tails like modded-nanoGPT"
-     and score_overlap =
-       flag "-score-overlap" no_arg ~doc:" Also evaluate at half-window stride"
      and score_suffix =
        flag
          "-score-suffix"
          no_arg
          ~doc:" Also score document suffixes during Float32 validation"
+     and score_overlap =
+       flag "-score-overlap" no_arg ~doc:" Also evaluate at half-window stride"
      and tail_window =
        flag
          "-tail-window"
