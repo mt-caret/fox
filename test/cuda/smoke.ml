@@ -367,5 +367,6 @@ let () =
   check squared ~expected:squares;
   check x ~expected:(Tensor.of_list2_exn Float [ [ 1.; 2.; 3. ]; [ 2.; 0.; -1. ] ]);
   check flags ~expected:(Tensor.of_list2_exn Bool [ [ false; true ]; [ true; false ] ]);
+  Download.run client;
   printf "Fox JIT passed on %s\n%!" (Openxla.Client.device_kind client)
 ;;
