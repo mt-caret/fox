@@ -405,7 +405,7 @@ let%expect_test "training keeps QKV packed around CUDA attention when the depth 
         match op with
         | Fused_qkv { qkv = _; cos = _; sin = _; eps = _; query_scale = _; pass } ->
           Some (stage "Rotary" pass var)
-        | Fused_attention { qkv = _; seed = _; rate = _; pass } ->
+        | Fused_attention { qkv = _; seed = _; rate = _; window = _; pass } ->
           Some (stage "Attention" pass var)
         | _ -> None)
     in

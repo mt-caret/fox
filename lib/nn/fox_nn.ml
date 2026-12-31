@@ -323,6 +323,7 @@ module Rotary = Rotary
 let%fox attention_weights
   ?(precision : (Matmul_precision.t[@static]) = `Default)
   ?(causal : (bool[@static]) = false)
+  ?(window : (int option[@static]))
   (() : (unit[@static]))
   ~(query : (Value.t[@shape batch @ [ queries; depth ]]))
   ~(key : (Value.t[@shape batch @ [ keys; depth ]]))
@@ -334,6 +335,10 @@ let%fox attention_weights
   let keys = (Value.dims key).:(axis) in
   let depth = Iarray.last_exn dims in
   if depth = 0 || keys = 0 then invalid_arg "Fox_nn: empty attention depth or keys";
+  Option.iter window ~f:(fun length ->
+    if length < 1 then invalid_arg "Fox_nn: expected a positive attention window";
+    if (not causal) || queries <> keys
+    then invalid_arg "Fox_nn: a window requires causal attention with equal lengths");
   let scores = Value.matmul ~precision query (Value.transpose key) in
   let scores = Value.scale scores (1. /. Float.sqrt (Float.of_int depth)) in
   let scores =
@@ -343,15 +348,24 @@ let%fox attention_weights
       let dims = Value.dims scores in
       (* Capture two vectors instead of a full triangular mask for each layer. *)
       let mask_dims = [: queries; keys :] in
-      let limits =
-        Value.indices (Iarray.init queries ~f:Int.succ)
+      let limits ~offset =
+        Value.indices (Iarray.init queries ~f:(fun i -> i + offset))
         |> Value.reshape ~dims:[: queries; 1 :]
         |> Value.broadcast ~dims:mask_dims
       in
       let columns =
         Value.indices (Iarray.init keys ~f:Fn.id) |> Value.broadcast ~dims:mask_dims
       in
-      let mask = Value.lt columns limits |> Value.broadcast ~dims in
+      let causal = Value.lt columns (limits ~offset:1) in
+      let mask =
+        match window with
+        | Some w when w < keys ->
+          (* j <= i and i - w < j, with zero-based key position j. *)
+          let recent = Value.lt (limits ~offset:(-w)) columns in
+          Value.select ~mask:causal ~on_true:recent ~on_false:causal
+        | Some _ | None -> causal
+      in
+      let mask = Value.broadcast mask ~dims in
       let on_false =
         Value.broadcast (Value.scalar_like scores Float.neg_infinity) ~dims
       in
@@ -368,6 +382,7 @@ let%fox attention_weights
 let%fox scaled_dot_product_attention
   ?(precision : (Matmul_precision.t[@static]) = `Default)
   ?(causal : (bool[@static]) = false)
+  ?(window : (int option[@static]))
   (() : (unit[@static]))
   ~(query : (Value.t[@shape batch @ [ queries; depth ]]))
   ~(key : (Value.t[@shape batch @ [ keys; depth ]]))
@@ -376,11 +391,12 @@ let%fox scaled_dot_product_attention
   =
   Value.matmul
     ~precision
-    ((attention_weights ~precision ~causal () [@fox]) ~query ~key)
+    ((attention_weights ~precision ~causal ?window () [@fox]) ~query ~key)
     value
 ;;
 
-let%fox fused_causal_attention
+let%fox packed_attention
+  ~(window : (int option[@static]))
   ~(dropout : (float[@static]))
   ?(key : (Value.t[@shape []]) option)
   (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
@@ -391,7 +407,26 @@ let%fox fused_causal_attention
     | None -> ~seed:(Value.of_i64 #0L), ~rate:0.
     | Some seed -> ~seed, ~rate:dropout
   in
-  Value.For_backend.fused_attention ~seed ~rate ~pass:`Forward qkv
+  Value.For_backend.fused_attention ~seed ~rate ~window ~pass:`Forward qkv
+;;
+
+let%fox fused_causal_attention
+  ~(dropout : (float[@static]))
+  ?(key : (Value.t[@shape []]) option)
+  (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
+  : (Value.t[@shape [ batch; time; heads; depth ]])
+  =
+  (packed_attention ~window:None ~dropout [@fox]) ?key qkv
+;;
+
+let%fox fused_sliding_attention
+  ~(window : (int[@static]))
+  ~(dropout : (float[@static]))
+  ?(key : (Value.t[@shape []]) option)
+  (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
+  : (Value.t[@shape [ batch; time; heads; depth ]])
+  =
+  (packed_attention ~window:(Some window) ~dropout [@fox]) ?key qkv
 ;;
 
 let%fox relu (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =

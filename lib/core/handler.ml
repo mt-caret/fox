@@ -431,11 +431,17 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
               ~pass:(`Backward cotangent)
             |> accum_gradient ~ct_env var
           | Fused_attention
-              { qkv = Value qkv; seed = Value seed; rate; pass = `Tangent (Var var) } ->
+              { qkv = Value qkv
+              ; seed = Value seed
+              ; rate
+              ; window
+              ; pass = `Tangent (Var var)
+              } ->
             Value.For_backend.fused_attention
               (materialize qkv)
               ~seed:(materialize seed)
               ~rate
+              ~window
               ~pass:(`Backward cotangent)
             |> accum_gradient ~ct_env var
           | Fused_layer_norm

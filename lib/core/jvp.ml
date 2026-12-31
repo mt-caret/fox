@@ -212,7 +212,7 @@ let handle t ~f =
             ~pass:(`Tangent dx))
       | Fused_qkv _ ->
         invalid_arg "Fox.fused_qkv: use rms_norm and Rotary.apply for higher derivatives"
-      | Fused_attention { qkv; seed; rate; pass = `Forward } ->
+      | Fused_attention { qkv; seed; rate; window; pass = `Forward } ->
         (* The CUDA primitive only supplies a pullback. Preserve the linear map as an
            equation and let reverse mode transpose it before lowering. *)
         Option.map qkv.tangent ~f:(fun dx ->
@@ -220,6 +220,7 @@ let handle t ~f =
             qkv.primal
             ~seed:seed.primal
             ~rate
+            ~window
             ~pass:(`Tangent dx))
       | Fused_attention _ ->
         invalid_arg "Fox.fused_attention: higher derivatives require unfused attention"
