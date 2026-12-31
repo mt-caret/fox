@@ -707,10 +707,22 @@ let%fox features_and_peaks
       ~down:(projection (i + (dims.:(0) / 2)))
       x
   in
-  let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> norm 0 in
+  (* Feed fused RMSNorm and the projection add the same matrix. With a single-use reshape
+     cuBLASLt may overwrite a copy of the residual to save the original for
+     backpropagation. The ordinary RMSNorm keeps its existing reduction axes for the gain
+     gradient. *)
+  let ~rows, ~sequence =
+    match config.fused with
+    | false -> ~rows:Fn.id, ~sequence:Fn.id
+    | true ->
+      let batch = (Value.dims ids).:(0) in
+      ( ~rows:(Value.reshape ~dims:[: batch * time; width :])
+      , ~sequence:(Value.reshape ~dims:[: batch; time; width :]) )
+  in
+  let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> rows |> norm 0 in
   let x, peaks =
     List.foldi schedule ~init:(initial, []) ~f:(fun i (x, peaks) stage ->
-      let normalized = norm (i + 1) x in
+      let normalized = norm (i + 1) x |> sequence in
       let delta, peaks =
         match stage with
         | `Wide slot -> attend slot normalized, peaks
@@ -720,14 +732,14 @@ let%fox features_and_peaks
           let ~delta, ~peak = mlp layer normalized in
           delta, Option.fold peak ~init:peaks ~f:(fun peaks peak -> peak :: peaks)
       in
-      Value.add x delta, peaks)
+      Value.add x (rows delta), peaks)
   in
   let peaks =
     match List.rev peaks with
     | [] -> fill [: Config.ordinary_count config :] 0.s
     | p :: ps -> Value.concat (p :: ps) ~dim:0
   in
-  ~hidden:(norm (List.length schedule + 1) x), ~peaks
+  ~hidden:(norm (List.length schedule + 1) x |> sequence), ~peaks
 ;;
 
 let%fox features
