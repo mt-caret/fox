@@ -314,6 +314,71 @@ vocabulary while the model continues to predict multiple horizons.
   3 3.3464
   6 3.2499
 
+Shorter validation rows change the copy history without moving any training
+or scoring targets. Each invocation scores two global microbatches.
+
+  $ score_context () {
+  >   ./train.exe -tiny -steps 2 -gap 2 -validation 2 -validation-f32 \
+  >     -accumulation 2 -copy-head -bias "$@" >context.log &&
+  >   awk -F'[ =]' '
+  >     /^speedrun / {print $8, $9, $10, $11}
+  >     /^validation_plan / {print}
+  >     /^(validation|overlap) / {printf "%s %d %.4f\n", $1, $3, $5}
+  >     /^update step=2 / {printf "%s %d %.4f %s %d\n", $1, $3, $5, $6, $7}
+  >   ' context.log
+  > }
+
+  $ score_context -context 40 -devices 2 -batch 1
+  tokens_per_update 160 eval_tokens 160
+  validation 0 3.4886
+  update 2 3.4357 tokens 320
+  validation 2 3.3897
+
+  $ score_context -context 40 -devices 2 -batch 1 -validation-context 20
+  tokens_per_update 160 eval_tokens 160
+  validation_plan context=20 batch=2
+  validation 0 3.4965
+  update 2 3.4357 tokens 320
+  validation 2 3.4139
+
+Build fresh n-gram histories for the longer validation rows on one device.
+
+  $ score_context -context 40 -devices 1 -batch 2 -ngram-rows 256 -validation-context 80
+  tokens_per_update 160 eval_tokens 160
+  validation_plan context=80 batch=1
+  validation 0 3.4774
+  update 2 3.4384 tokens 320
+  validation 2 3.3555
+
+The overlap score splits validation rows in half. Nine-token training rows
+are fine when validation uses eighteen. Only the pointer spans each pair.
+
+  $ score_context -context 9 -devices 2 -batch 4 -copy-rows 2 -validation-context 18 -score-overlap
+  tokens_per_update 144 eval_tokens 144
+  validation_plan context=18 batch=2
+  overlap 0 3.4887
+  validation 0 3.4912
+  update 2 3.4466 tokens 288
+  overlap 2 3.3848
+  validation 2 3.3867
+
+An 80-token row cannot straddle two replicas. A paired copy window also
+needs two complete rows on each replica.
+
+  $ reject_context () {
+  >   if ./train.exe -tiny -devices 2 -context 40 -validation-context 80 "$@" >out 2>err; then
+  >     return 1
+  >   fi
+  >   test ! -s out && sed -n '/^  (/,$ { /^$/q; s/^  //p; }' err
+  > }
+  $ reject_context -batch 1
+  (Invalid_argument
+   "-validation-context must be a positive divisor of -batch * -context")
+
+  $ reject_context -batch 2 -copy-head -copy-rows 2
+  (Invalid_argument
+   "-validation-context leaves an incomplete copy window on each device")
+
 Train with every MLP compact. There are no ordinary projections or
 FP8 calibration slots to update.
 

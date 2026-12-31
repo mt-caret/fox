@@ -141,6 +141,7 @@ let run
   ~mtp_schedule_steps
   ~gap
   ~validation
+  ~validation_context
   ~seed
   ~shards
   =
@@ -203,8 +204,6 @@ let run
       if tiny then 2 else per_replica ~global:8 ~flag:"-accumulation")
   in
   let time = choose context ~small:8 ~reference:1024 in
-  if score_overlap && ((not validation_f32) || time % 2 <> 0)
-  then invalid_arg "-score-overlap needs -validation-f32 and an even context";
   let steps = choose steps ~small:10 ~reference:3250 in
   let schedule_steps = Option.value schedule_steps ~default:steps in
   let sampling : Gpt.Candidate_set.sampling =
@@ -243,8 +242,8 @@ let run
     then invalid_arg "Token count exceeds the OCaml integer range";
     a * b
   in
-  let global_batch = product batch devices in
-  let microbatch = product global_batch time in
+  let local_targets = product batch time in
+  let microbatch = product local_targets devices in
   let plan = Batch_schedule.create ~initial_count:count ~steps ~schedule_steps stages in
   if tie_steps < 0 || tie_steps > schedule_steps
   then invalid_arg "-tie-steps must fit within the training schedule";
@@ -300,7 +299,17 @@ let run
     }
   in
   let eval_tokens = product validation microbatch in
-  if time = Int.max_value then invalid_arg "Window length overflows";
+  let validation_time = Option.value validation_context ~default:time in
+  if validation_time <= 0 || local_targets % validation_time <> 0
+  then invalid_arg "-validation-context must be a positive divisor of -batch * -context";
+  if time = Int.max_value || validation_time = Int.max_value
+  then invalid_arg "Window length overflows";
+  let validation_batch = local_targets / validation_time in
+  if score_overlap && ((not validation_f32) || validation_time % 2 <> 0)
+  then invalid_arg "-score-overlap needs -validation-f32 and an even validation context";
+  if validation_batch % copy_rows <> 0
+  then invalid_arg "-validation-context leaves an incomplete copy window on each device";
+  ignore (product validation_batch (validation_time + 1) : int);
   Iarray.iter plan ~f:(fun stage ->
     ignore (training ~count:stage.count : Model.Config.t);
     ignore (product (product stage.count batch) (time + 1) : int));
@@ -337,6 +346,14 @@ let run
   (* Sequential rows share exactly their boundary token. Since each local sampling group
      contains whole pairs, adjacent rows in a pair are contiguous on this replica. *)
   let windows ~replica ~split ~index =
+    (* Read fresh windows. At each seam the last target becomes the next row's first
+       input. Reshaping the existing rows would duplicate or drop those tokens. *)
+    let ~batch, ~time =
+      match split with
+      | `Train -> ~batch, ~time
+      | `Validation -> ~batch:validation_batch, ~time:validation_time
+    in
+    let global_batch = product batch devices in
     let ~data, ~step, ~count =
       match split with
       | `Validation -> ~data, ~step:index, ~count:1
@@ -429,6 +446,8 @@ let run
     fp8_updates;
   Option.iter mtp_schedule_steps ~f:(fun steps ->
     printf "mtp_schedule_steps=%d\n%!" steps);
+  Option.iter validation_context ~f:(fun time ->
+    printf "validation_plan context=%d batch=%d\n%!" time validation_batch);
   if tie_steps > 0 then printf "tie_steps=%d\n%!" tie_steps;
   let state =
     if copy_head then printf "copy_head=true depth=%d\n%!" config.depth;
@@ -476,7 +495,7 @@ let run
         let params, rows = inputs.:(0) in
         let layout =
           Value.to_tensor_exn rows
-          |> Tensor.reshape ~dims:[: 1; batch; time + 1 :]
+          |> Tensor.reshape ~dims:[: 1; validation_batch; validation_time + 1 :]
           |> Ngram.prepare table
         in
         Ngram.with_embedding layout ~f:(fun embedding ->
@@ -931,6 +950,11 @@ let command =
          (optional int)
          ~doc:"N Enable early multi-token prediction over an N-update schedule"
      and gap = flag "-gap" (optional int) ~doc:"N Updates per validation"
+     and validation_context =
+       flag
+         "-validation-context"
+         (optional int)
+         ~doc:"T Predictions per validation row at fixed targets per microbatch"
      and validation =
        flag "-validation" (optional int) ~doc:"N Global microbatches to score"
      and seed = flag "-seed" (optional_with_default 1337 int) ~doc:"N Initialization seed"
@@ -984,6 +1008,7 @@ let command =
          ~mtp_schedule_steps
          ~gap
          ~validation
+         ~validation_context
          ~seed
          ~shards)
 ;;

@@ -43,6 +43,20 @@ score between −15 and 15, even the largest exponential fits in Float32.
 This saves a maximum reduction over the vocabulary. The summation order
 can affect the last few digits of the loss.
 
+## Validation context
+
+Validation uses the training row length by default. Set `-validation-context T`
+to score the same prefix with a different amount of history. Each replica
+reads `batch × context / T` contiguous rows per validation microbatch, so
+`T` must divide `batch × context` exactly. The loader reuses the last target
+of each row as the first input of the next. Every target is scored once.
+
+For example, `-batch 8 -context 2048 -validation-context 1024` trains on eight
+long rows and scores sixteen shorter rows per device. Each path handles
+16,384 targets per device and microbatch. Report both lengths when
+comparing losses because shorter rows reset attention and n-gram history
+more often.
+
 ## What to compare
 
 Use the same data, context, validation prefix and reduction when comparing
@@ -437,8 +451,9 @@ decoder. It uses the existing softmax for the gate and has no additional
 sink. The pointer never crosses the GPT-2 document boundary token, 50,256.
 
 With `-copy-head -copy-rows 2`, only the pointer can look back into
-the previous row of each pair. The sequential loader places adjacent
-rows on each replica with one shared token at each prediction boundary.
+the previous row of each pair. Keep an even number of validation rows
+per device. The sequential loader places adjacent rows on each replica
+with one shared token at each prediction boundary.
 Every local sampling group must contain an even number of rows. Copying
 never crosses a pair, a replica or a microbatch. The document mask still
 applies inside each pair. A pair of 1,024-token rows therefore gives the
@@ -459,7 +474,8 @@ when scoring the resulting distribution.
 The sampler reserves the final slot for the copy gate and draws ordinary
 tokens for the rest. With multiple prediction horizons the mixture applies
 to the next token. Auxiliary predictions still use classifier scores.
-Validation uses all classes and the same pointer and context as training.
+Validation uses all classes and the same pointer as training. By default
+its history resets at the start of each validation row.
 
 For a Bfloat16 or FP8 training step, Fox splits the observed token's
 gradient between its vocabulary row and the copy gate according to how
@@ -523,8 +539,8 @@ without introducing routing.
 
 ## Score overlapping validation rows
 
-Use `-validation-f32 -score-overlap` with an even context to print a
-second loss named `overlap`. The ordinary `validation` score stays in
+Use `-validation-f32 -score-overlap` with an even validation context to
+print a second loss named `overlap`. The ordinary `validation` score stays in
 the log. Both use the same trained model, the full vocabulary and every
 target in the same held-out prefix. Training and its timer are unchanged.
 Elapsed time includes a second validation pass and its input preparation.

@@ -333,6 +333,50 @@ module%test _ = struct
       |}]
   ;;
 
+  let%expect_test "changing validation context keeps targets 1 through 16 in order" =
+    let t = of_text (String.concat (List.init 10 ~f:(fun _ -> "abcdefghijklmnopq"))) in
+    let show ~context =
+      for step = 0 to 1 do
+        for replica = 0 to 1 do
+          let rows =
+            batch
+              ~sequential:true
+              ~replicas:2
+              ~replica
+              t
+              ~split:`Validation
+              ~batch_size:(8 / context)
+              ~context
+              ~seed:0
+              ~step
+            |> Value.to_tensor_exn
+          in
+          print_s [%sexp (rows : Tensor.t)]
+        done
+      done
+    in
+    show ~context:2;
+    [%expect
+      {|
+      ((0 1 2)
+       (2 3 4))
+      ((4 5 6)
+       (6 7 8))
+      ((8  9  10)
+       (10 11 12))
+      ((12 13 14)
+       (14 15 16))
+      |}];
+    show ~context:4;
+    [%expect
+      {|
+      ((0 1 2 3 4))
+      ((4 5 6 7 8))
+      ((8 9 10 11 12))
+      ((12 13 14 15 16))
+      |}]
+  ;;
+
   let%expect_test "sequential windows overlap only at the next target" =
     let t = of_text "abcdefghijklmnopqrstuvwxyz" in
     let sample ~count ~step ~replicas ~replica =
