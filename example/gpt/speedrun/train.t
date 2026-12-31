@@ -1,3 +1,9 @@
+Small differences in reciprocal square roots can change how later weights
+round to Bfloat16. Limit CPU code generation to AVX2 and use 1 / sqrt(x)
+in this transcript to compare validation loss to four decimal places.
+
+  $ export XLA_FLAGS="--xla_cpu_max_isa=AVX2 --xla_cpu_enable_platform_dependent_math=false"
+
 A pair of replicas reads the same batch as one, split across two devices.
 Use a context that does not divide the vocabulary so overlapping rows change
 the synthetic sequence. Compare losses after updating both optimizers.
@@ -48,7 +54,7 @@ evaluates the learned weights with the ordinary Bfloat16 projections.
   $ train 1 4 -optimizer normuon12 -record-rates -bias -fp8-head ste
   0 3.4657
   5 3.2232
-  10 3.1101
+  10 3.1102
 
   $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-dscale 64
   0 3.4657
