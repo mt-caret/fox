@@ -1,5 +1,8 @@
 # Which speedrun ideas help the decoder learn faster?
 
+For the full-length runs, see [GPU time to 3.28 on FineWeb](target/README.md).
+The experiments below compare individual changes and shorter schedules.
+
 A copy head cost about 4% of the training rate on a short FineWeb run,
 but cut elapsed time to a validation loss of 4.4 by 28%. Reducing the
 classifier to 12,288 sampled classes through the final training phase
