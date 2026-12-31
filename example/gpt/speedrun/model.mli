@@ -178,13 +178,17 @@ val%fox loss
     Omitting [post_steps] keeps the usual FP8 or Bfloat16 projections and returns zeros
     for [peaks]. [first_order:true] lets the online loss share one sparse pullback between
     the observed token and the copy gate. This freezes the posterior split during
-    differentiation, so use [first_order:false] for higher derivatives. *)
+    differentiation, so use [first_order:false] for higher derivatives.
+
+    Each row of [classes] selects a separate vocabulary for a contiguous, equally sized
+    group of sequences. [targets] indexes the corresponding row. Supply [log_inverse] in
+    the same order to correct for negative sampling. *)
 val%fox loss_and_peaks
   :  config:(Config.t[@static])
   -> first_order:(bool[@static])
   -> ?post_steps:(Value.t[@shape [ layers ]])
-  -> ?classes:(Value.t[@shape [ selected ]])
-  -> ?log_inverse:(Value.t[@shape [ selected ]])
+  -> ?classes:(Value.t[@shape [ groups; selected ]])
+  -> ?log_inverse:(Value.t[@shape [ groups; selected ]])
   -> ?prediction:(Value.t[@shape [ 3 ]])
   -> t
   -> inputs:(Value.t[@shape [ batch; time ]])

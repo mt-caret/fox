@@ -76,8 +76,9 @@ module Batch : sig
   type t [@@deriving fox]
 
   (** Prepare [count; batch; time + 1] windows for a scan. When [classes] is supplied,
-      draw a separate set for each slice and replica. [first_microbatch] counts from 1
-      across all updates. Prediction weights depend on the optimizer update [step]. *)
+      draw a separate set for each of [groups] contiguous pieces per slice and replica.
+      [groups] must divide the local batch. [first_microbatch] counts from 1 across all
+      updates. Prediction weights depend on the optimizer update [step]. *)
   val stack
     :  sampling:Gpt.Candidate_set.sampling
     -> seed:int
@@ -86,6 +87,7 @@ module Batch : sig
     -> mtp_schedule_steps:int option
     -> vocabulary:int
     -> classes:int option
+    -> groups:int
     -> replica:int
     -> replicas:int
     -> first_microbatch:int

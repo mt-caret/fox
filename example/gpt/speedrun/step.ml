@@ -398,15 +398,23 @@ let%expect_test "a capped row with either extreme as the target" =
 module Batch = struct
   module Candidate_set = Gpt.Candidate_set
 
+  module Selection = struct
+    type t =
+      { ids : Value.t [@shape [ groups; classes ]]
+      ; targets : Value.t [@shape [ batch; time ]]
+      }
+    [@@deriving fox]
+  end
+
   type t =
     { windows : Value.t [@shape [ batch; window ]]
     ; prediction :
         (Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Const 3 ])])
     ; log_inverse :
-        (Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Var "classes" ])])
+        (Value.t option
+        [@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Var "groups"; Var "classes" ])])
     ; candidates :
-        (Candidate_set.t option
-        [@fox.spec Fox.Spec.option (Fox.Spec.tree (module Candidate_set))])
+        (Selection.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Selection))])
     }
   [@@deriving fox]
 
@@ -418,6 +426,7 @@ module Batch = struct
     ~mtp_schedule_steps
     ~vocabulary
     ~classes
+    ~groups
     ~replica
     ~replicas
     ~first_microbatch
@@ -432,8 +441,18 @@ module Batch = struct
       match classes with
       | None -> ~candidates:None, ~log_inverse:None
       | Some classes ->
+        let batch = (Tensor.dims windows).:(1) in
+        let width = (Tensor.dims windows).:(2) in
+        if groups < 1 || batch % groups <> 0
+        then invalid_arg "The number of sampling groups must divide the local batch";
+        let windows =
+          Tensor.reshape windows ~dims:[: count * groups; batch / groups; width :]
+        in
+        (* Number the draws in stream order, so that regrouping the same rows into fewer
+           microbatches leaves the candidate sets unchanged. *)
+        let first = ((first_microbatch - 1) * groups) + 1 in
         let slices =
-          Iarray.init count ~f:(fun i ->
+          Iarray.init (count * groups) ~f:(fun i ->
             let rows = Tensor.left_slice windows ~indices:[: i :] |> Value.of_tensor in
             Candidate_set.draw
               ~sampling
@@ -443,17 +462,23 @@ module Batch = struct
               ~classes
               ~replica
               ~replicas
-              ~step:(first_microbatch + i)
+              ~step:(first + i)
               rows)
         in
-        let stack f =
+        let stack ~dims f =
           Iarray.map slices ~f:(fun s -> Value.to_tensor_exn (f s))
           |> Tensor.stack
+          |> Tensor.reshape ~dims
           |> Value.of_tensor
         in
+        let dims = [: count; groups; classes :] in
         let candidates =
-          { Candidate_set.ids = stack (fun (~selection, ~log_inverse:_) -> selection.ids)
-          ; targets = stack (fun (~selection, ~log_inverse:_) -> selection.targets)
+          { Selection.ids =
+              stack ~dims (fun (~selection, ~log_inverse:_) -> selection.ids)
+          ; targets =
+              stack
+                ~dims:[: count; batch; width - 1 :]
+                (fun (~selection, ~log_inverse:_) -> selection.targets)
           }
         in
         let log_inverse =
@@ -461,7 +486,8 @@ module Batch = struct
           | Rotating -> None
           | Corrected ->
             Some
-              (stack (fun (~selection:_, ~log_inverse) -> Option.value_exn log_inverse))
+              (stack ~dims (fun (~selection:_, ~log_inverse) ->
+                 Option.value_exn log_inverse))
         in
         ~candidates:(Some candidates), ~log_inverse
     in

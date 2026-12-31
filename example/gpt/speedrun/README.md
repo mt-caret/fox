@@ -284,6 +284,29 @@ phase is expected. Compare **full-vocabulary validation loss** at the
 same elapsed time. Validation always scores every class. The training
 timer includes sampling and compilation when the full classifier returns.
 
+### Sampling small vocabularies with a large decoder batch
+
+Use `-sample-groups 4` with `-batch 128` to draw a separate vocabulary for
+each group of 32 consecutive sequences. Only the classifier splits. The
+decoder still processes 128 sequences together. Each group includes all
+its distinct targets, draws its own negatives and reserves its own copy
+gate when requested. The number in `-sampled-stage` or `-sampled-classes`
+applies to **each** group. The default is one group.
+
+For example, compare these settings on the same stream.
+
+| Batch | Accumulation | Groups | Sequences per classifier | Targets per update at context 1,024 |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 16 | 1 | 32 | 524,288 |
+| 128 | 4 | 4 | 32 | 524,288 |
+
+Both draw the same vocabularies for a single replica with fixed data,
+seed and sampling schedule. Rounding and accumulation order can change
+gradients. Grouping can reduce the class count needed for a large batch,
+at the cost of more rows of output weights and an extra gather. The head
+uses one batched matrix multiplication. The full classifier and validation
+stay unsplit.
+
 ### Estimating the partition
 
 Pass `-sampling corrected` to draw negatives uniformly without replacement
