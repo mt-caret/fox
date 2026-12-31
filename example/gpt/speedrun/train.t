@@ -1,3 +1,9 @@
+Small differences in reciprocal square roots can change how later weights
+round to Bfloat16. Limit CPU code generation to AVX2 and use 1 / sqrt(x)
+in this transcript to compare validation loss to four decimal places.
+
+  $ export XLA_FLAGS="--xla_cpu_max_isa=AVX2 --xla_cpu_enable_platform_dependent_math=false"
+
 A pair of replicas reads the same batch as one, split across two devices.
 Use a context that does not divide the vocabulary so overlapping rows change
 the synthetic sequence. Compare losses after updating both optimizers.
@@ -57,5 +63,5 @@ Narrow attention in five of the blocks, keeping the same feed-forward widths.
 
   $ train 1 4 -architecture mixed
   0 3.4657
-  5 3.1605
+  5 3.1604
   10 3.0112
