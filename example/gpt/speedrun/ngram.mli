@@ -8,13 +8,25 @@ open! Fox_core
 type t
 type prepared
 
+module Host_config : sig
+  type t
+
+  (** [threads] includes the caller. [prefer_huge_pages] asks Linux to use transparent
+      huge pages for the weights where possible. *)
+  val create : threads:int -> prefer_huge_pages:bool -> t
+
+  (** A single thread with the Linux page hint. *)
+  val default : t
+end
+
 (** Store [width] coordinates per row. For a narrower table, reuse the corresponding
-    prefix of each sign vector from the [model_width] table. With [host:true], store the
-    full table in host memory. The most recent update stays on the device until the next
-    update or [wait]. Lookups see its new weights and optimizer state immediately. *)
+    prefix of each sign vector from the [model_width] table. With [host:(Some config)],
+    store the full table in host memory. The most recent update stays on the device until
+    the next update or [wait]. Lookups see its new weights and optimizer state
+    immediately. *)
 val create
   :  client:Openxla.Client.t
-  -> host:bool
+  -> host:Host_config.t option
   -> rows_per_channel:int
   -> normal:string option
   -> model_width:int

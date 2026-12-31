@@ -15,6 +15,7 @@
   test_model)
  (libraries
   core
+  core_unix.core_thread
   expect_test_helpers_core
   fox
   fox_core

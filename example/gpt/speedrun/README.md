@@ -589,10 +589,22 @@ targets and width 256 that is 260 MiB each way. Allow room for a host
 staging buffer of this size and overlapping batches on the device.
 The transfers and random host accesses can make small tables slower.
 
-On Linux the trainer asks for transparent huge pages for the host weights
-before zeroing them. This can reduce page faults when initializing a large
-table. The hint is optional for the OS and needs no system configuration.
-The trainer uses the same allocation and initialization on other platforms.
+By default, one thread clears the host weights. On Linux the trainer
+asks for transparent huge pages first. The OS may ignore the hint.
+It can save page faults, but it can also make startup slower if the
+kernel has to compact memory.
+
+For a large table, try adding `-ngram-host-threads 3`. This counts the
+caller and two helpers, each clearing a separate set of rows. Choose
+a count that fits the available CPU cores. The trainer waits for every
+helper before using the table. If a thread cannot start, initialization
+fails. The optimizer state is cleared separately.
+
+Add `-ngram-system-pages` to leave page size to the OS. This skips the
+hint for the table without changing the machine’s page policy. Compare
+time through the first validation and the first few updates when
+choosing the page policy and thread count. Both options require
+`-ngram-host`. Training uses the same update rule in every case.
 
 ### Hash keys and restrictions
 

@@ -157,6 +157,21 @@ let%fox forward
   }
 ;;
 
+module Host_config = struct
+  type t =
+    { threads : int
+    ; prefer_huge_pages : bool
+    }
+
+  let create ~threads ~prefer_huge_pages =
+    if threads <= 0
+    then raise_s [%message "Expected a positive host thread count" (threads : int)];
+    { threads; prefer_huge_pages }
+  ;;
+
+  let default = create ~threads:1 ~prefer_huge_pages:true
+end
+
 (* A compact batch has one row per distinct hash, followed by padding. Preserve the table
    representation exactly. Both the gradient sum and the row optimizer still run on the
    same device as the decoder. *)
@@ -212,10 +227,46 @@ module Host_table = struct
 
   external prefer_huge_pages : weights -> unit = "fox_ngram_prefer_huge_pages"
 
-  let create ~client ~rows ~width =
+  (* Large Bigarray fills release the runtime lock. Give each thread a disjoint interval
+     of rows before any aliases escape. Join all started threads even if a later creation
+     or the caller's own fill fails. *)
+  let clear weights ~threads =
+    let open Bigarray.Genarray in
+    let rows = nth_dim weights 0 in
+    let threads = Int.min threads rows in
+    if threads <= 1
+    then fill weights 0
+    else (
+      let block = rows / threads in
+      let extra = rows % threads in
+      let clear_part i =
+        let start = (block * i) + Int.min i extra in
+        let length = block + Bool.to_int (i < extra) in
+        fill (sub_left weights start length) 0
+      in
+      let running = ref [] in
+      let start i =
+        let result = ref None in
+        let run () = result := Some (Or_error.try_with (fun () -> clear_part i)) in
+        let worker = Core_thread.create ~on_uncaught_exn:`Print_to_stderr run () in
+        running := (worker, result) :: !running
+      in
+      Exn.protect
+        ~finally:(fun () ->
+          List.iter !running ~f:(fun (worker, _) -> Core_thread.join worker))
+        ~f:(fun () ->
+          for i = 0 to threads - 2 do
+            start i
+          done;
+          clear_part (threads - 1));
+      List.iter !running ~f:(fun (_, result) ->
+        Or_error.ok_exn (Option.value_exn !result)))
+  ;;
+
+  let create ~client ~(config : Host_config.t) ~rows ~width =
     let t = allocate ~rows ~width in
-    prefer_huge_pages t.weights;
-    Bigarray.Genarray.fill t.weights 0;
+    if config.prefer_huge_pages then prefer_huge_pages t.weights;
+    clear t.weights ~threads:config.threads;
     Bigarray.Genarray.fill t.state 0.;
     let forward = Fox.jit ~client ~check_indices:false ~dispatch:`Async forward in
     { table = t; scratch = None; forward; latest = None }
@@ -562,8 +613,8 @@ let create ~client ~host ~rows_per_channel ~normal ~model_width ~width ~seed ~pe
   then invalid_arg "Invalid n-gram row width";
   let store =
     match host with
-    | true -> Host (Host_table.create ~client ~rows ~width)
-    | false ->
+    | Some config -> Host (Host_table.create ~client ~config ~rows ~width)
+    | None ->
       let ~weights, ~state =
         Fox.jit ~client (initialize ~rows ~width) (Value.of_float32 0.s)
       in
@@ -590,8 +641,9 @@ let create ~client ~host ~rows_per_channel ~normal ~model_width ~width ~seed ~pe
           in
           convert)
   in
+  let compact = Option.is_some host in
   let load =
-    Fox.jit ~client ~check_indices:false ~dispatch:`Async (pull ~compact:host) ~signs
+    Fox.jit ~client ~check_indices:false ~dispatch:`Async (pull ~compact) ~signs
   in
   let write =
     Fox.jit
@@ -600,7 +652,7 @@ let create ~client ~host ~rows_per_channel ~normal ~model_width ~width ~seed ~pe
       ~pack_scalars:true
       ~dispatch:`Async
       ~donate:(fun (~signs:_, ~schedule:_, ~gradient:_, _, table) -> Table.leaves table)
-      (push ~compact:host)
+      (push ~compact)
       ~signs
   in
   { client
@@ -788,7 +840,7 @@ let%expect_test "a failed callback releases its embedding before another sparse 
   let table =
     create
       ~client:(Openxla.Client.cpus ~count:1)
-      ~host:false
+      ~host:None
       ~rows_per_channel:19
       ~normal:None
       ~model_width:2
@@ -873,7 +925,7 @@ let%expect_test "a zero-rate update forwards the moment to a larger batch after 
   let table =
     create
       ~client:(Openxla.Client.cpus ~count:1)
-      ~host:true
+      ~host:(Some Host_config.default)
       ~rows_per_channel:3
       ~normal:None
       ~model_width:1
@@ -944,10 +996,49 @@ let%expect_test "a zero-rate update forwards the moment to a larger batch after 
   [%expect {| (Invalid_argument "Fox: device value has been released") |}]
 ;;
 
+let%expect_test "parallel initialization clears exactly the selected rows" =
+  let test ~rows ~width ~threads =
+    let open Bigarray in
+    let weights = Genarray.create int16_unsigned c_layout [| rows + 2; width |] in
+    Genarray.fill weights 17;
+    Host_table.clear (Genarray.sub_left weights 1 rows) ~threads;
+    let errors ~first ~last ~expected =
+      let count = ref 0 in
+      for i = first to last do
+        for j = 0 to width - 1 do
+          if Genarray.get weights [| i; j |] <> expected then Int.incr count
+        done
+      done;
+      !count
+    in
+    let before = errors ~first:0 ~last:0 ~expected:17 in
+    let uncleared = errors ~first:1 ~last:rows ~expected:0 in
+    let after = errors ~first:(rows + 1) ~last:(rows + 1) ~expected:17 in
+    print_s [%message (before : int) (uncleared : int) (after : int)]
+  in
+  test ~rows:13 ~width:1025 ~threads:3;
+  [%expect {| ((before 0) (uncleared 0) (after 0)) |}];
+  test ~rows:2 ~width:7 ~threads:8;
+  [%expect {| ((before 0) (uncleared 0) (after 0)) |}]
+;;
+
+let%expect_test "reject an invalid count and propagate a failed thread creation" =
+  let open Expect_test_helpers_core in
+  require_does_raise (fun () -> Host_config.create ~threads:0 ~prefer_huge_pages:false);
+  [%expect {| ("Expected a positive host thread count" (threads 0)) |}];
+  let fail = Core_thread.For_testing.create_should_raise in
+  let weights = Bigarray.(Genarray.create int16_unsigned c_layout [| 2; 3 |]) in
+  let saved = Atomic.exchange fail true in
+  Exn.protect
+    ~finally:(fun () -> Atomic.set fail saved)
+    ~f:(fun () -> require_does_raise (fun () -> Host_table.clear weights ~threads:2));
+  [%expect {| "Core_thread.create requested to raise" |}]
+;;
+
 let%expect_test "a bad index or failed second transfer preserves both host arrays" =
   let open Expect_test_helpers_core in
   let client = Openxla.Client.cpus ~count:1 in
-  let table = Host_table.create ~client ~rows:3 ~width:2 in
+  let table = Host_table.create ~client ~config:Host_config.default ~rows:3 ~width:2 in
   let device tensor = Value.of_typed_tensor tensor |> Fox_jit.device_put ~client in
   let values : Table.t =
     { weights =

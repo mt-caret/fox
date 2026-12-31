@@ -70,8 +70,12 @@ let () =
               (expected : Bfloat16.t)
               (actual : Bfloat16.t)])
   in
-  let ~forwarded, ~pending, ~committed = exercise client ~host:true in
-  let ~forwarded:first, ~pending:second, ~committed:last = exercise client ~host:false in
+  let ~forwarded, ~pending, ~committed =
+    exercise
+      client
+      ~host:(Some (Ngram.Host_config.create ~threads:3 ~prefer_huge_pages:false))
+  in
+  let ~forwarded:first, ~pending:second, ~committed:last = exercise client ~host:None in
   check ~host:forwarded ~device:first;
   check ~host:pending ~device:second;
   check ~host:committed ~device:last

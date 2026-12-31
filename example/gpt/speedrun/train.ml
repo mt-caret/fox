@@ -103,6 +103,8 @@ let run
   ~ngram_rate
   ~ngram_prefetch
   ~ngram_host
+  ~ngram_host_threads
+  ~ngram_system_pages
   ~compact_mlps
   ~compact_factor
   ~width
@@ -308,6 +310,18 @@ let run
     if d <= 0 then invalid_arg "Expected positive -ngram-width");
   if ngram_host && Option.is_none ngram_rows
   then invalid_arg "-ngram-host requires -ngram-rows";
+  let host_config =
+    match ngram_host, ngram_host_threads, ngram_system_pages with
+    | false, None, false -> None
+    | false, _, _ ->
+      invalid_arg "-ngram-host-threads and -ngram-system-pages require -ngram-host"
+    | true, None, false -> Some Ngram.Host_config.default
+    | true, threads, system_pages ->
+      Some
+        (Ngram.Host_config.create
+           ~threads:(Option.value threads ~default:1)
+           ~prefer_huge_pages:(not system_pages))
+  in
   if ngram_prefetch && ((not prefetch) || Option.is_none ngram_rows)
   then invalid_arg "-ngram-prefetch requires -ngram-rows and -prefetch";
   (match ngram_rows with
@@ -397,7 +411,7 @@ let run
       if ngram_prefetch then printf "ngram_prefetch=true\n%!";
       if ngram_host then printf "ngram_host=true\n%!";
       Ngram.create
-        ~host:ngram_host
+        ~host:host_config
         ~client
         ~rows_per_channel
         ~normal:ngram_normal
@@ -723,6 +737,13 @@ let command =
          ~doc:"NAME default, dense11, seven or mixed"
      and ngram_host =
        flag "-ngram-host" no_arg ~doc:" Store the sparse table in host memory"
+     and ngram_host_threads =
+       flag
+         "-ngram-host-threads"
+         (optional int)
+         ~doc:"N Threads for initial weight fill, including the caller"
+     and ngram_system_pages =
+       flag "-ngram-system-pages" no_arg ~doc:" Leave the host page policy to the OS"
      and ngram_rows =
        flag "-ngram-rows" (optional int) ~doc:"N Sparse rows per n-gram order"
      and ngram_width =
@@ -900,6 +921,8 @@ let command =
          ~ngram_rate
          ~ngram_prefetch
          ~ngram_host
+         ~ngram_host_threads
+         ~ngram_system_pages
          ~compact_mlps
          ~compact_factor
          ~width
