@@ -97,19 +97,31 @@ let invalid_indices client =
          ~f:(fun (x, indices) -> Value.neg x, Value.gather x ~dim:0 ~indices)
          ())
   in
+  let idle = bytes client in
   let indices = put (Value.indices [: 2 :]) in
-  (* The indices must remain live. The donor and both outputs, including the aliased one,
-     must be gone as soon as the device-side validity check fails. *)
   let before = bytes client in
+  let scalar_bytes = before - idle in
   let donor = Tensor.zeros ~dims:[: 2; 131072 :] |> Value.of_tensor |> put in
   check_invalid_argument ~message:"Fox: index out of bounds" (fun () ->
     run (donor, indices));
-  let after = bytes client in
-  [%test_eq: int] after before;
+  (* The indices must remain live. Only the one-scalar validity download may still own an
+     allocation. The donor and both large outputs must already be gone. *)
+  let immediate = bytes client in
+  if immediate < before || immediate - before > scalar_bytes
+  then
+    raise_s
+      [%message
+        "Unexpected live CUDA buffers after an invalid index"
+          (before : int)
+          (immediate : int)
+          (scalar_bytes : int)];
   check_donated donor;
   [%test_eq: int] (Transfers.donations transfers) 1;
   [%test_eq: int] (Transfers.downloaded_elements transfers) 1;
+  check_released client ~before;
+  let after = bytes client in
   Fox_jit.release indices;
+  check_released client ~before:idle;
   print_s [%message "Invalid CUDA index after donation" (before : int) (after : int)]
 ;;
 
