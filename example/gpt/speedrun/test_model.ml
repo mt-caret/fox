@@ -384,6 +384,35 @@ let%expect_test "prediction masks respect document starts and sequence ends" =
   [%expect {| ((labels (((0 0 0)))) (weights (((1 0 0))))) |}]
 ;;
 
+let%expect_test "narrower MLPs keep each layer’s initialization and projection biases" =
+  let create mlp_factor =
+    let config = { config with mlp_factor } in
+    Model.create ~config ~seed:42 ~copy_head:false ~bias:true
+  in
+  let full = create 4 in
+  let show factor =
+    let params = create factor in
+    let bias = Option.value_exn params.auxiliary.bias in
+    let up = params.matrices.up in
+    let prefix =
+      eval ~f:(fun () ->
+        Value.slice full.matrices.up ~dim:1 ~start:0 ~stop:(factor * config.width))
+    in
+    print_s
+      [%message
+        ""
+          ~up:(Value.dims up : int iarray)
+          ~down:(Value.dims params.matrices.down : int iarray)
+          ~bias:(Value.dims bias.up : int iarray)
+          ~same_rows:
+            (Tensor.allclose (Value.to_tensor_exn prefix) (Value.to_tensor_exn up) : bool)]
+  in
+  show 2;
+  [%expect {| ((up (2 32 16)) (down (2 16 32)) (bias (2 32)) (same_rows true)) |}];
+  show 3;
+  [%expect {| ((up (2 48 16)) (down (2 16 48)) (bias (2 48)) (same_rows true)) |}]
+;;
+
 let%expect_test "compact MLPs match dense MLPs with unused output columns zeroed" =
   let full = { config with layers = 3 } in
   let positions = [: 0; 2 :] in

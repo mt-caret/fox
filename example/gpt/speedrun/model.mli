@@ -27,6 +27,8 @@ module Config : sig
     ; depth : int
     ; vocabulary : int
     ; layers : int
+    ; mlp_factor : int
+    (** Ordinary MLP hidden width as a multiple of [width], from 1 to 4. *)
     ; compact : compact option
     ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
     ; fused : bool
@@ -59,7 +61,7 @@ module Config : sig
   val attention_count : t -> int
   val narrow_count : t -> int
 
-  (** Number of ordinary, fourfold MLPs. Only these use FP8 calibration. *)
+  (** Number of ordinary MLPs. Only these use FP8 calibration. *)
   val ordinary_count : t -> int
 end
 
@@ -85,8 +87,8 @@ module Matrices : sig
         [@fox.spec
           Fox.Spec.option
             (Fox.Spec.tensor [ Var "compact_matrices"; Var "hidden"; Var "width" ])])
-    ; up : Value.t [@shape [ layers; 4 * width; width ]]
-    ; down : Value.t [@shape [ layers; width; 4 * width ]]
+    ; up : Value.t [@shape [ layers; expansion; width ]]
+    ; down : Value.t [@shape [ layers; width; expansion ]]
     }
   [@@deriving fox]
 end
@@ -105,7 +107,7 @@ module Bias : sig
     { attention : Value.t [@shape [ attention_projections; width ]]
     ; narrow :
         (Narrow.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Narrow))])
-    ; up : Value.t [@shape [ layers; 4 * width ]]
+    ; up : Value.t [@shape [ layers; expansion ]]
     ; down : Value.t [@shape [ layers; width ]]
     ; head : Value.t [@shape [ vocabulary ]]
     }

@@ -114,8 +114,8 @@ module Variance = struct
         (Value.t option
         [@fox.spec
           Fox.Spec.option (Fox.Spec.tensor [ Var "compact_matrices"; Var "hidden" ])])
-    ; up : Value.t [@shape [ layers; 4 * width ]]
-    ; down : Value.t [@shape [ layers; 4 * width ]]
+    ; up : Value.t [@shape [ layers; expansion ]]
+    ; down : Value.t [@shape [ layers; expansion ]]
     }
   [@@deriving fox]
 

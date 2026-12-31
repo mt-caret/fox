@@ -97,6 +97,7 @@ end
 
 let run
   ~architecture
+  ~mlp_factor
   ~compact_mlps
   ~compact_factor
   ~width
@@ -173,7 +174,7 @@ let run
         "Expected positive -width divisible by head depth"
           (width : int)
           (base.depth : int)];
-  let base = { base with width } in
+  let base = { base with width; mlp_factor } in
   let config =
     match architecture with
     | "default" -> base
@@ -418,6 +419,8 @@ let run
       parameters
       width
       (width / config.depth);
+    if mlp_factor <> 4
+    then printf "mlp_factor=%d hidden=%d\n%!" mlp_factor (mlp_factor * width);
     Option.iter config.compact ~f:(fun { positions; factor } ->
       printf
         "compact_mlps=%s hidden=%d\n%!"
@@ -619,6 +622,11 @@ let command =
          "-architecture"
          (optional_with_default "default" string)
          ~doc:"NAME default, dense11, seven or mixed"
+     and mlp_factor =
+       flag
+         "-mlp-factor"
+         (optional_with_default 4 int)
+         ~doc:"N Hidden width of ordinary MLPs in multiples of residual width (1 to 4)"
      and compact_mlps =
        flag
          "-compact-mlp"
@@ -771,6 +779,7 @@ let command =
      fun () ->
        run
          ~architecture
+         ~mlp_factor
          ~compact_mlps
          ~compact_factor
          ~width

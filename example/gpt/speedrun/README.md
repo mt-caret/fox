@@ -438,8 +438,9 @@ dune exec example/gpt/speedrun/train.exe -- -tiny -copy-head -context 40
 ## Varying residual width
 
 Use `-width` to vary the number of attention heads and the feed-forward
-width together. The default width is 768. Each set of 128 channels adds one
-head and 512 hidden units per feed-forward sublayer. In `-architecture mixed`
+width together. The default width is 768. At the default fourfold
+expansion, each set of 128 channels adds one head and 512 hidden units per
+feed-forward sublayer. In `-architecture mixed`
 the five narrow blocks keep the same head count and halve the head depth.
 With `-tiny`, the default is 16 channels and each head takes eight channels.
 
@@ -448,6 +449,15 @@ For example, try `-architecture mixed -width 512` for four heads and
 This flag keeps Fox's optimizer and schedule unchanged. Compare validation
 loss on the same tokens at a fixed time budget. A smaller model can train
 on more tokens in that time and may need more updates to reach a given loss.
+
+Use `-mlp-factor` to vary the ordinary feed-forward blocks independently of
+the attention width. The hidden width is the residual width multiplied by
+1, 2, 3 or 4 (default). For example, `-architecture mixed -width 768
+-mlp-factor 2` gives each of the eleven MLPs 1,536 hidden units and keeps
+the six attention heads. This changes the parameter count and requires a
+fresh training run. At a fixed seed each expansion keeps the first rows of
+its fourfold initialization. The same bias, precision and optimizer options
+apply to all four settings.
 
 ## Compact feed-forward blocks
 
@@ -464,11 +474,12 @@ dune exec --profile release example/gpt/speedrun/train.exe -- \
   -validation 4 -gap 25 -validation-f32
 ```
 
-MLP indices are zero-based and must be in increasing order. The compact
+MLP indices are zero-based and must be in increasing order. The indicated
+layers use `-compact-factor` independently of `-mlp-factor`. The compact
 factor is a multiple of the residual width, either 1 (default), 2 or 3.
 Every token uses the same two projections in a block. Both matrices share
 one optimizer bank in `[hidden; width]` orientation. At the same seed, a
-compact expansion takes the first rows of its ordinary counterpart.
+compact expansion takes the first rows of its fourfold initialization.
 Initialization of the other layers stays fixed.
 
 Compact blocks use squared ReLU and bias-free Bfloat16 products on the

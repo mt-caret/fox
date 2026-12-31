@@ -34,6 +34,14 @@ rates independently of the matrix optimizer.
   5 3.2267
   10 3.1132
 
+Use half as many hidden units in both MLPs. NorMuon tracks the new
+dimensions while the expansion and contraction keep their own biases.
+
+  $ train 1 4 -optimizer normuon -record-rates -bias -mlp-factor 2 -seed 42
+  0 3.4657
+  5 3.2241
+  10 3.1114
+
 Train biases for all projections, including the classifier.
 
   $ train 2 2 -optimizer normuon12 -record-rates -bias

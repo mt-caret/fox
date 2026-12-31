@@ -20,6 +20,7 @@ module Config = struct
     ; depth : int
     ; vocabulary : int
     ; layers : int
+    ; mlp_factor : int
     ; compact : compact option
     ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
     ; fused : bool
@@ -39,6 +40,7 @@ module Config = struct
     ; depth = 128
     ; vocabulary = 50_304
     ; layers = 12
+    ; mlp_factor = 4
     ; compact = None
     ; attention_layers = `All
     ; fused = true
@@ -58,6 +60,7 @@ module Config = struct
     ; depth = 8
     ; vocabulary = 32
     ; layers = 2
+    ; mlp_factor = 4
     ; compact = None
     ; attention_layers = `All
     ; fused = false
@@ -129,6 +132,7 @@ module Config = struct
      ; depth
      ; vocabulary
      ; layers
+     ; mlp_factor
      ; compact
      ; attention_layers
      ; fused
@@ -148,6 +152,8 @@ module Config = struct
        || width > Int.max_value / 4
        || width % depth <> 0
        || vocabulary <= 0
+       || mlp_factor < 1
+       || mlp_factor > 4
        || layers <= 0
        || layers > Int.max_value / 4
        || ((fused
@@ -218,8 +224,8 @@ module Matrices = struct
         [@fox.spec
           Fox.Spec.option
             (Fox.Spec.tensor [ Var "compact_matrices"; Var "hidden"; Var "width" ])])
-    ; up : Value.t [@shape [ layers; 4 * width; width ]]
-    ; down : Value.t [@shape [ layers; width; 4 * width ]]
+    ; up : Value.t [@shape [ layers; expansion; width ]]
+    ; down : Value.t [@shape [ layers; width; expansion ]]
     }
   [@@deriving fox]
 end
@@ -237,7 +243,7 @@ module Bias = struct
     { attention : Value.t [@shape [ attention_projections; width ]]
     ; narrow :
         (Narrow.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Narrow))])
-    ; up : Value.t [@shape [ layers; 4 * width ]]
+    ; up : Value.t [@shape [ layers; expansion ]]
     ; down : Value.t [@shape [ layers; width ]]
     ; head : Value.t [@shape [ vocabulary ]]
     }
@@ -270,6 +276,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
       ; depth = _
       ; vocabulary
       ; layers
+      ; mlp_factor
       ; compact
       ; attention_layers = _
       ; fused = _
@@ -313,8 +320,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
         ; project = fill [: narrow_layers; width; channels :] 0.s
         }
   in
-  (* Pair initializations across experiments. Keep every untouched expansion unchanged,
-     and take the first [hidden] rows of each compact expansion. *)
+  (* Use the same prefix of each layer’s fourfold initialization at every width. *)
   let ordinary = Config.ordinary_count config in
   let expansion = sample ~std ~dims:[: layers; 4 * width; width :] 2 in
   let ~up, ~compact =
@@ -333,7 +339,13 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
         let bank = Value.concat [ short; zeros ] ~dim:0 in
         ~up:(select other), ~compact:(Some bank))
   in
-  let down = fill [: ordinary; width; 4 * width :] 0.s in
+  let hidden = mlp_factor * width in
+  let up =
+    if mlp_factor = 4
+    then up
+    else eval ~f:(fun () -> Value.slice up ~dim:1 ~start:0 ~stop:hidden)
+  in
+  let down = fill [: ordinary; width; hidden :] 0.s in
   let embedding = sample ~std:1. ~dims:[: vocabulary; width :] 3 in
   let head = fill [: vocabulary; width :] 0.s in
   let gains = fill [: layers + attention_layers + narrow_layers + 2; width :] 1.s in
@@ -348,7 +360,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
               { Bias.Narrow.qkv = fill [: 3 * narrow_layers; channels :] 0.s
               ; project = fill [: narrow_layers; width :] 0.s
               })
-        ; up = fill [: ordinary; 4 * width :] 0.s
+        ; up = fill [: ordinary; hidden :] 0.s
         ; down = fill [: ordinary; width :] 0.s
         ; head = fill [: vocabulary :] 0.s
         }
@@ -430,8 +442,8 @@ let%fox compact_layer
 let%fox contraction
   ~(config : (Config.t[@static]))
   ?(bias : (Value.t[@shape [ width ]]) option)
-  ~(weight : (Value.t[@shape [ width; 4 * width ]]))
-  (h : (Value.t[@shape [ batch; time; 4 * width ]]))
+  ~(weight : (Value.t[@shape [ width; expansion ]]))
+  (h : (Value.t[@shape [ batch; time; expansion ]]))
   : (Value.t[@shape [ batch; time; width ]])
   =
   (linear
@@ -481,6 +493,7 @@ let%fox attention
   let { Config.depth
       ; width
       ; layers = _
+      ; mlp_factor = _
       ; compact = _
       ; attention_layers = _
       ; vocabulary = _
@@ -602,6 +615,7 @@ let%fox features_and_peaks
       ; depth
       ; vocabulary = _
       ; layers = _
+      ; mlp_factor = _
       ; compact = _
       ; attention_layers = _
       ; fused = _
@@ -670,11 +684,10 @@ let%fox features_and_peaks
     |> (attention ~config ~narrow:true [@fox]) ?bias:project_bias ~project positions
   in
   let mlp i x =
-    let expand = slice up ~start:i ~dims:[: 4 * width; width :] in
-    let contract = slice down ~start:i ~dims:[: width; 4 * width :] in
-    let up_bias =
-      Option.map bias ~f:(fun b -> slice b.up ~start:i ~dims:[: 4 * width :])
-    in
+    let hidden = config.mlp_factor * width in
+    let expand = slice up ~start:i ~dims:[: hidden; width :] in
+    let contract = slice down ~start:i ~dims:[: width; hidden :] in
+    let up_bias = Option.map bias ~f:(fun b -> slice b.up ~start:i ~dims:[: hidden :]) in
     let down_bias =
       Option.map bias ~f:(fun b -> slice b.down ~start:i ~dims:[: width :])
     in
