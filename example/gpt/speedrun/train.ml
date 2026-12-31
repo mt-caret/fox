@@ -131,6 +131,7 @@ let run
   ~sampled_updates
   ~sampled_stages
   ~cuda
+  ~memory_fraction
   ~devices
   ~batch
   ~accumulation
@@ -148,6 +149,15 @@ let run
   if score_suffix && not validation_f32
   then invalid_arg "-score-suffix needs -validation-f32";
   if devices < 1 then invalid_arg "Expected at least one local device";
+  let memory_fraction =
+    match memory_fraction with
+    | None -> 0.84
+    | Some _ when not cuda -> invalid_arg "-memory-fraction requires -cuda"
+    | Some f ->
+      if not Float.(f > 0. && f <= 1.)
+      then invalid_arg "-memory-fraction must be in (0, 1]";
+      f
+  in
   let per_replica ~global ~flag =
     if global % devices <> 0
     then
@@ -377,7 +387,7 @@ let run
     match cuda with
     | true ->
       Openxla.Client.gpus
-        ~memory_fraction:0.84
+        ~memory_fraction
         ~preallocate:true
         ~devices:(Iarray.init devices ~f:Fn.id)
         ()
@@ -864,6 +874,11 @@ let command =
          (listed (Arg_type.create Step.Candidate_schedule.stage_of_string))
          ~doc:"STEP,CLASSES Start a stage at STEP, using a candidate count or full"
      and cuda = flag "-cuda" no_arg ~doc:" Use CUDA"
+     and memory_fraction =
+       flag
+         "-memory-fraction"
+         (optional float)
+         ~doc:"FRACTION Preallocate this share of each GPU for XLA (default 0.84)"
      and devices =
        flag "-devices" (optional_with_default 1 int) ~doc:"N Local device count"
      and batch = flag "-batch" (optional int) ~doc:"N Sequences per device and microbatch"
@@ -927,6 +942,7 @@ let command =
          ~sampled_updates
          ~sampled_stages
          ~cuda
+         ~memory_fraction
          ~devices
          ~batch
          ~accumulation

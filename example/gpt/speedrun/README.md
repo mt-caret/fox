@@ -28,6 +28,13 @@ The batch size counts 1,024-token sequences **per microbatch per device**.
 and validation counts shrink with the number of devices to keep the global
 batch and evaluation prefix fixed. Explicit counts override that adjustment.
 
+With `-cuda`, XLA preallocates 84% of each selected GPU by default.
+On a shared GPU, set `-memory-fraction 0.35` to reserve 35% instead.
+The fraction is relative to total memory on each device. Leave room for
+other processes, CUDA libraries and driver allocations. The model,
+optimizer and temporary arrays still have to fit in the smaller pool.
+Moving the sparse table to host memory with `-ngram-host` can help.
+
 For a closer comparison to the [optimization track](https://github.com/KellerJordan/modded-nanogpt/blob/4ea6b937337a4889b8cfe3f38a93d120048d8f71/records/track_3_optimization/results/20260503_normuon/e0d0185f-ccb8-426d-8265-a4e762ec69f6.txt),
 add `-shard-local -validation-f32`. With the first flag the loader takes 190
 whole updates of 524,288 targets per file, then starts the next update at the

@@ -4,6 +4,21 @@ in this transcript to compare validation loss to four decimal places.
 
   $ export XLA_FLAGS="--xla_cpu_max_isa=AVX2 --xla_cpu_enable_platform_dependent_math=false"
 
+Check the reservation before preparing data or initializing CUDA.
+Hide backtraces and remove the empty lines in the exception printer.
+
+  $ OCAMLRUNPARAM=b=0 ./train.exe -tiny -memory-fraction 0.35 2>message
+  [1]
+  $ sed '/^ *$/d' message
+  Uncaught exception:
+    (Invalid_argument "-memory-fraction requires -cuda")
+
+  $ OCAMLRUNPARAM=b=0 ./train.exe -tiny -cuda -memory-fraction nan 2>message
+  [1]
+  $ sed '/^ *$/d' message
+  Uncaught exception:
+    (Invalid_argument "-memory-fraction must be in (0, 1]")
+
 A pair of replicas reads the same batch as one, split across two devices.
 Use a context that does not divide the vocabulary so overlapping rows change
 the synthetic sequence. Compare losses after updating both optimizers.
