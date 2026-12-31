@@ -309,12 +309,13 @@ let%fox relative_nll
 
 let%fox score_model
   ~(config : (Model.Config.t[@static]))
+  ?(memory : (Value.t[@shape [ batch; time; width ]]) option)
   (params : Model.t)
   (windows : (Value.t[@shape [ batch; window ]]))
   : model:(Value.t[@shape []]) * nll:(Value.t[@shape [ batch; window - 1 ]])
   =
   let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
-  let hidden = (Model.features ~config [@fox]) params inputs in
+  let hidden = (Model.features ~config [@fox]) ?memory params inputs in
   let logits = (Model.classify ~config [@fox]) params hidden in
   let base = (relative_nll [@fox]) ~targets logits in
   let ~model, ~nll =
@@ -350,6 +351,18 @@ let%fox evaluate
   | false ->
     let ~model, ~nll:_ = (score_model ~config [@fox]) params windows in
     model
+;;
+
+let%fox evaluate_memory
+  ~(config : (Model.Config.t[@static]))
+  (params : Model.t)
+  (windows : (Value.t[@shape [ batch; window ]]))
+  (memory : (Value.t[@shape [ 1; batch; window - 1; width ]]))
+  : (Value.t[@shape []])
+  =
+  let memory = Value.reshape memory ~dims:(Iarray.subo (Value.dims memory) ~pos:1) in
+  let ~model, ~nll:_ = (score_model ~config [@fox]) ~memory params windows in
+  model
 ;;
 
 let%fox evaluate_suffix
@@ -395,6 +408,16 @@ let%expect_test "a capped row with either extreme as the target" =
   [%expect {| ((reference 0.693147) (relative 0.693147)) |}]
 ;;
 
+module Embedding = struct
+  type t =
+    { value :
+        (Value.t option
+        [@fox.spec
+          Fox.Spec.option (Fox.Spec.tensor [ Var "batch"; Var "time"; Var "width" ])])
+    }
+  [@@deriving fox]
+end
+
 module Batch = struct
   module Candidate_set = Gpt.Candidate_set
 
@@ -408,6 +431,7 @@ module Batch = struct
 
   type t =
     { windows : Value.t [@shape [ batch; window ]]
+    ; embedding : Embedding.t
     ; prediction :
         (Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Const 3 ])])
     ; log_inverse :
@@ -491,8 +515,15 @@ module Batch = struct
         in
         ~candidates:(Some candidates), ~log_inverse
     in
-    { windows = Value.of_tensor windows; candidates; log_inverse; prediction }
+    { windows = Value.of_tensor windows
+    ; candidates
+    ; log_inverse
+    ; prediction
+    ; embedding = { value = None }
+    }
   ;;
+
+  let with_embedding t embedding = { t with embedding = { value = Some embedding } }
 end
 
 let%fox accumulate
@@ -500,7 +531,7 @@ let%fox accumulate
   ~(count : (int[@static]))
   ~(carry : State.t)
   ~(input : Batch.t)
-  : carry:State.t * output:unit
+  : carry:State.t * output:Embedding.t
   =
   let post_steps =
     match config.fp8_mlp with
@@ -508,7 +539,7 @@ let%fox accumulate
     | Straight_through | Round_gradients _ ->
       Option.map carry.calibration ~f:(fun t -> t.steps)
   in
-  let%fox objective (params : Model.t)
+  let%fox objective (params : Model.t) (embedding : Embedding.t)
     : loss:(Value.t[@shape []]) * peaks:(Value.t[@shape [ layers ]])
     =
     let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) input.windows in
@@ -519,6 +550,7 @@ let%fox accumulate
     in
     let ~loss, ~peaks =
       (Model.loss_and_peaks ~config ~first_order:true [@fox])
+        ?memory:embedding.value
         ?post_steps
         ?classes
         ?log_inverse:input.log_inverse
@@ -535,8 +567,11 @@ let%fox accumulate
       (Value.of_float ~type_:Float32 0.)
       ~dims:[: Model.Config.ordinary_count config :]
   in
-  let ~value:(~loss:value, ~peaks), ~cotangent:gradient =
-    (Fox.vjp objective [@fox]) carry.params ~cotangents:(~loss:one, ~peaks:zero)
+  let ~value:(~loss:value, ~peaks), ~cotangent:(gradient, output) =
+    (Fox.vjp objective [@fox])
+      carry.params
+      input.embedding
+      ~cotangents:(~loss:one, ~peaks:zero)
   in
   let calibration =
     Option.map carry.calibration ~f:(fun t -> (Calibration.observe [@fox]) t ~peaks)
@@ -550,8 +585,7 @@ let%fox accumulate
     |> Value_tree.unflatten ~def:(Value_tree.to_def tree)
     |> Model.t_of_tree
   in
-  ( ~carry:{ carry with gradients; calibration; loss = Value.add carry.loss value }
-  , ~output:() )
+  ~carry:{ carry with gradients; calibration; loss = Value.add carry.loss value }, ~output
 ;;
 
 let%fox matrices

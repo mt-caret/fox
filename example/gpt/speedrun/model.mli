@@ -137,6 +137,7 @@ val create : config:Config.t -> seed:int -> bias:bool -> copy_head:bool -> t
 (** Hidden states after the final RMS normalization. [ids] contains Int64 token IDs. *)
 val%fox features
   :  config:(Config.t[@static])
+  -> ?memory:(Value.t[@shape [ batch; time; width ]])
   -> t
   -> (Value.t[@shape [ batch; time ]])
   -> (Value.t[@shape [ batch; time; width ]])
@@ -186,6 +187,7 @@ val%fox loss
 val%fox loss_and_peaks
   :  config:(Config.t[@static])
   -> first_order:(bool[@static])
+  -> ?memory:(Value.t[@shape [ batch; time; width ]])
   -> ?post_steps:(Value.t[@shape [ layers ]])
   -> ?classes:(Value.t[@shape [ groups; selected ]])
   -> ?log_inverse:(Value.t[@shape [ groups; selected ]])

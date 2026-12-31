@@ -97,6 +97,9 @@ end
 
 let run
   ~architecture
+  ~ngram_rows
+  ~ngram_normal
+  ~ngram_rate
   ~compact_mlps
   ~compact_factor
   ~width
@@ -294,6 +297,17 @@ let run
   Iarray.iter plan ~f:(fun stage ->
     ignore (training ~count:stage.count : Model.Config.t);
     ignore (product (product stage.count batch) (time + 1) : int));
+  (match ngram_rows with
+   | None ->
+     if Option.is_some ngram_normal || Option.is_some ngram_rate
+     then invalid_arg "-ngram-normal and -ngram-rate require -ngram-rows"
+   | Some _ ->
+     if devices <> 1 || score_suffix || not validation_f32
+     then
+       invalid_arg
+         "Sparse n-grams require one device, -validation-f32 and ordinary scoring";
+     if Option.is_some tail_window
+     then invalid_arg "-tail-window cannot average sparse n-gram rows");
   let data = if tiny then None else Some (Nano_data.load_fineweb ~shards) in
   Option.iter data ~f:(fun data ->
     if train_tokens >= Nano_data.length data ~split:`Train
@@ -355,6 +369,23 @@ let run
         ~devices:(Iarray.init devices ~f:Fn.id)
         ()
     | false -> Openxla.Client.cpus ~count:devices
+  in
+  let ngram =
+    Option.map ngram_rows ~f:(fun rows_per_channel ->
+      let ngram_rate = Option.value ngram_rate ~default:0.56 in
+      printf
+        "ngram_rows=%d ngram_width=%d normalized=%b ngram_rate=%g\n%!"
+        rows_per_channel
+        width
+        (Option.is_some ngram_normal)
+        ngram_rate;
+      Ngram.create
+        ~client
+        ~rows_per_channel
+        ~normal:ngram_normal
+        ~width
+        ~seed
+        ~peak:ngram_rate)
   in
   let summary =
     match stages with
@@ -425,11 +456,23 @@ let run
      vocabulary size. *)
   let evaluate =
     let config = if validation_f32 then { config with online_loss = false } else config in
-    match score_suffix with
-    | false ->
+    match ngram, score_suffix with
+    | Some table, _ ->
+      let run = Fox.jit ~client ~check_indices:false (Step.evaluate_memory ~config) in
+      fun ~index:_ inputs ->
+        let params, rows = inputs.:(0) in
+        let layout =
+          Value.to_tensor_exn rows
+          |> Tensor.reshape ~dims:[: 1; batch; time + 1 :]
+          |> Ngram.prepare table
+        in
+        Ngram.with_embedding layout ~f:(fun embedding ->
+          let result = run params rows embedding in
+          ~model:(mean_and_release [: result :]), ~mixture:None)
+    | None, false ->
       let run = Fox.pmap ~client ~check_indices:false (Step.evaluate ~config) in
       fun ~index:_ inputs -> ~model:(mean_and_release (run inputs)), ~mixture:None
-    | true ->
+    | None, true ->
       let run = Fox.pmap ~client ~check_indices:false (Step.evaluate_suffix ~config) in
       (* The validation windows stay fixed. Time matching and transfers as part of
          validation and store only two Float32 values per target. *)
@@ -522,21 +565,28 @@ let run
     let { Batch_schedule.count; first_microbatch; rate_scale = _ } = plan.:(index) in
     let classes = Step.Candidate_schedule.classes candidates ~step in
     Iarray.init devices ~f:(fun replica ->
-      windows ~index ~replica ~split:`Train
-      |> Value.to_tensor_exn
-      |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
-      |> Step.Batch.stack
-           ~sampling
-           ~seed
-           ~step
-           ~copy_head
-           ~mtp_schedule_steps
-           ~replica
-           ~replicas:devices
-           ~vocabulary:config.vocabulary
-           ~classes
-           ~groups:sample_groups
-           ~first_microbatch:(first_microbatch + 1))
+      let windows =
+        windows ~index ~replica ~split:`Train
+        |> Value.to_tensor_exn
+        |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
+      in
+      let layout = Option.map ngram ~f:(fun t -> Ngram.prepare t windows) in
+      let batch =
+        windows
+        |> Step.Batch.stack
+             ~sampling
+             ~seed
+             ~step
+             ~copy_head
+             ~mtp_schedule_steps
+             ~replica
+             ~replicas:devices
+             ~vocabulary:config.vocabulary
+             ~classes
+             ~groups:sample_groups
+             ~first_microbatch:(first_microbatch + 1)
+      in
+      ~batch, ~layout)
   in
   let pending = ref None in
   let state = ref state in
@@ -544,6 +594,7 @@ let run
   let previous_tokens = ref 0 in
   Exn.protect
     ~finally:(fun () ->
+      Option.iter ngram ~f:Ngram.release;
       Option.iter tail ~f:(fun t -> Option.iter t.weights ~f:Tail.release);
       Iarray.iter !state ~f:(fun s -> List.iter (State.leaves s) ~f:Fox_jit.release))
     ~f:(fun () ->
@@ -561,11 +612,29 @@ let run
           | Some (Ok batch) -> batch
           | Some (Error (exn, trace)) -> Exn.raise_with_original_backtrace exn trace
         in
-        let inputs =
-          Iarray.map2_exn !state batch ~f:(fun init inputs -> ~init, ~inputs)
+        let advance embedding =
+          let inputs =
+            Iarray.map2_exn !state batch ~f:(fun init (~batch, ~layout:_) ->
+              let inputs =
+                match embedding with
+                | None -> batch
+                | Some value -> Step.Batch.with_embedding batch value
+              in
+              ~init, ~inputs)
+          in
+          let accumulated = accumulate ~count ~fp8_active:(step <= fp8_updates) inputs in
+          state := Iarray.map accumulated ~f:(fun (~carry, ~outputs:_) -> carry);
+          let ~carry:_, ~outputs = accumulated.:(0) in
+          outputs.value
         in
-        let accumulated = accumulate ~count ~fp8_active:(step <= fp8_updates) inputs in
-        state := Iarray.map accumulated ~f:(fun (~carry, ~outputs:()) -> carry);
+        let ~batch:_, ~layout = batch.:(0) in
+        (match layout with
+         | None -> ignore (advance None : Value.t option)
+         | Some layout ->
+           let progress = Float.of_int (step - 1) /. Float.of_int schedule_steps in
+           let rate = Float.min 1. ((1. -. progress) /. 0.7) *. rate_scale in
+           Ngram.update_table layout ~step ~rate ~f:(fun embedding ->
+             Option.value_exn (advance (Some embedding))));
         (* The scan owns its uploaded inputs. Use the same host thread while it runs,
            staying within the current timing interval. Defer any preparation error until
            its step so the current update and its device checks always finish first. *)
@@ -587,6 +656,7 @@ let run
         in
         if not (Float.is_finite loss)
         then raise_s [%message "Nonfinite training loss" (step : int)];
+        if log then Option.iter ngram ~f:Ngram.wait;
         Option.iter tail ~f:(fun t -> Tail.observe t !state ~step);
         training := !training +. (now () -. before);
         if log
@@ -630,6 +700,15 @@ let command =
          "-architecture"
          (optional_with_default "default" string)
          ~doc:"NAME default, dense11, seven or mixed"
+     and ngram_rows =
+       flag "-ngram-rows" (optional int) ~doc:"N Sparse rows per n-gram order"
+     and ngram_normal =
+       flag
+         "-ngram-normal"
+         (optional string)
+         ~doc:"PATH Optional 50304-entry uint16 normalization map"
+     and ngram_rate =
+       flag "-ngram-rate" (optional float) ~doc:"LR Peak n-gram rate (default 0.56)"
      and compact_mlps =
        flag
          "-compact-mlp"
@@ -782,6 +861,9 @@ let command =
      fun () ->
        run
          ~architecture
+         ~ngram_rows
+         ~ngram_normal
+         ~ngram_rate
          ~compact_mlps
          ~compact_factor
          ~width

@@ -361,3 +361,11 @@ accumulator three times must leave the ordinary validation path intact.
   validation 9 3.0812
   averaged_suffix 9 3.0924
   averaged 9 3.0924
+
+The same synthetic rows can train a sparse table across two accumulated
+microbatches. Prefetch prepares the next row IDs while the device works.
+
+  $ train 1 4 -ngram-rows 256 -validation-f32 -prefetch
+  0 3.4657
+  5 3.1587
+  10 3.0098

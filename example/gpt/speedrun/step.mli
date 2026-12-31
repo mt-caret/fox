@@ -63,6 +63,13 @@ val%fox evaluate
   -> (Value.t[@shape [ batch; window ]])
   -> (Value.t[@shape []])
 
+val%fox evaluate_memory
+  :  config:(Model.Config.t[@static])
+  -> Model.t
+  -> (Value.t[@shape [ batch; window ]])
+  -> (Value.t[@shape [ 1; batch; window - 1; width ]])
+  -> (Value.t[@shape []])
+
 (** Compare both predictors on the same bounded Float32 logits. Only the mixture uses the
     supplied suffix frequencies. *)
 val%fox evaluate_suffix
@@ -72,8 +79,20 @@ val%fox evaluate_suffix
   -> Suffix.t
   -> model:(Value.t[@shape []]) * mixture:(Value.t[@shape []])
 
+module Embedding : sig
+  type t =
+    { value :
+        (Value.t option
+        [@fox.spec
+          Fox.Spec.option (Fox.Spec.tensor [ Var "batch"; Var "time"; Var "width" ])])
+    }
+  [@@deriving fox]
+end
+
 module Batch : sig
   type t [@@deriving fox]
+
+  val with_embedding : t -> Value.t -> t
 
   (** Prepare [count; batch; time + 1] windows for a scan. When [classes] is supplied,
       draw a separate set for each of [groups] contiguous pieces per slice and replica.
@@ -102,7 +121,7 @@ val%fox accumulate
   -> count:(int[@static])
   -> carry:State.t
   -> input:Batch.t
-  -> carry:State.t * output:unit
+  -> carry:State.t * output:Embedding.t
 
 (** Average gradients across replicas, update the projection banks and auxiliary
     parameters, then clear the accumulators. Use the optimizer passed to [State.create].
