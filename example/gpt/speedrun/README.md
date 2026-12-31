@@ -138,6 +138,14 @@ Both versions use momentum 0.95, second-moment decay 0.95, peak learning rate
 parameters. Embeddings use 0.3, output weights use 0.003125 and normalization
 gains use 0.01, all without weight decay.
 
+To tune the classifier alone, try `-longer-head-memory -head-rate 0.004`
+with `-record-rates`. Each flag works independently. The first changes
+the classifier's second-moment decay from 0.95 to its square root, doubling
+the number of updates needed to halve an old contribution. The second
+overrides its peak learning rate. The copy gate and the n-gram projection
+keep their original rates and decay. The input table follows the classifier
+while tied and uses its own optimizer after separation.
+
 ## Early multi-token prediction
 
 Pass `-mtp-schedule-steps 1122` to train each position against the next
@@ -717,9 +725,11 @@ The classifier starts with standard deviation 0.005 in a tied run.
 The embedding is 200 times the classifier, preserving its usual unit
 scale. The gradient of the shared table is the classifier gradient
 plus 200 times the lookup gradient. AdamW updates it once at the
-classifier rate. Each embedding moment is the corresponding shared
-moment divided by 200 or 40,000. Both optimizers retain this history
-and the same step counter when the tables separate.
+classifier rate. In embedding units the bias-corrected first and second
+moments are the shared estimates divided by 200 and 40,000 respectively.
+With `-longer-head-memory`, Fox also adjusts the stored second moment for
+the embedding's different bias correction. Both optimizers retain this
+history and the same step counter when the tables separate.
 
 Fox stores both views and their optimizer states, so the parameter
 count in the log includes both tables. The number of independent

@@ -118,6 +118,8 @@ let run
   ~lagged
   ~optimizer:optimizer_name
   ~record_rates
+  ~head_rate
+  ~longer_head_memory
   ~tie_steps
   ~shard_local
   ~prefetch
@@ -246,6 +248,10 @@ let run
   let local_targets = product batch time in
   let microbatch = product local_targets devices in
   let plan = Batch_schedule.create ~initial_count:count ~steps ~schedule_steps stages in
+  Option.iter head_rate ~f:(fun rate ->
+    let rate = Float32.of_float rate in
+    if not (Float32.is_finite rate && Float32.(rate > 0.s))
+    then invalid_arg "-head-rate must be finite and positive in Float32");
   if tie_steps < 0 || tie_steps > schedule_steps
   then invalid_arg "-tie-steps must fit within the training schedule";
   Option.iter tail_window ~f:(fun n ->
@@ -455,6 +461,8 @@ let run
       validation_time
       validation_batch
       first_eligible;
+  Option.iter head_rate ~f:(fun rate -> printf "head_rate=%g\n%!" rate);
+  if longer_head_memory then printf "longer_head_memory=true\n%!";
   if tie_steps > 0 then printf "tie_steps=%d\n%!" tie_steps;
   let state =
     if copy_head then printf "copy_head=true depth=%d\n%!" config.depth;
@@ -696,7 +704,14 @@ let run
         let before = now () in
         let index = step - 1 in
         let { Batch_schedule.count; first_microbatch; rate_scale } = plan.:(index) in
-        let schedule = Step.Schedule.create ~step ~steps:schedule_steps ~rate_scale in
+        let schedule =
+          Step.Schedule.create
+            ~step
+            ~steps:schedule_steps
+            ~rate_scale
+            ~longer_head_memory
+            ~head_rate
+        in
         (* Keep logging, prefetch stops and sparse updates on their usual boundaries. A
            validation pass always starts after the current update has finished. *)
         let report = step % gap = 0 || step = steps in
@@ -893,6 +908,16 @@ let command =
          "-record-rates"
          no_arg
          ~doc:" Use the NorMuon record's AdamW rates and disable auxiliary weight decay"
+     and head_rate =
+       flag
+         "-head-rate"
+         (optional float)
+         ~doc:"RATE Peak AdamW rate for the output token table"
+     and longer_head_memory =
+       flag
+         "-longer-head-memory"
+         no_arg
+         ~doc:" Double the half-life of the output table's AdamW second moment"
      and shard_local =
        flag "-shard-local" no_arg ~doc:" Skip shard tails like modded-nanoGPT"
      and prefetch =
@@ -1000,6 +1025,8 @@ let command =
          ~lagged
          ~optimizer
          ~record_rates
+         ~head_rate
+         ~longer_head_memory
          ~tie_steps
          ~shard_local
          ~prefetch

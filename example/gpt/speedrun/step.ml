@@ -10,6 +10,15 @@ module Betas = struct
 end
 
 module Adam = Fox_optim.Make_with_betas (Value) (Betas)
+
+module Head_adam =
+  Fox_optim.Make_with_betas
+    (Value)
+    (struct
+      let beta1 = Betas.beta1
+      let beta2 = Float.sqrt Betas.beta2
+    end)
+
 module Pointer_adam = Fox_optim.Make_with_betas (Copy_head) (Betas)
 module Bias_adam = Fox_optim.Make_with_betas (Model.Bias) (Betas)
 
@@ -79,17 +88,29 @@ module Schedule = struct
     { rate : Value.t [@shape []]
     ; correction1 : Value.t [@shape []]
     ; correction2 : Value.t [@shape []]
+    ; head_rate : (Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [])])
+    ; head_correction2 : (Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [])])
     }
   [@@deriving fox]
 
-  let create ~step ~steps ~rate_scale =
+  let create ~step ~steps ~rate_scale ~longer_head_memory ~head_rate =
     let progress = Float.of_int (step - 1) /. Float.of_int steps in
     let eta = Float.min 1. ((1. -. progress) /. 0.7) in
     let rate = Value.of_float ~type_:Float32 (eta *. rate_scale) in
     let ~first_moment:correction1, ~second_moment:correction2 =
       Adam.corrections ~type_:Float32 ~step ()
     in
-    { rate; correction1; correction2 }
+    let head_correction2 =
+      match longer_head_memory with
+      | false -> None
+      | true ->
+        let ~first_moment:_, ~second_moment =
+          Head_adam.corrections ~type_:Float32 ~step ()
+        in
+        Some second_moment
+    in
+    let head_rate = Option.map head_rate ~f:(Value.of_float ~type_:Float32) in
+    { rate; correction1; correction2; head_rate; head_correction2 }
   ;;
 end
 
@@ -750,6 +771,26 @@ let%fox auxiliary
       ~gradients:(get gradients)
       (~params:(get params), ~first_moment:(get first), ~second_moment:(get second))
   in
+  (* The copy head and compressed n-gram projection keep using [head_lr] below. *)
+  let update_head ~gradients =
+    let learning_rate =
+      match schedule.head_rate with
+      | None -> Value.scale schedule.rate head_lr
+      | Some peak -> Value.mul schedule.rate peak
+    in
+    let state =
+      ~params:params.head, ~first_moment:first.head, ~second_moment:second.head
+    in
+    match schedule.head_correction2 with
+    | None -> step ~learning_rate ~corrections ~gradients state
+    | Some second_moment ->
+      let corrections = ~first_moment:schedule.correction1, ~second_moment in
+      (Head_adam.adamw ~weight_decay ~eps:1e-10 () [@fox])
+        ~learning_rate
+        ~corrections
+        ~gradients
+        state
+  in
   let ~embedding, ~em, ~ev, ~head, ~hm, ~hv =
     match tied with
     | false ->
@@ -757,7 +798,7 @@ let%fox auxiliary
         update ~peak:embedding_lr (fun t -> t.embedding)
       in
       let ~params:head, ~first_moment:hm, ~second_moment:hv =
-        update ~peak:head_lr (fun t -> t.head)
+        update_head ~gradients:gradients.head
       in
       ~embedding, ~em, ~ev, ~head, ~hm, ~hv
     | true ->
@@ -765,15 +806,23 @@ let%fox auxiliary
          embedding units so a later independent update inherits this history. *)
       let factor = embedding_scale in
       let ~params:head, ~first_moment:hm, ~second_moment:hv =
-        step
-          ~learning_rate:(Value.scale schedule.rate head_lr)
-          ~corrections
+        update_head
           ~gradients:(Value.add gradients.head (Value.scale gradients.embedding factor))
-          (~params:params.head, ~first_moment:first.head, ~second_moment:second.head)
+      in
+      let ev =
+        let units = 1. /. (factor *. factor) in
+        match schedule.head_correction2 with
+        | None -> Value.scale hv units
+        | Some correction ->
+          (* Corrections are reciprocals of 1 - beta^step. Preserve the debiased estimate
+             in input units when switching back to the ordinary decay. *)
+          let ratio = Value.div correction schedule.correction2 in
+          let scale = Value.scale ratio units in
+          Value.mul hv (Value.broadcast scale ~dims:(Value.dims hv))
       in
       ( ~embedding:(Value.scale head factor)
       , ~em:(Value.scale hm (1. /. factor))
-      , ~ev:(Value.scale hv (1. /. (factor *. factor)))
+      , ~ev
       , ~head
       , ~hm
       , ~hv )
@@ -850,10 +899,13 @@ let%expect_test "combine gradients before Adam and transfer both moments when un
   in
   let initial = pair ~embedding:200.s ~head:1.s in
   let zero = pair ~embedding:0.s ~head:0.s in
-  let update ~step ~tied =
-    let schedule = Schedule.create ~step ~steps:10 ~rate_scale:1. in
+  let apply ~head_rate ~longer_head_memory ~step ~tied =
+    let schedule =
+      Schedule.create ~step ~steps:10 ~rate_scale:1. ~longer_head_memory ~head_rate
+    in
     Fox.jit ~result:`Host (auxiliary ~record_rates:true ~tied) ~schedule
   in
+  let update = apply ~head_rate:None ~longer_head_memory:false in
   let ~params, ~first, ~second =
     update
       ~tied:true
@@ -894,7 +946,34 @@ let%expect_test "combine gradients before Adam and transfer both moments when un
     update ~tied:false ~step:2 ~params ~first ~second ~gradients:zero
   in
   display params;
-  [%expect {| ((embedding 199.18) (head 0.99489)) |}]
+  [%expect {| ((embedding 199.18) (head 0.99489)) |}];
+  let update = apply ~head_rate:(Some 0.004) ~longer_head_memory:true in
+  let ~params, ~first, ~second =
+    update
+      ~tied:true
+      ~step:1
+      ~params:initial
+      ~first:zero
+      ~second:zero
+      ~gradients:(pair ~embedding:1.s ~head:(-100.s))
+  in
+  display params;
+  display second;
+  [%expect
+    {|
+    ((embedding 199.2) (head 0.996))
+    ((embedding 0.0125) (head 253.21))
+    |}];
+  let ~params, ~first:_, ~second =
+    update ~tied:false ~step:2 ~params ~first ~second ~gradients:zero
+  in
+  display params;
+  display second;
+  [%expect
+    {|
+    ((embedding 199.01) (head 0.99347))
+    ((embedding 0.011875) (head 246.79))
+    |}]
 ;;
 
 let%fox finish

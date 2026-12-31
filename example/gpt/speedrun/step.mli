@@ -30,8 +30,17 @@ module Schedule : sig
   type t [@@deriving fox]
 
   (** Keep the full rate for 30% of the run, then decay linearly. [step] starts at 1.
-      Multiply the resulting rate by [rate_scale]. *)
-  val create : step:int -> steps:int -> rate_scale:float -> t
+      Multiply the resulting rate by [rate_scale]. [longer_head_memory] doubles the
+      half-life of the classifier's second moment. Keep this choice fixed throughout
+      training. [head_rate] overrides the output token table's peak rate. The copy gate,
+      n-gram projection and independent input embedding keep their own rates. *)
+  val create
+    :  step:int
+    -> steps:int
+    -> rate_scale:float
+    -> longer_head_memory:bool
+    -> head_rate:float option
+    -> t
 end
 
 (** Both NorMuon variants use the same rates. Choose the matrix orthogonalization
