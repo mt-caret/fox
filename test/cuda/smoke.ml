@@ -243,6 +243,7 @@ let check_extrema client =
 let () =
   let client = Openxla.Client.gpu ~memory_fraction:0.1 () in
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
+  let before = Device.bytes client in
   Device.run client;
   Attention.run client;
   Gelu.run client;
@@ -308,19 +309,12 @@ let () =
   in
   let squares = Tensor.of_list2_exn Float [ [ 1.; 4.; 9. ]; [ 4.; 0.; 1. ] ] in
   check (square x) ~expected:squares;
-  (* All three executables are warm. Reusing them should release the device buffers on
-     every call, even though all the host results are still reachable. *)
-  let baseline = Openxla.Client.bytes_in_use client in
+  (* The last warm-up download may itself still hold a device buffer. Check both warm-up
+     and the cached calls against the same idle client, with results live. *)
+  Device.check_released client ~before;
   let results = List.init 32 ~f:(fun _ -> predict (x, w), gradient x, square x) in
-  (match baseline, Openxla.Client.bytes_in_use client with
-   | Some before, Some after ->
-     if Int64.(after > before)
-     then raise_s [%message "Live CUDA memory grew" (before : int64) (after : int64)];
-     printf
-       "Live CUDA bytes after 96 cached JIT calls: %Ld (initially %Ld)\n%!"
-       after
-       before
-   | _ -> ());
+  Device.check_released client ~before;
+  print_s [%message "96 cached host calls returned to baseline" ~bytes:(before : int)];
   let (_, flags), _, squared = List.last_exn results in
   check squared ~expected:squares;
   check x ~expected:(Tensor.of_list2_exn Float [ [ 1.; 2.; 3. ]; [ 2.; 0.; -1. ] ]);

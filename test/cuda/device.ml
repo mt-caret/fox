@@ -8,6 +8,23 @@ let bytes client =
   | None -> failwith "The CUDA allocator did not report live memory"
 ;;
 
+(* A download can signal completion while a PJRT callback still owns the source. Only wait
+   at teardown. The live-buffer checks in the training loop stay immediate. *)
+let check_released client ~before =
+  let rec loop ~remaining =
+    let live = bytes client in
+    if live <> before
+    then (
+      if remaining = 0
+      then
+        raise_s
+          [%message "CUDA buffers still live after teardown" (before : int) (live : int)];
+      ignore (Core_unix.nanosleep 0.001 : float);
+      loop ~remaining:(remaining - 1))
+  in
+  loop ~remaining:1000
+;;
+
 let default_results client ~before =
   let transfers = Transfers.create () in
   (* Each result occupies 1 MiB. The cumulative output exceeds the CUDA pool. Keep a few
@@ -104,7 +121,7 @@ let donation ~dispatch client =
     |> Value.of_typed_tensor
     |> Fox_jit.device_put ~client ~transfers
   in
-  let before = Openxla.Client.bytes_in_use client in
+  let before = bytes client in
   let delta = put 0.125 in
   let step =
     Staged.unstage
@@ -138,18 +155,7 @@ let donation ~dispatch client =
     [%test_eq: float] x 1.);
   List.iter history ~f:check_donated;
   List.iter [ !weights; delta ] ~f:Fox_jit.release;
-  (* The final download can signal completion while its callback still owns the source
-     allocation. Allow that callback to finish before checking teardown. The checks inside
-     the training loop above must still pass immediately. *)
-  let rec wait_for_release ~remaining =
-    let live = Openxla.Client.bytes_in_use client in
-    if remaining = 0 || Option.equal Int64.equal live before
-    then live
-    else (
-      ignore (Core_unix.nanosleep 0.001 : float);
-      wait_for_release ~remaining:(remaining - 1))
-  in
-  [%test_eq: int64 option] (wait_for_release ~remaining:1000) before;
+  check_released client ~before;
   print_s
     [%message
       "128 CUDA weight updates" (baseline : int64 option) (transfers : Transfers.t)]
