@@ -348,6 +348,59 @@ let training_expr config =
     (Fox.grad objective [@fox]) params)
 ;;
 
+let%expect_test "only narrow layers restrict their attention in both passes" =
+  let config =
+    Model.Config.mixed { config with width = 32; depth = 16; bf16 = true; fused = true }
+  in
+  let show narrow_window =
+    let layers =
+      List.filter_map
+        (training_expr { config with narrow_window }).equations
+        ~f:(fun { var; op } ->
+          match op with
+          | Fused_attention { qkv = _; seed = _; rate = _; window; pass } ->
+            let depth = Iarray.last_exn (Expr.Var.dims var) in
+            let direction =
+              match pass with
+              | `Forward -> "forward"
+              | `Backward _ -> "backward"
+              | `Tangent _ -> "tangent"
+            in
+            Some [%sexp (direction : string), (depth : int), (window : int option)]
+          | _ -> None)
+    in
+    print_s [%sexp (layers : Sexp.t list)]
+  in
+  show None;
+  [%expect
+    {|
+    ((forward 8 ()) (forward 8 ()) (forward 8 ()) (forward 16 ()) (forward 8 ())
+     (forward 8 ()) (forward 16 ()) (backward 16 ()) (backward 8 ())
+     (backward 8 ()) (backward 16 ()) (backward 8 ()) (backward 8 ())
+     (backward 8 ()))
+    |}];
+  show (Some 3);
+  [%expect
+    {|
+    ((forward 8 (3)) (forward 8 (3)) (forward 8 (3)) (forward 16 ())
+     (forward 8 (3)) (forward 8 (3)) (forward 16 ()) (backward 16 ())
+     (backward 8 (3)) (backward 8 (3)) (backward 16 ()) (backward 8 (3))
+     (backward 8 (3)) (backward 8 (3)))
+    |}]
+;;
+
+let%expect_test "a narrow window must be positive and affect at least one layer" =
+  let open Expect_test_helpers_core in
+  let check (config : Model.Config.t) window =
+    require_does_raise (fun () ->
+      training_expr { config with narrow_window = Some window })
+  in
+  check (Model.Config.mixed config) 0;
+  [%expect {| (Invalid_argument "Expected a positive narrow attention window") |}];
+  check config 3;
+  [%expect {| (Invalid_argument "A narrow window requires narrow attention layers") |}]
+;;
+
 let%expect_test "round wide and narrow attention projections independently" =
   let show ~qkv ~project =
     let config =

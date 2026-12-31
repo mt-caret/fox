@@ -29,6 +29,9 @@ module Config : sig
     ; layers : int
     ; compact : compact option
     ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
+    ; narrow_window : int option
+    (** Maximum number of visible keys including the current key in each narrow attention
+        layer. Wide layers always use the full causal prefix. *)
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool

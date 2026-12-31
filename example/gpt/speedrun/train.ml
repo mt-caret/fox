@@ -97,6 +97,7 @@ end
 
 let run
   ~architecture
+  ~narrow_window
   ~ngram_rows
   ~ngram_normal
   ~ngram_rate
@@ -186,6 +187,7 @@ let run
     | "mixed" -> Model.Config.mixed base
     | _ -> invalid_arg "Expected default, dense11, seven or mixed"
   in
+  let config = { config with narrow_window } in
   let config =
     match compact_mlps, compact_factor with
     | [], None -> config
@@ -441,6 +443,8 @@ let run
       parameters
       width
       (width / config.depth);
+    Option.iter config.narrow_window ~f:(fun window ->
+      printf "narrow_window=%d\n%!" window);
     Option.iter config.compact ~f:(fun { positions; factor } ->
       printf
         "compact_mlps=%s hidden=%d\n%!"
@@ -705,6 +709,12 @@ let command =
          "-architecture"
          (optional_with_default "default" string)
          ~doc:"NAME default, dense11, seven or mixed"
+     and narrow_window =
+       flag
+         "-narrow-window"
+         (optional int)
+         ~doc:
+           "N Attend to the last N keys including the current one in mixed narrow layers"
      and ngram_rows =
        flag "-ngram-rows" (optional int) ~doc:"N Sparse rows per n-gram order"
      and ngram_normal =
@@ -871,6 +881,7 @@ let command =
      fun () ->
        run
          ~architecture
+         ~narrow_window
          ~ngram_rows
          ~ngram_normal
          ~ngram_rate

@@ -426,6 +426,15 @@ where Q, K and V share a head dimension. ANVIL2 retains 128-dimensional
 values in blocks 0, 2 and 5. Fox stores each geometry in its own bank and
 keeps the output projections in their optimizer orientation.
 
+Add `-narrow-window 256` to `-architecture mixed` to keep at most 256 keys
+in those five narrow layers. Each query at position i can see keys from
+max(0, i − 255) through i. Blocks 3 and 9 and the optional copy head keep
+the full causal prefix. This follows the
+[short and long layer schedule](https://github.com/KellerJordan/modded-nanogpt/blob/6a5a4e7d9dc7f7ebe410bd80618e86e4e6ccd3dc/track_1_short/model/gpt.py#L37-L50)
+in modded-nanoGPT. Training and validation use the same mask, including
+in the CPU implementation. Omitting the flag keeps full causal attention
+in every layer.
+
 ## Reusing earlier tokens
 
 Add `-copy-head` to give the decoder two ways to predict the next token.

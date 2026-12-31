@@ -216,6 +216,16 @@ Narrow attention in five of the blocks, keeping the same feed-forward widths.
   5 3.1604
   10 3.0112
 
+Keep the full causal prefix in two layers. Train and evaluate with only
+the three most recent keys in the other five attention layers.
+
+  $ train 1 4 -architecture mixed -narrow-window 3
+  0 3.4657
+  5 3.1603
+  10 3.0111
+  $ grep '^narrow_window=' training.log
+  narrow_window=3
+
 A 24-wide tiny decoder has three heads, including in its narrow blocks.
 The hidden projection in each feed-forward sublayer is 96-wide.
 

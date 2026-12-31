@@ -22,6 +22,7 @@ module Config = struct
     ; layers : int
     ; compact : compact option
     ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
+    ; narrow_window : int option
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool
@@ -40,6 +41,7 @@ module Config = struct
     ; layers = 12
     ; compact = None
     ; attention_layers = `All
+    ; narrow_window = None
     ; fused = true
     ; bf16 = true
     ; online_loss = true
@@ -58,6 +60,7 @@ module Config = struct
     ; layers = 2
     ; compact = None
     ; attention_layers = `All
+    ; narrow_window = None
     ; fused = false
     ; bf16 = false
     ; online_loss = false
@@ -128,6 +131,7 @@ module Config = struct
      ; layers
      ; compact
      ; attention_layers
+     ; narrow_window
      ; fused
      ; bf16
      ; online_loss
@@ -151,6 +155,10 @@ module Config = struct
             || List.exists [ fp8_head; fp8_qkv; fp8_project; fp8_mlp ] ~f:enabled)
            && not bf16)
     then raise_s [%message "Invalid speedrun architecture" (t : t)];
+    Option.iter narrow_window ~f:(fun window ->
+      if window < 1 then invalid_arg "Expected a positive narrow attention window";
+      if narrow_count t = 0
+      then invalid_arg "A narrow window requires narrow attention layers");
     Option.iter compact ~f:(fun { positions; factor } ->
       if Iarray.is_empty positions || factor < 1 || factor >= 4
       then raise_s [%message "Expected compact layers and a factor of 1, 2 or 3" (t : t)];
@@ -269,6 +277,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
       ; layers
       ; compact
       ; attention_layers = _
+      ; narrow_window = _
       ; fused = _
       ; bf16 = _
       ; online_loss = _
@@ -479,6 +488,7 @@ let%fox attention
       ; layers = _
       ; compact = _
       ; attention_layers = _
+      ; narrow_window
       ; vocabulary = _
       ; fused
       ; bf16
@@ -499,6 +509,7 @@ let%fox attention
   let dims = Value.dims qkv in
   let batch = dims.:(0) in
   let time = dims.:(1) in
+  let window = if narrow then narrow_window else None in
   let query_scale = scale *. Float.sqrt (Float.of_int depth) in
   let eps = 0x1p-23 in
   let round = round_activation ~bf16 [@fox] in
@@ -534,10 +545,16 @@ let%fox attention
           in
           Value.concat [ pack query; pack key; pack value ] ~dim:2)
       in
-      (Fox_nn.fused_causal_attention ~dropout:0. [@fox]) packed
+      (match window with
+       | None -> (Fox_nn.fused_causal_attention ~dropout:0. [@fox]) packed
+       | Some window -> (Fox_nn.fused_sliding_attention ~window ~dropout:0. [@fox]) packed)
     | false ->
       let ~query, ~key, ~value = unpack () in
-      (Fox_nn.scaled_dot_product_attention ~causal:true ~precision:`Highest () [@fox])
+      (Fox_nn.scaled_dot_product_attention
+         ~causal:true
+         ?window
+         ~precision:`Highest
+         () [@fox])
         ~query
         ~key
         ~value:(Value.cast value Float32)
@@ -600,6 +617,7 @@ let%fox features_and_peaks
       ; layers = _
       ; compact = _
       ; attention_layers = _
+      ; narrow_window = _
       ; fused = _
       ; bf16
       ; online_loss = _
