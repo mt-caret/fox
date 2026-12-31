@@ -162,6 +162,7 @@ let donation ~dispatch client =
 ;;
 
 let train_embeddings client =
+  let before = bytes client in
   let transfers = Transfers.create () in
   let f (table, indices) =
     let ~value:loss, ~gradient =
@@ -199,7 +200,8 @@ let train_embeddings client =
     Tensor.allclose
       (Value.to_tensor_exn final)
       (Tensor.of_list2_exn Float32 [ [ 0.5s ]; [ 1.0s ]; [ 2.5s ] ]));
-  List.iter [ l1; l2; final ] ~f:Fox_jit.release
+  List.iter [ l1; l2; final ] ~f:Fox_jit.release;
+  check_released client ~before
 ;;
 
 let run client =
