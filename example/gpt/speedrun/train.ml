@@ -118,6 +118,7 @@ let run
   ~validation_f32
   ~sampling
   ~score_suffix
+  ~score_overlap
   ~tail_window
   ~sampled_classes
   ~sampled_updates
@@ -195,6 +196,8 @@ let run
       if tiny then 2 else per_replica ~global:8 ~flag:"-accumulation")
   in
   let time = choose context ~small:8 ~reference:1024 in
+  if score_overlap && ((not validation_f32) || time % 2 <> 0)
+  then invalid_arg "-score-overlap needs -validation-f32 and an even context";
   let steps = choose steps ~small:10 ~reference:3250 in
   let schedule_steps = Option.value schedule_steps ~default:steps in
   let sampling : Gpt.Candidate_set.sampling =
@@ -421,37 +424,78 @@ let run
      vocabulary size. *)
   let evaluate =
     let config = if validation_f32 then { config with online_loss = false } else config in
-    match score_suffix with
+    match score_suffix || score_overlap with
     | false ->
       let run = Fox.pmap ~client ~check_indices:false (Step.evaluate ~config) in
-      fun ~index:_ inputs -> ~model:(mean_and_release (run inputs)), ~mixture:None
+      fun ~index:_ inputs ->
+        ~model:(mean_and_release (run inputs)), ~mixture:None, ~overlap:None
     | true ->
-      let run = Fox.pmap ~client ~check_indices:false (Step.evaluate_suffix ~config) in
-      (* The validation windows stay fixed. Time matching and transfers as part of
-         validation and store only two Float32 values per target. *)
+      let run =
+        Fox.pmap
+          ~client
+          ~result:`Host
+          ~check_indices:false
+          (Step.evaluate_details ~config ~overlap:score_overlap)
+      in
+      (* Both the suffix and the shifted windows depend only on the token stream. Process
+         the replicas in stream order, including the last row of each batch. *)
       let cache = Int.Table.create () in
+      let previous = ref None in
+      let prepare ~index inputs =
+        if index = 0 then previous := None;
+        Iarray.map inputs ~f:(fun (_, rows) ->
+          let windows = Value.to_typed_tensor_exn Int64 rows in
+          let suffix =
+            Option.some_if_thunk score_suffix (fun () -> Suffix.prepare windows)
+          in
+          let shifted =
+            Option.some_if_thunk score_overlap (fun () ->
+              let rows = Overlap.shift ~previous:!previous windows in
+              previous := Some windows;
+              Value.of_typed_tensor rows)
+          in
+          ~suffix, ~shifted)
+      in
       fun ~index inputs ->
-        let history =
-          Hashtbl.find_or_add cache index ~default:(fun () ->
-            Iarray.map inputs ~f:(fun (_, rows) ->
-              Suffix.prepare (Value.to_typed_tensor_exn Int64 rows)))
+        let cached =
+          Hashtbl.find_or_add cache index ~default:(fun () -> prepare ~index inputs)
         in
-        let values =
-          run (Iarray.mapi inputs ~f:(fun i (params, rows) -> params, rows, history.:(i)))
+        let ordinary =
+          run
+            (Iarray.mapi inputs ~f:(fun i (params, rows) ->
+               let ~suffix, ~shifted:_ = cached.:(i) in
+               params, rows, suffix))
         in
-        Exn.protect
-          ~finally:(fun () ->
-            Iarray.iter values ~f:(fun (~model, ~mixture) ->
-              Fox_jit.release model;
-              Fox_jit.release mixture))
-          ~f:(fun () ->
-            let mean f =
-              Iarray.fold values ~init:0. ~f:(fun sum v ->
-                sum +. Value.to_float_exn (f v))
-              /. Float.of_int devices
+        let mean f =
+          Iarray.foldi ordinary ~init:0. ~f:(fun replica sum v -> sum +. f replica v)
+          /. Float.of_int devices
+        in
+        let model =
+          mean (fun _ (~model, ~mixture:_, ~halves:_) -> Value.to_float_exn model)
+        in
+        let mixture =
+          Option.some_if_thunk score_suffix (fun () ->
+            mean (fun _ (~model:_, ~mixture, ~halves:_) ->
+              Value.to_float_exn (Option.value_exn mixture)))
+        in
+        let overlap =
+          Option.some_if_thunk score_overlap (fun () ->
+            let shifted =
+              run
+                (Iarray.mapi inputs ~f:(fun i (params, _) ->
+                   let ~suffix:_, ~shifted = cached.:(i) in
+                   params, Option.value_exn shifted, None))
             in
-            ( ~model:(mean (fun (~model, ~mixture:_) -> model))
-            , ~mixture:(Some (mean (fun (~model:_, ~mixture) -> mixture))) ))
+            let scores (~model:_, ~mixture:_, ~halves) =
+              Value.to_typed_tensor_exn Float32 (Option.value_exn halves)
+            in
+            mean (fun i values ->
+              Overlap.mean
+                ~first:(index = 0 && i = 0)
+                ~ordinary:(scores values)
+                ~shifted:(scores shifted.:(i))))
+        in
+        ~model, ~mixture, ~overlap
   in
   (* Each scan caches all the candidate shapes for one accumulation count and one
      projection precision. Reusing a count in a later stage reuses the scan. *)
@@ -484,15 +528,27 @@ let run
   let validate params ~step ~averaged =
     let total = ref 0. in
     let blended = ref 0. in
+    let strided = ref 0. in
     for i = 0 to validation - 1 do
       let inputs =
         Iarray.mapi params ~f:(fun replica params ->
           params, windows ~index:i ~replica ~split:`Validation)
       in
-      let ~model, ~mixture = evaluate ~index:i inputs in
+      let ~model, ~mixture, ~overlap = evaluate ~index:i inputs in
       total := !total +. model;
-      Option.iter mixture ~f:(fun m -> blended := !blended +. m)
+      Option.iter mixture ~f:(fun m -> blended := !blended +. m);
+      Option.iter overlap ~f:(fun m -> strided := !strided +. m)
     done;
+    if score_overlap
+    then (
+      let loss = !strided /. Float.of_int validation in
+      if not (Float.is_finite loss)
+      then raise_s [%message "Nonfinite overlap score" (step : int)];
+      printf
+        "%soverlap step=%d val=%.8f\n%!"
+        (if averaged then "averaged_" else "")
+        step
+        loss);
     if score_suffix
     then (
       let loss = !blended /. Float.of_int validation in
@@ -683,6 +739,8 @@ let command =
          ~doc:" Use the NorMuon record's AdamW rates and disable auxiliary weight decay"
      and shard_local =
        flag "-shard-local" no_arg ~doc:" Skip shard tails like modded-nanoGPT"
+     and score_overlap =
+       flag "-score-overlap" no_arg ~doc:" Also evaluate at half-window stride"
      and score_suffix =
        flag
          "-score-suffix"
@@ -766,6 +824,7 @@ let command =
          ~validation_f32
          ~sampling
          ~score_suffix
+         ~score_overlap
          ~tail_window
          ~sampled_classes
          ~sampled_updates

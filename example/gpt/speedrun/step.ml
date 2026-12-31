@@ -352,16 +352,30 @@ let%fox evaluate
     model
 ;;
 
-let%fox evaluate_suffix
+let%fox evaluate_details
   ~(config : (Model.Config.t[@static]))
+  ~(overlap : (bool[@static]))
   (params : Model.t)
   (windows : (Value.t[@shape [ batch; window ]]))
-  (suffix : Suffix.t)
-  : model:(Value.t[@shape []]) * mixture:(Value.t[@shape []])
+  (suffix : (Suffix.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Suffix))]))
+  : model:(Value.t[@shape []])
+    * mixture:(Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [])])
+    * halves:(Value.t option
+             [@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Var "batch"; Const 2 ])])
   =
   let ~model, ~nll = (score_model ~config [@fox]) params windows in
-  let mixture = (Suffix.mix [@fox]) suffix nll |> Value.mean in
-  ~model, ~mixture
+  let mixture =
+    Option.map suffix ~f:(fun history -> (Suffix.mix [@fox]) history nll |> Value.mean)
+  in
+  let halves =
+    match overlap with
+    | false -> None
+    | true ->
+      let shape = Value.dims nll in
+      let rows = Value.reshape nll ~dims:[: shape.:(0); 2; shape.:(1) / 2 :] in
+      Some (Value.mean ~dims:(`Just [ 2 ]) rows)
+  in
+  ~model, ~mixture, ~halves
 ;;
 
 let%expect_test "a capped row with either extreme as the target" =

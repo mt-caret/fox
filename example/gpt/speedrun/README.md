@@ -472,6 +472,37 @@ That model routes tokens to one of eight 1,024-unit experts at residual
 width 768. Here a single dense MLP tests the cost of reducing active width
 without introducing routing.
 
+## Score overlapping validation rows
+
+Use `-validation-f32 -score-overlap` with an even context to print a
+second loss named `overlap`. The ordinary `validation` score stays in
+the log. Both use the same trained model, the full vocabulary and every
+target in the same held-out prefix. Training and its timer are unchanged.
+Elapsed time includes a second validation pass and its input preparation.
+
+With 1,024 inputs per row, the ordinary evaluation starts over at
+positions 1,024, 2,048 and so on. For the overlap score, keep the first
+row in full. Then slide forward by 512 tokens and score only the latter
+half of each window. This gives the first predictions after each row
+boundary more history. Each target contributes exactly once, even across
+batches and replicas. For example, with four inputs the first three
+windows contribute the following one-based targets.
+
+| Input positions | Scored target positions |
+|---|---|
+| 0–3 | 1–4 |
+| 2–5 | 5–6 |
+| 4–7 | 7–8 |
+
+As in the ordinary evaluation, the model can attend across document
+markers. The optional suffix predictor still uses the original rows
+and reports a separate score. With late weight averaging the additional
+line is `averaged_overlap`.
+
+This is [strided evaluation](https://huggingface.co/docs/transformers/en/perplexity).
+Compare models at the same stride. A lower score from added context can
+come entirely from the evaluation protocol.
+
 ## Score a document-local predictor
 
 With `-validation-f32 -score-suffix`, validation also prints `suffix` lines.

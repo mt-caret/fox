@@ -63,14 +63,19 @@ val%fox evaluate
   -> (Value.t[@shape [ batch; window ]])
   -> (Value.t[@shape []])
 
-(** Compare both predictors on the same bounded Float32 logits. Only the mixture uses the
-    supplied suffix frequencies. *)
-val%fox evaluate_suffix
+(** Compare predictors on the same Float32 logits. With [overlap], report the mean
+    negative log probability of each half row separately. Only the mixture uses suffix
+    frequencies. *)
+val%fox evaluate_details
   :  config:(Model.Config.t[@static])
+  -> overlap:(bool[@static])
   -> Model.t
   -> (Value.t[@shape [ batch; window ]])
-  -> Suffix.t
-  -> model:(Value.t[@shape []]) * mixture:(Value.t[@shape []])
+  -> (Suffix.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Suffix))])
+  -> model:(Value.t[@shape []])
+     * mixture:(Value.t option[@fox.spec Fox.Spec.option (Fox.Spec.tensor [])])
+     * halves:(Value.t option
+              [@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Var "batch"; Const 2 ])])
 
 module Batch : sig
   type t [@@deriving fox]
