@@ -17,7 +17,7 @@ let reusable (expr : _ Expr.t) =
   List.iter expr.equations ~f:(fun { var; op } ->
     List.iter (Op.to_list op) ~f:count;
     match op with
-    | Fused_attention { qkv = _; seed = _; rate = _; pass = `Backward _ } ->
+    | Fused_attention { qkv = _; seed = _; rate = _; window = _; pass = `Backward _ } ->
       Hash_set.add gradients var
     | _ -> ());
   Nonempty_list.iter expr.return_vals ~f:count;
@@ -151,6 +151,7 @@ let%expect_test "only the private attention gradient can be reused" =
               x
               ~seed:(Value.of_i64 #0L)
               ~rate:0.
+              ~window:None
               ~pass:(`Backward dy)
         in
         let table n =

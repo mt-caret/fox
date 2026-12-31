@@ -668,7 +668,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/43379a3ca06ea461a5a8bab6bdb0b0cfc320aaf1)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/96e1f958a08a6014158b87811c2cbfa0e18ec71f)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
 the pin, reinstall the locked bindings, rebuild the runtime and check that
@@ -713,6 +713,12 @@ on the host even when the JIT targets CUDA. Use ``~result:`Host`` to request hos
 results directly. To track copies, create a counter with `Fox_jit.Transfers.create ()`
 and pass it as `~transfers`.
 
+For repeated reads, allocate a host tensor once with
+`let dst = Tensor.zeros_of_shape (Value.shape result)`. Each call to
+`Fox_jit.blit_to_tensor result ~dst` waits for the result and fills that storage.
+The shape and element type must match. Slices share the underlying storage, so
+keep all aliases idle during the copy.
+
 Dispatch waits for completion by default. With ``Fox.jit ~dispatch:`Async``
 you can pass a pending result directly to the next call. Reading it on
 the host or calling `Fox_jit.block_until_ready` waits and reports any
@@ -743,7 +749,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/43379a3ca06ea461a5a8bab6bdb0b0cfc320aaf1/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/96e1f958a08a6014158b87811c2cbfa0e18ec71f/docs/building.md#cuda)
 at the pinned revision. The CPU helper above builds only the adapter. To use
 the adapter and plugin from a CUDA Dune build, set both paths from the Fox
 root. Here `ox` points to the separate ocaml-openxla checkout and `cuda_work`

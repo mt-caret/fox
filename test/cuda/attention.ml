@@ -3,7 +3,9 @@ open! Fox_core
 
 (* Compare the packed operation with a Float32 calculation. The two paths round
    intermediate scores and probabilities differently and use different GEMMs. *)
-let%fox reference (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
+let%fox reference
+  ~(window : (int option[@static]))
+  (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
   : (Value.t[@shape [ batch; time; heads; depth ]])
   =
   let dims = Value.dims qkv in
@@ -13,7 +15,7 @@ let%fox reference (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
     |> Value.permute ~axes:[: 0; 2; 1; 3 :]
     |> fun x -> Value.cast x Float32
   in
-  (Fox_nn.scaled_dot_product_attention ~causal:true ~precision:`Highest () [@fox])
+  (Fox_nn.scaled_dot_product_attention ~causal:true ?window ~precision:`Highest () [@fox])
     ~query:(split 0)
     ~key:(split 1)
     ~value:(split 2)
@@ -23,6 +25,7 @@ let%fox reference (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
 
 let%fox step
   ~(dropout : (float[@static]))
+  ~(window : (int option[@static]))
   ~(checkpoint : (bool[@static]))
   ~(key : (Value.t[@shape []]))
   ~(qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
@@ -33,7 +36,9 @@ let%fox step
   let%fox apply (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
     : (Value.t[@shape [ batch; time; heads; depth ]])
     =
-    (Fox_nn.fused_causal_attention ~dropout [@fox]) ~key qkv
+    match window with
+    | None -> (Fox_nn.fused_causal_attention ~dropout [@fox]) ~key qkv
+    | Some window -> (Fox_nn.fused_sliding_attention ~window ~dropout [@fox]) ~key qkv
   in
   match checkpoint with
   | true -> (Fox.vjp (Fox.remat apply) [@fox]) qkv ~cotangents
@@ -70,15 +75,22 @@ let run client =
   let random seed ~dims = Fox_random.normal ~type_:Bfloat16 ~dims (Fox_random.key seed) in
   let qkv = random 42 ~dims:[: 2; 128; 3; 2; 64 :] in
   let cotangents = random 43 ~dims:[: 2; 128; 2; 64 :] in
-  let run ~dropout ~checkpoint =
-    let f = Fox.jit ~client ~result:`Host (step ~dropout ~checkpoint) in
-    fun key -> f ~key:(Fox_random.device_key (Fox_random.key key)) ~qkv ~cotangents
+  let run ~window ~dropout ~checkpoint =
+    let f = Fox.jit ~client ~result:`Host (step ~dropout ~window ~checkpoint) in
+    fun seed -> f ~key:(Fox_random.device_key (Fox_random.key seed)) ~qkv ~cotangents
   in
-  let expected = Fox.jit ~client ~result:`Host (Fox.vjp reference) qkv ~cotangents in
-  compare ~expected ~actual:(run ~dropout:0. ~checkpoint:false 0);
+  List.iter [ None; Some 17; Some 128; Some 256 ] ~f:(fun window ->
+    let expected =
+      Fox.jit ~client ~result:`Host (Fox.vjp (reference ~window)) qkv ~cotangents
+    in
+    compare ~expected ~actual:(run ~window ~dropout:0. ~checkpoint:false 0));
+  let window = Some 17 in
+  compare
+    ~expected:(run ~window ~dropout:0.2 ~checkpoint:false 7)
+    ~actual:(run ~window ~dropout:0.2 ~checkpoint:true 7);
   let dropout = 0.2 in
-  let ordinary = run ~dropout ~checkpoint:false in
-  let replay = run ~dropout ~checkpoint:true in
+  let ordinary = run ~window:None ~dropout ~checkpoint:false in
+  let replay = run ~window:None ~dropout ~checkpoint:true in
   let expected = ordinary 1 in
   compare ~expected ~actual:(replay 1);
   let ~value:first, ~cotangent:_ = expected in
@@ -90,8 +102,8 @@ let run client =
     Fox.cond
       ~client
       ~result:`Host
-      ~on_true:(step ~dropout ~checkpoint:false)
-      ~on_false:(step ~dropout:0. ~checkpoint:false)
+      ~on_true:(step ~dropout ~window:None ~checkpoint:false)
+      ~on_false:(step ~dropout:0. ~window:None ~checkpoint:false)
       ()
   in
   let key = Fox_random.device_key (Fox_random.key 1) in

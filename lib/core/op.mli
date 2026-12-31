@@ -69,6 +69,7 @@ type 'value t =
       { qkv : 'value
       ; seed : 'value
       ; rate : float
+      ; window : int option
       ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
       }
   | Fused_layer_norm of

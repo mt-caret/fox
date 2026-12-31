@@ -5,6 +5,7 @@ module Transfers = Runtime.Transfers
 
 let device_put = Runtime.device_put
 let is_device = Runtime.is_device
+let blit_to_tensor = Runtime.blit_to_tensor
 let block_until_ready = Runtime.block_until_ready
 let release = Runtime.release
 
@@ -354,10 +355,10 @@ let is_cuda = function
   | None -> false
 ;;
 
-let fused_attention qkv ~seed ~rate ~pass =
+let fused_attention qkv ~seed ~rate ~window ~pass =
   let module A = Openxla.Op.Cudnn_attention in
   let dropout = Option.some_if Float.(rate > 0.) (~rate, ~seed) in
-  let call = A.forward ?dropout qkv in
+  let call = A.forward ?window ?dropout qkv in
   match pass with
   | `Forward -> A.output call
   | `Tangent _ ->
@@ -549,9 +550,9 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
             | `Forward | `Tangent _ -> false
           in
           Qkv_kernel.lower qkv ~reuse ~cos ~sin ~eps ~query_scale ~pass
-        | Fused_attention { qkv = qkv, _; seed = seed, _; rate; pass } ->
+        | Fused_attention { qkv = qkv, _; seed = seed, _; rate; window; pass } ->
           if not cuda then invalid_arg "Fox.fused_attention: requires a CUDA jit";
-          fused_attention qkv ~seed ~rate ~pass
+          fused_attention qkv ~seed ~rate ~window ~pass
         | Fused_layer_norm { input = input, _; weight = weight, _; eps; kind; pass } ->
           if not cuda then Operators_intf.Layer_norm.requires_cuda kind;
           Layer_norm_kernel.lower

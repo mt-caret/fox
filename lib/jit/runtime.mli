@@ -23,6 +23,11 @@ val device_put
   -> Value.t
 
 val is_device : Value.t -> bool
+
+(** Download into matching, exclusively accessible host storage. Keep the owner live and
+    update its transfer counters only after a successful copy. *)
+val blit_to_tensor : Value.t -> dst:Tensor.t -> unit
+
 val check_placement : client:Openxla.Client.t -> device:int -> Value.t -> unit
 
 (** True only when an upload proves [0 <= i < size] for every index. *)

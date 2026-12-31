@@ -64,10 +64,14 @@ module Transfers = struct
     t.uploaded_elements <- t.uploaded_elements + elements shape
   ;;
 
+  let record_download (t @ local) ~shape =
+    t.downloads <- t.downloads + 1;
+    t.downloaded_elements <- t.downloaded_elements + elements shape
+  ;;
+
   let download (t @ local) ~shape (buffer @ local) =
     let tensor = tensor_of_buffer buffer ~shape in
-    t.downloads <- t.downloads + 1;
-    t.downloaded_elements <- t.downloaded_elements + elements shape;
+    record_download t ~shape;
     tensor
   ;;
 end
@@ -160,6 +164,25 @@ let is_device value = Option.is_some (Device.get value)
 let indices_in_bounds value ~size =
   Option.exists (Device.get value) ~f:(fun owner ->
     Option.exists owner.max_index ~f:(fun maximum -> maximum < size))
+;;
+
+let blit_to_tensor value ~dst:(Tensor.T tensor) =
+  let owner =
+    match Device.get value with
+    | Some owner -> owner
+    | None -> invalid_arg "Fox: blit_to_tensor requires a device value"
+  in
+  Openxla.Buffer.with_release (Device.retain owner) (fun buffer ->
+    let module B = Openxla.Buffer in
+    match Tensor.Typed.type_ tensor with
+    | Float -> B.blit_to_bigarray buffer ~dst:(Tensor.Private.to_bigarray tensor)
+    | Bfloat16 ->
+      B.blit_to_bf16_bits buffer ~dst:(Tensor.Private.to_bfloat16_bigarray tensor)
+    | Float32 ->
+      B.blit_to_bigarray buffer ~dst:(Tensor.Private.to_float32_bigarray tensor)
+    | Bool -> B.blit_to_bigarray buffer ~dst:(Tensor.Private.to_char_bigarray tensor)
+    | Int64 -> B.blit_to_bigarray buffer ~dst:(Tensor.Private.to_int64_bigarray tensor));
+  Transfers.record_download owner.transfers ~shape:owner.shape
 ;;
 
 let block_until_ready value =
