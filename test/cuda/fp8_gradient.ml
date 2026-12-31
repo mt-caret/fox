@@ -33,19 +33,22 @@ let%fox expansion
 
 let%fox attention
   (table : (Fox_nn.Rotary.t[@static]))
-  ~(weight : (Value.t[@shape [ 768; width ]]))
-  ~(bias : (Value.t[@shape [ 768 ]]))
+  ~(weight : (Value.t[@shape [ channels; width ]]))
+  ~(bias : (Value.t[@shape [ channels ]]))
   (x : (Value.t[@shape [ batch; time; width ]]))
-  : (Value.t[@shape [ batch; time; 768 ]])
+  : (Value.t[@shape [ batch; time; channels ]])
   =
   let project =
     Fox_nn.fp8_linear ~input_scale:56. ~weight_scale:512. ~gradient_scale:64. ()
   in
   let dims = Value.dims x in
+  let channels = (Value.dims bias).:(0) in
+  let heads = 4 in
+  let depth = channels / (3 * heads) in
   (project [@fox]) ~weight:(Value.transpose weight) ~bias x
-  |> Value.reshape ~dims:[: dims.:(0); dims.:(1); 3; 4; 64 :]
+  |> Value.reshape ~dims:[: dims.:(0); dims.:(1); 3; heads; depth :]
   |> (Fox_nn.Rotary.fused_qkv ~eps:0x1p-23 ~query_scale:1.25 table [@fox])
-  |> Value.reshape ~dims:[: dims.:(0); dims.:(1); 768 :]
+  |> Value.reshape ~dims:[: dims.:(0); dims.:(1); channels :]
 ;;
 
 (* Small binary fractions for reproducible comparisons. Outside these fixtures, the two
@@ -73,8 +76,8 @@ let compare_gradient name ~expected ~actual =
             ~actual:(y : Bfloat16.t)])
 ;;
 
-let check ?(bounded = false) client ~channels layer =
-  let x = samples ~dims:[: 4; 2048; 512 :] ~scale:0x1p-6 in
+let check ?(batch = 4) ?(bounded = false) client ~channels layer =
+  let x = samples ~dims:[: batch; 2048; 512 :] ~scale:0x1p-6 in
   let weight = samples ~dims:[: channels; 512 :] ~scale:0x1p-10 in
   let bias =
     match bounded with
@@ -88,7 +91,7 @@ let check ?(bounded = false) client ~channels layer =
   (* Vary the cotangent across tokens and channels so a missing multiplication or a
      permutation of its entries changes the gradients. *)
   let scale = if bounded then 0x1p-10 else 0x1p-4 in
-  let cotangents = samples ~dims:[: 4; 2048; channels :] ~scale in
+  let cotangents = samples ~dims:[: batch; 2048; channels :] ~scale in
   let run ~pack_fp8_gradients =
     let apply = Fox.jit ~client ~pack_fp8_gradients ~result:`Host (Fox.vjp layer) in
     let ~value:_, ~cotangent = apply ~weight ~bias x ~cotangents in
@@ -107,6 +110,9 @@ let run client =
     check client ~channels:2048 (expansion ~bounded:false);
     check ~bounded:true client ~channels:2048 (expansion ~bounded:true);
     let table = Fox_nn.Rotary.create ~time:2048 ~depth:64 () in
-    check client ~channels:768 (attention table)
+    check client ~channels:768 (attention table);
+    check client ~batch:8 ~channels:768 (attention table);
+    let table = Fox_nn.Rotary.create ~time:2048 ~depth:128 () in
+    check client ~batch:8 ~channels:1536 (attention table)
   | _ -> ()
 ;;

@@ -151,7 +151,7 @@ let lower qkv ~reuse ~cos ~sin ~eps ~query_scale ~pass =
 
 let supports_gradient_packing ~rows ~time ~heads ~depth =
   match rows, time, heads, depth with
-  | 8192, 2048, 4, (64 | 128) | 16384, 2048, 6, 128 -> true
+  | (8192 | 16384), 2048, 4, (64 | 128) | 16384, 2048, 6, 128 -> true
   | _ -> false
 ;;
 
@@ -301,6 +301,18 @@ let%expect_test "packed rotary gradients cover every token, channel and bias til
     {|
     (Rotary (by_token (8192 1536)) (by_channel (1536 8192))
      (bias_sums (256 1536)))
+    |}];
+  show ~batch:8 ~heads:4 ~depth:64;
+  [%expect
+    {|
+    (Rotary (by_token (16384 768)) (by_channel (768 16384))
+     (bias_sums (512 768)))
+    |}];
+  show ~batch:8 ~heads:4 ~depth:128;
+  [%expect
+    {|
+    (Rotary (by_token (16384 1536)) (by_channel (1536 16384))
+     (bias_sums (512 1536)))
     |}];
   show ~batch:8 ~heads:6 ~depth:128;
   [%expect

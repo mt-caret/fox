@@ -607,6 +607,10 @@ let%expect_test "only the private pullback of a supported packed QKV shape" =
   [%expect {| (packed 1) |}];
   show ~depth:128 `Private;
   [%expect {| (packed 1) |}];
+  show ~batch:8 ~depth:64 `Private;
+  [%expect {| (packed 1) |}];
+  show ~batch:8 ~depth:128 `Private;
+  [%expect {| (packed 1) |}];
   show ~batch:8 ~width:768 ~depth:128 `Private;
   [%expect {| (packed 1) |}];
   show ~batch:4 ~width:768 ~depth:128 `Private;

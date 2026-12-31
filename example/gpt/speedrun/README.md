@@ -182,10 +182,11 @@ fixed-scale FP8 contraction it applies the same saturation mask inside
 the kernel.
 
 The same switch also packs rotary gradients with `-fp8-qkv full -bias`.
-For 2,048-token rows it handles width 512 with four rows and head depth
-64 or 128, and width 768 with eight rows and head depth 128. The kernel
-differentiates the rotary transform and RMS normalization for queries
-and keys. It packs those gradients and the unmodified value gradient.
+For 2,048-token rows it supports four or eight rows at width 512 with
+head depth 64 or 128. At width 768 it supports eight rows with head
+depth 128. The kernel differentiates the rotary transform and RMS
+normalization for queries and keys. It packs those gradients and the
+unmodified value gradient.
 Other cases retain the standard lowering. The bias reduction still sums
 the unscaled Bfloat16 values in Float32, but the order can change the
 last bits and lead to different training trajectories.
