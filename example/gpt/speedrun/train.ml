@@ -107,6 +107,7 @@ let run
   ~tiny
   ~bias
   ~copy_head
+  ~copy_rows
   ~fp8_head
   ~fp8_qkv
   ~fp8_project
@@ -177,7 +178,7 @@ let run
         "Expected positive -width divisible by head depth"
           (width : int)
           (base.depth : int)];
-  let base = { base with width } in
+  let base = { base with width; copy_rows } in
   let config =
     match architecture with
     | "default" -> base
@@ -230,6 +231,8 @@ let run
   then invalid_arg "Expected positive sizes and steps <= schedule-steps";
   if sample_groups < 1 || batch % sample_groups <> 0
   then invalid_arg "-sample-groups must be a positive divisor of -batch";
+  if copy_rows <> 1 && not copy_head then invalid_arg "-copy-rows needs -copy-head";
+  Copy_head.check_groups ~batch ~groups:sample_groups ~rows:copy_rows;
   if not (tiny || cuda)
   then invalid_arg "Use -cuda for the full recipe, or -tiny for a smoke test";
   let product a b =
@@ -328,6 +331,8 @@ let run
     | None, _ | _, false -> None
   in
   let input_vocabulary = config.vocabulary - Bool.to_int copy_head in
+  (* Sequential rows share exactly their boundary token. Since each local sampling group
+     contains whole pairs, adjacent rows in a pair are contiguous on this replica. *)
   let windows ~replica ~split ~index =
     let ~data, ~step, ~count =
       match split with
@@ -424,6 +429,7 @@ let run
   if tie_steps > 0 then printf "tie_steps=%d\n%!" tie_steps;
   let state =
     if copy_head then printf "copy_head=true depth=%d\n%!" config.depth;
+    if copy_rows <> 1 then printf "copy_rows=%d\n%!" copy_rows;
     let params = Model.create ~config ~seed ~bias ~copy_head in
     let parameters =
       Model.tree_of_t params
@@ -744,6 +750,11 @@ let command =
          "-bias"
          no_arg
          ~doc:" Train biases for attention, ordinary MLPs and the classifier"
+     and copy_rows =
+       flag
+         "-copy-rows"
+         (optional_with_default 1 int)
+         ~doc:"N Let the copy head see one or two consecutive rows within each group"
      and copy_head =
        flag
          "-copy-head"
@@ -881,6 +892,7 @@ let command =
          ~tiny
          ~bias
          ~copy_head
+         ~copy_rows
          ~fp8_head
          ~fp8_qkv
          ~fp8_project

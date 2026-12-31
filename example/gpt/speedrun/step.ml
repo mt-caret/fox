@@ -323,7 +323,7 @@ let%fox score_model
     | None -> ~model:(Value.mean base), ~nll:base
     | Some head ->
       let probability =
-        (Copy_head.probability ~bf16:config.bf16 [@fox])
+        (Copy_head.probability ~rows:config.copy_rows ~bf16:config.bf16 [@fox])
           ~inputs
           ~observed:targets
           head

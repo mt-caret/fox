@@ -32,6 +32,7 @@ module Config : sig
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool
+    ; copy_rows : int
     ; fp8_head : fp8
     ; fp8_qkv : fp8 (** Packed projection into queries, keys and values. *)
     ; fp8_project : fp8 (** Projection from attention channels back to model width. *)

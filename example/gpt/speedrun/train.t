@@ -291,6 +291,21 @@ tokens become useful once the 32-token synthetic stream wraps around.
   3 3.3183
   6 3.2302
 
+Pair consecutive rows only for copying. The 24-token transformer rows
+are too short to see a repeated token. Each 48-token copy window sees
+the wrap. Each sampled group on the two replicas draws the full
+vocabulary with its own local numbering.
+
+  $ score -context 24 -devices 1 -batch 8 -copy-rows 2
+  0 3.4850
+  3 3.3100
+  6 3.2223
+  $ score -context 24 -devices 2 -batch 4 -copy-rows 2 \
+  >   -sampled-stage 1,33 -sample-groups 2 -sampling corrected
+  0 3.4850
+  3 3.3100
+  6 3.2223
+
 Reserve the copy gate in the sampled classifier too. Switch back to full
 vocabulary while the model continues to predict multiple horizons.
 

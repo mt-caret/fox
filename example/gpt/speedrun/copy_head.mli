@@ -7,12 +7,15 @@ open! Fox_core
 type t [@@deriving fox]
 
 val create : width:int -> depth:int -> seed:int -> t
+val check_groups : batch:int -> groups:int -> rows:int -> unit
 
 (** Score [observed] using attention over [inputs]. Position [t] includes the input at [t]
     and excludes anything before the last GPT-2 document boundary. The labels never enter
-    the attention weights. *)
+    the attention weights. With [rows = 2], consecutive rows represent adjacent parts of
+    the same stream. Each pair has its own causal attention window. *)
 val%fox probability
-  :  bf16:(bool[@static])
+  :  rows:(int[@static])
+  -> bf16:(bool[@static])
   -> inputs:(Value.t[@shape [ batch; time ]])
   -> observed:(Value.t[@shape [ batch; time ]])
   -> t

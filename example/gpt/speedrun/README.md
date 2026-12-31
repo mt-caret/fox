@@ -430,11 +430,22 @@ keeps the output projections in their optimizer orientation.
 
 Add `-copy-head` to give the decoder two ways to predict the next token.
 It can generate the token directly or copy it from the visible part of
-the current row. The idea comes from the
+the current row by default. The idea comes from the
 [copy language model experiment](https://github.com/KellerJordan/modded-nanogpt/pull/379).
 This version uses one attention head with the same head width as the
 decoder. It uses the existing softmax for the gate and has no additional
 sink. The pointer never crosses the GPT-2 document boundary token, 50,256.
+
+With `-copy-head -copy-rows 2`, only the pointer can look back into
+the previous row of each pair. The sequential loader places adjacent
+rows on each replica with one shared token at each prediction boundary.
+Every local sampling group must contain an even number of rows. Copying
+never crosses a pair, a replica or a microbatch. The document mask still
+applies inside each pair. A pair of 1,024-token rows therefore gives the
+pointer up to 2,048 inputs. The transformer, n-gram history and prediction
+horizons still reset every 1,024 tokens. The row count, training targets,
+sampled vocabulary and parameter shapes stay the same. Doubling the
+pointer window doubles the number of pairwise scores it computes.
 
 For example, an identifier may appear several times before the model
 has to predict it again. The pointer adds the attention probabilities of

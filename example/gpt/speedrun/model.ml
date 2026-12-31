@@ -25,6 +25,7 @@ module Config = struct
     ; fused : bool
     ; bf16 : bool
     ; online_loss : bool
+    ; copy_rows : int
     ; fp8_head : fp8
     ; fp8_qkv : fp8
     ; fp8_project : fp8
@@ -43,6 +44,7 @@ module Config = struct
     ; fused = true
     ; bf16 = true
     ; online_loss = true
+    ; copy_rows = 1
     ; fp8_head = Disabled
     ; fp8_qkv = Disabled
     ; fp8_project = Disabled
@@ -61,6 +63,7 @@ module Config = struct
     ; fused = false
     ; bf16 = false
     ; online_loss = false
+    ; copy_rows = 1
     ; fp8_head = Disabled
     ; fp8_qkv = Disabled
     ; fp8_project = Disabled
@@ -131,6 +134,7 @@ module Config = struct
      ; fused
      ; bf16
      ; online_loss
+     ; copy_rows
      ; fp8_head
      ; fp8_qkv
      ; fp8_project
@@ -138,7 +142,8 @@ module Config = struct
      ; saturated_down_gradient = _
      } as t)
     =
-    if depth < 8
+    if (copy_rows <> 1 && copy_rows <> 2)
+       || depth < 8
        || depth % 4 <> 0
        || width <= 0
        || width > Int.max_value / 4
@@ -263,6 +268,8 @@ let fill dims x = Tensor.Typed.F32.create ~dims (F32.unbox x) |> Value.of_typed_
 
 let create ~(config : Config.t) ~seed ~bias ~copy_head =
   Config.validate config;
+  if config.copy_rows <> 1 && not copy_head
+  then invalid_arg "Paired rows need a copy head";
   let { Config.width
       ; depth = _
       ; vocabulary
@@ -272,6 +279,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
       ; fused = _
       ; bf16 = _
       ; online_loss = _
+      ; copy_rows = _
       ; fp8_head = _
       ; fp8_qkv = _
       ; fp8_project = _
@@ -483,6 +491,7 @@ let%fox attention
       ; fused
       ; bf16
       ; online_loss = _
+      ; copy_rows = _
       ; fp8_head = _
       ; fp8_qkv = _
       ; fp8_project
@@ -603,6 +612,7 @@ let%fox features_and_peaks
       ; fused = _
       ; bf16
       ; online_loss = _
+      ; copy_rows = _
       ; fp8_head = _
       ; fp8_qkv
       ; fp8_project = _
@@ -897,6 +907,7 @@ let%fox loss_and_peaks
   if groups < 1 || batch % groups <> 0
   then
     raise_s [%message "Cannot split the batch into groups" (batch : int) (groups : int)];
+  Copy_head.check_groups ~batch ~groups ~rows:config.copy_rows;
   (* Keep the original shapes for the ordinary classifier. Only the row and sequence axes
      change when assigning entire sequences to separate classification tables. *)
   let layout x =
@@ -944,8 +955,8 @@ let%fox loss_and_peaks
       ~logits, ~online:false
   in
   (* Compute multi-token labels within each original sequence, before flattening multiple
-     sequences into one classifier group. The copy head likewise sees its original causal
-     context. *)
+     sequences into one classifier group. Only the pointer can read an earlier row in a
+     pair. It uses raw input IDs and never the classifier indices as keys. *)
   let aligned schedule =
     let ~labels, ~weights = (Prediction.align [@fox]) ~inputs ~targets ~schedule in
     ~labels:(layout labels), ~weights:(layout weights)
@@ -979,7 +990,11 @@ let%fox loss_and_peaks
           |> Value.reshape ~dims:(Value.dims inputs)
       in
       let probability =
-        (Copy_head.probability ~bf16:config.bf16 [@fox]) ~inputs ~observed head hidden
+        (Copy_head.probability ~rows:config.copy_rows ~bf16:config.bf16 [@fox])
+          ~inputs
+          ~observed
+          head
+          hidden
         |> layout
       in
       (match config.online_loss && first_order with

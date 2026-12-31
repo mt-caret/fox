@@ -378,6 +378,31 @@ module%test _ = struct
       |}]
   ;;
 
+  let%expect_test "adjacent rows in each local pair share their next-token boundary" =
+    let rows =
+      batch
+        ~sequential:true
+        ~replicas:2
+        ~replica:1
+        ~count:2
+        (of_text "abcdefghijklmnopqrstuvwxyz")
+        ~split:`Train
+        ~batch_size:4
+        ~context:2
+        ~seed:7
+        ~step:0
+      |> Value.to_tensor_exn
+    in
+    print_s [%sexp (rows : Tensor.t)];
+    [%expect
+      {|
+      ((4  5  6)
+       (6  7  8)
+       (12 13 14)
+       (14 15 16))
+      |}]
+  ;;
+
   let%expect_test "shards partition the original windows in order" =
     let t = of_text "bacbacbacbacbacbacad" in
     let sample ~replicas ~replica =
