@@ -142,7 +142,7 @@ To tune the classifier alone, try `-longer-head-memory -head-rate 0.004`
 with `-record-rates`. Each flag works independently. The first changes
 the classifier's second-moment decay from 0.95 to its square root, doubling
 the number of updates needed to halve an old contribution. The second
-overrides its peak learning rate. The copy gate and the n-gram projection
+overrides its peak learning rate. The copy gate and sparse n-gram rows
 keep their original rates and decay. The input table follows the classifier
 while tied and uses its own optimizer after separation.
 

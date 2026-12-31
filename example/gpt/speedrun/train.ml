@@ -251,7 +251,13 @@ let run
   Option.iter head_rate ~f:(fun rate ->
     let rate = Float32.of_float rate in
     if not (Float32.is_finite rate && Float32.(rate > 0.s))
-    then invalid_arg "-head-rate must be finite and positive in Float32");
+    then invalid_arg "-head-rate must be finite and positive in Float32";
+    Iarray.iter
+      plan
+      ~f:(fun { Batch_schedule.rate_scale; first_microbatch = _; count = _ } ->
+        let peak = Float32.(rate * of_float rate_scale) in
+        if not (Float32.is_finite peak && Float32.(peak > 0.s))
+        then invalid_arg "Scaled -head-rate must be finite and positive in Float32"));
   if tie_steps < 0 || tie_steps > schedule_steps
   then invalid_arg "-tie-steps must fit within the training schedule";
   Option.iter tail_window ~f:(fun n ->

@@ -33,7 +33,7 @@ module Schedule : sig
       Multiply the resulting rate by [rate_scale]. [longer_head_memory] doubles the
       half-life of the classifier's second moment. Keep this choice fixed throughout
       training. [head_rate] overrides the output token table's peak rate. The copy gate,
-      n-gram projection and independent input embedding keep their own rates. *)
+      sparse rows and independent input embedding keep their own rates. *)
   val create
     :  step:int
     -> steps:int

@@ -771,7 +771,7 @@ let%fox auxiliary
       ~gradients:(get gradients)
       (~params:(get params), ~first_moment:(get first), ~second_moment:(get second))
   in
-  (* The copy head and compressed n-gram projection keep using [head_lr] below. *)
+  (* Only the token classifier uses the override. The copy head keeps [head_lr]. *)
   let update_head ~gradients =
     let learning_rate =
       match schedule.head_rate with
@@ -947,30 +947,46 @@ let%expect_test "combine gradients before Adam and transfer both moments when un
   in
   display params;
   [%expect {| ((embedding 199.18) (head 0.99489)) |}];
-  let update = apply ~head_rate:(Some 0.004) ~longer_head_memory:true in
-  let ~params, ~first, ~second =
-    update
-      ~tied:true
-      ~step:1
-      ~params:initial
-      ~first:zero
-      ~second:zero
-      ~gradients:(pair ~embedding:1.s ~head:(-100.s))
+  let show_split ~head_rate ~longer_head_memory =
+    let update = apply ~head_rate ~longer_head_memory in
+    let ~params, ~first, ~second =
+      update
+        ~tied:true
+        ~step:1
+        ~params:initial
+        ~first:zero
+        ~second:zero
+        ~gradients:(pair ~embedding:1.s ~head:(-100.s))
+    in
+    display params;
+    display second;
+    let ~params, ~first:_, ~second =
+      update ~tied:false ~step:2 ~params ~first ~second ~gradients:zero
+    in
+    display params;
+    display second
   in
-  display params;
-  display second;
+  show_split ~head_rate:(Some 0.004) ~longer_head_memory:false;
+  [%expect
+    {|
+    ((embedding 199.2) (head 0.996))
+    ((embedding 0.0125) (head 500))
+    ((embedding 199.01) (head 0.99345))
+    ((embedding 0.011875) (head 475))
+    |}];
+  show_split ~head_rate:None ~longer_head_memory:true;
+  [%expect
+    {|
+    ((embedding 199.38) (head 0.99687))
+    ((embedding 0.0125) (head 253.21))
+    ((embedding 199.18) (head 0.9949))
+    ((embedding 0.011875) (head 246.79))
+    |}];
+  show_split ~head_rate:(Some 0.004) ~longer_head_memory:true;
   [%expect
     {|
     ((embedding 199.2) (head 0.996))
     ((embedding 0.0125) (head 253.21))
-    |}];
-  let ~params, ~first:_, ~second =
-    update ~tied:false ~step:2 ~params ~first ~second ~gradients:zero
-  in
-  display params;
-  display second;
-  [%expect
-    {|
     ((embedding 199.01) (head 0.99347))
     ((embedding 0.011875) (head 246.79))
     |}]
