@@ -43,8 +43,9 @@ module Dictionary = struct
   let prepare { rows_per_channel; normal } windows =
     let count, batch, time =
       match Tensor.dims windows with
-      | [: count; batch; window :] when window > 1 -> count, batch, window - 1
-      | _ -> invalid_arg "Ngram.prepare expected [count; batch; window]"
+      | [: count; batch; window :] when count > 0 && batch > 0 && window > 1 ->
+        count, batch, window - 1
+      | _ -> invalid_arg "Ngram.prepare expected nonempty [count; batch; window]"
     in
     let windows = Tensor.to_typed_exn Int64 windows |> Tensor.Typed.I64.to_iarray in
     let reserved = rows_per_channel - 1 in
@@ -138,6 +139,198 @@ module Table = struct
   let release t = List.iter (leaves t) ~f:Fox_jit.release
 end
 
+(* Compute a gather over two logical banks. The host is current through step k-1. At step
+   k+1 a row that step k also touched must come from the device. Include the moment and
+   timestamp even when the weight itself has not moved. *)
+let%fox forward
+  ~(indices : (Value.t[@shape [ rows ]]))
+  ~(new_weights : (Value.t[@shape [ written; width ]]))
+  ~(new_state : (Value.t[@shape [ written; 2 ]]))
+  ({ weights; state } : Table.t)
+  : Table.t
+  =
+  let pick ~staged ~latest =
+    Value.gather (Value.concat [ staged; latest ] ~dim:0) ~dim:0 ~indices
+  in
+  { weights = pick ~staged:weights ~latest:new_weights
+  ; state = pick ~staged:state ~latest:new_state
+  }
+;;
+
+(* A compact batch has one row per distinct hash, followed by padding. Preserve the table
+   representation exactly. Both the gradient sum and the row optimizer still run on the
+   same device as the decoder. *)
+module Host_table = struct
+  type rows = (int64, Bigarray.int64_elt, Bigarray.c_layout) Bigarray.Genarray.t
+  type weights = (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
+  type state = (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
+  type buffers =
+    { weights : weights
+    ; state : state
+    }
+
+  type forwarding =
+    indices:Value.t -> new_weights:Value.t -> new_state:Value.t -> Table.t -> Table.t
+
+  type latest =
+    { ids : Value.t
+    ; values : Table.t
+    }
+
+  type t =
+    { table : buffers
+    ; forward : forwarding
+    ; mutable latest : latest option
+    ; mutable scratch : buffers option
+    }
+
+  external read_rows
+    :  rows
+    -> table_weights:weights
+    -> table_state:state
+    -> batch_weights:weights
+    -> batch_state:state
+    -> unit
+    = "fox_ngram_rows_read"
+
+  external write_rows
+    :  rows
+    -> table_weights:weights
+    -> table_state:state
+    -> batch_weights:weights
+    -> batch_state:state
+    -> unit
+    = "fox_ngram_rows_write"
+
+  let allocate ~rows ~width =
+    let open Bigarray in
+    { weights = Genarray.create int16_unsigned c_layout [| rows; width |]
+    ; state = Genarray.create float32 c_layout [| rows; 2 |]
+    }
+  ;;
+
+  let create ~client ~rows ~width =
+    let t = allocate ~rows ~width in
+    Bigarray.Genarray.fill t.weights 0;
+    Bigarray.Genarray.fill t.state 0.;
+    let forward = Fox.jit ~client ~check_indices:false ~dispatch:`Async forward in
+    { table = t; scratch = None; forward; latest = None }
+  ;;
+
+  (* No user code observes a view of this storage. The upload has captured it before
+     returning and only the private host table can initiate another operation. *)
+  let staging t ~count =
+    let open Bigarray.Genarray in
+    match t.scratch with
+    | Some scratch when nth_dim scratch.weights 0 >= count ->
+      { weights = sub_left scratch.weights 0 count
+      ; state = sub_left scratch.state 0 count
+      }
+    | None | Some _ ->
+      let batch = allocate ~rows:count ~width:(nth_dim t.table.weights 1) in
+      t.scratch <- Some batch;
+      batch
+  ;;
+
+  let indices rows =
+    Value.to_typed_tensor_exn Int64 rows |> Tensor.Private.to_int64_bigarray
+  ;;
+
+  let read t ~rows : Table.t =
+    let rows = indices rows in
+    let batch = staging t ~count:(Bigarray.Genarray.nth_dim rows 0) in
+    read_rows
+      rows
+      ~table_weights:t.table.weights
+      ~table_state:t.table.state
+      ~batch_weights:batch.weights
+      ~batch_state:batch.state;
+    { weights = Tensor.Private.of_bfloat16_bigarray batch.weights |> Value.of_typed_tensor
+    ; state = Tensor.Private.of_float32_bigarray batch.state |> Value.of_typed_tensor
+    }
+  ;;
+
+  let commit t ~rows ({ weights; state } : Table.t) =
+    (* Download both arrays before changing the host table. A failed transfer may
+       invalidate the staging area, but it cannot leave stale moments under new weights. *)
+    let ids = indices rows in
+    let batch = staging t ~count:(Bigarray.Genarray.nth_dim ids 0) in
+    let dst = Tensor.Private.of_bfloat16_bigarray batch.weights |> Tensor.of_typed in
+    Fox_jit.blit_to_tensor weights ~dst;
+    let dst = Tensor.Private.of_float32_bigarray batch.state |> Tensor.of_typed in
+    Fox_jit.blit_to_tensor state ~dst;
+    write_rows
+      ids
+      ~table_weights:t.table.weights
+      ~table_state:t.table.state
+      ~batch_weights:batch.weights
+      ~batch_state:batch.state
+  ;;
+
+  (* Allocate a map proportional to the compact batch. A collision in the map cannot
+     change the chosen row. Inactive padding is allowed to repeat, so resolve ties the
+     same way as the serial host commit (last slot wins). *)
+  let addresses ~written ~requested =
+    let ids v = Value.to_typed_tensor_exn Int64 v |> Tensor.Typed.I64.to_iarray in
+    let written = ids written in
+    let requested = ids requested in
+    let rows = Iarray.length requested in
+    let mask = Int.ceil_pow2 (2 * Iarray.length written) - 1 in
+    let slots = Array.create ~len:(mask + 1) (-1) in
+    let rec find id at =
+      let j = slots.(at) in
+      if j < 0 || I64.O.(written.:(j) = id) then at else find id ((at + 1) land mask)
+    in
+    let bucket id = find id (I64.to_int_trunc id land mask) in
+    for i = 0 to Iarray.length written - 1 do
+      slots.(bucket written.:(i)) <- i
+    done;
+    Tensor.Typed.I64.init_flat ~dims:[: rows :] ~f:(fun i ->
+      let j = slots.(bucket requested.:(i)) in
+      I64.of_int (if j < 0 then i else rows + j))
+    |> Value.of_typed_tensor
+  ;;
+
+  let overlay t ~rows staged =
+    match t.latest with
+    | None -> staged
+    | Some { ids; values = { weights; state } } ->
+      Exn.protect
+        ~finally:(fun () -> Table.release staged)
+        ~f:(fun () ->
+          let indices = addresses ~written:ids ~requested:rows in
+          t.forward ~indices ~new_weights:weights ~new_state:state staged)
+  ;;
+
+  let drop t =
+    Option.iter t.latest ~f:(fun { values; ids = _ } -> Table.release values);
+    t.latest <- None
+  ;;
+
+  let drain t =
+    Option.iter t.latest ~f:(fun { ids; values } ->
+      commit t ~rows:ids values;
+      drop t)
+  ;;
+
+  let accept t ~rows values =
+    (* The current scan and sparse update have already been submitted. Let their
+       computation overlap the download of the preceding update. If that download fails,
+       keep the old result and release the new one. *)
+    match drain t with
+    | () -> t.latest <- Some { ids = rows; values }
+    | exception exn ->
+      Table.release values;
+      raise exn
+  ;;
+end
+
+type store =
+  | Device of Table.t
+  | Host of Host_table.t
+  | Closed
+
 let%fox initialize
   ~(rows : (int[@static]))
   ~(width : (int[@static]))
@@ -161,12 +354,13 @@ let%fox signed
    signed sum across the decoder scan. The lookup needs neither the moment nor the
    timestamp of any row. *)
 let%fox pull
+  ~(compact : (bool[@static]))
   ~(signs : (Value.t[@shape [ pool; width ]]))
   ~(weights : (Value.t[@shape [ n; width ]]))
   ({ rows; slots; codes } : Layout.t)
   : (Value.t[@shape [ count; batch; time; width ]])
   =
-  let physical = Value.gather rows ~dim:0 ~indices:slots in
+  let physical = if compact then slots else Value.gather rows ~dim:0 ~indices:slots in
   Value.gather weights ~dim:0 ~indices:physical
   |> (signed [@fox]) ~signs ~codes
   |> Value.sum ~dims:(`Just [ 3 ])
@@ -254,6 +448,7 @@ let%fox replace
 ;;
 
 let%fox push
+  ~(compact : (bool[@static]))
   ~(signs : (Value.t[@shape [ pool; width ]]))
   ~(schedule : Schedule.t)
   ~(gradient : (Value.t[@shape [ count; batch; time; width ]]))
@@ -273,28 +468,33 @@ let%fox push
   in
   (* [with_rows] retains exclusive use of the table across the forward and backward
      passes. These are still the weights that supplied the input embedding. *)
-  let take x = Value.gather x ~dim:0 ~indices:rows in
+  let take x = if compact then x else Value.gather x ~dim:0 ~indices:rows in
   let current : Table.t = { weights = take weights; state = take state } in
   let next = (update [@fox]) ~gradients current schedule in
-  let assign = (replace [@fox]) ~indices:rows in
-  { weights = assign ~previous:current.weights ~next:next.weights weights
-  ; state = assign ~previous:current.state ~next:next.state state
-  }
+  if compact
+  then next
+  else (
+    let assign = (replace [@fox]) ~indices:rows in
+    { weights = assign ~previous:current.weights ~next:next.weights weights
+    ; state = assign ~previous:current.state ~next:next.state state
+    })
 ;;
 
 module Lookup = struct
   type t =
     { source : Layout.t
     ; device : Layout.t
+    ; snapshot : Table.t option
     ; embedding : Value.t
     }
 
-  let release { source = _; device; embedding } =
+  let release { source = _; device; snapshot; embedding } =
+    Option.iter snapshot ~f:Table.release;
     Layout.release device;
     Fox_jit.release embedding
   ;;
 
-  let create ~client ~load source =
+  let create ~client ~store ~load source =
     let uploaded = ref [] in
     let upload x =
       let device = Fox_jit.device_put ~client x in
@@ -305,7 +505,25 @@ module Lookup = struct
       let device =
         Layout.tree_of_t source |> Value_tree.map ~f:upload |> Layout.t_of_tree
       in
-      { source; device; embedding = load device }
+      let ~snapshot, ~weights =
+        match store with
+        | Device t -> ~snapshot:None, ~weights:t.weights
+        | Host t ->
+          let owned = !uploaded in
+          let batch =
+            Host_table.read t ~rows:source.rows
+            |> Table.tree_of_t
+            |> Value_tree.map ~f:upload
+            |> Table.t_of_tree
+          in
+          (* From here [overlay] owns both inputs. Track its two outputs instead. *)
+          uploaded := owned;
+          let batch = Host_table.overlay t ~rows:source.rows batch in
+          uploaded := List.rev_append (Table.leaves batch) owned;
+          ~snapshot:(Some batch), ~weights:batch.weights
+        | Closed -> assert false
+      in
+      { source; device; snapshot; embedding = load ~weights device }
     with
     | t -> t
     | exception exn ->
@@ -322,7 +540,7 @@ type status =
 type t =
   { client : Openxla.Client.t
   ; dictionary : Dictionary.t
-  ; mutable table : Table.t
+  ; mutable store : store
   ; mutable status : status
   ; mutable pending : Lookup.t option
   ; mutable last_step : int
@@ -332,17 +550,22 @@ type t =
   ; write : schedule:Schedule.t -> gradient:Value.t -> Layout.t -> Table.t -> Table.t
   }
 
-let create ~client ~rows_per_channel ~normal ~model_width ~width ~seed ~peak =
+let create ~client ~host ~rows_per_channel ~normal ~model_width ~width ~seed ~peak =
   if not Float.(is_finite peak && peak > 0.)
   then invalid_arg "Expected positive learning rate";
   let dictionary = Dictionary.create ~rows_per_channel ~normal in
   let rows = (rows_per_channel * 2) + padding in
   if width <= 0 || width > Int.max_value / Int.max rows sign_rows
   then invalid_arg "Invalid n-gram row width";
-  let ~weights, ~state =
-    Fox.jit ~client (initialize ~rows ~width) (Value.of_float32 0.s)
+  let store =
+    match host with
+    | true -> Host (Host_table.create ~client ~rows ~width)
+    | false ->
+      let ~weights, ~state =
+        Fox.jit ~client (initialize ~rows ~width) (Value.of_float32 0.s)
+      in
+      Device { Table.weights; state }
   in
-  let table = { Table.weights; state } in
   let signs =
     (* Preserve the common coordinates of each sign vector when narrowing the table.
        Streams 1 through 6 initialize the model and copy head, and 8 the projection. *)
@@ -364,19 +587,21 @@ let create ~client ~rows_per_channel ~normal ~model_width ~width ~seed ~peak =
           in
           convert)
   in
-  let load = Fox.jit ~client ~check_indices:false ~dispatch:`Async pull ~signs in
+  let load =
+    Fox.jit ~client ~check_indices:false ~dispatch:`Async (pull ~compact:host) ~signs
+  in
   let write =
     Fox.jit
       ~client
       ~check_indices:false
       ~dispatch:`Async
       ~donate:(fun (~signs:_, ~schedule:_, ~gradient:_, _, table) -> Table.leaves table)
-      push
+      (push ~compact:host)
       ~signs
   in
   { client
   ; dictionary
-  ; table
+  ; store
   ; status = Idle
   ; pending = None
   ; last_step = 0
@@ -414,10 +639,7 @@ let lookup { owner; layout } =
   | Some pending when phys_equal pending.source layout -> pending
   | previous ->
     Option.iter previous ~f:Lookup.release;
-    Lookup.create
-      ~client:owner.client
-      ~load:(owner.load ~weights:owner.table.weights)
-      layout
+    Lookup.create ~client:owner.client ~store:owner.store ~load:owner.load layout
 ;;
 
 let with_table owner ~f =
@@ -436,10 +658,13 @@ let with_rows batch ~f =
     let rows = lookup batch in
     Exn.protect
       ~finally:(fun () -> Lookup.release rows)
-      ~f:(fun () -> f ~layout:rows.device ~embedding:rows.embedding))
+      ~f:(fun () ->
+        f ~layout:rows.device ~snapshot:rows.snapshot ~embedding:rows.embedding))
 ;;
 
-let with_embedding batch ~f = with_rows batch ~f:(fun ~layout:_ ~embedding -> f embedding)
+let with_embedding batch ~f =
+  with_rows batch ~f:(fun ~layout:_ ~snapshot:_ ~embedding -> f embedding)
+;;
 
 let update_table batch ~step ~rate ~f =
   let t = batch.owner in
@@ -448,22 +673,37 @@ let update_table batch ~step ~rate ~f =
   if not (Float.(rate >= 0.) && Float32.is_finite (Float32.of_float (t.peak *. rate)))
   then invalid_arg "Expected a finite nonnegative n-gram learning rate";
   let schedule = Schedule.create ~step ~peak:t.peak ~rate in
-  with_rows batch ~f:(fun ~layout ~embedding ->
+  with_rows batch ~f:(fun ~layout ~snapshot ~embedding ->
     let gradient = f embedding in
     Exn.protect
       ~finally:(fun () -> Fox_jit.release gradient)
       ~f:(fun () ->
-        t.table <- t.write ~schedule ~gradient layout t.table;
+        let apply table = t.write ~schedule ~gradient layout table in
+        (match t.store, snapshot with
+         | Device table, None -> t.store <- Device (apply table)
+         | Host table, Some current ->
+           Host_table.accept table ~rows:batch.layout.rows (apply current)
+         | _ -> assert false);
         t.last_step <- step))
 ;;
 
-let wait t = List.iter (Table.leaves t.table) ~f:Fox_jit.block_until_ready
+let wait t =
+  with_table t ~f:(fun () ->
+    match t.store with
+    | Device table -> List.iter (Table.leaves table) ~f:Fox_jit.block_until_ready
+    | Host table -> Host_table.drain table
+    | Closed -> assert false)
+;;
 
 let release t =
   check_idle t;
   t.status <- Released;
   Option.iter (take_pending t) ~f:Lookup.release;
-  Table.release t.table;
+  (match t.store with
+   | Device table -> Table.release table
+   | Host table -> Host_table.drop table
+   | Closed -> ());
+  t.store <- Closed;
   Fox_jit.release t.signs
 ;;
 
@@ -518,12 +758,14 @@ let%expect_test "two signed lookups collide, a different row sleeps, and padding
     let a = bf16 [ [ 1.s; 1.s ]; [ 1.s; 3.s ] ] in
     eval ~f:(fun () -> Value.reshape a ~dims:[: 1; 1; 2; 2 :])
   in
-  let embedding = Fox.jit ~result:`Host pull ~signs ~weights:table.weights layout in
+  let embedding =
+    Fox.jit ~result:`Host (pull ~compact:false) ~signs ~weights:table.weights layout
+  in
   print_s [%sexp (Value.to_tensor_exn embedding : Tensor.t)];
   [%expect {| ((((1 -1) (-1 -1)))) |}];
   let schedule = Schedule.create ~step:5 ~peak:0.1 ~rate:1. in
   let { Table.weights; state } =
-    Fox.jit ~result:`Host push ~signs ~schedule ~gradient layout table
+    Fox.jit ~result:`Host (push ~compact:false) ~signs ~schedule ~gradient layout table
   in
   print_s
     [%message
@@ -542,6 +784,7 @@ let%expect_test "a failed callback releases its embedding before another sparse 
   let table =
     create
       ~client:(Openxla.Client.cpus ~count:1)
+      ~host:false
       ~rows_per_channel:19
       ~normal:None
       ~model_width:2
@@ -601,4 +844,138 @@ let%expect_test "a failed callback releases its embedding before another sparse 
   release table;
   require_does_raise show;
   [%expect {| (Invalid_argument "This n-gram table has been released") |}]
+;;
+
+let%expect_test "forward the latest copy across differently sized batches, collisions \
+                 and padding"
+  =
+  let show ~written ~requested =
+    let result =
+      Host_table.addresses
+        ~written:(Value.indices written)
+        ~requested:(Value.indices requested)
+      |> Value.to_tensor_exn
+    in
+    print_s [%sexp (result : Tensor.t)]
+  in
+  show ~written:[: 1; 9; 17; 1 :] ~requested:[: 1; 9; 2; 17; 18 :];
+  [%expect {| (8 6 2 7 4) |}];
+  show ~written:[: 44 :] ~requested:[: 44; 44; 12 :];
+  [%expect {| (3 3 2) |}]
+;;
+
+let%expect_test "a zero-rate update forwards the moment to a larger batch after a gap" =
+  let open Expect_test_helpers_core in
+  let table =
+    create
+      ~client:(Openxla.Client.cpus ~count:1)
+      ~host:true
+      ~rows_per_channel:3
+      ~normal:None
+      ~model_width:1
+      ~width:1
+      ~seed:0
+      ~peak:0.1
+  in
+  (* Each single-token microbatch uses just the two reserved rows. *)
+  let batch count =
+    Tensor.Typed.create Int64 ~dims:[: count; 1; 2 :] 1L
+    |> Tensor.of_typed
+    |> prepare table
+  in
+  let apply input ~step ~rate =
+    update_table input ~step ~rate ~f:(fun embedding ->
+      Tensor.Typed.create Bfloat16 ~dims:(Value.dims embedding) (Bfloat16.of_float 1.)
+      |> Value.of_typed_tensor)
+  in
+  let host =
+    match table.store with
+    | Host t -> t
+    | Device _ | Closed -> assert false
+  in
+  let committed () =
+    let { Table.weights; state } = Host_table.read host ~rows:(Value.indices [: 4 :]) in
+    let fields = Value.to_typed_tensor_exn Float32 state |> Tensor.Typed.F32.to_iarray in
+    let field i =
+      F32.box fields.:(i) |> Float32.to_float |> Float.round_decimal ~decimal_digits:6
+    in
+    print_s
+      [%message
+        ""
+          ~weight:(Value.to_tensor_exn weights : Tensor.t)
+          ~moment:(field 0 : float)
+          ~last:(field 1 : float)]
+  in
+  let small = batch 1 in
+  apply small ~step:1 ~rate:0.;
+  require_does_raise (fun () ->
+    update_table small ~step:5 ~rate:1. ~f:(fun _ -> failwith "No gradient"));
+  [%expect {| (Failure "No gradient") |}];
+  let large = batch 2 in
+  prefetch large;
+  wait table;
+  committed ();
+  [%expect {|
+    ((weight ((0)))
+     (moment 0.05)
+     (last   1))
+    |}];
+  apply large ~step:5 ~rate:1.;
+  wait table;
+  committed ();
+  [%expect
+    {|
+    ((weight ((0.194335938)))
+     (moment 0.240725)
+     (last   5))
+    |}];
+  require_does_raise (fun () -> with_embedding small ~f:(fun _ -> wait table));
+  [%expect {| (Invalid_argument "A sparse batch is already using this n-gram table") |}];
+  apply small ~step:6 ~rate:1.;
+  let pending = (Option.value_exn host.latest).values in
+  release table;
+  require_does_raise (fun () -> Fox_jit.block_until_ready pending.weights);
+  [%expect {| (Invalid_argument "Fox: device value has been released") |}];
+  require_does_raise (fun () -> Fox_jit.block_until_ready pending.state);
+  [%expect {| (Invalid_argument "Fox: device value has been released") |}]
+;;
+
+let%expect_test "a bad index or failed second transfer preserves both host arrays" =
+  let open Expect_test_helpers_core in
+  let client = Openxla.Client.cpus ~count:1 in
+  let table = Host_table.create ~client ~rows:3 ~width:2 in
+  let device tensor = Value.of_typed_tensor tensor |> Fox_jit.device_put ~client in
+  let values : Table.t =
+    { weights =
+        Tensor.Typed.create Bfloat16 ~dims:[: 2; 2 :] (Bfloat16.of_float 4.) |> device
+    ; state = Tensor.Typed.create Float32 ~dims:[: 2; 2 :] 7.s |> device
+    }
+  in
+  require_does_raise (fun () ->
+    Host_table.commit table ~rows:(Value.indices [: 1; 3 :]) values);
+  [%expect {| (Invalid_argument "Ngram: row outside the host table") |}];
+  Fox_jit.release values.state;
+  require_does_raise (fun () ->
+    Host_table.commit table ~rows:(Value.indices [: 1; 2 :]) values);
+  [%expect {| (Invalid_argument "Fox: device value has been released") |}];
+  Table.release values;
+  let { Table.weights; state } =
+    Host_table.read table ~rows:(Value.indices [: 0; 1; 2 :])
+  in
+  print_s
+    [%message
+      ""
+        ~weights:(Value.to_tensor_exn weights : Tensor.t)
+        ~state:(Value.to_tensor_exn state : Tensor.t)];
+  [%expect
+    {|
+    ((weights (
+       (0 0)
+       (0 0)
+       (0 0)))
+     (state (
+       (0 0)
+       (0 0)
+       (0 0))))
+    |}]
 ;;

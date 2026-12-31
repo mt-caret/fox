@@ -1,5 +1,8 @@
 (library
  (name speed_model)
+ (foreign_stubs
+  (language c)
+  (names host_rows_stubs))
  (modules
   batch_schedule
   ngram
@@ -46,3 +49,15 @@
 
 (cram
  (deps train.exe))
+
+(test
+ (name check_rows)
+ (modules check_rows)
+ (libraries core fox_core openxla ox speed_model)
+ (preprocess
+  (pps ppx_jane)))
+
+(rule
+ (alias runtest-gpu)
+ (action
+  (run %{exe:check_rows.exe} -cuda)))

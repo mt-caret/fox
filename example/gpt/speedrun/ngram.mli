@@ -9,9 +9,12 @@ type t
 type prepared
 
 (** Store [width] coordinates per row. For a narrower table, reuse the corresponding
-    prefix of each sign vector from the [model_width] table. *)
+    prefix of each sign vector from the [model_width] table. With [host:true], store the
+    full table in host memory. The most recent update stays on the device until the next
+    update or [wait]. Lookups see its new weights and optimizer state immediately. *)
 val create
   :  client:Openxla.Client.t
+  -> host:bool
   -> rows_per_channel:int
   -> normal:string option
   -> model_width:int
@@ -24,8 +27,8 @@ val create
     batch carries its owner and can safely precede updates to that table. *)
 val prepare : t -> Tensor.t -> prepared
 
-(** Queue one device lookup. Retain the indices and signed embeddings until use. The
-    optimizer reads the weights and moments during the update. Using a different batch or
+(** Queue one device lookup. Retain the indices and signed embeddings until use. A host
+    table also retains the compact rows needed for the update. Using a different batch or
     releasing the table discards the queued buffers. *)
 val prefetch : prepared -> unit
 
@@ -39,5 +42,9 @@ val with_embedding : prepared -> f:(Value.t -> 'a) -> 'a
     learning rate must be finite and nonnegative. *)
 val update_table : prepared -> step:int -> rate:float -> f:(Value.t -> Value.t) -> unit
 
+(** Finish the latest update, including any pending write to the host table. A deferred
+    device error can surface here or at the next lookup or update. *)
 val wait : t -> unit
+
+(** Discard the table, including prefetched embeddings and any pending update. *)
 val release : t -> unit
