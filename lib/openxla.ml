@@ -457,6 +457,7 @@ module Op = struct
   let round_f8e4m3fn = Raw.unary 18
   let round_f8e5m2 = Raw.unary 19
   let nvfp4_dot = Raw.nvfp4_dot
+  let packed_nvfp4_dot = Raw.packed_nvfp4_dot
 
   (* MLIR dictionary strings escape bytes with two hexadecimal digits. In particular,
      OCaml's decimal escapes would corrupt multi-line TTIR. *)

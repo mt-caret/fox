@@ -404,6 +404,12 @@ module Op : sig
       devices. *)
   val nvfp4_dot : lhs:t -> rhs:t -> lhs_scales:t -> rhs_scales:t -> scale:t -> t
 
+  (** Like [nvfp4_dot] with two E2M1 codes per U8 input byte. The low nibble encodes the
+      even column, and the high nibble encodes the next column. For [k] divisible by 32,
+      the input shapes are [m,k/2] and [n,k/2]. The F32 block scales still have shapes
+      [m,k/16] and [n,k/16]. *)
+  val packed_nvfp4_dot : lhs:t -> rhs:t -> lhs_scales:t -> rhs_scales:t -> scale:t -> t
+
   val eq : t -> t -> t
   val ne : t -> t -> t
   val lt : t -> t -> t

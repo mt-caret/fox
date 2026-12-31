@@ -112,3 +112,28 @@ let%expect_test "a transposed weight still contracts over contiguous blocks" =
     f32[]}
     |}]
 ;;
+
+let%expect_test "packed rows use one scale for eight bytes" =
+  Backend.load "../native/libopenxla.so";
+  let b = Builder.create "packed" in
+  let matrix index kind ~rows ~cols =
+    Op.parameter b ~index (Shape.create_iarray kind [: rows; cols :])
+  in
+  let lhs = matrix 0 U8 ~rows:128 ~cols:64 in
+  let rhs = matrix 1 U8 ~rows:256 ~cols:64 in
+  let lhs_scales = matrix 2 F32 ~rows:128 ~cols:8 in
+  let rhs_scales = matrix 3 F32 ~rows:256 ~cols:8 in
+  let scale = Op.parameter b ~index:4 (Shape.create_iarray F32 [::]) in
+  let dot = Op.packed_nvfp4_dot ~lhs ~lhs_scales ~scale in
+  dot ~rhs ~rhs_scales |> Op.shape |> Shape.to_string |> print_endline;
+  [%expect {| f32[128,256] |}];
+  require_does_raise (fun () -> dot ~rhs:rhs_scales ~rhs_scales);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Packed NVFP4 inputs must be U8 matrices\")") |}];
+  require_does_raise (fun () -> dot ~rhs:(matrix 5 U8 ~rows:256 ~cols:56) ~rhs_scales);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Packed NVFP4 needs equal nonempty row sizes divisible by 16 bytes\")") |}];
+  require_does_raise (fun () -> dot ~rhs ~rhs_scales:(matrix 6 F32 ~rows:256 ~cols:4));
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: NVFP4 needs one scale per 16 values of each row\")") |}]
+;;

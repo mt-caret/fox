@@ -72,6 +72,15 @@ val binary : int -> op -> op -> op
 val dot : precision:int -> batched:bool -> f32_output:bool -> op -> op -> op
 val ragged_dot : mode:int -> sizes:op -> lhs:op -> rhs:op -> op
 val nvfp4_dot : lhs:op -> rhs:op -> lhs_scales:op -> rhs_scales:op -> scale:op -> op
+
+val packed_nvfp4_dot
+  :  lhs:op
+  -> rhs:op
+  -> lhs_scales:op
+  -> rhs_scales:op
+  -> scale:op
+  -> op
+
 val cudnn_attention : backward:bool -> rate:float -> op iarray @ local -> op iarray
 val unary : int -> op -> op
 

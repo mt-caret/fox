@@ -736,6 +736,67 @@ let nvfp4 client =
   done
 ;;
 
+let packed_nvfp4 client =
+  let m = 128
+  and n = 256
+  and k = 128 in
+  let b = Builder.create "packed_nvfp4" in
+  let matrix index kind ~rows ~cols =
+    Op.parameter b ~index (Shape.create_iarray kind [: rows; cols :])
+  in
+  let dot =
+    Op.packed_nvfp4_dot
+      ~lhs:(matrix 0 U8 ~rows:m ~cols:(k / 2))
+      ~rhs:(matrix 1 U8 ~rows:n ~cols:(k / 2))
+      ~lhs_scales:(matrix 2 F32 ~rows:m ~cols:(k / 16))
+      ~rhs_scales:(matrix 3 F32 ~rows:n ~cols:(k / 16))
+      ~scale:(Op.parameter b ~index:4 (Shape.create_iarray F32 [::]))
+  in
+  let upload kind ~rows ~cols f =
+    let a = Array2.create kind c_layout rows cols in
+    for i = 0 to rows - 1 do
+      for j = 0 to cols - 1 do
+        a.{i, j} <- f ~row:i ~col:j
+      done
+    done;
+    Buffer.of_bigarray client (genarray_of_array2 a)
+  in
+  (* Each byte occurs on the left. The rows on the right pick each column once with a
+     positive sign and once with a negative sign. *)
+  let bytes ~row ~col = ((2 * row) + col) land 255 in
+  let pick ~row ~col =
+    let j = row % k in
+    if col <> j / 2 then 0 else (if row < k then 2 else 10) lsl (4 * (j % 2))
+  in
+  let sx ~row ~col = Float.of_int (1 + ((row + (2 * col)) % 6)) in
+  let sw ~row ~col = Float.of_int (1 + ((row + (3 * col)) % 4)) in
+  let scale = 0.125 in
+  let outputs =
+    Executable.run_iarray
+      (Executable.compile client (Computation.build dot))
+      [: upload int8_unsigned ~rows:m ~cols:(k / 2) bytes
+       ; upload int8_unsigned ~rows:n ~cols:(k / 2) pick
+       ; upload float32 ~rows:m ~cols:(k / 16) sx
+       ; upload float32 ~rows:n ~cols:(k / 16) sw
+       ; Buffer.of_bigarray
+           client
+           (genarray_of_array0 (Array0.of_value float32 c_layout scale))
+      :]
+  in
+  let y = array2_of_genarray (Buffer.to_bigarray outputs.(0) ~kind:float32) in
+  let magnitude = [| 0.; 0.5; 1.; 1.5; 2.; 3.; 4.; 6. |] in
+  for i = 0 to m - 1 do
+    for j = 0 to n - 1 do
+      let column = j % k in
+      let code = bytes ~row:i ~col:(column / 2) lsr (4 * (column % 2)) in
+      let value = magnitude.(code land 7) in
+      let signed = if Bool.equal (code land 8 = 0) (j < k) then value else -.value in
+      let col = column / 16 in
+      close y.{i, j} (signed *. sx ~row:i ~col *. sw ~row:j ~col *. scale)
+    done
+  done
+;;
+
 let cross_backend gpu =
   let b = Builder.create "shared_computation" in
   let x = Op.parameter b ~index:0 (Shape.create F32 [| 3 |]) in
@@ -843,6 +904,7 @@ let () =
         ("device memory release", fun () -> Ownership.device_memory client)
         :: ("ragged matrix products and transposes", fun () -> ragged_dot client)
         :: ("NVFP4 block-scaled product", fun () -> nvfp4 client)
+        :: ("Packed NVFP4 product", fun () -> packed_nvfp4 client)
         :: ("cuDNN causal attention", fun () -> Attention.run client ~dropout:true)
         :: ("Triton kernel execution", fun () -> triton_run client)
         :: ( "cross-backend compilation and GPU concurrency"
