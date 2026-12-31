@@ -240,6 +240,17 @@ and 7 denote the last narrow and full-width attention blocks respectively.
   narrow_window=3
   compact_mlps=1,3,5,6,7 hidden=32
 
+Enable the four independent value embeddings. The vocabulary has
+32 input IDs and the slices take 8 + 8 + 8 + 16 channels per ID.
+
+  $ train 1 4 -architecture mixed9 -value-embeddings -bias
+  0 3.4657
+  5 3.1559
+  10 3.0062
+  $ grep -E '^(architecture|value_embeddings)=' training.log
+  architecture=mixed9 mlps=9 attention=7 narrowed=5 parameters=26712 width=16 heads=2
+  value_embeddings=true
+
 A 24-wide tiny decoder has three heads, including in its narrow blocks.
 The hidden projection in each feed-forward sublayer is 96-wide.
 

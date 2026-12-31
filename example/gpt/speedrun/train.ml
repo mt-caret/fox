@@ -97,6 +97,7 @@ end
 
 let run
   ~architecture
+  ~value_embeddings
   ~narrow_window
   ~ngram_rows
   ~ngram_normal
@@ -188,7 +189,7 @@ let run
     | "mixed9" -> Model.Config.mixed9 base
     | _ -> invalid_arg "Expected default, dense11, seven, mixed or mixed9"
   in
-  let config = { config with narrow_window } in
+  let config = { config with narrow_window; value_embeddings } in
   let config =
     match compact_mlps, compact_factor with
     | [], None -> config
@@ -444,6 +445,9 @@ let run
       parameters
       width
       (width / config.depth);
+    (match value_embeddings with
+     | true -> printf "value_embeddings=true\n%!"
+     | false -> ());
     Option.iter config.narrow_window ~f:(fun window ->
       printf "narrow_window=%d\n%!" window);
     Option.iter config.compact ~f:(fun { positions; factor } ->
@@ -710,6 +714,12 @@ let command =
          "-architecture"
          (optional_with_default "default" string)
          ~doc:"NAME default, dense11, seven, mixed or mixed9"
+     and value_embeddings =
+       flag
+         "-value-embeddings"
+         no_arg
+         ~doc:
+           " Add token embeddings to four attention value projections in mixed and mixed9"
      and narrow_window =
        flag
          "-narrow-window"
@@ -882,6 +892,7 @@ let command =
      fun () ->
        run
          ~architecture
+         ~value_embeddings
          ~narrow_window
          ~ngram_rows
          ~ngram_normal

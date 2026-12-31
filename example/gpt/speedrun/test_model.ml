@@ -159,7 +159,7 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
       |> Float.round_decimal ~decimal_digits:4
     in
     let { Model.matrices = { attention; narrow = _; compact = _; up; down }
-        ; auxiliary = { embedding; head; gains; bias = _; pointer = _ }
+        ; auxiliary = { embedding; head; gains; token_values = _; bias = _; pointer = _ }
         }
       =
       gradient
@@ -726,4 +726,36 @@ let%expect_test "compact MLPs match dense MLPs with unused output columns zeroed
           (close ~expected:reference.auxiliary.embedding gradient.auxiliary.embedding
            : bool)];
   [%expect {| ((projected true) (embedding true)) |}]
+;;
+
+let%expect_test "only input IDs update value embeddings and all active planes get \
+                 gradients"
+  =
+  let measure (config : Model.Config.t) =
+    let config = { config with value_embeddings = true } in
+    let params = Model.create ~copy_head:false ~config ~seed:42 ~bias:true |> perturb in
+    let%fox objective (params : Model.t) : (Value.t[@shape []]) =
+      (Model.loss ~config [@fox]) params ~inputs ~targets
+    in
+    let grad = Fox.jit ~result:`Host (Fox.grad objective) params in
+    let features = Option.value_exn grad.auxiliary.token_values in
+    let width = (Value.dims features).:(1) in
+    let ids = Array.create ~len:config.vocabulary false in
+    let columns = Array.create ~len:width false in
+    Value.to_typed_tensor_exn Float32 features
+    |> Tensor.Typed.iteri ~f:(fun index value ->
+      if Float32.is_finite value && Float32.(value <> 0.s)
+      then (
+        ids.(index.:(0)) <- true;
+        columns.(index.:(1)) <- true));
+    let active_ids =
+      Array.filter_mapi ids ~f:(fun id active -> Option.some_if active id)
+    in
+    let active_columns = Array.count columns ~f:Fn.id in
+    print_s [%message (width : int) (active_ids : int array) (active_columns : int)]
+  in
+  measure (Model.Config.mixed config);
+  [%expect {| ((width 40) (active_ids (0 1 2 4 5 7 9 10 13)) (active_columns 40)) |}];
+  measure (Model.Config.mixed9 config);
+  [%expect {| ((width 40) (active_ids (0 1 2 4 5 7 9 10 13)) (active_columns 40)) |}]
 ;;

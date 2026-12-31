@@ -31,6 +31,9 @@ module Config : sig
         sparse injection. Compact and attention indices always count physical blocks. *)
     ; layers : int
     ; compact : compact option
+    ; value_embeddings : bool
+    (** Add independent token embeddings to the attention values at source blocks 1, 2, 7
+        and 9 in [mixed] or [mixed9]. One gather supplies all four slices. *)
     ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
     ; narrow_window : int option
     (** Maximum number of visible keys including the current key in each narrow attention
@@ -125,6 +128,10 @@ module Auxiliary : sig
     { embedding : Value.t [@shape [ vocabulary; width ]]
     ; head : Value.t [@shape [ vocabulary; width ]]
     ; gains : Value.t [@shape [ norms; width ]]
+    ; token_values :
+        (Value.t option
+        [@fox.spec
+          Fox.Spec.option (Fox.Spec.tensor [ Var "vocabulary"; Var "value_features" ])])
     ; pointer :
         (Copy_head.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Copy_head))])
     ; bias : (Bias.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Bias))])

@@ -463,6 +463,22 @@ dune exec --profile release example/gpt/speedrun/train.exe -- \
   -validation 4 -gap 25 -validation-f32
 ```
 
+### Token embeddings for attention values
+
+Use `-value-embeddings` with `-architecture mixed` or `-architecture mixed9`
+to add a learned vector for each input token to four attention value
+projections. Queries and keys keep their usual projections. The three
+narrow sites use half the model width each and the final wide site
+uses a full width. The sites are blocks 1, 2, 7 and 9 in `mixed`
+and 1, 2, 6 and 7 in `mixed9`, counting from zero.
+
+One embedding lookup supplies all four vectors. The table is separate
+from both the input embeddings and the classifier, including during
+weight tying. Its Adam learning rate is a third of the input embedding
+rate. At width 512 with 50,304 tokens this adds 64,389,120 Float32 weights
+and two moment arrays, about 737 MiB in total before gradients and
+temporaries. Leave the flag off to avoid that cost.
+
 ## Reusing earlier tokens
 
 Add `-copy-head` to give the decoder two ways to predict the next token.

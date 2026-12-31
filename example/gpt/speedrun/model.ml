@@ -22,6 +22,7 @@ module Config = struct
     ; block_layout : [ `Sequential | `Mixed9 ]
     ; layers : int
     ; compact : compact option
+    ; value_embeddings : bool
     ; attention_layers : [ `All | `At of (int * [ `Wide | `Narrow ]) iarray ]
     ; narrow_window : int option
     ; fused : bool
@@ -42,6 +43,7 @@ module Config = struct
     ; block_layout = `Sequential
     ; layers = 12
     ; compact = None
+    ; value_embeddings = false
     ; attention_layers = `All
     ; narrow_window = None
     ; fused = true
@@ -62,6 +64,7 @@ module Config = struct
     ; block_layout = `Sequential
     ; layers = 2
     ; compact = None
+    ; value_embeddings = false
     ; attention_layers = `All
     ; narrow_window = None
     ; fused = false
@@ -149,6 +152,7 @@ module Config = struct
      ; block_layout
      ; layers
      ; compact
+     ; value_embeddings
      ; attention_layers
      ; narrow_window
      ; fused
@@ -177,6 +181,20 @@ module Config = struct
             || List.exists [ fp8_head; fp8_qkv; fp8_project; fp8_mlp ] ~f:enabled)
            && not bf16)
     then raise_s [%message "Invalid speedrun architecture" (t : t)];
+    (match value_embeddings with
+     | false -> ()
+     | true ->
+       let expected =
+         match block_layout with
+         | `Sequential -> mixed t
+         | `Mixed9 -> mixed9 t
+       in
+       if layers <> expected.layers
+          || not
+               ([%equal: [ `All | `At of (int * [ `Narrow | `Wide ]) iarray ]]
+                  attention_layers
+                  expected.attention_layers)
+       then invalid_arg "Value embeddings require the mixed or mixed9 architecture");
     Option.iter narrow_window ~f:(fun window ->
       if window < 1 then invalid_arg "Expected a positive narrow attention window";
       if narrow_count t = 0
@@ -281,6 +299,10 @@ module Auxiliary = struct
     { embedding : Value.t [@shape [ vocabulary; width ]]
     ; head : Value.t [@shape [ vocabulary; width ]]
     ; gains : Value.t [@shape [ norms; width ]]
+    ; token_values :
+        (Value.t option
+        [@fox.spec
+          Fox.Spec.option (Fox.Spec.tensor [ Var "vocabulary"; Var "value_features" ])])
     ; pointer :
         (Copy_head.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Copy_head))])
     ; bias : (Bias.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Bias))])
@@ -304,6 +326,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
       ; block_layout
       ; layers
       ; compact
+      ; value_embeddings
       ; attention_layers = _
       ; narrow_window = _
       ; fused = _
@@ -376,6 +399,13 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
   in
   let down = fill [: ordinary; width; 4 * width :] 0.s in
   let embedding = sample ~std:1. ~dims:[: vocabulary; width :] 3 in
+  (* A single gather and scatter cover three half-width slots and one full-width slot.
+     Keep a separate random stream so the other parameters stay unchanged. *)
+  let token_values =
+    match value_embeddings with
+    | false -> None
+    | true -> Some (sample ~std:0.01 ~dims:[: vocabulary; 5 * channels :] 11)
+  in
   let head = fill [: vocabulary; width :] 0.s in
   let gains = fill [: layers + attention_layers + narrow_layers + 2; width :] 1.s in
   let bias =
@@ -395,7 +425,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
         }
   in
   { matrices = { attention; narrow; compact; up; down }
-  ; auxiliary = { embedding; head; gains; bias; pointer }
+  ; auxiliary = { embedding; head; gains; token_values; bias; pointer }
   }
 ;;
 
@@ -524,6 +554,7 @@ let%fox attention
       ; block_layout = _
       ; layers = _
       ; compact = _
+      ; value_embeddings = _
       ; attention_layers = _
       ; narrow_window
       ; vocabulary = _
@@ -636,12 +667,38 @@ let%fox lagged_contraction
     x
 ;;
 
+(* Index the projection banks so the same four source blocks get the same slices even
+   after the two MLP-only blocks are removed in mixed9. *)
+let value_plane = function
+  | `Narrow 1 -> Some 0
+  | `Narrow 2 -> Some 1
+  | `Narrow 4 -> Some 2
+  | `Wide 1 -> Some 3
+  | `Narrow _ | `Wide _ -> None
+;;
+
+let%fox add_values
+  ~(offset : (int[@static]))
+  ~(bank : (Value.t[@shape [ batch; time; features ]]))
+  (qkv : (Value.t[@shape [ batch; time; 3; channels ]]))
+  : (Value.t[@shape [ batch; time; 3; channels ]])
+  =
+  let channels = (Value.dims qkv).:(3) in
+  let qk = Value.slice qkv ~dim:2 ~start:0 ~stop:2 in
+  let values = Value.slice qkv ~dim:2 ~start:2 ~stop:3 in
+  let delta =
+    Value.slice bank ~dim:2 ~start:offset ~stop:(offset + channels)
+    |> Value.reshape ~dims:(Value.dims values)
+  in
+  Value.concat [ qk; Value.add values delta ] ~dim:2
+;;
+
 let%fox features_and_peaks
   ~(config : (Config.t[@static]))
   ?(memory : (Value.t[@shape [ batch; time; width ]]) option)
   ?(post_steps : (Value.t[@shape [ layers ]]) option)
   ({ matrices = { attention = projections; narrow; compact; up; down }
-   ; auxiliary = { embedding; head = _; gains; bias; pointer = _ }
+   ; auxiliary = { embedding; head = _; gains; token_values; bias; pointer = _ }
    } :
     t)
   (ids : (Value.t[@shape [ batch; time ]]))
@@ -654,6 +711,7 @@ let%fox features_and_peaks
       ; block_layout = _
       ; layers = _
       ; compact = _
+      ; value_embeddings = _
       ; attention_layers = _
       ; narrow_window = _
       ; fused = _
@@ -689,6 +747,23 @@ let%fox features_and_peaks
       (Fox_nn.rms_norm ~eps:0x1p-23 () [@fox]) ~weight:gain (Value.cast x Float32)
       |> round
   in
+  let with_values =
+    let bank =
+      match config.value_embeddings, token_values with
+      | false, None -> None
+      | true, Some weight -> Some ((Fox_nn.embedding [@fox]) ~weight ids |> round)
+      | _ -> invalid_arg "Value embeddings disagree with decoder configuration"
+    in
+    fun site qkv ->
+      match bank, value_plane site with
+      | None, _ | _, None -> qkv
+      | Some bank, Some plane ->
+        let dims = Value.dims qkv in
+        let offset = plane * (width / 2) in
+        Value.reshape qkv ~dims:[: dims.:(0); time; 3; dims.:(2) / 3 :]
+        |> (add_values ~offset [@fox]) ~bank
+        |> Value.reshape ~dims
+  in
   let attend i x =
     let qkv = slice projections ~start:(3 * i) ~length:3 ~dims:[: 3 * width; width :] in
     let output = (3 * attention_layers) + i in
@@ -701,6 +776,7 @@ let%fox features_and_peaks
       Option.map bias ~f:(fun b -> slice b.attention ~start:output ~dims:[: width :])
     in
     project_qkv ?bias:qkv_bias ~weight:qkv x
+    |> with_values (`Wide i)
     |> (attention ~config ~narrow:false [@fox]) ?bias:project_bias ~project positions
   in
   let attend_narrow i x =
@@ -718,6 +794,7 @@ let%fox features_and_peaks
       Option.map bias ~f:(fun b -> slice b.project ~start:i ~dims:[: width :])
     in
     project_qkv ?bias:qkv_bias ~weight:qkv x
+    |> with_values (`Narrow i)
     |> (attention ~config ~narrow:true [@fox]) ?bias:project_bias ~project positions
   in
   let mlp i x =
@@ -1095,4 +1172,41 @@ let%fox loss
       ~targets
   in
   loss
+;;
+
+let%expect_test "token-specific values preserve the query and key, taking only the \
+                 selected features"
+  =
+  let row width =
+    Tensor.Typed.F32.init_flat ~dims:[: 1; 1; width :] ~f:(fun i ->
+      F32.of_f64 (F64.unbox (Float.of_int (i + 1))))
+    |> Value.of_typed_tensor
+  in
+  let bank = row 5 in
+  let qkv = eval ~f:(fun () -> Value.reshape (row 6) ~dims:[: 1; 1; 3; 2 :]) in
+  let show offset =
+    let f = add_values ~offset in
+    let%fox objective
+      ~(bank : (Value.t[@shape [ 1; 1; 5 ]]))
+      (qkv : (Value.t[@shape [ 1; 1; 3; 2 ]]))
+      : (Value.t[@shape []])
+      =
+      let packed = (f [@fox]) ~bank qkv in
+      Value.mul packed packed |> Value.sum
+    in
+    let ~bank:embedding, qkv = Fox.jit ~result:`Host (Fox.grad objective) ~bank qkv in
+    print_s [%message (qkv : Value.t) (embedding : Value.t)]
+  in
+  show 0;
+  [%expect
+    {|
+    ((qkv (Tensor ((((2 4) (6 8) (12 16)))) (dims (1 1 3 2)) (type_ Float32)))
+     (embedding (Tensor (((12 16 0 0 0))) (dims (1 1 5)) (type_ Float32))))
+    |}];
+  show 3;
+  [%expect
+    {|
+    ((qkv (Tensor ((((2 4) (6 8) (18 22)))) (dims (1 1 3 2)) (type_ Float32)))
+     (embedding (Tensor (((0 0 0 18 22))) (dims (1 1 5)) (type_ Float32))))
+    |}]
 ;;

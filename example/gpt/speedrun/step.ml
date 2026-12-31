@@ -799,16 +799,29 @@ let%fox auxiliary
       , ~second_pointer:(Some second_moment) )
     | _ -> invalid_arg "Mismatched copy-head state"
   in
-  ( ~params:{ embedding; head; gains; bias; pointer }
+  let ~token_values, ~value_m, ~value_v =
+    match params.token_values with
+    | None -> ~token_values:None, ~value_m:None, ~value_v:None
+    | Some _ ->
+      let ~params, ~first_moment, ~second_moment =
+        update ~peak:(embedding_lr /. 3.) (fun t -> Option.value_exn t.token_values)
+      in
+      ( ~token_values:(Some params)
+      , ~value_m:(Some first_moment)
+      , ~value_v:(Some second_moment) )
+  in
+  ( ~params:{ embedding; head; gains; token_values; bias; pointer }
   , ~first:{ embedding = em
            ; head = hm
            ; gains = gm
+           ; token_values = value_m
            ; bias = first_bias
            ; pointer = first_pointer
            }
   , ~second:{ embedding = ev
             ; head = hv
             ; gains = gv
+            ; token_values = value_v
             ; bias = second_bias
             ; pointer = second_pointer
             } )
@@ -822,11 +835,15 @@ let%expect_test "combine gradients before Adam and transfer both moments when un
     { embedding = table embedding
     ; head = table head
     ; gains = table 0.s
+    ; token_values = None
     ; pointer = None
     ; bias = None
     }
   in
-  let display ({ embedding; head; gains = _; pointer = _; bias = _ } : Auxiliary.t) =
+  let display
+    ({ embedding; head; gains = _; token_values = _; pointer = _; bias = _ } :
+      Auxiliary.t)
+    =
     let number x =
       let scalar = Tensor.get_exn Float32 (Value.to_tensor_exn x) [: 0; 0 :] in
       Float.round_significant (Float32.to_float scalar) ~significant_digits:5
