@@ -65,6 +65,16 @@ val device_put_sharded
 (** Tests storage location, including released or donated device values. *)
 val is_device : Value.t -> bool
 
+(** [blit_to_tensor value ~dst] waits for a device value and downloads it into writable
+    host storage without consuming the device owner. Each successful call counts as one
+    download. A host, released or donated source or a mismatch in dimensions or element
+    type raises [Invalid_argument] before writing to [dst].
+
+    Mutations are visible through aliases of [dst], including slices and host values made
+    from it. Do not access that storage concurrently. After a device error the contents of
+    [dst] are unspecified. *)
+val blit_to_tensor : Value.t -> dst:Tensor.t -> unit
+
 (** Wait for an upload or execution to finish without downloading the data. Host tensors
     are already ready. A released or donated device value raises [Invalid_argument]. *)
 val block_until_ready : Value.t -> unit

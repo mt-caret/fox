@@ -5,6 +5,7 @@ module Transfers = Runtime.Transfers
 
 let device_put = Runtime.device_put
 let is_device = Runtime.is_device
+let blit_to_tensor = Runtime.blit_to_tensor
 let block_until_ready = Runtime.block_until_ready
 let release = Runtime.release
 

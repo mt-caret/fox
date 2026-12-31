@@ -705,6 +705,12 @@ on the host even when the JIT targets CUDA. Use ``~result:`Host`` to request hos
 results directly. To track copies, create a counter with `Fox_jit.Transfers.create ()`
 and pass it as `~transfers`.
 
+For repeated reads, allocate a host tensor once with
+`let dst = Tensor.zeros_of_shape (Value.shape result)`. Each call to
+`Fox_jit.blit_to_tensor result ~dst` waits for the result and fills that storage.
+The shape and element type must match. Slices share the underlying storage, so
+keep all aliases idle during the copy.
+
 Dispatch waits for completion by default. With ``Fox.jit ~dispatch:`Async``
 you can pass a pending result directly to the next call. Reading it on
 the host or calling `Fox_jit.block_until_ready` waits and reports any
