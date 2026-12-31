@@ -56,11 +56,20 @@ let%expect_test "a two-key window slides past its first two positions" =
           ~pullback:(Value.to_tensor_exn cotangent : Tensor.t)]
   in
   run 1;
-  [%expect {| ((values (2 6 16 16)) (pullback (1 2 6 4))) |}];
+  [%expect {|
+    ((values   (2 6 16 16))
+     (pullback (1 2 6  4)))
+    |}];
   run 2;
-  [%expect {| ((values (2 4 11 16)) (pullback (2 4 5 2))) |}];
+  [%expect {|
+    ((values   (2 4 11 16))
+     (pullback (2 4 5  2)))
+    |}];
   run 6;
-  [%expect {| ((values (2 4 8 10)) (pullback (5 4 3 1))) |}]
+  [%expect {|
+    ((values   (2 4 8 10))
+     (pullback (5 4 3 1)))
+    |}]
 ;;
 
 let%expect_test "causal attention shares a mask but respects per-head values" =
