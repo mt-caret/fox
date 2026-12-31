@@ -97,17 +97,18 @@ let unscaled (q : Quantized.t) =
 
 let dequantize (q : Quantized.t) = X.convert (X.mul (unscaled q) q.scale) BF16
 
-let dot ~cuda ~(lhs : Quantized.t) ~(rhs : Quantized.t) =
+let dot ~cuda ~packed ~(lhs : Quantized.t) ~(rhs : Quantized.t) =
   let scale = X.mul lhs.scale rhs.scale in
   let result =
     if cuda
-    then
-      X.nvfp4_dot
+    then (
+      let product = if packed then X.packed_nvfp4_dot else X.nvfp4_dot in
+      product
         ~lhs:lhs.values
         ~rhs:rhs.values
         ~lhs_scales:lhs.scales
         ~rhs_scales:rhs.scales
-        ~scale
+        ~scale)
     else
       X.mul (X.matmul ~precision:`Highest (unscaled lhs) (transpose (unscaled rhs))) scale
   in
@@ -184,7 +185,7 @@ let eden_blocks b rotated =
 
 (* [rotated] is row-major with a multiple of 128 rows and columns. One program covers 128
    blocks of 16 elements. Preserve the global reduction and the keyed noise in XLA. *)
-let eden_cuda b rotated ~elements =
+let eden_cuda rotated ~elements =
   let shape = dims rotated in
   let scales = [: shape.:(0); shape.:(1) / 16 :] in
   let outputs =
@@ -195,25 +196,21 @@ let eden_cuda b rotated ~elements =
       ~num_warps:4
       ~num_stages:1
       ~results:
-        [: Openxla.Shape.create_iarray S8 shape
+        [: Openxla.Shape.create_iarray U8 [: shape.:(0); shape.:(1) / 2 :]
          ; Openxla.Shape.create_iarray BF16 scales
         :]
       [: rotated :]
   in
   match outputs with
-  | [: doubled; corrected :] ->
-    ( ~values:(X.mul (X.convert doubled F32) (scalar b 0.5))
-    , ~corrected:(X.convert corrected F32) )
+  | [: values; corrected :] -> ~values, ~corrected:(X.convert corrected F32)
   | _ -> assert false
 ;;
 
-let eden b ~cuda ~matrix ~noise input : Quantized.t =
+let eden b ~packed ~matrix ~noise input : Quantized.t =
   let rotated = rotate ~matrix input in
   let elements = Openxla.Shape.num_elements (X.shape rotated) in
   let ~values, ~corrected =
-    if cuda && elements <= Int32.to_int_exn Int32.max_value
-    then eden_cuda b rotated ~elements
-    else eden_blocks b rotated
+    if packed then eden_cuda rotated ~elements else eden_blocks b rotated
   in
   let scale =
     X.mul (X.reduce_max_iarray corrected ~axes:[: 0; 1 :]) (scalar b (1. /. 256.))
@@ -230,7 +227,11 @@ let eden b ~cuda ~matrix ~noise input : Quantized.t =
 let lower b ~cuda ~random_bits ~key ~weight ~pass input =
   match (pass : X.t Operators_intf.Quartet.pass) with
   | Forward ->
-    dot ~cuda ~lhs:(four_over_six b ~cuda input) ~rhs:(four_over_six b ~cuda weight)
+    dot
+      ~cuda
+      ~packed:false
+      ~lhs:(four_over_six b ~cuda input)
+      ~rhs:(four_over_six b ~cuda weight)
   | Tangent _ ->
     invalid_arg "Fox.quartet_linear: use vjp or grad for the stochastic pullback"
   | Backward { cotangent; wrt } ->
@@ -240,12 +241,22 @@ let lower b ~cuda ~random_bits ~key ~weight ~pass input =
       random_bits ~key:(X.reshape_iarray seed [::]) ~dims
     in
     let matrix = rotation b ~bits in
-    let quantize stream x = eden b ~cuda ~matrix ~noise:(bits ~stream) x in
+    (* Both operands of the scaled product must use the same representation. *)
+    let fits x =
+      Openxla.Shape.num_elements (X.shape x) <= Int32.to_int_exn Int32.max_value
+    in
+    let other =
+      match wrt with
+      | `Input -> weight
+      | `Weight -> input
+    in
+    let packed = cuda && fits cotangent && fits other in
+    let quantize stream x = eden b ~packed ~matrix ~noise:(bits ~stream) x in
     let requantize stream x =
       four_over_six b ~cuda x |> dequantize |> transpose |> quantize stream
     in
     (match wrt with
-     | `Input -> dot ~cuda ~lhs:(quantize 1 cotangent) ~rhs:(requantize 2 weight)
+     | `Input -> dot ~cuda ~packed ~lhs:(quantize 1 cotangent) ~rhs:(requantize 2 weight)
      | `Weight ->
-       dot ~cuda ~lhs:(quantize 3 (transpose cotangent)) ~rhs:(requantize 4 input))
+       dot ~cuda ~packed ~lhs:(quantize 3 (transpose cotangent)) ~rhs:(requantize 4 input))
 ;;

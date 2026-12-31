@@ -113,6 +113,29 @@ let () =
   in
   check "EDEN input scale" dx ~expected:(expected m) ~tolerance:0.;
   check "EDEN weight scale" dw ~expected:(expected n) ~tolerance:0.;
+  (* The two saved operands are transposed before the EDEN products. Vary the exponent
+     across both rows and 16-column blocks, including zero blocks and E4M3 scales small
+     enough to round to zero. *)
+  let varied ~rows ~cols =
+    Tensor.init Bfloat16 ~dims:[: rows; cols :] ~f:(fun ix ->
+      let row = ix.:(0) in
+      let block = ix.:(1) / 16 in
+      let value = Random.State.float state 2. -. 1. in
+      let exponent = (((3 * row) + (7 * block)) % 23) - 18 in
+      let x = if (row + block) % 11 = 0 then 0. else Stdlib.Float.ldexp value exponent in
+      Bfloat16.of_float x)
+    |> Value.of_tensor
+  in
+  let input = varied ~rows:m ~cols:k in
+  let weight = varied ~rows:n ~cols:k in
+  let cotangent = varied ~rows:m ~cols:n in
+  let ~value, ~dx, ~dw = direct ~key ~weight ~cotangent input in
+  let ~value:y0, ~dx:dx0, ~dw:dw0 =
+    Reference.products ~key:42L ~weight ~cotangent input
+  in
+  check "varied forward" value ~expected:y0 ~tolerance:0.01;
+  check "varied input gradient" dx ~expected:dx0 ~tolerance:0.035;
+  check "varied weight gradient" dw ~expected:dw0 ~tolerance:0.035;
   (* Both tensor maxima are 6, so each tensor scale is 1/256. In a block with peak 6, a
      second value 0.625 is equally far from 0.5 and 0.75. Six wins this tie. A peak of 6 *
      2^-18 gives the six candidate an E4M3 scale exactly halfway between zero and the

@@ -110,8 +110,14 @@ again with the EDEN scale correction and stochastically rounds the block
 scales. It supports first-order reverse mode. Use a new key for every
 projection and training step. Replaying a checkpoint preserves the key.
 
-Fox uses SplitMix64 for draws and XLA arithmetic for the quantizer. The
-reference CUDA implementation uses its own noise source, approximate
+On CUDA, when both operands fit 32-bit indexing, the EDEN kernel writes
+two E2M1 codes per byte, with the even column in the low nibble.
+It emits a corrected Bfloat16 scale per 16 values. XLA normalizes and
+stochastically rounds those scales using the projection key. Larger
+operands use the XLA quantizer for both sides of the product.
+
+Fox uses SplitMix64 for draws. The reference CUDA implementation
+uses its own noise source, approximate
 reciprocals and hand-tuned reductions. Expect different rounding decisions
 and training trajectories. The [product tests](../test/quartet) compare
 all three products with a scalar implementation using Fox's random stream.
