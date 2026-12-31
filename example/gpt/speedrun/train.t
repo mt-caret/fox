@@ -385,3 +385,13 @@ prefetch and both accumulated microbatches use the smaller shape.
   10 3.0105
   $ grep '^ngram_projection=' training.log
   ngram_projection=7x16
+
+Keeping the same table in host memory preserves the projected embeddings.
+Train with prefetched lookups and flush the pending writes before validation.
+
+  $ train 1 4 -ngram-rows 256 -ngram-width 7 -validation-f32 -prefetch -ngram-prefetch -ngram-host
+  0 3.4657
+  5 3.1609
+  10 3.0105
+  $ grep '^ngram_host=' training.log
+  ngram_host=true

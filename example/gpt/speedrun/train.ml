@@ -102,6 +102,7 @@ let run
   ~ngram_normal
   ~ngram_rate
   ~ngram_prefetch
+  ~ngram_host
   ~compact_mlps
   ~compact_factor
   ~width
@@ -305,6 +306,8 @@ let run
   Option.iter ngram_width ~f:(fun d ->
     if Option.is_none ngram_rows then invalid_arg "-ngram-width requires -ngram-rows";
     if d <= 0 then invalid_arg "Expected positive -ngram-width");
+  if ngram_host && Option.is_none ngram_rows
+  then invalid_arg "-ngram-host requires -ngram-rows";
   if ngram_prefetch && ((not prefetch) || Option.is_none ngram_rows)
   then invalid_arg "-ngram-prefetch requires -ngram-rows and -prefetch";
   (match ngram_rows with
@@ -392,7 +395,9 @@ let run
         ngram_rate;
       Option.iter ngram_width ~f:(fun d -> printf "ngram_projection=%dx%d\n%!" d width);
       if ngram_prefetch then printf "ngram_prefetch=true\n%!";
+      if ngram_host then printf "ngram_host=true\n%!";
       Ngram.create
+        ~host:ngram_host
         ~client
         ~rows_per_channel
         ~normal:ngram_normal
@@ -716,6 +721,8 @@ let command =
          "-architecture"
          (optional_with_default "default" string)
          ~doc:"NAME default, dense11, seven or mixed"
+     and ngram_host =
+       flag "-ngram-host" no_arg ~doc:" Store the sparse table in host memory"
      and ngram_rows =
        flag "-ngram-rows" (optional int) ~doc:"N Sparse rows per n-gram order"
      and ngram_width =
@@ -892,6 +899,7 @@ let command =
          ~ngram_normal
          ~ngram_rate
          ~ngram_prefetch
+         ~ngram_host
          ~compact_mlps
          ~compact_factor
          ~width

@@ -532,7 +532,7 @@ and updates the table on every model step.
 `-ngram-rows N` sets the capacity of **each** table. For example, at
 width 512, `-ngram-rows 2097152` adds 4 GiB of Bfloat16 weights plus
 32 MiB of optimizer state. The host compacts repeated row IDs across the
-accumulation window. The device reads the table directly to form each
+accumulation window. By default the device reads the table directly to form each
 signed embedding. Once it has summed the gradients in Float32, it
 reads the active weights again, together with their optimizer state.
 A row has one second moment and a timestamp.
@@ -554,10 +554,42 @@ With `-prefetch`, add `-ngram-prefetch` to upload the next batch's row
 IDs and queue its embedding lookup after updating the current sparse
 weights. This can overlap the lookup with the dense optimizer. The
 queued lookup keeps its index arrays and summed embeddings on the
-device. Deferring the optimizer read avoids retaining a separate copy
+device. For device tables the deferred optimizer read avoids a separate copy
 of the selected rows during gradient accumulation. At 262,144 targets
 and width 768, that saves 768 MiB of weights and 4 MiB of optimizer
 state. The trainer still waits at reporting boundaries.
+
+### Keeping the table in host RAM
+
+Add `-ngram-host` when the full table no longer fits on the device.
+This works with or without lookahead. Try it with a projected table
+and prefetched lookups on the CPU.
+
+```sh
+dune exec example/gpt/speedrun/train.exe -- \
+  -tiny -devices 1 -batch 4 -accumulation 2 -context 11 -steps 10 -gap 5 \
+  -validation-f32 -ngram-rows 256 -ngram-width 7 -ngram-host \
+  -prefetch -ngram-prefetch
+```
+
+The host stores the same Bfloat16 weights and Float32 second moment
+and last update for each row. The device still adds the signed
+gradients across the whole accumulation window and runs the optimizer.
+It keeps the latest update until the next update is queued. If a row
+recurs, its lookup takes the latest weight **and both optimizer fields**
+from the device. This lets a host write overlap the next step without
+training on stale rows. The trainer finishes pending writes at each log
+and before validation. The first pair of consecutive updates can compile
+an extra lookup, including when the accumulation count changes.
+
+Size the host table for `(2 × N + 256) × (2 × D + 8)` bytes with
+`N` rows per order and `D` coordinates per row. Each update transfers
+a padded batch of two rows per target in each direction. At 262,144
+targets and width 256 that is 260 MiB each way. Allow room for a host
+staging buffer of this size and overlapping batches on the device.
+The transfers and random host accesses can make small tables slower.
+
+### Hash keys and restrictions
 
 The default hashes raw token IDs. Supply `-ngram-normal PATH` to normalize
 only the hash keys with 50,304 little-endian uint16 IDs in vocabulary order.
