@@ -399,3 +399,47 @@ let%expect_test "calibration carries no tangent and the gradient scale must be v
      "Fox_nn.fp8_linear: gradient_scale and its reciprocal must be positive finite Float32 values")
     |}]
 ;;
+
+let%expect_test "FP8 batches use independent matrices and leave the bias gradient \
+                 unrounded"
+  =
+  let project =
+    Fox_nn.fp8_batched_linear ~input_scale:8. ~weight_scale:16. ~gradient_scale:8. ()
+  in
+  let features = bf16 ~dims:[: 2; 2; 2 :] [ 1.0625; 0.; 0.; -1.1875; 0.; 2.; 1.5; 1. ] in
+  let weight = bf16 ~dims:[: 2; 2; 1 :] [ 1.1875; -1.0625; 2.; -0.5 ] in
+  let bias = bf16 ~dims:[: 2; 1 :] [ 0.25; 1. ] in
+  let y = eval ~f:(fun () -> (project [@fox]) ~weight ~bias features) in
+  print_s [%sexp (Value.to_tensor_exn y : Tensor.t)];
+  [%expect {|
+    (((1.5) (1.5))
+     ((0)   (3.5)))
+    |}];
+  let%fox objective
+    ~(weight : (Value.t[@shape [ groups; inputs; outputs ]]))
+    ~(bias : (Value.t[@shape [ groups; outputs ]]))
+    (x : (Value.t[@shape [ groups; rows; inputs ]]))
+    : (Value.t[@shape []])
+    =
+    Value.scale (Value.sum ((project [@fox]) ~weight ~bias x)) 1.0625
+  in
+  let ~weight:dw, ~bias:db, dx =
+    Fox.jit ~result:`Host (Fox.grad objective) ~weight ~bias features
+  in
+  let tensor = Value.to_tensor_exn in
+  print_s
+    [%message
+      "" ~dw:(tensor dw : Tensor.t) ~db:(tensor db : Tensor.t) ~dx:(tensor dx : Tensor.t)];
+  [%expect
+    {|
+    ((dw (
+       ((1)   (-1.25))
+       ((1.5) (3))))
+     (db (
+       (2.125)
+       (2.125)))
+     (dx (
+       ((1.25 -1)   (1.25 -1))
+       ((2    -0.5) (2    -0.5)))))
+    |}]
+;;

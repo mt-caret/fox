@@ -58,6 +58,21 @@ val%fox fp8_linear
   -> (Value.t[@shape prefix @ [ inputs ]])
   -> (Value.t[@shape prefix @ [ outputs ]])
 
+(** Apply a separate projection to each group of rows. The optional bias also has one
+    vector per group. The scaling and derivative rules are those of [fp8_linear]. With no
+    fixed scale, each operand uses a single scale across all groups. *)
+val%fox fp8_batched_linear
+  :  ?input_scale:(float[@static])
+  -> ?weight_scale:(float[@static])
+  -> ?gradient_scale:(float[@static])
+  -> ?saturated_input_gradient:([ `Straight_through | `Zero ][@static])
+  -> ?precision:(Matmul_precision.t[@static])
+  -> (unit[@static])
+  -> ?bias:(Value.t[@shape [ groups; outputs ]])
+  -> weight:(Value.t[@shape [ groups; inputs; outputs ]])
+  -> (Value.t[@shape [ groups; rows; inputs ]])
+  -> (Value.t[@shape [ groups; rows; outputs ]])
+
 (** As [fp8_linear] with a runtime Float32 dequantization step. Each Bfloat16 input [x]
     becomes [round_e4m3fn (x / input_step) * input_step]. This uses straight-through input
     derivatives, including at saturation. The step carries no gradient. This lets a caller
