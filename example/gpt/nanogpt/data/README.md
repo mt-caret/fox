@@ -104,6 +104,17 @@ at `$XDG_CACHE_HOME/fox` or `~/.cache/fox`. Cached files are checked
 against their SHA-256 digests. The trainer maps the payloads directly,
 so no second copy of the corpus is needed. The download is opt-in.
 
+To cache the files before starting a timed run, use the same number of
+training shards as the trainer. This example fetches the validation
+shard and two training shards, about 600 MB in total.
+
+```sh
+dune exec example/datasets/cache_fineweb.exe -- -shards 2
+```
+
+The command prints each verified path. Pass `-shards 0` to fetch only
+the validation shard. The trainer checks the files again on startup.
+
 For a short GPU check after following the [setup](../README.md), run
 
 ```sh

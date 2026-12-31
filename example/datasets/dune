@@ -1,7 +1,15 @@
 (library
  (name fox_datasets)
+ (modules :standard \ cache_fineweb)
  (private_modules fineweb_hashes)
  (inline_tests)
  (libraries core expect_test_helpers_core core_unix)
+ (preprocess
+  (pps ppx_jane)))
+
+(executable
+ (name cache_fineweb)
+ (modules cache_fineweb)
+ (libraries core core_unix.command_unix fox_datasets ox)
  (preprocess
   (pps ppx_jane)))
