@@ -1183,12 +1183,18 @@ let eval_unchecked (op : t Op.t) =
       select_slices t ~dim ~size:(Iarray.length index) ~index:(Iarray.get index)
     in
     T (Typed.reshape flat ~dims:out.dims)
-  | Scatter_add { value; dim; indices; size } ->
+  | Scatter_add { value; dim; indices; size = _ }
+  | Index_add { base = _; updates = value; dim; indices } ->
     let out = Op.map op ~f:shape |> Op.infer_shape_exn in
-    let index = clamped_indices indices ~size in
+    let index = clamped_indices indices ~size:out.dims.:(dim) in
     let module F = (val floating_point value) in
     let value = to_typed_exn F.type_ value in
-    let result = Typed.create F.type_ ~dims:out.dims F.zero in
+    let result =
+      match op with
+      | Index_add { base; dim = _; indices = _; updates = _ } ->
+        Typed.map F.type_ (to_typed_exn F.type_ base) ~f:Fn.id
+      | _ -> Typed.create F.type_ ~dims:out.dims F.zero
+    in
     let updates =
       Typed.reshape value ~dims:(Iarray.set out.dims dim (Iarray.length index))
     in
