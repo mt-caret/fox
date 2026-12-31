@@ -1,4 +1,5 @@
-(** One-device, row-sparse signed bigram and trigram embeddings. *)
+(** One-device, row-sparse signed bigram and trigram embeddings. Use each table from a
+    single caller at a time. *)
 open! Core
 
 open! Ox
@@ -25,7 +26,9 @@ val prepare : t -> Tensor.t -> prepared
 val with_embedding : prepared -> f:(Value.t -> 'a) -> 'a
 
 (** [f] consumes the signed embedding and returns its gradient. The table releases both
-    buffers when the update is submitted. *)
+    buffers when the update is submitted. Steps must increase strictly from 1 through
+    [2^24], since the table stores each row's last active step in Float32. The effective
+    learning rate must be finite and nonnegative. *)
 val update_table : prepared -> step:int -> rate:float -> f:(Value.t -> Value.t) -> unit
 
 val wait : t -> unit
