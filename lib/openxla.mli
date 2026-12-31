@@ -403,6 +403,11 @@ module Op : sig
   (** Round F32 through E5M2, saturating at +/-57344. Ties round to even. Return F32. *)
   val round_f8e5m2 : t -> t
 
+  (** Decode each byte of a U8 array as an E4M3FN bit pattern, returning an F32 array of
+      the same shape. Bytes [0x7f] and [0xff] represent NaNs. This can consume the output
+      of a kernel that stores FP8 values without a host conversion. *)
+  val decode_f8e4m3fn : t -> t
+
   (** CUDA block-scaled matrix product. For [lhs] of shape [m,k] and [rhs] of shape [n,k],
       the result has shape [m,n]. Each input row has one scale per 16 consecutive values.
       All arguments and the result use F32. The inputs round to E2M1, the block scales to

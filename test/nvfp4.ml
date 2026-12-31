@@ -26,6 +26,32 @@ let%expect_test "narrow finite values saturate and ties round to even" =
     |}]
 ;;
 
+let%expect_test "E4M3FN byte patterns include subnormals, signed zeros and NaNs" =
+  Backend.load "../native/libopenxla.so";
+  let client = Client.cpu () in
+  let input =
+    [| 0; 0x80; 1; 0x81; 0x38; 0xb8; 0x7e; 0xfe; 0x7f; 0xff |]
+    |> Array1.of_array int8_unsigned c_layout
+    |> genarray_of_array1
+    |> Buffer.of_bigarray client
+  in
+  let x = Op.parameter (Builder.create "decode_e4m3fn") ~index:0 (Buffer.shape input) in
+  let f = Computation.build (Op.decode_f8e4m3fn x) in
+  let output = (Executable.run_iarray (Executable.compile client f) [: input :]).(0) in
+  let values = array1_of_genarray (Buffer.to_bigarray output ~kind:float32) in
+  let all = Array.init (Array1.dim values) ~f:(fun i -> values.{i}) in
+  print_s [%sexp (Array.sub all ~pos:0 ~len:8 : float array)];
+  [%expect {| (0 -0 0.001953125 -0.001953125 1 -1 448 -448) |}];
+  let nan_codes = Array.sub all ~pos:8 ~len:2 in
+  print_s [%sexp (Array.map nan_codes ~f:Float.is_nan : bool array)];
+  [%expect {| (true true) |}];
+  let x =
+    Op.parameter (Builder.create "wrong_input") ~index:0 (Shape.create_iarray F32 [::])
+  in
+  require_does_raise (fun () -> Op.decode_f8e4m3fn x);
+  [%expect {| ("Openxla.Error(\"INVALID_ARGUMENT: E4M3FN decoding expects U8\")") |}]
+;;
+
 let%expect_test "E5M2 has two fraction bits and saturates infinities" =
   Backend.load "../native/libopenxla.so";
   let client = Client.cpu () in

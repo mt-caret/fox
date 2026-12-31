@@ -27,6 +27,8 @@ Keep the scales in float32. XLA selects the native cuDNN path on supported
 Blackwell GPUs. Use `Op.round_f4e2m1fn` and `Op.round_f8e4m3fn` to inspect the
 rounding on CPU or GPU. For FP8 gradients, `Op.round_f8e5m2` uses a wider
 range of ±57,344 with two fraction bits. All three return float32 arrays.
+Use `Op.decode_f8e4m3fn` to recover float32 values directly from unsigned
+bytes that a kernel has already rounded to E4M3FN.
 
 `Client.cuda_capability` returns the common CUDA compute capability when
 PJRT reports one for every device. It returns `None` on CPU, when the

@@ -456,6 +456,7 @@ module Op = struct
   let round_f4e2m1fn = Raw.unary 17
   let round_f8e4m3fn = Raw.unary 18
   let round_f8e5m2 = Raw.unary 19
+  let decode_f8e4m3fn = Raw.unary 20
   let nvfp4_dot = Raw.nvfp4_dot
   let packed_nvfp4_dot = Raw.packed_nvfp4_dot
 
