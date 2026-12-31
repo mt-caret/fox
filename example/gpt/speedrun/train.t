@@ -377,6 +377,33 @@ accumulator three times must leave the ordinary validation path intact.
   averaged_suffix 9 3.0924
   averaged 9 3.0924
 
+Keep ordinary windows for training and score the same validation prefix
+at half stride. The second run carries the preceding row across both
+replicas and batches. Suffix scores still use ordinary windows.
+
+  $ compare () {
+  >   ./train.exe -tiny -copy-head -validation-f32 -bias -accumulation 2 \
+  >     -steps 6 -gap 3 -context 40 -validation 3 -score-overlap "$@" >overlap.log &&
+  >   awk -F'[ =]' '/^(overlap|suffix|validation) / {printf "%s %d %.3f\n", $1,$3,$5}' overlap.log
+  > }
+  $ compare -devices 1 -batch 4
+  overlap 0 3.481
+  validation 0 3.489
+  overlap 3 3.295
+  validation 3 3.318
+  overlap 6 3.208
+  validation 6 3.230
+  $ compare -devices 2 -batch 2 -score-suffix
+  overlap 0 3.481
+  suffix 0 3.375
+  validation 0 3.489
+  overlap 3 3.295
+  suffix 3 3.221
+  validation 3 3.318
+  overlap 6 3.208
+  suffix 6 3.139
+  validation 6 3.230
+
 The same synthetic rows can train a sparse table across two accumulated
 microbatches. Prefetch can also queue the next lookup. Both modes see
 the same updated rows.
