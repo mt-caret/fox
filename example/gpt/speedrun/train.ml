@@ -98,6 +98,7 @@ end
 let run
   ~architecture
   ~ngram_rows
+  ~ngram_width
   ~ngram_normal
   ~ngram_rate
   ~ngram_prefetch
@@ -167,7 +168,10 @@ let run
   (* Real data already leaves spare classes. Give both tiny configurations the same input
      stream by adding a new class for the copy head. *)
   let base =
-    if tiny && copy_head then { base with vocabulary = base.vocabulary + 1 } else base
+    { base with
+      vocabulary = base.vocabulary + Bool.to_int (tiny && copy_head)
+    ; ngram_width
+    }
   in
   let width = Option.value width ~default:base.width in
   if width <= 0 || width % base.depth <> 0
@@ -298,6 +302,9 @@ let run
   Iarray.iter plan ~f:(fun stage ->
     ignore (training ~count:stage.count : Model.Config.t);
     ignore (product (product stage.count batch) (time + 1) : int));
+  Option.iter ngram_width ~f:(fun d ->
+    if Option.is_none ngram_rows then invalid_arg "-ngram-width requires -ngram-rows";
+    if d <= 0 then invalid_arg "Expected positive -ngram-width");
   if ngram_prefetch && ((not prefetch) || Option.is_none ngram_rows)
   then invalid_arg "-ngram-prefetch requires -ngram-rows and -prefetch";
   (match ngram_rows with
@@ -376,18 +383,21 @@ let run
   let ngram =
     Option.map ngram_rows ~f:(fun rows_per_channel ->
       let ngram_rate = Option.value ngram_rate ~default:0.56 in
+      let table_width = Option.value ngram_width ~default:width in
       printf
         "ngram_rows=%d ngram_width=%d normalized=%b ngram_rate=%g\n%!"
         rows_per_channel
-        width
+        table_width
         (Option.is_some ngram_normal)
         ngram_rate;
+      Option.iter ngram_width ~f:(fun d -> printf "ngram_projection=%dx%d\n%!" d width);
       if ngram_prefetch then printf "ngram_prefetch=true\n%!";
       Ngram.create
         ~client
         ~rows_per_channel
         ~normal:ngram_normal
-        ~width
+        ~model_width:width
+        ~width:table_width
         ~seed
         ~peak:ngram_rate)
   in
@@ -707,6 +717,11 @@ let command =
          ~doc:"NAME default, dense11, seven or mixed"
      and ngram_rows =
        flag "-ngram-rows" (optional int) ~doc:"N Sparse rows per n-gram order"
+     and ngram_width =
+       flag
+         "-ngram-width"
+         (optional int)
+         ~doc:"D Learn a projection from D-wide n-gram rows to the residual width"
      and ngram_normal =
        flag
          "-ngram-normal"
@@ -872,6 +887,7 @@ let command =
        run
          ~architecture
          ~ngram_rows
+         ~ngram_width
          ~ngram_normal
          ~ngram_rate
          ~ngram_prefetch

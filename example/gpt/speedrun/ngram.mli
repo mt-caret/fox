@@ -8,10 +8,13 @@ open! Fox_core
 type t
 type prepared
 
+(** Store [width] coordinates per row. For a narrower table, reuse the corresponding
+    prefix of each sign vector from the [model_width] table. *)
 val create
   :  client:Openxla.Client.t
   -> rows_per_channel:int
   -> normal:string option
+  -> model_width:int
   -> width:int
   -> seed:int
   -> peak:float

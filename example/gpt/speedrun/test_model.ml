@@ -159,7 +159,8 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
       |> Float.round_decimal ~decimal_digits:4
     in
     let { Model.matrices = { attention; narrow = _; compact = _; up; down }
-        ; auxiliary = { embedding; head; gains; bias = _; pointer = _ }
+        ; auxiliary =
+            { embedding; head; gains; bias = _; pointer = _; ngram_projection = _ }
         }
       =
       gradient
@@ -559,4 +560,46 @@ let%expect_test "compact MLPs match dense MLPs with unused output columns zeroed
           (close ~expected:reference.auxiliary.embedding gradient.auxiliary.embedding
            : bool)];
   [%expect {| ((projected true) (embedding true)) |}]
+;;
+
+let%expect_test "the signed sum learns before the n-gram projection" =
+  let config = { config with ngram_width = Some 7 } in
+  let params = Model.create ~config ~copy_head:false ~seed:42 ~bias:false in
+  let%fox objective
+    ~(params : Model.t)
+    ~(memory : (Value.t[@shape [ 2; 6; memory_width ]]))
+    : (Value.t[@shape []])
+    =
+    (Model.features ~config [@fox]) ~memory params inputs |> Value.sum
+  in
+  let run = Fox.jit ~result:`Host (Fox.grad objective) in
+  let show fill =
+    let memory =
+      Tensor.Typed.F32.create ~dims:[: 2; 6; 7 :] (F32.unbox fill)
+      |> Value.of_typed_tensor
+    in
+    let ~params, ~memory = run ~params ~memory in
+    let projection = Option.value_exn params.auxiliary.ngram_projection in
+    let norm x =
+      eval ~f:(fun () -> Value.maximum x (Value.neg x) |> Value.sum)
+      |> Value.to_float_exn
+      |> Float.round_significant ~significant_digits:4
+    in
+    print_s
+      [%message
+        ""
+          ~projection_shape:(Value.dims projection : int iarray)
+          ~projection_gradient:(norm projection : float)
+          ~memory_gradient:(norm memory : float)]
+  in
+  (* Initially every sparse row is zero. Its gradient must still reach the table. *)
+  show 0.s;
+  [%expect
+    {| ((projection_shape (16 7)) (projection_gradient 0) (memory_gradient 9.679)) |}];
+  show 1.s;
+  [%expect
+    {|
+    ((projection_shape (16 7)) (projection_gradient 127.4)
+     (memory_gradient 9.568))
+    |}]
 ;;

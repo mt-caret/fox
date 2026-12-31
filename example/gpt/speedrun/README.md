@@ -537,6 +537,17 @@ gradients in Float32. A row has one second moment and a timestamp.
 Missing rows stay untouched and decay their moment when next updated.
 `-ngram-rate` sets the peak learning rate for the table, initially 0.56.
 
+Use `-ngram-width D` with `-ngram-rows` to store `D` coordinates per row
+and learn one map from the signed sum to the residual width. Any positive
+width works. Try `-ngram-width 7` in the tiny example above to project
+seven coordinates to sixteen. Narrower tables reuse the corresponding
+prefix of each sign vector.
+For example, at width 512, `-ngram-width 256` halves the weight storage
+above to 2 GiB, keeps the 32 MiB of sparse optimizer state, and adds
+131,072 dense weights. The projection uses the classifier's AdamW rate
+and supplies all the injection sites. `-ngram-width 512` still learns a
+square projection in this example. Omit the flag to inject directly.
+
 With `-prefetch`, add `-ngram-prefetch` to upload the next batch's row
 IDs and queue its embedding lookup after updating the current sparse
 weights. This overlaps submission with the current step. It can increase

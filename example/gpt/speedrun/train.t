@@ -375,3 +375,13 @@ the same updated rows.
   0 3.4657
   5 3.1587
   10 3.0098
+
+A seven-coordinate table feeds a sixteen-wide decoder. The lookup
+prefetch and both accumulated microbatches use the smaller shape.
+
+  $ train 1 4 -ngram-rows 256 -ngram-width 7 -validation-f32 -prefetch -ngram-prefetch
+  0 3.4657
+  5 3.1609
+  10 3.0105
+  $ grep '^ngram_projection=' training.log
+  ngram_projection=7x16

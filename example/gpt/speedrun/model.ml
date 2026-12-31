@@ -17,6 +17,7 @@ module Config = struct
 
   type t =
     { width : int
+    ; ngram_width : int option
     ; depth : int
     ; vocabulary : int
     ; layers : int
@@ -35,6 +36,7 @@ module Config = struct
 
   let reference =
     { width = 768
+    ; ngram_width = None
     ; depth = 128
     ; vocabulary = 50_304
     ; layers = 12
@@ -53,6 +55,7 @@ module Config = struct
 
   let tiny =
     { width = 16
+    ; ngram_width = None
     ; depth = 8
     ; vocabulary = 32
     ; layers = 2
@@ -123,6 +126,7 @@ module Config = struct
 
   let validate
     ({ width
+     ; ngram_width
      ; depth
      ; vocabulary
      ; layers
@@ -143,6 +147,7 @@ module Config = struct
        || width <= 0
        || width > Int.max_value / 4
        || width % depth <> 0
+       || Option.exists ngram_width ~f:(fun d -> d <= 0 || d > Int.max_value / width)
        || vocabulary <= 0
        || layers <= 0
        || layers > Int.max_value / 4
@@ -246,6 +251,9 @@ module Auxiliary = struct
     { embedding : Value.t [@shape [ vocabulary; width ]]
     ; head : Value.t [@shape [ vocabulary; width ]]
     ; gains : Value.t [@shape [ norms; width ]]
+    ; ngram_projection :
+        (Value.t option
+        [@fox.spec Fox.Spec.option (Fox.Spec.tensor [ Var "width"; Var "memory_width" ])])
     ; pointer :
         (Copy_head.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Copy_head))])
     ; bias : (Bias.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Bias))])
@@ -264,6 +272,7 @@ let fill dims x = Tensor.Typed.F32.create ~dims (F32.unbox x) |> Value.of_typed_
 let create ~(config : Config.t) ~seed ~bias ~copy_head =
   Config.validate config;
   let { Config.width
+      ; ngram_width
       ; depth = _
       ; vocabulary
       ; layers
@@ -294,6 +303,11 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
     Fox_random.normal ~type_:Float32 ~std ~dims (Fox_random.fold_in key stream)
   in
   let std = Float.sqrt (0.33 /. Float.of_int width) in
+  let ngram_projection =
+    (* Use a separate stream so changing the table width preserves all other weights. *)
+    Option.map ngram_width ~f:(fun d ->
+      sample ~std:(1. /. Float.sqrt (Float.of_int d)) ~dims:[: width; d :] 8)
+  in
   let attention =
     let qkv = sample ~std ~dims:[: 3 * attention_layers; width; width :] 1 in
     let out = fill [: attention_layers; width; width :] 0.s in
@@ -350,7 +364,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
         }
   in
   { matrices = { attention; narrow; compact; up; down }
-  ; auxiliary = { embedding; head; gains; bias; pointer }
+  ; auxiliary = { embedding; head; gains; bias; pointer; ngram_projection }
   }
 ;;
 
@@ -475,6 +489,7 @@ let%fox attention
   : (Value.t[@shape [ batch; time; width ]])
   =
   let { Config.depth
+      ; ngram_width = _
       ; width
       ; layers = _
       ; compact = _
@@ -584,10 +599,10 @@ let%fox lagged_contraction
 
 let%fox features_and_peaks
   ~(config : (Config.t[@static]))
-  ?(memory : (Value.t[@shape [ batch; time; width ]]) option)
+  ?(memory : (Value.t[@shape [ batch; time; memory_width ]]) option)
   ?(post_steps : (Value.t[@shape [ layers ]]) option)
   ({ matrices = { attention = projections; narrow; compact; up; down }
-   ; auxiliary = { embedding; head = _; gains; bias; pointer = _ }
+   ; auxiliary = { embedding; head = _; gains; bias; pointer = _; ngram_projection }
    } :
     t)
   (ids : (Value.t[@shape [ batch; time ]]))
@@ -595,6 +610,7 @@ let%fox features_and_peaks
   =
   Config.validate config;
   let { Config.width
+      ; ngram_width = _
       ; depth
       ; vocabulary = _
       ; layers = _
@@ -708,6 +724,15 @@ let%fox features_and_peaks
      their feed-forward projection. *)
   let residual =
     Option.map memory ~f:(fun x ->
+      let x =
+        match ngram_projection with
+        | None -> x
+        | Some weight ->
+          let x = Value.cast x Float32 |> round in
+          (Fox_nn.linear ~precision:`Highest () [@fox])
+            ~weight:(Value.transpose (round weight))
+            x
+      in
       Value.cast x Float32 |> fun x -> Value.scale x 0.05 |> round)
   in
   let x, peaks =
@@ -739,7 +764,7 @@ let%fox features_and_peaks
 
 let%fox features
   ~(config : (Config.t[@static]))
-  ?(memory : (Value.t[@shape [ batch; time; width ]]) option)
+  ?(memory : (Value.t[@shape [ batch; time; memory_width ]]) option)
   (params : t)
   (ids : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape [ batch; time; width ]])
@@ -877,7 +902,7 @@ let%fox forward
 let%fox loss_and_peaks
   ~(config : (Config.t[@static]))
   ~(first_order : (bool[@static]))
-  ?(memory : (Value.t[@shape [ batch; time; width ]]) option)
+  ?(memory : (Value.t[@shape [ batch; time; memory_width ]]) option)
   ?(post_steps : (Value.t[@shape [ layers ]]) option)
   ?(classes : (Value.t[@shape [ groups; selected ]]) option)
   ?(log_inverse : (Value.t[@shape [ groups; selected ]]) option)
