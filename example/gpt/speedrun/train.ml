@@ -199,11 +199,17 @@ let run
   let time = choose context ~small:8 ~reference:1024 in
   let steps = choose steps ~small:10 ~reference:3250 in
   let schedule_steps = Option.value schedule_steps ~default:steps in
-  let sampling : Gpt.Candidate_set.sampling =
-    match sampling with
-    | "rotating" -> Rotating
-    | "corrected" -> Corrected
-    | _ -> invalid_arg "Unknown negative sampling policy"
+  let input_vocabulary = config.vocabulary - Bool.to_int copy_head in
+  let samplers : Gpt.Candidate_set.sampling iarray =
+    let open Gpt.Candidate_set in
+    Iarray.init devices ~f:(fun _ ->
+      match sampling with
+      | "rotating" -> Rotating
+      | "corrected" -> Corrected
+      | "stratified" ->
+        let labels = if tiny then 32 else 1 lsl 20 in
+        Stratified (Frequency.create ~vocabulary:input_vocabulary ~labels)
+      | _ -> invalid_arg "Unknown negative sampling policy")
   in
   let candidates =
     Step.Candidate_schedule.create
@@ -310,7 +316,6 @@ let run
            ~counts:(Iarray.map plan ~f:(fun stage -> stage.count)))
     | None, _ | _, false -> None
   in
-  let input_vocabulary = config.vocabulary - Bool.to_int copy_head in
   let windows ~replica ~split ~index =
     let ~data, ~step, ~count =
       match split with
@@ -522,21 +527,32 @@ let run
     let { Batch_schedule.count; first_microbatch; rate_scale = _ } = plan.:(index) in
     let classes = Step.Candidate_schedule.classes candidates ~step in
     Iarray.init devices ~f:(fun replica ->
-      windows ~index ~replica ~split:`Train
-      |> Value.to_tensor_exn
-      |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
-      |> Step.Batch.stack
-           ~sampling
-           ~seed
-           ~step
-           ~copy_head
-           ~mtp_schedule_steps
-           ~replica
-           ~replicas:devices
-           ~vocabulary:config.vocabulary
-           ~classes
-           ~groups:sample_groups
-           ~first_microbatch:(first_microbatch + 1))
+      let windows =
+        windows ~index ~replica ~split:`Train
+        |> Value.to_tensor_exn
+        |> Tensor.reshape ~dims:[: count; batch; time + 1 :]
+      in
+      let sampling = samplers.:(replica) in
+      let batch =
+        windows
+        |> Step.Batch.stack
+             ~sampling
+             ~seed
+             ~step
+             ~copy_head
+             ~mtp_schedule_steps
+             ~replica
+             ~replicas:devices
+             ~vocabulary:config.vocabulary
+             ~classes
+             ~groups:sample_groups
+             ~first_microbatch:(first_microbatch + 1)
+      in
+      (* Only earlier updates may determine this update's frequency ranking. *)
+      (match sampling with
+       | Stratified prefix -> Gpt.Candidate_set.Frequency.observe prefix windows
+       | Corrected | Rotating -> ());
+      batch)
   in
   let pending = ref None in
   let state = ref state in
@@ -731,7 +747,7 @@ let command =
        flag
          "-sampling"
          (optional_with_default "rotating" string)
-         ~doc:"POLICY rotating (default) or corrected"
+         ~doc:"POLICY rotating (default), corrected or stratified"
      and sample_groups =
        flag
          "-sample-groups"

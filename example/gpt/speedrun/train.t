@@ -139,24 +139,39 @@ enabled. The copy head uses the token IDs from the corresponding group.
 Both runs finish with the full classifier.
 
   $ grouped () {
+  >   policy=$1
+  >   shift
   >   batch=$1
   >   count=$2
   >   groups=$3
   >   shift 3
   >   ./train.exe -tiny -devices 1 -context 11 -batch "$batch" -accumulation "$count" \
-  >     -sample-groups "$groups" -validation "$count" -steps 10 -gap 5 -sampling corrected \
+  >     -sample-groups "$groups" -validation "$count" -steps 10 -gap 5 -sampling "$policy" \
   >     -copy-head -bias -sampled-stage 1,28 -sampled-stage 7,full \
   >     -mtp-schedule-steps 10 "$@" >group.log &&
   >   awk -F'[ =]' '/^validation / { printf "%d %.4f\n", $3, $5 }' group.log
   > }
-  $ grouped 2 2 1
+  $ grouped corrected 2 2 1
   0 3.4965
   5 3.2296
   10 3.0772
-  $ grouped 4 1 2 -prefetch
+  $ grouped corrected 4 1 2 -prefetch
   0 3.4965
   5 3.2296
   10 3.0772
+
+Stratified sampling counts the first 32 training labels in tiny mode. The
+two runs cross that boundary on the same update. They freeze the same
+ranking even though only the second run prefetches its next batch.
+
+  $ grouped stratified 2 2 1
+  0 3.4965
+  5 3.2304
+  10 3.0782
+  $ grouped stratified 4 1 2 -prefetch
+  0 3.4965
+  5 3.2304
+  10 3.0782
 
 Prefetch across both classifier transitions. The final stage sees all 32 classes.
 

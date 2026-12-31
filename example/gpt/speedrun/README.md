@@ -342,6 +342,25 @@ The default policy retains the direct sparse CUDA loss. Compare full
 validation loss at equal time, including the cost of estimating the
 partition.
 
+### Keeping frequent classes in the sample
+
+The experimental `-sampling stratified` policy follows the
+[exact and sampled bands in modded-nanoGPT](https://github.com/KellerJordan/modded-nanogpt/blob/6a5a4e7d9dc7f7ebe410bd80618e86e4e6ccd3dc/track_1_short/stratified_softmax.py#L1-L13).
+Each replica counts only the first 1,048,576 training targets (32 with
+`-tiny`). Until the next update, it uses the ordinary corrected sampler.
+It then fixes the ranking by decreasing frequency, breaking ties by ID.
+Every group still includes all observed labels and the optional copy gate.
+It spends up to one third of the remaining slots on the highest-ranked
+other observed IDs. These have unit weight. A uniform sample without
+replacement estimates the remaining mass with the same correction as above,
+counting all exact classes in P. Validation always uses the full vocabulary.
+
+For a paired comparison at 16,384 training positions per microbatch,
+keep `-batch 8 -context 2048 -sample-groups 2` fixed. Switch only
+`-sampling corrected` to `-sampling stratified`. Size each candidate
+set to leave room for a negative after including its distinct labels
+and gate.
+
 ### Staging class counts
 
 For several widths, replace `-sampled-classes` and `-sampled-updates` with

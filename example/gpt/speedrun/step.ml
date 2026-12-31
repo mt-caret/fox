@@ -484,7 +484,7 @@ module Batch = struct
         let log_inverse =
           match sampling with
           | Rotating -> None
-          | Corrected ->
+          | Corrected | Stratified _ ->
             Some
               (stack ~dims (fun (~selection:_, ~log_inverse) ->
                  Option.value_exn log_inverse))
