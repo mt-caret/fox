@@ -510,6 +510,47 @@ That model routes tokens to one of eight 1,024-unit experts at residual
 width 768. Here a single dense MLP tests the cost of reducing active width
 without introducing routing.
 
+## Sparse bigram and trigram embeddings
+
+Try a small run with no dataset download.
+
+```sh
+dune exec example/gpt/speedrun/train.exe -- \
+  -tiny -devices 1 -batch 4 -accumulation 2 -context 11 \
+  -steps 10 -gap 5 -ngram-rows 256 -validation-f32 -prefetch
+```
+
+Each position looks up two vectors using the current input token and its
+one or two predecessors. The hash starts fresh in every training and
+validation row. It never reads the final target. The signed sum enters
+the residual stream before layer 0 and before the feed-forward blocks
+at zero-based indices 1, 4, 5, 9 and 10 when present. The gain is 0.05.
+The [sampled-head record](https://github.com/KellerJordan/modded-nanogpt/blob/6a5a4e7d9dc7f7ebe410bd80618e86e4e6ccd3dc/track_1_short/ngram_table.py)
+inspired the hashes and sign vectors. This experiment uses a fixed gain
+and updates the table on every model step.
+
+`-ngram-rows N` sets the capacity of **each** table. For example, at
+width 512, `-ngram-rows 2097152` adds 4 GiB of Bfloat16 weights plus
+32 MiB of optimizer state. The host compacts repeated row IDs across the
+accumulation window. The device gathers only these rows and sums their
+gradients in Float32. A row has one second moment and a timestamp.
+Missing rows stay untouched and decay their moment when next updated.
+`-ngram-rate` sets the peak learning rate for the table, initially 0.56.
+
+The default hashes raw token IDs. Supply `-ngram-normal PATH` to normalize
+only the hash keys with 50,304 little-endian uint16 IDs in vocabulary order.
+For the short-track normalizer, convert its
+[pinned map](https://github.com/KellerJordan/modded-nanogpt/blob/6a5a4e7d9dc7f7ebe410bd80618e86e4e6ccd3dc/track_1_short/norm_map_pr375.npy)
+with NumPy.
+
+```sh
+python3 -c "import numpy as np; np.load('norm_map_pr375.npy').astype('<u2').tofile('normalized.bin')"
+```
+
+Use one device and `-validation-f32`. The sparse table is trained using
+the current model weights and ordinary full-vocabulary validation.
+Averaging the last weights and suffix scoring are unsupported in this mode.
+
 ## Score a document-local predictor
 
 With `-validation-f32 -score-suffix`, validation also prints `suffix` lines.

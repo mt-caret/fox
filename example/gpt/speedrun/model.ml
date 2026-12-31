@@ -189,9 +189,11 @@ module Config = struct
         | Some slot -> ordinary, `Compact slot
         | None -> ordinary + 1, `Mlp ordinary)
     in
-    List.concat_mapi (Array.to_list slots) ~f:(fun layer -> function
-      | Some slot -> [ slot; mlps.(layer) ]
-      | None -> [ mlps.(layer) ])
+    List.concat_mapi (Array.to_list slots) ~f:(fun layer slot ->
+      let inject = List.mem [ 0; 1; 4; 5; 9; 10 ] layer ~equal:Int.equal in
+      match slot with
+      | Some slot -> [ layer = 0, slot; inject && layer <> 0, mlps.(layer) ]
+      | None -> [ inject, mlps.(layer) ])
   ;;
 end
 
@@ -582,6 +584,7 @@ let%fox lagged_contraction
 
 let%fox features_and_peaks
   ~(config : (Config.t[@static]))
+  ?(memory : (Value.t[@shape [ batch; time; width ]]) option)
   ?(post_steps : (Value.t[@shape [ layers ]]) option)
   ({ matrices = { attention = projections; narrow; compact; up; down }
    ; auxiliary = { embedding; head = _; gains; bias; pointer = _ }
@@ -700,8 +703,20 @@ let%fox features_and_peaks
       x
   in
   let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> norm 0 in
+  (* Keep the gain fixed at the initial value for the five gated injections and the
+     dynamic injection in layer 10. Layer 0 injects before attention, the others before
+     their feed-forward projection. *)
+  let residual =
+    Option.map memory ~f:(fun x ->
+      Value.cast x Float32 |> fun x -> Value.scale x 0.05 |> round)
+  in
   let x, peaks =
-    List.foldi schedule ~init:(initial, []) ~f:(fun i (x, peaks) stage ->
+    List.foldi schedule ~init:(initial, []) ~f:(fun i (x, peaks) (inject, stage) ->
+      let x =
+        match inject, residual with
+        | true, Some residual -> Value.add x residual
+        | _ -> x
+      in
       let normalized = norm (i + 1) x in
       let delta, peaks =
         match stage with
@@ -724,11 +739,12 @@ let%fox features_and_peaks
 
 let%fox features
   ~(config : (Config.t[@static]))
+  ?(memory : (Value.t[@shape [ batch; time; width ]]) option)
   (params : t)
   (ids : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape [ batch; time; width ]])
   =
-  let ~hidden, ~peaks:_ = (features_and_peaks ~config [@fox]) params ids in
+  let ~hidden, ~peaks:_ = (features_and_peaks ~config [@fox]) ?memory params ids in
   hidden
 ;;
 
@@ -861,6 +877,7 @@ let%fox forward
 let%fox loss_and_peaks
   ~(config : (Config.t[@static]))
   ~(first_order : (bool[@static]))
+  ?(memory : (Value.t[@shape [ batch; time; width ]]) option)
   ?(post_steps : (Value.t[@shape [ layers ]]) option)
   ?(classes : (Value.t[@shape [ groups; selected ]]) option)
   ?(log_inverse : (Value.t[@shape [ groups; selected ]]) option)
@@ -870,7 +887,9 @@ let%fox loss_and_peaks
   ~(targets : (Value.t[@shape [ batch; time ]]))
   : loss:(Value.t[@shape []]) * peaks:(Value.t[@shape [ layers ]])
   =
-  let ~hidden, ~peaks = (features_and_peaks ~config [@fox]) ?post_steps params inputs in
+  let ~hidden, ~peaks =
+    (features_and_peaks ~config [@fox]) ?memory ?post_steps params inputs
+  in
   let dims = Value.dims inputs in
   let batch = dims.:(0) in
   let time = dims.:(1) in
