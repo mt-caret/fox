@@ -92,6 +92,23 @@ let%fox fp8_operand
     ~tangent
 ;;
 
+let%fox round_pullback
+  ~(gradient_scale : (float option[@static]))
+  (y : (Value.t[@shape dims]))
+  : (Value.t[@shape dims])
+  =
+  match gradient_scale with
+  | None -> y
+  | Some scale ->
+    check_fp8_scale ~name:"gradient_scale" scale;
+    (* Use the identity in an ordinary evaluation. Inside a derivative, its own derivative
+       must reject nesting before we record any pullback equations. *)
+    let reject ~input:_ ~primal:_ _ = Operators_intf.Fp8.unsupported () in
+    let primal = Fox_effect.Private.custom_jvp ~primal:Fn.id ~tangent:reject in
+    let tangent ~input:_ ~primal:_ dy = Value.For_backend.fp8_pullback dy ~scale in
+    Fox_effect.Private.forward_jvp { primal; tangent } y |> Option.value ~default:y
+;;
+
 let%fox project_fp8
   ?(weight_scale : (float option[@static]))
   ?(gradient_scale : (float option[@static]))
@@ -107,18 +124,7 @@ let%fox project_fp8
     (fp8_operand ~scale:weight_scale ~saturated_gradient:`Straight_through [@fox]) weight
   in
   let y = (linear ~precision () [@fox]) ?bias:None ~weight x in
-  let y =
-    match gradient_scale with
-    | None -> y
-    | Some scale ->
-      check_fp8_scale ~name:"gradient_scale" scale;
-      (* Use the identity in an ordinary evaluation. Inside a derivative, its own
-         derivative must reject nesting before we record any pullback equations. *)
-      let reject ~input:_ ~primal:_ _ = Operators_intf.Fp8.unsupported () in
-      let primal = Fox_effect.Private.custom_jvp ~primal:Fn.id ~tangent:reject in
-      let tangent ~input:_ ~primal:_ dy = Value.For_backend.fp8_pullback dy ~scale in
-      Fox_effect.Private.forward_jvp { primal; tangent } y |> Option.value ~default:y
-  in
+  let y = (round_pullback ~gradient_scale [@fox]) y in
   (* Keep the bias outside the rounded pullback. *)
   affine y bias ~f:Value.add
 ;;
@@ -141,6 +147,36 @@ let%fox fp8_linear
     (fp8_operand ~scale:input_scale ~saturated_gradient:saturated_input_gradient [@fox]) x
   in
   (project_fp8 ?weight_scale ?gradient_scale ~precision () [@fox]) ?bias ~weight x
+;;
+
+let%fox fp8_batched_linear
+  ?(input_scale : (float option[@static]))
+  ?(weight_scale : (float option[@static]))
+  ?(gradient_scale : (float option[@static]))
+  ?(saturated_input_gradient : ([ `Straight_through | `Zero ][@static]) =
+    `Straight_through)
+  ?(precision : (Matmul_precision.t[@static]) = `Highest)
+  (() : (unit[@static]))
+  ?(bias : (Value.t[@shape [ groups; outputs ]]) option)
+  ~(weight : (Value.t[@shape [ groups; inputs; outputs ]]))
+  (x : (Value.t[@shape [ groups; rows; inputs ]]))
+  : (Value.t[@shape [ groups; rows; outputs ]])
+  =
+  Option.iter input_scale ~f:(check_fp8_scale ~name:"input_scale");
+  Option.iter weight_scale ~f:(check_fp8_scale ~name:"weight_scale");
+  let x =
+    (fp8_operand ~scale:input_scale ~saturated_gradient:saturated_input_gradient [@fox]) x
+  in
+  let weight =
+    (fp8_operand ~scale:weight_scale ~saturated_gradient:`Straight_through [@fox]) weight
+  in
+  let y = Value.matmul ~precision x weight |> (round_pullback ~gradient_scale [@fox]) in
+  let bias =
+    Option.map bias ~f:(fun b ->
+      let dims = Value.dims b in
+      Value.reshape b ~dims:[: dims.:(0); 1; dims.:(1) :])
+  in
+  affine y bias ~f:Value.add
 ;;
 
 (* The training state can supply a different step at each update. Keep the step outside
