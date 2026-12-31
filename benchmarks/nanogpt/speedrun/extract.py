@@ -21,7 +21,7 @@ def check(condition, path, issue):
         raise ValueError(f"{path}: {issue}")
 
 
-def rows(path, *, stopped=None):
+def rows(path, *, stopped=None, context=1024):
     text = path.read_text()
     headers = re.findall(r"^speedrun (.*)$", text, re.MULTILINE)
     check(len(headers) == 1, path, "expected one speedrun header")
@@ -29,8 +29,8 @@ def rows(path, *, stopped=None):
     batch, replicas, steps, evaluation, seed = (
         int(fields[k]) for k in ("batch", "replicas", "steps", "eval_tokens", "seed")
     )
-    # All results in this experiment use 1,024-token training rows.
-    micro = batch * replicas * 1024
+    check(context > 0, path, "expected a positive context")
+    micro = batch * replicas * context
     last_step = steps if stopped is None else stopped
     if stopped is not None:
         check(
@@ -179,6 +179,9 @@ def main():
         action="append",
         default=[],
     )
+    p.add_argument(
+        "--context", type=int, default=1024, help="targets per row in all input logs"
+    )
     args = p.parse_args()
     if not args.run and not args.stopped:
         p.error("provide at least one --run or --stopped log")
@@ -189,7 +192,7 @@ def main():
     for name, path, stopped in logs:
         if name in seen:
             p.error(f"duplicate name {name}")
-        values = list(rows(Path(path), stopped=stopped))
+        values = list(rows(Path(path), stopped=stopped, context=args.context))
         if len({row["suffix"] != "" for row in values}) != 1:
             p.error(f"inconsistent suffix coverage for {name}")
         records.extend(dict(run=name, **row) for row in values)

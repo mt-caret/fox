@@ -29,10 +29,11 @@ def observations(run, rows):
     steps = integer("-steps")
     last = int(run["stopped_after"] or steps)
     gap = integer("-gap")
-    batch = integer("-batch") * 1024
+    context = integer("-context") if "-context" in args else 1024
+    batch = integer("-batch") * context
     evaluation = batch * integer("-validation")
     check(name, integer("-devices") == 1 and 0 < last <= steps, "invalid budget")
-    check(name, "-context" not in args, "expected the default context")
+    check(name, context > 0 and batch > 0, "invalid microbatch dimensions")
     check(name, "-validation-f32" in args, "requires Float32 scoring")
     counts = {1: integer("-accumulation")}
     for i, token in enumerate(args):

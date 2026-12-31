@@ -15,6 +15,8 @@ It moved the second sampled vocabulary to update 1,660 and the last tied
 FP8 update to 2,436. The learning rate cooled down sooner. Only the
 3,300-update schedule has three seeds.
 
+See [the sparse decoder study](grouped/README.md) for the follow-up with a grouped classifier, input prefetch and learned bigram and trigram tables.
+
 ## Full schedules
 
 | Decoder | Seed | Updates | Final loss | First ≤3.28 | Loss then | Training GPU-h then | Elapsed GPU-h then | Warm targets/s |
