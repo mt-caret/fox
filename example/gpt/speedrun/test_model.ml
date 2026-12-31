@@ -49,8 +49,12 @@ let%expect_test "the training copy pullback agrees with the differentiable loss"
   in
   (* Include every class with unit inclusion probability. This exercises the BF16 training
      correction on CPU while retaining the ordinary validation formula. *)
-  let classes = Value.indices [: 0; 1; 2; 3 :] in
-  let log_inverse = Tensor.Typed.F32.create ~dims:[: 4 :] #0.s |> Value.of_typed_tensor in
+  let classes =
+    Tensor.indices [: 0; 1; 2; 3 :] |> Tensor.reshape ~dims:[: 1; 4 :] |> Value.of_tensor
+  in
+  let log_inverse =
+    Tensor.Typed.F32.create ~dims:[: 1; 4 :] #0.s |> Value.of_typed_tensor
+  in
   let%fox objective ~(training : (bool[@static])) (head : (Value.t[@shape [ 4 ]]))
     : (Value.t[@shape []])
     =
@@ -98,6 +102,51 @@ let%expect_test "the training copy pullback agrees with the differentiable loss"
   let ~value:_, ~tangent = push bias.head ~tangents in
   print_s [%sexp (tangent : Value.t)];
   [%expect {| (Tensor (-0.0625 -0.0625 -0.0625 0.1875) (dims (4)) (type_ Float32)) |}]
+;;
+
+let%expect_test "one label index can stand for different tokens across groups" =
+  let config = { config with vocabulary = 6 } in
+  let params = Model.create ~config ~seed:42 ~bias:true ~copy_head:false in
+  let bias = Option.value_exn params.auxiliary.bias in
+  let inputs = Tensor.of_list2_exn Int64 [ [ 2L ]; [ 3L ] ] |> Value.of_tensor in
+  let targets = Tensor.of_list2_exn Int64 [ [ 0L ]; [ 0L ] ] |> Value.of_tensor in
+  let%fox objective
+    ~(classes : (Value.t[@shape [ groups; 4 ]]))
+    (head : (Value.t[@shape [ 6 ]]))
+    : (Value.t[@shape []])
+    =
+    let auxiliary = { params.auxiliary with bias = Some { bias with head } } in
+    let ~loss, ~peaks:_ =
+      (Model.loss_and_peaks ~config ~first_order:true [@fox])
+        ~classes
+        { params with auxiliary }
+        ~inputs
+        ~targets
+    in
+    loss
+  in
+  let show rows =
+    let classes = Tensor.of_list2_exn Int64 rows |> Value.of_tensor in
+    let%fox loss (head : (Value.t[@shape [ 6 ]])) : (Value.t[@shape []]) =
+      (objective [@fox]) ~classes head
+    in
+    let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value loss) bias.head in
+    let loss = Float.round_decimal ~decimal_digits:5 (Value.to_float_exn value) in
+    let gradient =
+      let head = Value.to_tensor_exn gradient in
+      List.init config.vocabulary ~f:(fun i ->
+        Tensor.get_exn Float32 head [: i :]
+        |> Float32.to_float
+        |> Float.round_decimal ~decimal_digits:5)
+    in
+    print_s [%message (loss : float) (gradient : float list)]
+  in
+  let first = [ 0L; 1L; 2L; 3L ] in
+  show [ first ];
+  [%expect {| ((loss 1.38629) (gradient (-0.75 0.25 0.25 0.25 0 0))) |}];
+  (* Both groups touch token 1, as a negative and a positive respectively. *)
+  show [ first; [ 1L; 2L; 3L; 4L ] ];
+  [%expect {| ((loss 1.38629) (gradient (-0.375 -0.25 0.25 0.25 0.125 0))) |}]
 ;;
 
 let%expect_test "the zero classifier starts uniform, then gradients reach all six banks" =

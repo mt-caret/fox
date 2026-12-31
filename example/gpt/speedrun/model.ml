@@ -792,6 +792,41 @@ let%fox sampled_logits
   (linear ~bf16:config.bf16 ~fp8:config.fp8_head () [@fox]) ?bias ~weight x
 ;;
 
+let%fox grouped_logits
+  ~(config : (Config.t[@static]))
+  ~(classes : (Value.t[@shape [ groups; selected ]]))
+  (params : t)
+  (hidden : (Value.t[@shape [ groups; rows; width ]]))
+  : (Value.t[@shape [ groups; rows; selected ]])
+  =
+  let round = round_activation ~bf16:config.bf16 [@fox] in
+  let select table = Value.gather table ~dim:0 ~indices:classes |> round in
+  let weight = select params.auxiliary.head |> Value.transpose in
+  let bias = Option.map params.auxiliary.bias ~f:(fun b -> select b.head) in
+  let x = round hidden in
+  let project ?gradient_scale () =
+    (Fox_nn.fp8_batched_linear
+       ~input_scale:8.
+       ~weight_scale:512.
+       ?gradient_scale
+       () [@fox])
+      ?bias
+      ~weight
+      x
+  in
+  match config.fp8_head with
+  | Disabled ->
+    let y = Value.matmul ~precision:`Highest x weight in
+    (match bias with
+     | None -> y
+     | Some b ->
+       let dims = Iarray.set (Value.dims y) 1 1 in
+       let b = Value.reshape b ~dims |> Value.broadcast ~dims:(Value.dims y) in
+       Value.add y b)
+  | Straight_through -> project ()
+  | Round_gradients { scale } -> project ~gradient_scale:scale ()
+;;
+
 let%fox raw_logits
   ~(config : (Config.t[@static]))
   (params : t)
@@ -827,8 +862,8 @@ let%fox loss_and_peaks
   ~(config : (Config.t[@static]))
   ~(first_order : (bool[@static]))
   ?(post_steps : (Value.t[@shape [ layers ]]) option)
-  ?(classes : (Value.t[@shape [ selected ]]) option)
-  ?(log_inverse : (Value.t[@shape [ selected ]]) option)
+  ?(classes : (Value.t[@shape [ groups; selected ]]) option)
+  ?(log_inverse : (Value.t[@shape [ groups; selected ]]) option)
   ?(prediction : (Value.t[@shape [ 3 ]]) option)
   (params : t)
   ~(inputs : (Value.t[@shape [ batch; time ]]))
@@ -836,10 +871,39 @@ let%fox loss_and_peaks
   : loss:(Value.t[@shape []]) * peaks:(Value.t[@shape [ layers ]])
   =
   let ~hidden, ~peaks = (features_and_peaks ~config [@fox]) ?post_steps params inputs in
+  let dims = Value.dims inputs in
+  let batch = dims.:(0) in
+  let time = dims.:(1) in
+  let groups = Option.value_map classes ~default:1 ~f:(fun x -> (Value.dims x).:(0)) in
+  if groups < 1 || batch % groups <> 0
+  then
+    raise_s [%message "Cannot split the batch into groups" (batch : int) (groups : int)];
+  (* Keep the original shapes for the ordinary classifier. Only the row and sequence axes
+     change when assigning entire sequences to separate classification tables. *)
+  let layout x =
+    if groups = 1
+    then x
+    else (
+      let dims = Value.dims x in
+      let dims = Iarray.set dims 0 groups in
+      Value.reshape x ~dims:(Iarray.set dims 1 (batch / groups * time)))
+  in
+  let vector x = Value.reshape x ~dims:[: (Value.dims x).:(1) :] in
   let raw =
     match classes with
-    | None -> (raw_logits ~config [@fox]) params hidden
-    | Some classes -> (sampled_logits ~config [@fox]) ~classes params hidden
+    | None ->
+      if Option.is_some log_inverse
+      then invalid_arg "A sampling correction requires selected classes";
+      (raw_logits ~config [@fox]) params hidden
+    | Some ids when groups = 1 ->
+      (sampled_logits ~config [@fox]) ~classes:(vector ids) params hidden
+    | Some classes -> (grouped_logits ~config [@fox]) ~classes params (layout hidden)
+  in
+  let log_inverse =
+    Option.map log_inverse ~f:(fun offsets ->
+      if groups = 1
+      then vector offsets
+      else Value.reshape offsets ~dims:(Iarray.set (Value.dims raw) 1 1))
   in
   (* Estimate the partition after the smooth bound. The inverse inclusion probability
      scales exp(score) only in the denominator. Every possible positive label is included
@@ -860,6 +924,14 @@ let%fox loss_and_peaks
       in
       ~logits, ~online:false
   in
+  (* Compute multi-token labels within each original sequence, before flattening multiple
+     sequences into one classifier group. The copy head likewise sees its original causal
+     context. *)
+  let aligned schedule =
+    let ~labels, ~weights = (Prediction.align [@fox]) ~inputs ~targets ~schedule in
+    ~labels:(layout labels), ~weights:(layout weights)
+  in
+  let targets = layout targets in
   let standard () =
     match prediction with
     | None ->
@@ -868,7 +940,7 @@ let%fox loss_and_peaks
          (Fox_loss.Sparse.online_cross_entropy ~soft_cap:15. () [@fox]) ~targets logits
        | false -> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits)
     | Some schedule ->
-      let ~labels, ~weights = (Prediction.align [@fox]) ~inputs ~targets ~schedule in
+      let ~labels, ~weights = aligned schedule in
       let soft_cap = Option.some_if online 15. in
       (Fox_loss.Sparse.weighted_cross_entropy ~online ?soft_cap () [@fox])
         ~targets:labels
@@ -882,16 +954,20 @@ let%fox loss_and_peaks
       let observed =
         match classes with
         | None -> targets
-        | Some rows -> Value.gather rows ~dim:0 ~indices:targets
+        | Some ids when groups = 1 -> Value.gather (vector ids) ~dim:0 ~indices:targets
+        | Some ids ->
+          Value.take_along_axis ids ~dim:1 ~indices:targets
+          |> Value.reshape ~dims:(Value.dims inputs)
       in
       let probability =
         (Copy_head.probability ~bf16:config.bf16 [@fox]) ~inputs ~observed head hidden
+        |> layout
       in
       (match config.online_loss && first_order with
        | true ->
          let ~labels, ~weights =
            match prediction with
-           | Some schedule -> (Prediction.align [@fox]) ~inputs ~targets ~schedule
+           | Some schedule -> aligned schedule
            | None ->
              let dims = Iarray.set (Value.dims logits) 2 1 in
              let labels = Value.reshape targets ~dims in
@@ -930,6 +1006,10 @@ let%fox loss
     match config.fp8_head with
     | Round_gradients _ -> true
     | Disabled | Straight_through -> false
+  in
+  let classes =
+    Option.map classes ~f:(fun ids ->
+      Value.reshape ids ~dims:[: 1; (Value.dims ids).:(0) :])
   in
   let ~loss, ~peaks:_ =
     (loss_and_peaks ~config ~first_order [@fox])

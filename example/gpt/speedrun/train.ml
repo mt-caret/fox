@@ -120,6 +120,7 @@ let run
   ~score_suffix
   ~tail_window
   ~sampled_classes
+  ~sample_groups
   ~sampled_updates
   ~sampled_stages
   ~cuda
@@ -222,6 +223,8 @@ let run
        n <= 0)
      || steps > schedule_steps
   then invalid_arg "Expected positive sizes and steps <= schedule-steps";
+  if sample_groups < 1 || batch % sample_groups <> 0
+  then invalid_arg "-sample-groups must be a positive divisor of -batch";
   if not (tiny || cuda)
   then invalid_arg "Use -cuda for the full recipe, or -tiny for a smoke test";
   let product a b =
@@ -545,6 +548,7 @@ let run
                    ~replicas:devices
                    ~vocabulary:config.vocabulary
                    ~classes
+                   ~groups:sample_groups
                    ~first_microbatch:(first_microbatch + 1)
             in
             ~init, ~inputs)
@@ -701,11 +705,16 @@ let command =
          "-sampling"
          (optional_with_default "rotating" string)
          ~doc:"POLICY rotating (default) or corrected"
+     and sample_groups =
+       flag
+         "-sample-groups"
+         (optional_with_default 1 int)
+         ~doc:"N Draw N separate vocabularies per local training microbatch"
      and sampled_classes =
        flag
          "-sampled-classes"
          (optional int)
-         ~doc:"N Candidate classes per training microbatch"
+         ~doc:"N Candidate classes per sampling group"
      and sampled_updates =
        flag
          "-sampled-updates"
@@ -769,6 +778,7 @@ let command =
          ~score_suffix
          ~tail_window
          ~sampled_classes
+         ~sample_groups
          ~sampled_updates
          ~sampled_stages
          ~cuda

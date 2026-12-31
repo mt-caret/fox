@@ -127,6 +127,27 @@ Selecting every row in a different order recovers the original training curve.
   5 3.1546
   10 3.0053
 
+Draw on the same pairs of sequences, first with separate microbatches,
+then with two classifier groups in a single decoder pass. The copy head
+uses the token IDs from the corresponding group. Both runs finish with
+the full classifier.
+
+  $ grouped () {
+  >   ./train.exe -tiny -devices 1 -context 11 -batch "$1" -accumulation "$2" \
+  >     -sample-groups "$3" -validation "$2" -steps 10 -gap 5 -sampling corrected \
+  >     -copy-head -bias -sampled-stage 1,28 -sampled-stage 7,full \
+  >     -mtp-schedule-steps 10 >group.log &&
+  >   awk -F'[ =]' '/^validation / { printf "%d %.4f\n", $3, $5 }' group.log
+  > }
+  $ grouped 2 2 1
+  0 3.4965
+  5 3.2296
+  10 3.0772
+  $ grouped 4 1 2
+  0 3.4965
+  5 3.2296
+  10 3.0772
+
 Grow the sampled classifier twice. The final stage sees all 32 classes.
 
   $ train 2 2 -bias -sampled-stage 1,22 -sampled-stage 4,26 -sampled-stage 7,full
