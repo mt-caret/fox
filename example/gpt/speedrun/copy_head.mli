@@ -52,3 +52,15 @@ val%fox joint_loss
   -> weights:(Value.t[@shape [ batch; time; n ]])
   -> (Value.t[@shape [ batch; time; classes ]])
   -> (Value.t[@shape []])
+
+(** [joint_loss] for classifier groups made from consecutive whole sequences.
+    [probability] stays in sequence order, with the same total number of tokens as the
+    grouped logits. *)
+val%fox grouped_joint_loss
+  :  online:(bool[@static])
+  -> ?raw:(Value.t[@shape [ groups; rows; classes ]])
+  -> probability:(Value.t[@shape [ batch; time ]])
+  -> labels:(Value.t[@shape [ groups; rows; n ]])
+  -> weights:(Value.t[@shape [ groups; rows; n ]])
+  -> (Value.t[@shape [ groups; rows; classes ]])
+  -> (Value.t[@shape []])

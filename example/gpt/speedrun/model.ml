@@ -961,7 +961,6 @@ let%fox loss_and_peaks
       in
       let probability =
         (Copy_head.probability ~bf16:config.bf16 [@fox]) ~inputs ~observed head hidden
-        |> layout
       in
       (match config.online_loss && first_order with
        | true ->
@@ -975,8 +974,12 @@ let%fox loss_and_peaks
              ~labels, ~weights
          in
          let raw = Option.map log_inverse ~f:(fun _ -> raw) in
-         (Copy_head.joint_loss ~online [@fox]) ?raw ~probability ~labels ~weights logits
+         let joint =
+           if groups = 1 then Copy_head.joint_loss else Copy_head.grouped_joint_loss
+         in
+         (joint ~online [@fox]) ?raw ~probability ~labels ~weights logits
        | false ->
+         let probability = layout probability in
          let bonus = (Copy_head.bonus ~online [@fox]) ~targets ~probability logits in
          let bonus =
            match prediction with

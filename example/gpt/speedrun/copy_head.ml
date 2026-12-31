@@ -85,6 +85,7 @@ let%fox probability
 
 let%fox gap
   ~(online : (bool[@static]))
+  ?(gate_id : (Value.t[@shape [ batch; time; 1 ]]) option)
   ~(targets : (Value.t[@shape [ batch; time ]]))
   (logits : (Value.t[@shape [ batch; time; classes ]]))
   : (Value.t[@shape [ batch; time ]])
@@ -103,7 +104,11 @@ let%fox gap
   in
   let indices = Value.reshape targets ~dims:(Iarray.set dims 2 1) in
   let target = Value.take_along_axis logits ~dim:2 ~indices |> score in
-  let gate = Value.slice logits ~dim:2 ~start:(stop - 1) ~stop |> score in
+  let gate =
+    match gate_id with
+    | None -> Value.slice logits ~dim:2 ~start:(stop - 1) ~stop |> score
+    | Some indices -> Value.take_along_axis logits ~dim:2 ~indices |> score
+  in
   Value.sub gate target
 ;;
 
@@ -141,38 +146,49 @@ let%fox bonus
    differentiating and keep the exact first derivative for the pointer in [bonus]. This
    avoids two further writes to the wide logits. Restrict this path to first-order
    training. *)
-let%fox joint_loss
+let%fox grouped_joint_loss
   ~(online : (bool[@static]))
-  ?(raw : (Value.t[@shape [ batch; time; classes ]]) option)
+  ?(raw : (Value.t[@shape [ groups; rows; classes ]]) option)
   ~(probability : (Value.t[@shape [ batch; time ]]))
-  ~(labels : (Value.t[@shape [ batch; time; n ]]))
-  ~(weights : (Value.t[@shape [ batch; time; n ]]))
-  (logits : (Value.t[@shape [ batch; time; classes ]]))
+  ~(labels : (Value.t[@shape [ groups; rows; n ]]))
+  ~(weights : (Value.t[@shape [ groups; rows; n ]]))
+  (logits : (Value.t[@shape [ groups; rows; classes ]]))
   : (Value.t[@shape []])
   =
   let dims = Value.dims logits in
   let cls = dims.:(2) in
   let unit_column = Iarray.set dims 2 1 in
-  let column x = Value.reshape x ~dims:unit_column in
+  let grouped = [: dims.:(0); dims.:(1) :] in
+  (* Keep the scalar pointer pullback in the same layout as the attention rows. Regroup
+     only one number per token for the sparse classifier and the final mean. *)
+  let native = Value.dims probability in
+  let separate = not (Iarray.equal Int.equal native grouped) in
+  let pointer_dims = if separate then native else unit_column in
+  let pointer x = Value.reshape x ~dims:pointer_dims in
+  let column x = if separate then Value.reshape x ~dims:unit_column else x in
   let targets =
-    Value.slice labels ~dim:2 ~start:0 ~stop:1
-    |> Value.reshape ~dims:(Value.dims probability)
+    Value.slice labels ~dim:2 ~start:0 ~stop:1 |> Value.reshape ~dims:grouped
   in
   (* The sampled denominator may add a log weight to negative classes. The primary label
      and gate are both exact. Reading these two scores before correction leaves the dense
      adjusted logits private to the sparse loss. *)
+  let gate_id = Value.broadcast (Value.of_i64 (I64.of_int (cls - 1))) ~dims:unit_column in
   let diff =
+    (* A slice can be fused into a later use of the posterior, keeping the grouped logits
+       live across the sparse pullback. Read both scores by index here. Only these stopped
+       logits use this path, so the gate read needs no scatter. *)
+    let gate_id = Option.some_if separate gate_id in
     match raw with
-    | None -> (gap ~online [@fox]) ~targets (Value.stop_gradient logits)
-    | Some raw -> (gap ~online:true [@fox]) ~targets (Value.stop_gradient raw)
+    | None -> (gap ~online [@fox]) ?gate_id ~targets (Value.stop_gradient logits)
+    | Some raw -> (gap ~online:true [@fox]) ?gate_id ~targets (Value.stop_gradient raw)
   in
-  let diff = column diff in
-  let ratio = Value.mul (column probability) (Value.exp diff) in
-  let one = Value.broadcast (Value.scalar_like diff 1.) ~dims:unit_column in
+  let diff = pointer diff in
+  let ratio = Value.mul (pointer probability) (Value.exp diff) in
+  let one = Value.broadcast (Value.scalar_like diff 1.) ~dims:pointer_dims in
   let total = Value.add one ratio in
   let weight = Value.slice weights ~dim:2 ~start:0 ~stop:1 in
   let posterior = Value.stop_gradient (Value.div ratio total) in
-  let copy = Value.mul weight posterior in
+  let copy = Value.mul weight (column posterior) in
   let regular = Value.sub weight copy in
   let n = (Value.dims weights).:(2) in
   let parts : Value.t Nonempty_list.t =
@@ -181,7 +197,6 @@ let%fox joint_loss
     else [ regular; Value.slice weights ~dim:2 ~start:1 ~stop:n; copy ]
   in
   let weights = Value.concat parts ~dim:2 in
-  let gate_id = Value.broadcast (Value.of_i64 (I64.of_int (cls - 1))) ~dims:unit_column in
   let targets = Value.concat [ labels; gate_id ] ~dim:2 in
   let soft_cap = Option.some_if online 15. in
   let loss =
@@ -192,8 +207,22 @@ let%fox joint_loss
   in
   (* Moving [copy] of the label weight to the gate already subtracts [copy * diff]. Undo
      this when subtracting the exact bonus. *)
-  let bonus = Value.sub (Value.mul weight (Value.log total)) (Value.mul copy diff) in
+  let bonus =
+    Value.sub (Value.mul weight (column (Value.log total))) (Value.mul copy (column diff))
+  in
   Value.sub loss (Value.mean bonus)
+;;
+
+let%fox joint_loss
+  ~(online : (bool[@static]))
+  ?(raw : (Value.t[@shape [ batch; time; classes ]]) option)
+  ~(probability : (Value.t[@shape [ batch; time ]]))
+  ~(labels : (Value.t[@shape [ batch; time; n ]]))
+  ~(weights : (Value.t[@shape [ batch; time; n ]]))
+  (logits : (Value.t[@shape [ batch; time; classes ]]))
+  : (Value.t[@shape []])
+  =
+  (grouped_joint_loss ~online [@fox]) ?raw ~probability ~labels ~weights logits
 ;;
 
 let%expect_test "copy mass is causal and stays within the current document" =
@@ -364,4 +393,48 @@ let%expect_test "correcting a negative preserves the raw target and gate pullbac
   show ~read_raw:true;
   [%expect
     {| ((loss 0.79047) (pointer -0.56053) (classifier (-0.08496 0.16406 -0.0062))) |}]
+;;
+
+let%expect_test "grouped gate and pointer gradients follow the original token order" =
+  let labels =
+    Tensor.indices [: 0; 1; 0; 1 :]
+    |> Tensor.reshape ~dims:[: 2; 2; 1 :]
+    |> Value.of_tensor
+  in
+  let weights =
+    Tensor.Typed.F32.create ~dims:[: 2; 2; 1 :] #1.s |> Value.of_typed_tensor
+  in
+  let probability =
+    Tensor.of_list2_exn Float32 [ [ 0.s ]; [ 0.25s ]; [ 0.5s ]; [ 1.s ] ]
+    |> Value.of_tensor
+  in
+  let logits =
+    Tensor.init Float32 ~dims:[: 2; 2; 3 :] ~f:(fun i ->
+      if i.:(2) = 2 then Float32.of_float (Float.log 2.) else 0.s)
+    |> Value.of_tensor
+  in
+  let%fox loss
+    ~(probability : (Value.t[@shape [ 4; 1 ]]))
+    (logits : (Value.t[@shape [ 2; 2; 3 ]]))
+    : (Value.t[@shape []])
+    =
+    (grouped_joint_loss ~online:false [@fox]) ~probability ~labels ~weights logits
+  in
+  let ~value, ~gradient:(~probability, logits) =
+    Fox.jit ~result:`Host (Fox.grad_and_value loss) ~probability logits
+  in
+  (* For probability p the per-token loss is log 4 - log (1 + 2p). The two classifier
+     groups each contain two consecutive one-token sequences. *)
+  let loss = Float.round_decimal (Value.to_float_exn value) ~decimal_digits:6 in
+  print_s [%message (loss : float)];
+  [%expect {| (loss 0.836988) |}];
+  let scaled x =
+    let xs = Value.to_typed_tensor_exn Float32 x |> Tensor.Typed.F32.to_iarray in
+    List.init (Iarray.length xs) ~f:(fun i ->
+      Float.iround_nearest_exn (48. *. Float32.to_float (F32.box xs.:(i))))
+  in
+  print_s [%message "" ~pointer:(scaled probability : int list)];
+  [%expect {| (pointer (-24 -16 -12 -8)) |}];
+  print_s [%message "" ~classifier:(scaled logits : int list)];
+  [%expect {| (classifier (-9 3 6 3 -5 2 -3 3 0 3 -1 -2)) |}]
 ;;
