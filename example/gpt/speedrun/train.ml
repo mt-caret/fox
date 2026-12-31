@@ -100,6 +100,7 @@ let run
   ~ngram_rows
   ~ngram_normal
   ~ngram_rate
+  ~ngram_prefetch
   ~compact_mlps
   ~compact_factor
   ~width
@@ -297,6 +298,8 @@ let run
   Iarray.iter plan ~f:(fun stage ->
     ignore (training ~count:stage.count : Model.Config.t);
     ignore (product (product stage.count batch) (time + 1) : int));
+  if ngram_prefetch && ((not prefetch) || Option.is_none ngram_rows)
+  then invalid_arg "-ngram-prefetch requires -ngram-rows and -prefetch";
   (match ngram_rows with
    | None ->
      if Option.is_some ngram_normal || Option.is_some ngram_rate
@@ -379,6 +382,7 @@ let run
         width
         (Option.is_some ngram_normal)
         ngram_rate;
+      if ngram_prefetch then printf "ngram_prefetch=true\n%!";
       Ngram.create
         ~client
         ~rows_per_channel
@@ -587,6 +591,7 @@ let run
              ~groups:sample_groups
              ~first_microbatch:(first_microbatch + 1)
       in
+      if ngram_prefetch then Option.iter layout ~f:Ngram.prefetch;
       ~batch, ~layout)
   in
   let pending = ref None in
@@ -708,6 +713,11 @@ let command =
          "-ngram-normal"
          (optional string)
          ~doc:"PATH Optional 50304-entry uint16 normalization map"
+     and ngram_prefetch =
+       flag
+         "-ngram-prefetch"
+         no_arg
+         ~doc:" With -prefetch, queue the next sparse lookup before the dense optimizer"
      and ngram_rate =
        flag "-ngram-rate" (optional float) ~doc:"LR Peak n-gram rate (default 0.56)"
      and compact_mlps =
@@ -865,6 +875,7 @@ let command =
          ~ngram_rows
          ~ngram_normal
          ~ngram_rate
+         ~ngram_prefetch
          ~compact_mlps
          ~compact_factor
          ~width

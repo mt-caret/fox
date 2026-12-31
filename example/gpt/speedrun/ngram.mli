@@ -21,6 +21,10 @@ val create
     batch carries its owner and can safely precede updates to that table. *)
 val prepare : t -> Tensor.t -> prepared
 
+(** Queue one device lookup. Preparing and prefetching never modify weights. Using a
+    different batch or releasing the table discards the queued buffers. *)
+val prefetch : prepared -> unit
+
 (** The embedding remains valid until the callback returns. The table cannot be used
     recursively. *)
 val with_embedding : prepared -> f:(Value.t -> 'a) -> 'a

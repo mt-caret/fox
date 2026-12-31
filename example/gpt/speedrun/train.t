@@ -363,9 +363,15 @@ accumulator three times must leave the ordinary validation path intact.
   averaged 9 3.0924
 
 The same synthetic rows can train a sparse table across two accumulated
-microbatches. Prefetch prepares the next row IDs while the device works.
+microbatches. Prefetch can also queue the next lookup. Both modes see
+the same updated rows.
 
   $ train 1 4 -ngram-rows 256 -validation-f32 -prefetch
+  0 3.4657
+  5 3.1587
+  10 3.0098
+
+  $ train 1 4 -ngram-rows 256 -validation-f32 -prefetch -ngram-prefetch
   0 3.4657
   5 3.1587
   10 3.0098
