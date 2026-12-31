@@ -561,6 +561,12 @@ state. The trainer still waits at reporting boundaries.
 
 ### Keeping the table in host RAM
 
+When scoring several validation batches, Fox prepares the next token
+window and sparse row indices on the host while the current score runs.
+It reads each score before looking up the next embedding. This happens
+automatically for both host and device tables and stops at the last
+batch of each check.
+
 Add `-ngram-host` when the full table no longer fits on the device.
 This works with or without lookahead. Try it with a projected table
 and prefetched lookups on the CPU.

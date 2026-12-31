@@ -475,28 +475,68 @@ let run
      vocabulary size. *)
   let evaluate =
     let config = if validation_f32 then { config with online_loss = false } else config in
+    let inputs params ~index =
+      Iarray.mapi params ~f:(fun replica params ->
+        params, windows ~index ~replica ~split:`Validation)
+    in
     match ngram, score_suffix with
     | Some table, _ ->
-      let run = Fox.jit ~client ~check_indices:false (Step.evaluate_memory ~config) in
-      fun ~index:_ inputs ->
-        let params, rows = inputs.:(0) in
+      let dispatch = if validation = 1 then `Blocking else `Async in
+      let run =
+        Fox.jit ~client ~check_indices:false ~dispatch (Step.evaluate_memory ~config)
+      in
+      let prepare ~index =
+        let rows = windows ~index ~replica:0 ~split:`Validation in
         let layout =
           Value.to_tensor_exn rows
           |> Tensor.reshape ~dims:[: 1; batch; time + 1 :]
           |> Ngram.prepare table
         in
-        Ngram.with_embedding layout ~f:(fun embedding ->
-          let result = run params rows embedding in
-          ~model:(mean_and_release [: result :]), ~mixture:None)
+        rows, layout
+      in
+      fun params ->
+        (* Keep the host layout local to this validation pass. The next lookup must wait
+           until [with_embedding] releases the current rows. *)
+        let next = ref None in
+        fun ~index ->
+          let rows, layout =
+            Option.value_or_thunk !next ~default:(fun () -> prepare ~index)
+          in
+          next := None;
+          let ~model, ~following =
+            Ngram.with_embedding layout ~f:(fun embedding ->
+              let score = run params.:(0) rows embedding in
+              Exn.protect
+                ~finally:(fun () -> Fox_jit.release score)
+                ~f:(fun () ->
+                  let following =
+                    if index + 1 = validation
+                    then None
+                    else (
+                      match prepare ~index:(index + 1) with
+                      | batch -> Some batch
+                      | exception exn ->
+                        (* Surface an earlier device error before reporting a later input
+                           failure, as in the blocking loop. *)
+                        let trace = Backtrace.Exn.most_recent () in
+                        Fox_jit.block_until_ready score;
+                        Exn.raise_with_original_backtrace exn trace)
+                  in
+                  ~model:(Value.to_float_exn score), ~following))
+          in
+          next := following;
+          ~model, ~mixture:None
     | None, false ->
       let run = Fox.pmap ~client ~check_indices:false (Step.evaluate ~config) in
-      fun ~index:_ inputs -> ~model:(mean_and_release (run inputs)), ~mixture:None
+      fun params ~index ->
+        ~model:(mean_and_release (run (inputs params ~index))), ~mixture:None
     | None, true ->
       let run = Fox.pmap ~client ~check_indices:false (Step.evaluate_suffix ~config) in
       (* The validation windows stay fixed. Time matching and transfers as part of
          validation and store only two Float32 values per target. *)
       let cache = Int.Table.create () in
-      fun ~index inputs ->
+      fun params ~index ->
+        let inputs = inputs params ~index in
         let history =
           Hashtbl.find_or_add cache index ~default:(fun () ->
             Iarray.map inputs ~f:(fun (_, rows) ->
@@ -550,12 +590,9 @@ let run
   let validate params ~step ~averaged =
     let total = ref 0. in
     let blended = ref 0. in
-    for i = 0 to validation - 1 do
-      let inputs =
-        Iarray.mapi params ~f:(fun replica params ->
-          params, windows ~index:i ~replica ~split:`Validation)
-      in
-      let ~model, ~mixture = evaluate ~index:i inputs in
+    let score = evaluate params in
+    for index = 0 to validation - 1 do
+      let ~model, ~mixture = score ~index in
       total := !total +. model;
       Option.iter mixture ~f:(fun m -> blended := !blended +. m)
     done;
