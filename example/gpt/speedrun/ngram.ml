@@ -16,8 +16,15 @@ module Layout = struct
     }
   [@@deriving fox]
 
-  let map { rows; slots; codes } ~f = { rows = f rows; slots = f slots; codes = f codes }
-  let release t = tree_of_t t |> Value_tree.flatten |> List.iter ~f:Fox_jit.release
+  let with_device { rows; slots; codes } ~client ~f =
+    let upload x ~f =
+      let x = Fox_jit.device_put ~client x in
+      Exn.protect ~f:(fun () -> f x) ~finally:(fun () -> Fox_jit.release x)
+    in
+    upload rows ~f:(fun rows ->
+      upload slots ~f:(fun slots ->
+        upload codes ~f:(fun codes -> f { rows; slots; codes })))
+  ;;
 end
 
 module Dictionary = struct
@@ -310,6 +317,7 @@ type t =
   ; dictionary : Dictionary.t
   ; mutable table : Table.t
   ; mutable status : status
+  ; mutable last_step : int
   ; signs : Value.t
   ; peak : float
   ; load : Table.t -> Layout.t -> Pull.t
@@ -357,7 +365,7 @@ let create ~client ~rows_per_channel ~normal ~width ~seed ~peak =
       push
       ~signs
   in
-  { client; dictionary; table; status = Idle; signs; peak; load; write }
+  { client; dictionary; table; status = Idle; last_step = 0; signs; peak; load; write }
 ;;
 
 type prepared =
@@ -378,19 +386,17 @@ let check_idle t =
    their write together so an intervening update cannot invalidate a cached row. *)
 let with_rows { owner; layout } ~f =
   check_idle owner;
-  let layout = Layout.map layout ~f:(Fox_jit.device_put ~client:owner.client) in
   owner.status <- Running;
   Exn.protect
-    ~finally:(fun () ->
-      owner.status <- Idle;
-      Layout.release layout)
+    ~finally:(fun () -> owner.status <- Idle)
     ~f:(fun () ->
-      let { Pull.cache; embedding } = owner.load owner.table layout in
-      Exn.protect
-        ~finally:(fun () ->
-          Cache.release cache;
-          Fox_jit.release embedding)
-        ~f:(fun () -> f ~layout ~cache ~embedding))
+      Layout.with_device layout ~client:owner.client ~f:(fun layout ->
+        let { Pull.cache; embedding } = owner.load owner.table layout in
+        Exn.protect
+          ~finally:(fun () ->
+            Cache.release cache;
+            Fox_jit.release embedding)
+          ~f:(fun () -> f ~layout ~cache ~embedding)))
 ;;
 
 let with_embedding batch ~f =
@@ -399,12 +405,18 @@ let with_embedding batch ~f =
 
 let update_table batch ~step ~rate ~f =
   let t = batch.owner in
+  if step <= t.last_step || step > 1 lsl 24
+  then invalid_arg "Expected an increasing positive step representable in Float32";
+  if not (Float.(rate >= 0.) && Float32.is_finite (Float32.of_float (t.peak *. rate)))
+  then invalid_arg "Expected a finite nonnegative n-gram learning rate";
   let schedule = Schedule.create ~step ~peak:t.peak ~rate in
   with_rows batch ~f:(fun ~layout ~cache ~embedding ->
     let gradient = f embedding in
     Exn.protect
       ~finally:(fun () -> Fox_jit.release gradient)
-      ~f:(fun () -> t.table <- t.write ~schedule ~cache ~gradient layout t.table))
+      ~f:(fun () ->
+        t.table <- t.write ~schedule ~cache ~gradient layout t.table;
+        t.last_step <- step))
 ;;
 
 let wait t = List.iter (Table.leaves t.table) ~f:Fox_jit.block_until_ready
@@ -523,6 +535,19 @@ let%expect_test "a failed callback releases its cache before another sparse upda
       (-0.200195312 -0.200195312)
       (-0.100097656 -0.100097656))))
     |}];
+  let reject ~step ~rate =
+    require_does_raise (fun () ->
+      update_table batch ~step ~rate ~f:(fun _ ->
+        failwith "Invalid schedule reached callback"))
+  in
+  reject ~step:1 ~rate:1.;
+  [%expect
+    {|
+    (Invalid_argument
+     "Expected an increasing positive step representable in Float32")
+    |}];
+  reject ~step:2 ~rate:Float.nan;
+  [%expect {| (Invalid_argument "Expected a finite nonnegative n-gram learning rate") |}];
   release table;
   require_does_raise show;
   [%expect {| (Invalid_argument "This n-gram table has been released") |}]
