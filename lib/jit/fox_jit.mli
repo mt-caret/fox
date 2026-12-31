@@ -95,10 +95,11 @@ val release : Value.t -> unit
     trigger another compilation. Fox limits the number of packing layouts and can fall
     back to individual uploads.
 
-    [~pack_fp8_gradients:true] lets Fox combine a squared ReLU pullback with packing its
-    gradient for both FP8 products on CUDA compute capability 8.9. This requires a private
-    gradient, a fixed scale and supported matrix sizes. The Float32 bias reduction can sum
-    terms in a different order. This option defaults to [false].
+    [~pack_fp8_gradients:true] lets Fox combine a squared ReLU or packed rotary QKV
+    pullback with packing its gradient for both FP8 products on CUDA compute capability
+    8.9. This requires a private gradient, a fixed scale and supported matrix sizes. The
+    Float32 bias reduction can sum terms in a different order. This option defaults to
+    [false].
 
     Donation choices and device index checks can select a different executable for the
     same trace. Device inputs and captured values must belong to the same client as the

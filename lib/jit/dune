@@ -62,6 +62,12 @@
    (progn
     (echo "let template = {ttir|")
     (cat %{dep:kernels/qkv.mlir})
+    (echo "|ttir}\nlet project = {ttir|")
+    (cat %{dep:kernels/qkv_project.mlir})
+    (echo "|ttir}\nlet dual = {ttir|")
+    (cat %{dep:kernels/qkv_dual.mlir})
+    (echo "|ttir}\nlet store = {ttir|")
+    (cat %{dep:kernels/qkv_store.mlir})
     (echo "|ttir}\nlet rotate = {ttir|")
     (cat %{dep:kernels/qkv_rotate.mlir})
     (echo "|ttir}\nlet copy = {ttir|")

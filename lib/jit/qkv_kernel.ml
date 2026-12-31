@@ -43,17 +43,36 @@ let operand_shape operand : Fox_core.Shape.t =
   { dims = Shape.dims_iarray shape; type_ }
 ;;
 
-let lower qkv ~reuse ~cos ~sin ~eps ~query_scale ~pass =
-  let dims =
-    Op.Fused_qkv { qkv; cos; sin; eps; query_scale; pass }
-    |> Op.map ~f:operand_shape
-    |> Op.infer_shape_exn
-    |> Fox_core.Shape.dims
+let specialize template ~time ~heads ~depth ~eps ~query_scale bindings =
+  let f32 x = Printf.sprintf "%.9e" (Float32.to_float (Float32.of_float x)) in
+  let shared =
+    [ "$TIME", Int.to_string time
+    ; "$HEADS", Int.to_string heads
+    ; "$DEPTH", Int.to_string depth
+    ; "$STRIDE", Int.to_string (3 * heads * depth)
+    ; "$K", Int.to_string (depth / 2)
+    ; "$SCALE", f32 query_scale
+    ; "$EPS", f32 eps
+    ; "$INVERSE", f32 (1. /. Float.of_int depth)
+    ; "$TWICE", f32 (2. *. Float.of_int depth)
+    ]
   in
+  List.fold (bindings @ shared) ~init:template ~f:(fun ir (pattern, with_) ->
+    String.substr_replace_all ir ~pattern ~with_)
+;;
+
+let dimensions qkv ~cos ~sin ~eps ~query_scale ~pass =
+  Op.Fused_qkv { qkv; cos; sin; eps; query_scale; pass }
+  |> Op.map ~f:operand_shape
+  |> Op.infer_shape_exn
+  |> Fox_core.Shape.dims
+;;
+
+let lower qkv ~reuse ~cos ~sin ~eps ~query_scale ~pass =
+  let dims = dimensions qkv ~cos ~sin ~eps ~query_scale ~pass in
   let time = dims.:(1) in
   let heads = dims.:(3) in
   let depth = dims.:(4) in
-  let half = depth / 2 in
   (* One warp owns two adjacent query/key rows and one value row from a single position.
      Even when the number of heads is odd, no warp crosses a token. *)
   let ~name, ~transform, ~direction, ~real, ~imag =
@@ -94,31 +113,26 @@ let lower qkv ~reuse ~cos ~sin ~eps ~query_scale ~pass =
       ~aliases:[: { X.parameter = 3; output = 0 } :], ~copy:""
     | _ -> ~aliases:[::], ~copy:Qkv_sources.copy
   in
-  let f32 x = Printf.sprintf "%.9e" (Float32.to_float (Float32.of_float x)) in
-  let bindings =
-    [ "$NAME", name
-    ; "$DIRECTION", extra
-    ; "$LOAD", load
-    ; "$COPY", copy
-    ; "$VALUES", values
-    ; "$TRANSFORM", transform
-    ; "$REAL", real
-    ; "$IMAG", imag
-    ; "$TIME", Int.to_string time
-    ; "$HEADS", Int.to_string heads
-    ; "$DEPTH", Int.to_string depth
-    ; "$STRIDE", Int.to_string (3 * heads * depth)
-    ; "$QKEND", Int.to_string (2 * heads * depth)
-    ; "$K", Int.to_string half
-    ; "$SCALE", f32 query_scale
-    ; "$EPS", f32 eps
-    ; "$INVERSE", f32 (1. /. Float.of_int depth)
-    ; "$TWICE", f32 (2. *. Float.of_int depth)
-    ]
-  in
   let ir =
-    List.fold bindings ~init:Qkv_sources.template ~f:(fun ir (pattern, with_) ->
-      String.substr_replace_all ir ~pattern ~with_)
+    specialize
+      Qkv_sources.template
+      ~time
+      ~heads
+      ~depth
+      ~eps
+      ~query_scale
+      [ "$PROJECT", Qkv_sources.project
+      ; "$NAME", name
+      ; "$DIRECTION", extra
+      ; "$LOAD", load
+      ; "$COPY", copy
+      ; "$VALUES", values
+      ; "$TRANSFORM", transform
+      ; "$ROWS", "2"
+      ; "$REAL", real
+      ; "$IMAG", imag
+      ; "$QKEND", Int.to_string (2 * heads * depth)
+      ]
   in
   match
     X.unsafe_triton_call
@@ -133,6 +147,70 @@ let lower qkv ~reuse ~cos ~sin ~eps ~query_scale ~pass =
   with
   | [: y :] -> y
   | _ -> assert false
+;;
+
+let supports_gradient_packing ~rows ~time ~heads ~depth =
+  match rows, time, heads, depth with
+  | 8192, 2048, 4, (64 | 128) | 16384, 2048, 6, 128 -> true
+  | _ -> false
+;;
+
+let dual_program ~rows ~time ~heads ~depth ~eps ~query_scale =
+  let store ~index ~offset ~cols =
+    Qkv_sources.store
+    |> String.substr_replace_all ~pattern:"$PART" ~with_:index
+    |> String.substr_replace_all ~pattern:"$OFFSET" ~with_:offset
+    |> String.substr_replace_all ~pattern:"$COLUMNS" ~with_:cols
+  in
+  let stores =
+    store ~index:"0" ~offset:"lo" ~cols:"cols"
+    ^ store ~index:"1" ~offset:"hi" ~cols:"cols1"
+  in
+  let project =
+    String.substr_replace_all Qkv_sources.project ~pattern:"$LOAD" ~with_:""
+  in
+  specialize
+    Qkv_sources.dual
+    ~time
+    ~heads
+    ~depth
+    ~eps
+    ~query_scale
+    [ "$PROJECT", project
+    ; "$STORE", stores
+    ; "$LOAD", Qkv_sources.direction
+    ; "$TRANSFORM", Qkv_sources.backward
+    ; "$ROWS", "32"
+    ; "$N", Int.to_string rows
+    ; "$QK", Int.to_string (2 * heads)
+    ]
+;;
+
+let packed_gradient qkv ~cos ~sin ~eps ~query_scale ~dy ~scale =
+  let dims = dimensions qkv ~cos ~sin ~eps ~query_scale ~pass:(`Backward dy) in
+  let time = dims.:(1) in
+  let heads = dims.:(3) in
+  let depth = dims.:(4) in
+  let rows = dims.:(0) * time in
+  (* Each block writes both halves of a full head over 32 adjacent tokens. The supported
+     shapes also bound the kernel's offsets to 32 bits. *)
+  if not (supports_gradient_packing ~rows ~time ~heads ~depth)
+  then invalid_arg "Fox: unsupported QKV gradient layout";
+  Fp8_layout.check_scale scale;
+  let ir = dual_program ~rows ~time ~heads ~depth ~eps ~query_scale in
+  Fp8_layout.layouts
+    ~tokens:rows
+    ~channels:(3 * heads * depth)
+    ~tile_rows:32
+    ~run:(fun ~results ->
+      X.unsafe_triton_call
+        ~name:"qkv_dual"
+        ~ir
+        ~grid:(~x:(3 * heads), ~y:(rows / 32), ~z:1)
+        ~num_warps:16
+        ~num_stages:1
+        ~results
+        [: qkv; cos; sin; dy; scale :])
 ;;
 
 let%expect_test "only the private attention gradient can be reused" =
@@ -185,4 +263,49 @@ let%expect_test "only the private attention gradient can be reused" =
   [%expect {| (reused 0) |}];
   show `Shared;
   [%expect {| (reused 0) |}]
+;;
+
+let%expect_test "packed rotary gradients cover every token, channel and bias tile" =
+  let show ~batch ~heads ~depth =
+    let time = 2048 in
+    let builder = Openxla.Builder.create "pack_rotary_gradients" in
+    let input index element_type dims =
+      X.parameter builder ~index (Shape.create_iarray element_type dims)
+    in
+    let packed index = input index BF16 [: batch; time; 3; heads; depth :] in
+    let table index = input index F32 [: time; depth / 2 :] in
+    let scale = X.scalar_f32 builder #8192.s in
+    let { Fp8_layout.by_token; by_channel; bias_sums } =
+      packed_gradient
+        (packed 0)
+        ~cos:(table 1)
+        ~sin:(table 2)
+        ~eps:0x1p-23
+        ~query_scale:1.25
+        ~dy:(packed 3)
+        ~scale
+    in
+    let dims op = Shape.dims_iarray (X.shape op) in
+    print_s
+      [%message
+        "Rotary"
+          ~by_token:(dims by_token : int iarray)
+          ~by_channel:(dims by_channel : int iarray)
+          ~bias_sums:(dims bias_sums : int iarray)]
+  in
+  show ~batch:4 ~heads:4 ~depth:64;
+  [%expect
+    {| (Rotary (by_token (8192 768)) (by_channel (768 8192)) (bias_sums (256 768))) |}];
+  show ~batch:4 ~heads:4 ~depth:128;
+  [%expect
+    {|
+    (Rotary (by_token (8192 1536)) (by_channel (1536 8192))
+     (bias_sums (256 1536)))
+    |}];
+  show ~batch:8 ~heads:6 ~depth:128;
+  [%expect
+    {|
+    (Rotary (by_token (16384 2304)) (by_channel (2304 16384))
+     (bias_sums (512 2304)))
+    |}]
 ;;

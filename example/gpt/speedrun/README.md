@@ -179,9 +179,16 @@ It applies on devices with CUDA compute capability 8.9 at width 512 with
 8,192 or 16,384 tokens per microbatch and width 768 with 16,384 tokens.
 Only ordinary 4× expansions with a fixed gradient scale qualify. For the
 fixed-scale FP8 contraction it applies the same saturation mask inside
-the kernel. Other cases retain the standard lowering. The bias reduction
-still sums the unscaled Bfloat16 values in Float32, but the order can
-change the last bits and lead to different training trajectories.
+the kernel.
+
+The same switch also packs rotary gradients with `-fp8-qkv full -bias`.
+For 2,048-token rows it handles width 512 with four rows and head depth
+64 or 128, and width 768 with eight rows and head depth 128. The kernel
+differentiates the rotary transform and RMS normalization for queries
+and keys. It packs those gradients and the unmodified value gradient.
+Other cases retain the standard lowering. The bias reduction still sums
+the unscaled Bfloat16 values in Float32, but the order can change the
+last bits and lead to different training trajectories.
 
 For a paired 65,536-token run, compare this command with
 a second run omitting the two FP8 options and `-fp8-dscale`.

@@ -22,8 +22,8 @@
     %twice = arith.constant dense<$TWICE> : !row
     %denominator = arith.mulf %rms, %twice : !row
     %dsquare = arith.divf %dot, %denominator : !row
-    %dsquare1 = tt.expand_dims %dsquare {axis = 1 : i32} : !row -> tensor<2x1xf32>
-    %adj = tt.broadcast %dsquare1 : tensor<2x1xf32> -> !tile
+    %dsquare1 = tt.expand_dims %dsquare {axis = 1 : i32} : !row -> tensor<$ROWSx1xf32>
+    %adj = tt.broadcast %dsquare1 : tensor<$ROWSx1xf32> -> !tile
     %xa = arith.mulf %x, %adj : !tile
     %yb = arith.mulf %y, %adj : !tile
     %a1 = arith.subf %da, %xa : !tile

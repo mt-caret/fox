@@ -180,8 +180,40 @@ let squared_relu graph ~gradient ~dims =
   | _ -> Some (~pre, ~cotangent, ~bounded:false)
 ;;
 
+type activation =
+  | Squared_relu of { bounded : bool }
+  | Rotary of
+      { cos : Value.t Atom.t
+      ; sin : Value.t Atom.t
+      ; eps : float
+      ; query_scale : float
+      }
+
+let rotary graph ~gradient ~packed ~tokens ~channels ~width ~dims =
+  let open Option.Let_syntax in
+  let%bind () = Graph.private_to graph packed ~user:gradient in
+  match Graph.get graph packed, Var.dims packed with
+  | ( Some
+        (Fused_qkv
+          { qkv = Var pre; cos; sin; eps; query_scale; pass = `Backward (Var cotangent) })
+    , [: batch; time; 3; heads; depth :] ) ->
+    let%map () =
+      require
+        (Qkv_kernel.supports_gradient_packing ~rows:tokens ~time ~heads ~depth
+         && width = heads * 128
+         && channels = 3 * heads * depth
+         && batch = dims.:(0)
+         && time = dims.:(1)
+         && List.for_all [ pre; cotangent; packed ] ~f:(fun v ->
+           Shape.equal (Var.shape v) { dims = Var.dims packed; type_ = T Bfloat16 })
+         && Shape.equal (Var.shape gradient) { dims; type_ = T Bfloat16 })
+    in
+    ~activation:(Rotary { cos; sin; eps; query_scale }), ~pre, ~cotangent
+  | _ -> None
+;;
+
 type t =
-  { bounded : bool
+  { activation : activation
   ; tokens : int
   ; channels : int
   ; pre : Var.t
@@ -200,9 +232,8 @@ let projection graph ~dw ~lhs ~matrix =
   let%bind ~tokens, ~channels, ~width =
     match Var.dims matrix, Var.dims lhs with
     | [: tokens; channels :], [: width; height :]
-      when height = tokens
-           && Fp8_layout.supports_squared_relu ~tokens ~channels
-           && width = channels / 4 -> Some (~tokens, ~channels, ~width)
+      when height = tokens && (tokens = 8192 || tokens = 16384) ->
+      Some (~tokens, ~channels, ~width)
     | _ -> None
   in
   let%bind dx = Graph.other_user graph matrix ~known:dw in
@@ -266,13 +297,33 @@ let projection graph ~dw ~lhs ~matrix =
          && List.equal Int.equal (Nonempty_list.to_list axes) [ 0; 1 ])
     | _ -> None
   in
-  let%bind ~pre, ~cotangent, ~bounded = squared_relu graph ~gradient ~dims in
+  let%bind ~activation, ~pre, ~cotangent =
+    match get gradient with
+    | Some (Select _)
+      when Fp8_layout.supports_squared_relu ~tokens ~channels && width = channels / 4 ->
+      let%map ~pre, ~cotangent, ~bounded = squared_relu graph ~gradient ~dims in
+      ~activation:(Squared_relu { bounded }), ~pre, ~cotangent
+    | Some (Reshape { value = Var packed; dims = _ }) ->
+      rotary graph ~gradient ~packed ~tokens ~channels ~width ~dims
+    | _ -> None
+  in
   let%bind () = Graph.private_to graph wide ~user:product in
   let%bind () = Graph.private_to graph product ~user:rounded in
   let%bind () = Graph.private_to graph rounded ~user:rescaled in
   let%bind () = Graph.private_to graph rescaled ~user:cast in
   let%map () = Graph.private_to graph cast ~user:matrix in
-  { bounded; tokens; channels; pre; cotangent; scale; inverse; sum; rounded; matrix; dw }
+  { activation
+  ; tokens
+  ; channels
+  ; pre
+  ; cotangent
+  ; scale
+  ; inverse
+  ; sum
+  ; rounded
+  ; matrix
+  ; dw
+  }
 ;;
 
 let plan (expr : Value.t Expr.t) =
@@ -291,7 +342,18 @@ let add
   replacements
   ~read
   ~f
-  { bounded; tokens; channels; pre; cotangent; scale; inverse; sum; rounded; matrix; dw }
+  { activation
+  ; tokens
+  ; channels
+  ; pre
+  ; cotangent
+  ; scale
+  ; inverse
+  ; sum
+  ; rounded
+  ; matrix
+  ; dw
+  }
   =
   let replace var value =
     Hashtbl.add_exn replacements ~key:var ~data:(fun env eq ->
@@ -304,16 +366,28 @@ let add
     match !result with
     | Some x -> x
     | None ->
-      let input var =
-        X.reshape_iarray (fst (read (Atom.Var var) ~env)) [: tokens; channels :]
-      in
-      let scale = fst (read (Atom.Value scale) ~env) in
+      let operand atom = fst (read atom ~env) in
+      let scale = operand (Atom.Value scale) in
+      let pre = operand (Atom.Var pre) in
+      let cotangent = operand (Atom.Var cotangent) in
       let outputs =
-        Fp8_layout.squared_relu
-          ~bounded
-          ~pre:(input pre)
-          ~cotangent:(input cotangent)
-          ~scale
+        match activation with
+        | Squared_relu { bounded } ->
+          let matrix x = X.reshape_iarray x [: tokens; channels :] in
+          Fp8_layout.squared_relu
+            ~bounded
+            ~pre:(matrix pre)
+            ~cotangent:(matrix cotangent)
+            ~scale
+        | Rotary { cos; sin; eps; query_scale } ->
+          Qkv_kernel.packed_gradient
+            pre
+            ~cos:(operand cos)
+            ~sin:(operand sin)
+            ~eps
+            ~query_scale
+            ~dy:cotangent
+            ~scale
       in
       result := Some outputs;
       outputs
@@ -425,9 +499,13 @@ let%expect_test "only a private squared ReLU pullback with two quantized product
       | _ -> expr
     in
     let packed =
-      List.map (plan expr) ~f:(fun p -> if p.bounded then `Bounded else `Unbounded)
+      List.map (plan expr) ~f:(fun p ->
+        match p.activation with
+        | Squared_relu { bounded = true } -> `Bounded
+        | Squared_relu { bounded = false } -> `Unbounded
+        | Rotary _ -> `Rotary)
     in
-    print_s [%message (packed : [ `Bounded | `Unbounded ] list)]
+    print_s [%message (packed : [ `Bounded | `Unbounded | `Rotary ] list)]
   in
   show `Supported;
   [%expect {| (packed (Unbounded)) |}];
@@ -473,4 +551,76 @@ let%expect_test "only a private squared ReLU pullback with two quantized product
   [%expect {| (packed ()) |}];
   show ~tokens:8188 `Partial;
   [%expect {| (packed ()) |}]
+;;
+
+let%expect_test "only the private pullback of a supported packed QKV shape" =
+  let show ?(batch = 4) ?(time = 2048) ?(width = 512) ?(depth = 64) kind =
+    let heads = width / 128 in
+    let channels = 3 * heads * depth in
+    let tokens = batch * time in
+    let dims = [: batch; time; 3; heads; depth :] in
+    let in_tree_def = Value_tree.Def.leaf_of_shape { dims; type_ = T Bfloat16 } in
+    let expr =
+      build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun x ->
+        let fill dims = Value.broadcast (Value.scalar_like x 1.) ~dims in
+        let table n =
+          Tensor.Typed.create Float32 ~dims:[: time; depth / 2 :] n
+          |> Value.of_typed_tensor
+        in
+        let pass =
+          match kind with
+          | `Forward -> `Forward
+          | `Tangent -> `Tangent (Value.neg x)
+          | _ -> `Backward (Value.neg x)
+        in
+        let packed =
+          Value.For_backend.fused_qkv
+            x
+            ~cos:(table 1.s)
+            ~sin:(table 0.s)
+            ~eps:0x1p-23
+            ~query_scale:1.25
+            ~pass
+        in
+        let gradient = Value.reshape packed ~dims:[: batch; time; channels :] in
+        let bias = Value.sum gradient ~dims:(`Just [ 0; 1 ]) ~keep_dims:true in
+        let rounded = Value.For_backend.scaled_e4m3fn gradient ~factor:8192. in
+        let matrix = Value.reshape rounded ~dims:[: tokens; channels :] in
+        let dx = Value.matmul matrix (fill [: channels; width :]) in
+        let dw = Value.matmul (fill [: width; tokens :]) matrix in
+        let value =
+          match kind with
+          | `Returned -> packed
+          | `Shared -> Value.neg packed
+          | `Shared_gradient -> gradient
+          | _ -> Value.add (Value.sum bias) (Value.sum dx)
+        in
+        ~value, ~gradient:dw)
+      |> fun expr ->
+      Expr.inline_consts expr ~f:(fun x ->
+        Option.some_if (Iarray.is_empty (Value.dims x)) x)
+    in
+    let packed = List.length (plan expr) in
+    print_s [%message (packed : int)]
+  in
+  show `Private;
+  [%expect {| (packed 1) |}];
+  show ~depth:128 `Private;
+  [%expect {| (packed 1) |}];
+  show ~batch:8 ~width:768 ~depth:128 `Private;
+  [%expect {| (packed 1) |}];
+  show ~batch:4 ~width:768 ~depth:128 `Private;
+  [%expect {| (packed 0) |}];
+  show ~batch:8 ~time:1024 `Private;
+  [%expect {| (packed 0) |}];
+  show `Forward;
+  [%expect {| (packed 0) |}];
+  show `Tangent;
+  [%expect {| (packed 0) |}];
+  show `Returned;
+  [%expect {| (packed 0) |}];
+  show `Shared;
+  [%expect {| (packed 0) |}];
+  show `Shared_gradient;
+  [%expect {| (packed 0) |}]
 ;;

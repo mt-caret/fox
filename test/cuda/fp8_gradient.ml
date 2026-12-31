@@ -31,6 +31,23 @@ let%fox expansion
       ~on_false:square
 ;;
 
+let%fox attention
+  (table : (Fox_nn.Rotary.t[@static]))
+  ~(weight : (Value.t[@shape [ 768; width ]]))
+  ~(bias : (Value.t[@shape [ 768 ]]))
+  (x : (Value.t[@shape [ batch; time; width ]]))
+  : (Value.t[@shape [ batch; time; 768 ]])
+  =
+  let project =
+    Fox_nn.fp8_linear ~input_scale:56. ~weight_scale:512. ~gradient_scale:64. ()
+  in
+  let dims = Value.dims x in
+  (project [@fox]) ~weight:(Value.transpose weight) ~bias x
+  |> Value.reshape ~dims:[: dims.:(0); dims.:(1); 3; 4; 64 :]
+  |> (Fox_nn.Rotary.fused_qkv ~eps:0x1p-23 ~query_scale:1.25 table [@fox])
+  |> Value.reshape ~dims:[: dims.:(0); dims.:(1); 768 :]
+;;
+
 (* Small binary fractions for reproducible comparisons. Outside these fixtures, the two
    Float32 bias reductions can differ in their rounding. *)
 let samples ~dims ~scale =
@@ -88,6 +105,8 @@ let run client =
   match Openxla.Client.cuda_capability client with
   | Some { major = 8; minor = 9 } ->
     check client ~channels:2048 (expansion ~bounded:false);
-    check ~bounded:true client ~channels:2048 (expansion ~bounded:true)
+    check ~bounded:true client ~channels:2048 (expansion ~bounded:true);
+    let table = Fox_nn.Rotary.create ~time:2048 ~depth:64 () in
+    check client ~channels:768 (attention table)
   | _ -> ()
 ;;

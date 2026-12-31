@@ -16,3 +16,17 @@ val lower
   -> query_scale:float
   -> pass:[ `Forward | `Tangent of X.t | `Backward of X.t ]
   -> X.t
+
+(** Pack a backward pass for the two FP8 matrix products and Float32 bias sum. These
+    layouts have no output alias, even when the input is private. *)
+val supports_gradient_packing : rows:int -> time:int -> heads:int -> depth:int -> bool
+
+val packed_gradient
+  :  X.t
+  -> cos:X.t
+  -> sin:X.t
+  -> eps:float
+  -> query_scale:float
+  -> dy:X.t
+  -> scale:X.t
+  -> Fp8_layout.t

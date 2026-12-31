@@ -115,10 +115,11 @@ val remat
     [false] because moving a scalar to the device can otherwise trigger another
     compilation.
 
-    [~pack_fp8_gradients:true] lets Fox combine a squared ReLU pullback with packing its
-    gradient for both FP8 products on CUDA compute capability 8.9. This requires a private
-    gradient, a fixed scale and supported matrix sizes. The Float32 bias reduction can sum
-    terms in a different order. This option defaults to [false].
+    [~pack_fp8_gradients:true] lets Fox combine a squared ReLU or packed rotary QKV
+    pullback with packing its gradient for both FP8 products on CUDA compute capability
+    8.9. This requires a private gradient, a fixed scale and supported matrix sizes. The
+    Float32 bias reduction can sum terms in a different order. This option defaults to
+    [false].
 
     The trace retains captured constants across calls with compatible inputs. Pass
     [~retrace:true] to read changing captures on every call. As in [Fox_jit.jit], results
