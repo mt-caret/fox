@@ -44,6 +44,77 @@ let check_scale scale =
    without a BF16 round after squaring. *)
 let first_saturated = 15.
 
+(* The matcher and the dot must agree on the two divisors. *)
+let incoming_scale = 0x1p24
+let weight_scale = 0x1p9
+
+(* The same conversion and pair of stores serve the ordinary pullback, the contraction
+   inputs, and the pullback that computes its input tile directly. *)
+let program ~name ~rows ~cols mode =
+  let open Squared_relu_source in
+  let wide = Poly.equal mode `Wide_operand in
+  let load_tile bounded =
+    ( ~types:""
+    , ~inputs:{|      %gradient: !tt.ptr<$SCALAR> {tt.divisibility = 16 : i32},|}
+    , ~load:{|    %g = tt.addptr %gradient, %start : !tt.ptr<$SCALAR>, i64
+    %gb = tt.splat %g : !tt.ptr<$SCALAR> -> !source_ptrs
+    %gp = tt.addptr %gb, %index : !source_ptrs, !indices
+    $DESTINATION = tt.load %gp : !source_ptrs|}
+    , ~bounded )
+  in
+  let ~types, ~inputs, ~load, ~bounded =
+    match mode with
+    | `Operand | `Wide_operand -> load_tile None
+    | `Pullback bounded -> load_tile (Some bounded)
+    | `Contraction ->
+      ( ~types:contraction_types
+      , ~inputs:{|      %codes: !tt.ptr<i8> {tt.divisibility = 16 : i32},
+      %weights: !tt.ptr<i8> {tt.divisibility = 16 : i32},|}
+      , ~load:contraction
+      , ~bounded:(Some true) )
+  in
+  let ~args, ~bias, ~transform, ~sums =
+    match bounded with
+    | None ->
+      ( ~args:inputs
+      , ~bias:""
+      , ~transform:(if wide
+                    then ""
+                    else "    %x = arith.extf %input : !bf16_tile to !tile")
+      , ~sums:"" )
+    | Some bounded ->
+      let transform =
+        pullback
+        |> String.substr_replace_all ~pattern:"$BOUNDED" ~with_:(Bool.to_string bounded)
+        |> String.substr_replace_all
+             ~pattern:"$FIRST_SATURATED"
+             ~with_:(sprintf "%.1f" first_saturated)
+      in
+      ( ~args:(inputs ^ {|
+      %pre: !tt.ptr<bf16> {tt.divisibility = 16 : i32},|})
+      , ~bias:{|,
+      %sums: !tt.ptr<f32> {tt.divisibility = 16 : i32}|}
+      , ~transform
+      , ~sums:partial_sums )
+  in
+  List.fold
+    [ "$PROGRAM", name
+    ; "$ROWS", Int.to_string rows
+    ; "$COLS", Int.to_string cols
+    ; "$DOT_TYPES", types
+    ; "$INPUTS", args
+    ; "$BIAS_PARAMETER", bias
+    ; "$LOAD", load
+    ; ("$SCALAR", if wide then "f32" else "bf16")
+    ; ("$DESTINATION", if wide then "%x" else "%input")
+    ; "$RESCALE", sprintf "%.17g" (1. /. (incoming_scale *. weight_scale))
+    ; "$TRANSFORM", transform
+    ; "$PARTIAL_SUMS", sums
+    ]
+    ~init:template
+    ~f:(fun ir (pattern, with_) -> String.substr_replace_all ir ~pattern ~with_)
+;;
+
 let squared_relu ~bounded ~pre ~cotangent ~scale =
   (* Validate the actual operands before generating pointer arithmetic. The kernel writes
      unmasked 128 by 32 tiles in both orientations. *)
@@ -59,18 +130,11 @@ let squared_relu ~bounded ~pre ~cotangent ~scale =
    | BF16, [: rows; cols :] when rows = tokens && cols = channels -> ()
    | _ -> invalid_arg "Fox: expected a matching Bfloat16 cotangent");
   check_scale scale;
-  let ir =
-    Squared_relu_source.program
-    |> String.substr_replace_all ~pattern:"$BOUNDED" ~with_:(Bool.to_string bounded)
-    |> String.substr_replace_all
-         ~pattern:"$FIRST_SATURATED"
-         ~with_:(sprintf "%.1f" first_saturated)
-    |> String.substr_replace_all ~pattern:"$ROWS" ~with_:(Int.to_string tokens)
-    |> String.substr_replace_all ~pattern:"$COLS" ~with_:(Int.to_string channels)
-  in
+  let name = "squared_relu_vjp" in
+  let ir = program ~name ~rows:tokens ~cols:channels (`Pullback bounded) in
   layouts ~tokens ~channels ~tile_rows:128 ~run:(fun ~results ->
     Op.unsafe_triton_call
-      ~name:"squared_relu_vjp"
+      ~name
       ~ir
       ~grid:(~x:(channels / 32), ~y:(tokens / 128), ~z:1)
       ~num_warps:4
@@ -78,6 +142,89 @@ let squared_relu ~bounded ~pre ~cotangent ~scale =
       ~results
       [: cotangent; pre; scale :])
 ;;
+
+module Contraction = struct
+  type operand =
+    | Incoming
+    | Weight
+
+  let factor = function
+    | Incoming -> incoming_scale
+    | Weight -> weight_scale
+  ;;
+
+  let matrix_size ~kind ~rows ~cols op =
+    let shape = Op.shape op in
+    match Shape.element_type shape, Shape.dims_iarray shape with
+    | actual, [: r; c :] when Poly.equal actual kind && r = rows && c = cols -> ()
+    | _ -> invalid_arg "Fox: unexpected FP8 contraction operand"
+  ;;
+
+  (* The original weight is [width; channels]. The contraction gradient consumes its
+     transposed codes directly. The weight gradient instead needs the transposed dY. In
+     each case the native product already transposes its second operand in cuBLAS. *)
+  let pack role ~matrix ~scale ~inverse =
+    let ~name, ~rows, ~cols =
+      match role with
+      | Incoming -> ~name:"pack_dy", ~rows:16384, ~cols:768
+      | Weight -> ~name:"pack_weight", ~rows:768, ~cols:3072
+    in
+    let kind = Shape.element_type (Op.shape matrix) in
+    let mode =
+      match kind with
+      | BF16 -> `Operand
+      | F32 -> `Wide_operand
+      | _ -> invalid_arg "Fox: FP8 packing requires a Bfloat16 or Float32 matrix"
+    in
+    matrix_size ~kind ~rows ~cols matrix;
+    let ir = program ~name ~rows ~cols mode in
+    check_scale scale;
+    check_scale inverse;
+    let outputs =
+      Op.unsafe_triton_call
+        ~name
+        ~ir
+        ~grid:(~x:(cols / 32), ~y:(rows / 128), ~z:1)
+        ~num_warps:4
+        ~num_stages:1
+        ~results:
+          [: Shape.create_iarray U8 [: rows; cols :]
+           ; Shape.create_iarray U8 [: cols; rows :]
+          :]
+        [: matrix; scale :]
+    in
+    match outputs with
+    | [: by_row; by_column :] ->
+      let ~dot, ~native =
+        match role with
+        | Incoming -> ~dot:by_row, ~native:by_column
+        | Weight -> ~dot:by_column, ~native:by_row
+      in
+      let decoded = Op.convert (Op.mul (Op.decode_f8e4m3fn native) inverse) BF16 in
+      ~dot, ~remaining:(Op.transpose_iarray decoded [: 1; 0 :])
+    | _ -> assert false
+  ;;
+
+  let fused ~incoming ~weight ~pre ~scale =
+    let tokens = 16384
+    and channels = 3072 in
+    matrix_size ~kind:U8 ~rows:tokens ~cols:768 incoming;
+    matrix_size ~kind:U8 ~rows:channels ~cols:768 weight;
+    matrix_size ~kind:BF16 ~rows:tokens ~cols:channels pre;
+    check_scale scale;
+    let name = "contraction_vjp" in
+    let ir = program ~name ~rows:tokens ~cols:channels `Contraction in
+    layouts ~tokens ~channels ~tile_rows:128 ~run:(fun ~results ->
+      Op.unsafe_triton_call
+        ~name
+        ~ir
+        ~grid:(~x:(channels / 32), ~y:(tokens / 128), ~z:1)
+        ~num_warps:4
+        ~num_stages:3
+        ~results
+        [: incoming; weight; pre; scale :])
+  ;;
+end
 
 let%expect_test "both orientations retain the matrix extents and the bias reduces token \
                  tiles"

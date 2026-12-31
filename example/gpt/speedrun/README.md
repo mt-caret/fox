@@ -191,6 +191,15 @@ Other cases retain the standard lowering. The bias reduction still sums
 the unscaled Bfloat16 values in Float32, but the order can change the
 last bits and lead to different training trajectories.
 
+`-fuse-fp8-contraction` includes gradient packing and also computes the
+input gradient of the second MLP projection inside the squared ReLU kernel.
+It applies to the width-768 model with `-batch 8 -context 2048 -accumulation 16`
+and `-fp8-mlp full -bias -fp8-dscale 64` on one SM89 GPU, using the ordinary
+4× expansion and fixed scales. The kernel sums six 128-term E4M3 products
+in Float32, then rounds the result to Bfloat16 and applies the saturation
+mask. Changes to the dot product's accumulation order can affect rounding.
+Other cases behave like `-pack-fp8-gradients`.
+
 For a paired 65,536-token run, compare this command with
 a second run omitting the two FP8 options and `-fp8-dscale`.
 

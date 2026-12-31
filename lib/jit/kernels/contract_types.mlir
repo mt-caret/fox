@@ -1,0 +1,9 @@
+!ai = tensor<128x128xi32>
+!bi = tensor<32x128xi32>
+!ap = tensor<128x128x!tt.ptr<i8>>
+!bp = tensor<32x128x!tt.ptr<i8>>
+!a_bytes = tensor<128x128xi8>
+!b_bytes = tensor<32x128xi8>
+!a_fp8 = tensor<128x128xf8E4M3FN>
+!b_fp8 = tensor<32x128xf8E4M3FN>
+!b_t = tensor<128x32xf8E4M3FN>

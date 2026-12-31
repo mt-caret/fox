@@ -371,7 +371,7 @@ let fused_attention qkv ~seed ~rate ~window ~pass =
 
 let lower
   ~client
-  ~pack_fp8_gradients
+  ~fp8_gradients
   ~replicas
   (expr : Value.t Expr.t)
   arguments
@@ -485,9 +485,7 @@ let lower
     | Var var -> Hash_set.mem constants var
   in
   let fold ~f =
-    let f =
-      Fp8_pullback.specialize ~client ~enabled:pack_fp8_gradients expr ~read:read_atom ~f
-    in
+    let f = Fp8_pullback.specialize ~client ~mode:fp8_gradients expr ~read:read_atom ~f in
     Sparse_pullback.fold ~cuda expr ~read:read_atom ~init:env ~f
   in
   let env =
@@ -738,7 +736,7 @@ let all_valid builder ~replicas valid =
 
 let xla_subcomp
   ~client
-  ~pack_fp8_gradients
+  ~fp8_gradients
   ~replicas
   ~aliases
   expr
@@ -748,7 +746,7 @@ let xla_subcomp
   ~bounds
   =
   let ops, shapes, valid =
-    lower ~client ~pack_fp8_gradients ~replicas expr arguments ~const_ops ~builder ~bounds
+    lower ~client ~fp8_gradients ~replicas expr arguments ~const_ops ~builder ~bounds
   in
   let ops, shapes =
     match valid with
@@ -929,7 +927,7 @@ let build_computation
   ?(print_hlo = false)
   ?(donate_captures = true)
   ?(packed = [])
-  ?(pack_fp8_gradients = false)
+  ?(fp8_gradients = `Default)
   ~replicas
   ~donors
   ~bounds
@@ -961,7 +959,7 @@ let build_computation
   let computation, out_shapes =
     xla_subcomp
       ~client
-      ~pack_fp8_gradients
+      ~fp8_gradients
       ~replicas
       ~aliases
       expr
@@ -980,7 +978,7 @@ let compile
   ?print_hlo
   ?donate_captures
   ?packed
-  ?pack_fp8_gradients
+  ?fp8_gradients
   ?dispatch
   ~donors
   ~bounds
@@ -992,7 +990,7 @@ let compile
       ?print_hlo
       ?donate_captures
       ?packed
-      ?pack_fp8_gradients
+      ?fp8_gradients
       ~replicas:1
       ~donors
       ~bounds
@@ -1234,7 +1232,7 @@ let specialize
   ~result
   ~retrace
   ~pack_scalars
-  ~pack_fp8_gradients
+  ~fp8_gradients
   ~check_indices
   ~dispatch
   cache
@@ -1286,7 +1284,7 @@ let specialize
           ~dispatch
           ~donate_captures:retrace
           ~packed:key.packed_scalars
-          ~pack_fp8_gradients
+          ~fp8_gradients
           ~donors
           ~bounds
           expr)
@@ -1306,7 +1304,7 @@ let jit
   ?print_hlo
   ?(retrace = false)
   ?(pack_scalars = false)
-  ?(pack_fp8_gradients = false)
+  ?(fp8_gradients = `Default)
   ?(check_indices = true)
   ?(dispatch = `Blocking)
   ?(result = `Device)
@@ -1325,7 +1323,7 @@ let jit
       ~result
       ~retrace
       ~pack_scalars
-      ~pack_fp8_gradients
+      ~fp8_gradients
       ~check_indices
       ~dispatch
   in
@@ -1445,7 +1443,7 @@ let pmap
   ~client
   ?print_hlo
   ?(pack_scalars = false)
-  ?(pack_fp8_gradients = false)
+  ?(fp8_gradients = `Default)
   ?(check_indices = true)
   ?(dispatch = `Blocking)
   ?(result = `Device)
@@ -1482,7 +1480,7 @@ let pmap
           ?print_hlo
           ~donate_captures:false
           ~packed:key.packed_scalars
-          ~pack_fp8_gradients
+          ~fp8_gradients
           ~replicas
           ~donors:key.donor_positions
           ~bounds
@@ -1519,7 +1517,7 @@ let jit'
   ?client
   ?print_hlo
   ?retrace
-  ?pack_fp8_gradients
+  ?fp8_gradients
   ?check_indices
   ?dispatch
   ?result
@@ -1534,7 +1532,7 @@ let jit'
     ?client
     ?print_hlo
     ?retrace
-    ?pack_fp8_gradients
+    ?fp8_gradients
     ?check_indices
     ?dispatch
     ?result
@@ -1550,7 +1548,7 @@ let control_parameter builder ~index shape =
 
 let lower_body
   ?client
-  ~pack_fp8_gradients
+  ~fp8_gradients
   ~replicas
   builder
   (expr : Value.t Expr.t)
@@ -1565,7 +1563,7 @@ let lower_body
     |> Expr.Var.Map.of_alist_exn
   in
   let ops, _, valid =
-    lower ~client ~pack_fp8_gradients ~replicas expr arguments ~const_ops ~builder ~bounds
+    lower ~client ~fp8_gradients ~replicas expr arguments ~const_ops ~builder ~bounds
   in
   ops, valid
 ;;
@@ -1578,7 +1576,7 @@ include Control.Make (struct
       with_snapshot ?client ~transfers (fun f -> List.map captures ~f)
     ;;
 
-    let lower ?client = lower_body ?client ~pack_fp8_gradients:false ~replicas:1
+    let lower ?client = lower_body ?client ~fp8_gradients:`Default ~replicas:1
   end)
 
 let scan_items sequences =
@@ -1610,7 +1608,7 @@ let pmap_scan
   (module Out : Treeable.S with type t = a * c)
   ~client
   ?(print_hlo = false)
-  ?(pack_fp8_gradients = false)
+  ?(fp8_gradients = `Default)
   ?(check_indices = true)
   ?(dispatch = `Blocking)
   ?(result = `Device)
@@ -1691,7 +1689,7 @@ let pmap_scan
           ~step:(fun builder ~arguments ~captures ->
             lower_body
               ~client
-              ~pack_fp8_gradients
+              ~fp8_gradients
               ~replicas
               builder
               expr

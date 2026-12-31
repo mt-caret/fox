@@ -160,7 +160,7 @@ let jit_uncurried
   ?print_hlo
   ?retrace
   ?pack_scalars
-  ?pack_fp8_gradients
+  ?fp8_gradients
   ?check_indices
   ?dispatch
   ?result
@@ -175,7 +175,7 @@ let jit_uncurried
     ?print_hlo
     ?retrace
     ?pack_scalars
-    ?pack_fp8_gradients
+    ?fp8_gradients
     ?check_indices
     ?dispatch
     ?result
@@ -191,7 +191,7 @@ let pmap
   ~client
   ?print_hlo
   ?pack_scalars
-  ?pack_fp8_gradients
+  ?fp8_gradients
   ?check_indices
   ?dispatch
   ?result
@@ -205,7 +205,7 @@ let pmap
     ~client
     ?print_hlo
     ?pack_scalars
-    ?pack_fp8_gradients
+    ?fp8_gradients
     ?check_indices
     ?dispatch
     ?result
@@ -222,7 +222,7 @@ let jit
   ?print_hlo
   ?retrace
   ?pack_scalars
-  ?pack_fp8_gradients
+  ?fp8_gradients
   ?check_indices
   ?dispatch
   ?result
@@ -236,7 +236,7 @@ let jit
        ?print_hlo
        ?retrace
        ?pack_scalars
-       ?pack_fp8_gradients
+       ?fp8_gradients
        ?check_indices
        ?dispatch
        ?result
@@ -400,7 +400,7 @@ let pmap_scan
   (type a b c)
   ~client
   ?print_hlo
-  ?pack_fp8_gradients
+  ?fp8_gradients
   ?check_indices
   ?dispatch
   ?result
@@ -426,7 +426,7 @@ let pmap_scan
       (Spec.treeable output)
       ~client
       ?print_hlo
-      ?pack_fp8_gradients
+      ?fp8_gradients
       ?check_indices
       ?dispatch
       ?result

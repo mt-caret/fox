@@ -111,7 +111,7 @@ let run
   ~fp8_qkv
   ~fp8_project
   ~fp8_mlp
-  ~pack_fp8_gradients
+  ~fp8_gradients
   ~fp8_dscale
   ~fp8_updates
   ~unbounded_down
@@ -420,7 +420,10 @@ let run
     unbounded_down
     lagged
     fp8_updates;
-  if pack_fp8_gradients then printf "pack_fp8_gradients=true\n%!";
+  (match fp8_gradients with
+   | `Default -> ()
+   | `Packed -> printf "pack_fp8_gradients=true\n%!"
+   | `Fused -> printf "pack_fp8_gradients=true fuse_fp8_contraction=true\n%!");
   Option.iter mtp_schedule_steps ~f:(fun steps ->
     printf "mtp_schedule_steps=%d\n%!" steps);
   if tie_steps > 0 then printf "tie_steps=%d\n%!" tie_steps;
@@ -516,7 +519,7 @@ let run
       let config = if fp8_active then training ~count else config in
       Fox.pmap_scan
         ~client
-        ~pack_fp8_gradients
+        ~fp8_gradients
         ~check_indices:false
         ~dispatch:`Async
         ~donate:State.leaves
@@ -767,6 +770,11 @@ let command =
          "-pack-fp8-gradients"
          no_arg
          ~doc:" Fuse eligible FP8 gradient layouts on SM89"
+     and fuse_fp8_contraction =
+       flag
+         "-fuse-fp8-contraction"
+         no_arg
+         ~doc:" Pack FP8 gradients and fuse eligible contraction pullbacks on SM89"
      and fp8_updates =
        flag
          "-fp8-updates"
@@ -878,6 +886,13 @@ let command =
        flag "-shards" (optional_with_default 18 int) ~doc:"N Training shards"
      in
      fun () ->
+       let fp8_gradients =
+         if fuse_fp8_contraction
+         then `Fused
+         else if pack_fp8_gradients
+         then `Packed
+         else `Default
+       in
        run
          ~architecture
          ~ngram_rows
@@ -894,7 +909,7 @@ let command =
          ~fp8_qkv
          ~fp8_project
          ~fp8_mlp
-         ~pack_fp8_gradients
+         ~fp8_gradients
          ~fp8_dscale
          ~fp8_updates
          ~unbounded_down

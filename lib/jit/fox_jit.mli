@@ -95,11 +95,17 @@ val release : Value.t -> unit
     trigger another compilation. Fox limits the number of packing layouts and can fall
     back to individual uploads.
 
-    [~pack_fp8_gradients:true] lets Fox combine a squared ReLU or packed rotary QKV
-    pullback with packing its gradient for both FP8 products on CUDA compute capability
-    8.9. This requires a private gradient, a fixed scale and supported matrix sizes. The
-    Float32 bias reduction can sum terms in a different order. This option defaults to
-    [false].
+    [~fp8_gradients:`Default] keeps the ordinary lowering. On CUDA compute capability 8.9,
+    [`Packed] combines a squared ReLU or packed rotary QKV pullback with packing its
+    gradient for both FP8 products. This requires a private gradient, a fixed scale and
+    supported matrix sizes. The Float32 bias reduction can change summation order.
+
+    [`Fused] also combines the contraction input gradient with the squared ReLU pullback
+    for an 8 by 2048 by 768 input, a 3072-wide expansion and fixed E4M3FN scales of 2 for
+    the activation, 512 for the weight and 2^24 for the output cotangent. It sums six
+    128-term matrix products in Float32 before rounding to Bfloat16. A different
+    accumulation order can affect rounding and training. Ineligible contractions retain
+    [`Packed] behavior.
 
     Donation choices and device index checks can select a different executable for the
     same trace. Device inputs and captured values must belong to the same client as the
@@ -129,7 +135,7 @@ val jit
   -> ?print_hlo:bool
   -> ?retrace:bool
   -> ?pack_scalars:bool
-  -> ?pack_fp8_gradients:bool
+  -> ?fp8_gradients:[ `Default | `Packed | `Fused ]
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
@@ -154,7 +160,7 @@ val jit
     the same type share an upload on each device. A position is eligible only if it is
     undonated and on the host for every local replica. All processes must use the same
     option and matching scalar placement on every call so that they compile the same
-    parameter layout. [pack_fp8_gradients] has the same meaning as in [jit].
+    parameter layout. [fp8_gradients] has the same meaning as in [jit].
 
     Checked indexing reports an error on every process if any replica is out of bounds.
     With one process, if the bounds can be proven on all replicas from input snapshots or
@@ -167,7 +173,7 @@ val pmap
   -> client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?pack_scalars:bool
-  -> ?pack_fp8_gradients:bool
+  -> ?fp8_gradients:[ `Default | `Packed | `Fused ]
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
@@ -182,7 +188,7 @@ val jit'
   :  ?client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?retrace:bool
-  -> ?pack_fp8_gradients:bool
+  -> ?fp8_gradients:[ `Default | `Packed | `Fused ]
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
@@ -263,13 +269,13 @@ end
     receives a single slice of each sequence. Its carry must retain its tree, shapes and
     types. The result pairs the final carry with all outputs stacked on the leading
     dimension. Both dictionaries must store the carry as [fst] and the remaining tree as
-    [snd]. The step supports [pack_fp8_gradients] as in [jit]. *)
+    [snd]. The step supports [fp8_gradients] as in [jit]. *)
 val pmap_scan
   :  (module Treeable.S with type t = 'a * 'b)
   -> (module Treeable.S with type t = 'a * 'c)
   -> client:Openxla.Client.t
   -> ?print_hlo:bool
-  -> ?pack_fp8_gradients:bool
+  -> ?fp8_gradients:[ `Default | `Packed | `Fused ]
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]

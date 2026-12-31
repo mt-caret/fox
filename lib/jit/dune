@@ -50,8 +50,16 @@
   (with-stdout-to
    %{target}
    (progn
-    (echo "let program = {ttir|")
-    (cat %{dep:kernels/squared_relu_vjp.mlir})
+    (echo "let template = {ttir|")
+    (cat %{dep:kernels/pack_e4m3fn.mlir})
+    (echo "|ttir}\nlet contraction_types = {ttir|")
+    (cat %{dep:kernels/contract_types.mlir})
+    (echo "|ttir}\nlet contraction = {ttir|")
+    (cat %{dep:kernels/contract_dot.mlir})
+    (echo "|ttir}\nlet pullback = {ttir|")
+    (cat %{dep:kernels/squared_relu_gradient.mlir})
+    (echo "|ttir}\nlet partial_sums = {ttir|")
+    (cat %{dep:kernels/per_channel_sums.mlir})
     (echo "|ttir}")))))
 
 (rule

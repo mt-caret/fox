@@ -115,11 +115,17 @@ val remat
     [false] because moving a scalar to the device can otherwise trigger another
     compilation.
 
-    [~pack_fp8_gradients:true] lets Fox combine a squared ReLU or packed rotary QKV
-    pullback with packing its gradient for both FP8 products on CUDA compute capability
-    8.9. This requires a private gradient, a fixed scale and supported matrix sizes. The
-    Float32 bias reduction can sum terms in a different order. This option defaults to
-    [false].
+    [~fp8_gradients:`Default] keeps the ordinary lowering. On CUDA compute capability 8.9,
+    [`Packed] combines a squared ReLU or packed rotary QKV pullback with packing its
+    gradient for both FP8 products. This requires a private gradient, a fixed scale and
+    supported matrix sizes. The Float32 bias reduction can change summation order.
+
+    [`Fused] also combines the contraction input gradient with the squared ReLU pullback
+    for an 8 by 2048 by 768 input, a 3072-wide expansion and fixed E4M3FN scales of 2 for
+    the activation, 512 for the weight and 2^24 for the output cotangent. It sums six
+    128-term matrix products in Float32 before rounding to Bfloat16. A different
+    accumulation order can affect rounding and training. Ineligible contractions retain
+    [`Packed] behavior.
 
     The trace retains captured constants across calls with compatible inputs. Pass
     [~retrace:true] to read changing captures on every call. As in [Fox_jit.jit], results
@@ -141,7 +147,7 @@ val jit
   -> ?print_hlo:bool
   -> ?retrace:bool
   -> ?pack_scalars:bool
-  -> ?pack_fp8_gradients:bool
+  -> ?fp8_gradients:[ `Default | `Packed | `Fused ]
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
@@ -157,7 +163,7 @@ val jit_uncurried
   -> ?print_hlo:bool
   -> ?retrace:bool
   -> ?pack_scalars:bool
-  -> ?pack_fp8_gradients:bool
+  -> ?fp8_gradients:[ `Default | `Packed | `Fused ]
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
@@ -180,14 +186,14 @@ val jit_uncurried
     Device results can be passed directly to the next step. The donation selector is
     applied to each packed input and must choose the same positions. [~pack_scalars:true]
     packs host scalars per device as in [jit], using the same layout for all replicas. All
-    processes must then agree on scalar placement at each call. [pack_fp8_gradients] has
-    the same meaning as in [jit]. See [Fox_jit.pmap] for placement, capture and index
-    checking rules. *)
+    processes must then agree on scalar placement at each call. [fp8_gradients] has the
+    same meaning as in [jit]. See [Fox_jit.pmap] for placement, capture and index checking
+    rules. *)
 val pmap
   :  client:Openxla.Client.t
   -> ?print_hlo:bool
   -> ?pack_scalars:bool
-  -> ?pack_fp8_gradients:bool
+  -> ?fp8_gradients:[ `Default | `Packed | `Fused ]
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]
@@ -264,13 +270,13 @@ val scan
     its tree, shapes and types. The output tree gains a leading axis for the steps. Use
     [output:unit] when only the final carry is needed.
 
-    Placement, dispatch, capture and [pack_fp8_gradients] follow [pmap]. Only the initial
-    carry may be donated. A run containing dynamic index checks waits for one shared
-    validity flag at the end of the loop. *)
+    Placement, dispatch, capture and [fp8_gradients] follow [pmap]. Only the initial carry
+    may be donated. A run containing dynamic index checks waits for one shared validity
+    flag at the end of the loop. *)
 val pmap_scan
   :  client:Openxla.Client.t
   -> ?print_hlo:bool
-  -> ?pack_fp8_gradients:bool
+  -> ?fp8_gradients:[ `Default | `Packed | `Fused ]
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]
   -> ?result:[ `Host | `Device ]

@@ -1,24 +1,22 @@
-// Up-projection VJP for y = relu(pre)^2. Round its cotangent to BF16
-// before using it for the FP32 bias reduction and both E4M3FN matrices.
+// Write a token-major tile and its transpose from the same scaled E4M3FN codes.
 // Grid x covers contiguous feature tiles and y covers complete groups of 128 rows.
 !tile = tensor<128x32xf32>
 !bytes = tensor<128x32xi8>
 !indices = tensor<128x32xi32>
-!source_ptrs = tensor<128x32x!tt.ptr<bf16>>
+!source_ptrs = tensor<128x32x!tt.ptr<$SCALAR>>
 !byte_ptrs = tensor<128x32x!tt.ptr<i8>>
 !transposed = tensor<32x128x!tt.ptr<i8>>
 
 !bf16_tile = tensor<128x32xbf16>
 !mask = tensor<128x32xi1>
 
+$DOT_TYPES
 module {
-  tt.func public @squared_relu_vjp(
-      %gradient: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
-      %pre: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
+  tt.func public @$PROGRAM(
+$INPUTS
       %factor: !tt.ptr<f32>,
       %horizontal: !tt.ptr<i8> {tt.divisibility = 16 : i32},
-      %vertical: !tt.ptr<i8> {tt.divisibility = 16 : i32},
-      %sums: !tt.ptr<f32> {tt.divisibility = 16 : i32}) {
+      %vertical: !tt.ptr<i8> {tt.divisibility = 16 : i32}$BIAS_PARAMETER) {
     %cols = arith.constant $COLS : i64
     %rows = arith.constant $ROWS : i64
     %block_cols = arith.constant 32 : i64
@@ -33,7 +31,6 @@ module {
     %start = arith.addi %start_row, %c0 : i64
     %start_col = arith.muli %c0, %rows : i64
     %other = arith.addi %start_col, %r0 : i64
-    %g = tt.addptr %gradient, %start : !tt.ptr<bf16>, i64
     %h = tt.addptr %horizontal, %start : !tt.ptr<i8>, i64
     %v = tt.addptr %vertical, %other : !tt.ptr<i8>, i64
 
@@ -46,33 +43,8 @@ module {
     %xr = tt.broadcast %r1 : tensor<128x1xi32> -> !indices
     %xc = tt.broadcast %c1 : tensor<1x32xi32> -> !indices
     %index = arith.addi %xr, %xc : !indices
-    %gb = tt.splat %g : !tt.ptr<bf16> -> !source_ptrs
-    %gp = tt.addptr %gb, %index : !source_ptrs, !indices
-    %input = tt.load %gp : !source_ptrs
-    %pg = tt.addptr %pre, %start : !tt.ptr<bf16>, i64
-    %pb = tt.splat %pg : !tt.ptr<bf16> -> !source_ptrs
-    %pp = tt.addptr %pb, %index : !source_ptrs, !indices
-    %raw = tt.load %pp : !source_ptrs
-    %p = arith.extf %raw : !bf16_tile to !tile
-    %incoming = arith.extf %input : !bf16_tile to !tile
-    %zero = arith.constant dense<0.0> : !tile
-    %positive = arith.cmpf ogt, %p, %zero : !tile
-    // A saturated contraction passes +0 to the multiply, even for a nonfinite
-    // incoming gradient. Do not move the select past the multiply (inf * 0).
-    %bound = arith.constant dense<$BOUNDED> : !mask
-    %cutoff = arith.constant dense<$FIRST_SATURATED> : !tile
-    %saturated = arith.cmpf oge, %p, %cutoff : !tile
-    %stop = arith.andi %bound, %saturated : !mask
-    %dy = arith.select %stop, %zero, %incoming : !mask, !tile
-    // The pullback adds two BF16 products. Preserve the rounding before
-    // doubling as well, including at the BF16 subnormal boundary.
-    %product = arith.mulf %p, %dy : !tile
-    %bf_product = arith.truncf %product : !tile to !bf16_tile
-    %term = arith.extf %bf_product : !bf16_tile to !tile
-    %twice = arith.addf %term, %term : !tile
-    %gated = arith.select %positive, %twice, %zero : !mask, !tile
-    %rounded = arith.truncf %gated : !tile to !bf16_tile
-    %x = arith.extf %rounded : !bf16_tile to !tile
+$LOAD
+$TRANSFORM
     %alpha = tt.load %factor : !tt.ptr<f32>
     %scale = tt.splat %alpha : f32 -> !tile
     %scaled = arith.mulf %x, %scale : !tile
@@ -102,17 +74,7 @@ module {
     %permuted = tt.trans %encoded {order = array<i32: 1, 0>} : !bytes -> tensor<32x128xi8>
     tt.store %vp, %permuted : !transposed
 
-    %partial = "tt.reduce"(%x) <{axis = 0 : i32}> ({
-    ^bb0(%a: f32, %b: f32):
-      %sum = arith.addf %a, %b : f32
-      tt.reduce.return %sum : f32
-    }) : (!tile) -> tensor<32xf32>
-    %row = arith.muli %cy, %cols : i64
-    %offset_sum = arith.addi %row, %c0 : i64
-    %s = tt.addptr %sums, %offset_sum : !tt.ptr<f32>, i64
-    %sb = tt.splat %s : !tt.ptr<f32> -> tensor<32x!tt.ptr<f32>>
-    %sp = tt.addptr %sb, %c : tensor<32x!tt.ptr<f32>>, tensor<32xi32>
-    tt.store %sp, %partial : tensor<32x!tt.ptr<f32>>
+$PARTIAL_SUMS
     tt.return
   }
 }
