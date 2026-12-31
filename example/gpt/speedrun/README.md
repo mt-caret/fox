@@ -474,8 +474,9 @@ and 1, 2, 6 and 7 in `mixed9`, counting from zero.
 
 One embedding lookup supplies all four vectors. The table is separate
 from both the input embeddings and the classifier, including during
-weight tying. Its Adam learning rate is a third of the input embedding
-rate. At width 512 with 50,304 tokens this adds 64,389,120 Float32 weights
+weight tying. Its Adam learning rate stays at a third of the nominal
+untied input embedding rate throughout training. At width 512 with
+50,304 tokens this adds 64,389,120 Float32 weights
 and two moment arrays, about 737 MiB in total before gradients and
 temporaries. Leave the flag off to avoid that cost.
 

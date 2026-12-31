@@ -1210,3 +1210,35 @@ let%expect_test "token-specific values preserve the query and key, taking only t
      (embedding (Tensor (((0 0 0 18 22))) (dims (1 1 5)) (type_ Float32))))
     |}]
 ;;
+
+let%expect_test "value slices follow source blocks across the two layouts" =
+  let show config =
+    let _, sites =
+      Config.schedule config
+      |> List.fold_map ~init:0 ~f:(fun block (_, stage) ->
+        match stage with
+        | `Compact _ | `Mlp _ -> block + 1, None
+        | (`Narrow _ | `Wide _) as site ->
+          ( block
+          , Option.map (value_plane site) ~f:(fun plane ->
+              [%message (block : int) (plane : int)]) ))
+    in
+    List.iter (List.filter_opt sites) ~f:print_s
+  in
+  show (Config.mixed Config.tiny);
+  [%expect
+    {|
+    ((block 1) (plane 0))
+    ((block 2) (plane 1))
+    ((block 7) (plane 2))
+    ((block 9) (plane 3))
+    |}];
+  show (Config.mixed9 Config.tiny);
+  [%expect
+    {|
+    ((block 1) (plane 0))
+    ((block 2) (plane 1))
+    ((block 6) (plane 2))
+    ((block 7) (plane 3))
+    |}]
+;;
