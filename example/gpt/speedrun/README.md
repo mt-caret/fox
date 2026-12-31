@@ -537,6 +537,13 @@ gradients in Float32. A row has one second moment and a timestamp.
 Missing rows stay untouched and decay their moment when next updated.
 `-ngram-rate` sets the peak learning rate for the table, initially 0.56.
 
+With `-prefetch`, add `-ngram-prefetch` to upload the next batch's row
+IDs and queue its embedding lookup after updating the current sparse
+weights. This overlaps submission with the current step. It can increase
+peak device memory by keeping the next batch's gathered rows and
+embeddings alive during the dense optimizer. The trainer still waits
+at reporting boundaries.
+
 The default hashes raw token IDs. Supply `-ngram-normal PATH` to normalize
 only the hash keys with 50,304 little-endian uint16 IDs in vocabulary order.
 For the short-track normalizer, convert its

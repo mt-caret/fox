@@ -16,15 +16,7 @@ module Layout = struct
     }
   [@@deriving fox]
 
-  let with_device { rows; slots; codes } ~client ~f =
-    let upload x ~f =
-      let x = Fox_jit.device_put ~client x in
-      Exn.protect ~f:(fun () -> f x) ~finally:(fun () -> Fox_jit.release x)
-    in
-    upload rows ~f:(fun rows ->
-      upload slots ~f:(fun slots ->
-        upload codes ~f:(fun codes -> f { rows; slots; codes })))
-  ;;
+  let release t = tree_of_t t |> Value_tree.flatten |> List.iter ~f:Fox_jit.release
 end
 
 module Dictionary = struct
@@ -307,6 +299,39 @@ let%fox push
   }
 ;;
 
+module Lookup = struct
+  type t =
+    { source : Layout.t
+    ; device : Layout.t
+    ; result : Pull.t
+    }
+
+  let release { source = _; device; result = { cache; embedding } } =
+    Layout.release device;
+    Cache.release cache;
+    Fox_jit.release embedding
+  ;;
+
+  let create ~client ~load source =
+    let uploaded = ref [] in
+    let upload x =
+      let device = Fox_jit.device_put ~client x in
+      uploaded := device :: !uploaded;
+      device
+    in
+    match
+      let device =
+        Layout.tree_of_t source |> Value_tree.map ~f:upload |> Layout.t_of_tree
+      in
+      { source; device; result = load device }
+    with
+    | t -> t
+    | exception exn ->
+      List.iter !uploaded ~f:Fox_jit.release;
+      raise exn
+  ;;
+end
+
 type status =
   | Idle
   | Running
@@ -317,6 +342,7 @@ type t =
   ; dictionary : Dictionary.t
   ; mutable table : Table.t
   ; mutable status : status
+  ; mutable pending : Lookup.t option
   ; mutable last_step : int
   ; signs : Value.t
   ; peak : float
@@ -365,7 +391,17 @@ let create ~client ~rows_per_channel ~normal ~width ~seed ~peak =
       push
       ~signs
   in
-  { client; dictionary; table; status = Idle; last_step = 0; signs; peak; load; write }
+  { client
+  ; dictionary
+  ; table
+  ; status = Idle
+  ; pending = None
+  ; last_step = 0
+  ; signs
+  ; peak
+  ; load
+  ; write
+  }
 ;;
 
 type prepared =
@@ -382,21 +418,40 @@ let check_idle t =
   | Released -> invalid_arg "This n-gram table has been released"
 ;;
 
-(* The layout belongs to the dictionary that prepared it. Scope the gathered rows and
-   their write together so an intervening update cannot invalidate a cached row. *)
-let with_rows { owner; layout } ~f =
+let take_pending t =
+  let pending = t.pending in
+  t.pending <- None;
+  pending
+;;
+
+(* The layout belongs to its dictionary. Reuse a queued lookup only for this exact
+   prepared batch. Every update takes or discards the lookup before writing new rows. *)
+let lookup { owner; layout } =
+  match take_pending owner with
+  | Some pending when phys_equal pending.source layout -> pending
+  | previous ->
+    Option.iter previous ~f:Lookup.release;
+    Lookup.create ~client:owner.client ~load:(owner.load owner.table) layout
+;;
+
+let with_table owner ~f =
   check_idle owner;
   owner.status <- Running;
-  Exn.protect
-    ~finally:(fun () -> owner.status <- Idle)
-    ~f:(fun () ->
-      Layout.with_device layout ~client:owner.client ~f:(fun layout ->
-        let { Pull.cache; embedding } = owner.load owner.table layout in
-        Exn.protect
-          ~finally:(fun () ->
-            Cache.release cache;
-            Fox_jit.release embedding)
-          ~f:(fun () -> f ~layout ~cache ~embedding)))
+  Exn.protect ~finally:(fun () -> owner.status <- Idle) ~f
+;;
+
+let prefetch batch =
+  let t = batch.owner in
+  with_table t ~f:(fun () -> t.pending <- Some (lookup batch))
+;;
+
+let with_rows batch ~f =
+  with_table batch.owner ~f:(fun () ->
+    let rows = lookup batch in
+    let { Pull.cache; embedding } = rows.result in
+    Exn.protect
+      ~finally:(fun () -> Lookup.release rows)
+      ~f:(fun () -> f ~layout:rows.device ~cache ~embedding))
 ;;
 
 let with_embedding batch ~f =
@@ -424,6 +479,7 @@ let wait t = List.iter (Table.leaves t.table) ~f:Fox_jit.block_until_ready
 let release t =
   check_idle t;
   t.status <- Released;
+  Option.iter (take_pending t) ~f:Lookup.release;
   Table.release t.table;
   Fox_jit.release t.signs
 ;;
@@ -515,6 +571,11 @@ let%expect_test "a failed callback releases its cache before another sparse upda
   let show () =
     with_embedding batch ~f:(fun x -> print_s [%sexp (Value.to_tensor_exn x : Tensor.t)])
   in
+  prefetch batch;
+  let previous = (Option.value_exn table.pending).result.embedding in
+  with_embedding batch ~f:(fun x ->
+    print_s [%sexp { reused = (phys_equal previous x : bool) }]);
+  [%expect {| ((reused true)) |}];
   show ();
   [%expect {|
     (((
@@ -524,7 +585,10 @@ let%expect_test "a failed callback releases its cache before another sparse upda
   require_does_raise (fun () ->
     update_table batch ~step:1 ~rate:1. ~f:(fun _ -> with_embedding batch ~f:Fn.id));
   [%expect {| (Invalid_argument "A sparse batch is already using this n-gram table") |}];
-  update_table batch ~step:1 ~rate:1. ~f:(fun _ ->
+  (* Intervening writes must retire this speculative read. *)
+  prefetch batch;
+  let other = prepare table windows in
+  update_table other ~step:1 ~rate:1. ~f:(fun _ ->
     Tensor.of_list Bfloat16 (List.map [ 1.; 1.; 0.; 0. ] ~f:Bfloat16.of_float)
     |> Tensor.reshape ~dims:[: 1; 1; 2; 2 :]
     |> Value.of_tensor);
@@ -548,6 +612,7 @@ let%expect_test "a failed callback releases its cache before another sparse upda
     |}];
   reject ~step:2 ~rate:Float.nan;
   [%expect {| (Invalid_argument "Expected a finite nonnegative n-gram learning rate") |}];
+  prefetch batch;
   release table;
   require_does_raise show;
   [%expect {| (Invalid_argument "This n-gram table has been released") |}]
