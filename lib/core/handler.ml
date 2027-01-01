@@ -168,7 +168,7 @@ let eval_program_flat
   let region env { Expr.Region.after = _; operands; results; body } =
     run (Nonempty_list.hd results) ~f:(fun () ->
       let operands = List.map operands ~f:(eval_atom ~env) in
-      let values = call body operands in
+      let values = call ~materialize body operands in
       List.fold2_exn
         (Nonempty_list.to_list results)
         values
@@ -190,7 +190,7 @@ let eval_program_flat
 ;;
 
 let rec eval_expr_flat (expr : Value.t Expr.t) input =
-  eval_program_flat expr input ~blocks:None ~call:(fun body operands ->
+  eval_program_flat expr input ~blocks:None ~call:(fun ~materialize:_ body operands ->
     match body with
     | Expr.Scan { steps; reverse; carry; items; body } ->
       Control_flow.call_scan
@@ -202,13 +202,13 @@ let rec eval_expr_flat (expr : Value.t Expr.t) input =
         operands)
 ;;
 
+let apply_linear ~materialize (body : Partial_eval.Linear_call.t) values =
+  let residuals = List.map body.residuals ~f:materialize in
+  body.apply ~residuals values
+;;
+
 let eval_linear expr ~blocks input =
-  eval_program_flat
-    expr
-    input
-    ~blocks:(Some blocks)
-    ~call:(fun (body : Partial_eval.Linear_call.t) values ->
-      body.apply ~residuals:body.residuals values)
+  eval_program_flat expr input ~blocks:(Some blocks) ~call:apply_linear
 ;;
 
 let eager_scan request =
@@ -287,7 +287,7 @@ let evaluate_body ((body, marks) : Staging.Derivative.t) =
     ~checkpoints:marks.checkpoints
     body
     ~blocks:(Some marks.replays)
-    ~call:(fun f -> f)
+    ~call:(fun ~materialize:_ f -> f)
 ;;
 
 let trace_body = Staging.Derivative.trace ~evaluate:evaluate_body ~primal:eval_expr_flat
@@ -460,8 +460,7 @@ let eval_expr_transposed
               Jvp.broadcast_zero (Expr.Var.shape var)))
         in
         let ct_env = Nonempty_list.fold results ~init:ct_env ~f:Map.remove in
-        let residuals = List.map body.residuals ~f:materialize in
-        let gradients = body.apply ~residuals cotangents in
+        let gradients = apply_linear ~materialize body cotangents in
         List.fold2_exn operands gradients ~init:ct_env ~f:(fun ct_env atom gradient ->
           match atom with
           | Expr.Atom.Value _ -> ct_env

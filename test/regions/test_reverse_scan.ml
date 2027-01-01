@@ -373,3 +373,26 @@ let%expect_test "a checkpoint inside a scanned pullback survives the next deriva
      (stacks  3))
     |}]
 ;;
+
+let%expect_test "linearizing a checkpoint replays the expression feeding the scan" =
+  let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+    : carry:(Value.t[@shape []]) * output:unit
+    =
+    ~carry:(Value.add carry (Value.mul input input)), ~output:()
+  in
+  let%fox sum_fourth_powers (x : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+    let ~carry, ~outputs:() = Fox.Control.scan step ~init:(scalar 0.) (Value.mul x x) in
+    carry
+  in
+  let checkpoint = Fox.remat sum_fourth_powers in
+  eval ~f:(fun () ->
+    let value, push = linearize' ~f:(checkpoint [@fox]) ~primals:(vector [ 2.; 3. ]) in
+    show value;
+    show (push (vector [ 1.; 0. ]));
+    show (push (vector [ 0.; 1. ])));
+  [%expect {|
+    97
+    32
+    108
+    |}]
+;;
