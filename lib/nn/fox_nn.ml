@@ -234,6 +234,37 @@ let%fox grouped_causal_attention
   kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0 && depth > 0 && time > 0]
 ;;
 
+let%fox document_attention
+  ?(precision : (Matmul_precision.t[@static]) = `Default)
+  (() : (unit[@static]))
+  ~(document_starts : (Value.t[@shape [ batch; time ]]))
+  ~(query : (Value.t[@shape [ batch; time; q_heads; depth ]]))
+  ~(key : (Value.t[@shape [ batch; time; kv_heads; depth ]]))
+  ~(value : (Value.t[@shape [ batch; time; kv_heads; depth ]]))
+  : (Value.t[@shape [ batch; time; q_heads; depth ]])
+  =
+  (match Value.type_ document_starts with
+   | T Bool -> ()
+   | _ -> invalid_arg "Fox_nn.document_attention: expected Boolean document starts");
+  let batch = (Value.dims query).:(0) in
+  let time = (Value.dims query).:(1) in
+  let dims = [: batch; time; time :] in
+  (* Each true bit starts a fresh segment, even for adjacent one-token documents. The
+     first bit only changes the common offset of that row's segment numbers. *)
+  let documents = Value.cumsum (Value.cast document_starts Int64) ~dim:1 in
+  let expand shape = Value.reshape documents ~dims:shape |> Value.broadcast ~dims in
+  let same_document =
+    Value.eq (expand [: batch; time; 1 :]) (expand [: batch; 1; time :])
+  in
+  let causal =
+    (causal_mask ~queries:time ~keys:time [@fox]) () |> Value.broadcast ~dims
+  in
+  let mask = Value.select ~mask:causal ~on_true:same_document ~on_false:causal in
+  (grouped_attention ~precision () [@fox]) ~mask ~query ~key ~value
+[@@requires
+  kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0 && depth > 0 && time > 0]
+;;
+
 let%fox fused_causal_attention
   ~(dropout : (float[@static]))
   ?(key : (Value.t[@shape []]) option)

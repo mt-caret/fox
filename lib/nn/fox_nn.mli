@@ -103,6 +103,22 @@ val%fox grouped_causal_attention
 [@@requires
   kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0 && depth > 0 && time > 0]
 
+(** Grouped causal attention within each document. Each true entry of the Boolean
+    [document_starts] marks the first token of a fresh document. The first token in every
+    batch row is implicitly a start. The mask covers attention only. Handle padding
+    separately, reset any copy or n-gram history, and mask targets that would predict text
+    in a later document. This implementation computes dense scores. *)
+val%fox document_attention
+  :  ?precision:(Matmul_precision.t[@static])
+  -> (unit[@static])
+  -> document_starts:(Value.t[@shape [ batch; time ]])
+  -> query:(Value.t[@shape [ batch; time; q_heads; depth ]])
+  -> key:(Value.t[@shape [ batch; time; kv_heads; depth ]])
+  -> value:(Value.t[@shape [ batch; time; kv_heads; depth ]])
+  -> (Value.t[@shape [ batch; time; q_heads; depth ]])
+[@@requires
+  kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0 && depth > 0 && time > 0]
+
 (** CUDA-only fused causal self-attention on packed BF16 queries, keys and values. The
     third axis selects Q, K and V in that order. Without a scalar Int64 [key] the
     operation evaluates without dropout. Supply a fresh key per layer and step during
