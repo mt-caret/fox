@@ -932,6 +932,25 @@ int OpShape(void* operand, ox_shape* out) {
     return ExportShape(shape, out);
   });
 }
+absl::Status CheckAliases(const std::vector<xla::Shape>& parameters,
+                          const xla::Shape& result, const ox_alias* aliases,
+                          int alias_count) {
+  const int outputs = result.IsTuple() ? result.tuple_shapes_size() : 1;
+  std::vector<bool> used_parameters(parameters.size()), used_outputs(outputs);
+  for (int i = 0; i < alias_count; ++i) {
+    const auto [p, o] = aliases[i];
+    if (p < 0 || p >= static_cast<int64_t>(parameters.size()) || o < 0 || o >= outputs)
+      return Invalid("Alias parameter or output index out of range");
+    if (used_parameters[p] || used_outputs[o])
+      return Invalid("A parameter or output cannot have multiple aliases");
+    const auto& output = result.IsTuple() ? result.tuple_shapes(o) : result;
+    if (!xla::ShapeUtil::Compatible(parameters[p], output))
+      return Invalid("Alias parameter and output must have the same type and dimensions");
+    used_parameters[p] = used_outputs[o] = true;
+  }
+  return absl::OkStatus();
+}
+
 int ComputationBuild(void* const* roots, int count, int tuple,
                      const ox_alias* aliases, int alias_count, void** out) {
   return Guard([&]() -> absl::Status {
@@ -950,19 +969,8 @@ int ComputationBuild(void* const* roots, int count, int tuple,
     std::vector<ox_alias> checked;
     if (alias_count) {
       TRY(shape, b->value.GetProgramShape(root));
-      std::vector<bool> used_parameters(shape.parameters_size()), used_outputs(count);
-      for (int i = 0; i < alias_count; ++i) {
-        const auto [p, o] = aliases[i];
-        if (p < 0 || p >= shape.parameters_size() || o < 0 || o >= count)
-          return Invalid("Alias parameter or output index out of range");
-        if (used_parameters[p] || used_outputs[o])
-          return Invalid("A parameter or output cannot have multiple aliases");
-        const auto& result = tuple ? shape.result().tuple_shapes(o) : shape.result();
-        if (!xla::ShapeUtil::Compatible(shape.parameters(p), result))
-          return Invalid("Alias parameter and output must have the same type and dimensions");
-        used_parameters[p] = used_outputs[o] = true;
-        checked.push_back(aliases[i]);
-      }
+      CHECK_STATUS(CheckAliases(shape.parameters(), shape.result(), aliases, alias_count));
+      checked.assign(aliases, aliases + alias_count);
       // Validate every pair before changing the builder. The default is
       // may-alias, so PJRT can protect a borrowed input by copying it.
       for (const auto& [p, o] : checked) {
@@ -1105,7 +1113,8 @@ int CudnnAttention(double rate, int backward, void* const* operands, int count, 
 }
 
 int TritonCall(const char* config, void* const* operands, int count,
-               const ox_shape* results, int result_count, void** out) {
+               const ox_shape* results, int result_count,
+               const ox_alias* aliases, int alias_count, void** out) {
   return Guard([&]() -> absl::Status {
     if (count < 1 || result_count < 1)
       return Invalid("Triton kernels need inputs and outputs");
@@ -1129,9 +1138,31 @@ int TritonCall(const char* config, void* const* operands, int count,
       TRY(shape, Shape(results[i]));
       out_shapes.push_back(std::move(shape));
     }
+    auto result = xla::ShapeUtil::MakeTupleShape(out_shapes);
+    std::vector<std::pair<xla::ShapeIndex, std::pair<int64_t, xla::ShapeIndex>>> mapping;
+    std::optional<xla::XlaScopedFrontendAttributesAssignment> scope;
+    if (alias_count) {
+      CHECK_STATUS(CheckAliases(in_shapes, result, aliases, alias_count));
+      std::string mutable_inputs;
+      for (int i = 0; i < alias_count; ++i) {
+        const auto [p, o] = aliases[i];
+        mapping.push_back({{o}, {p, {}}});
+        if (i) mutable_inputs += ',';
+        mutable_inputs += std::to_string(p);
+      }
+      // xla::frontend::kXlaNoInvariantOperands marks the whole slice mutable,
+      // including repeated operands. The GPU emitter could otherwise mark
+      // identical slices noalias.
+      xla::FrontendAttributes attributes;
+      (*attributes.mutable_map())["xla.no_invariant_operands"] = mutable_inputs;
+      scope.emplace(&b->value, std::move(attributes));
+    }
     auto call = xla::CustomCallWithLayout(
-        &b->value, "__gpu$xla.gpu.triton", values,
-        xla::ShapeUtil::MakeTupleShape(out_shapes), in_shapes, config);
+        &b->value, "__gpu$xla.gpu.triton", values, result, in_shapes, config,
+        /*has_side_effect=*/false, mapping);
+    // These operand numbers belong only to the call, never to the tuple
+    // projections that Unpack adds to the same builder.
+    scope.reset();
     return Unpack(b, call, result_count, out);
   });
 }

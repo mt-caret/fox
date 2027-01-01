@@ -421,6 +421,14 @@ static void **tuple_storage(value left, value right, mlsize_t count) {
   return args;
 }
 
+static void copy_aliases(value aliases, ox_alias *out) {
+  for (mlsize_t i = 0; i < Wosize_val(aliases); ++i) {
+    value pair = Field(aliases, i);
+    out[i].parameter = Long_val(Field(pair, 0));
+    out[i].output = Long_val(Field(pair, 1));
+  }
+}
+
 static void finish_tuple(int status, void **args, void **out, value outputs) {
   if (!status) {
     for (mlsize_t i = 0; i < Wosize_val(outputs); ++i) Handle(Field(outputs, i))->pointer = out[i];
@@ -551,19 +559,23 @@ let unary operation operand =
      : op value)]
 ;;
 
-let triton_call config (operands @ local) (result_shapes @ local) =
+let triton_call config (operands @ local) (result_shapes @ local) (aliases @ local) =
   [%c.alloc
     ({|
     CAMLlocal2(outputs, storage);
     mlsize_t n = Wosize_val(%{operands:op iarray local_value});
     mlsize_t k = Wosize_val(%{result_shapes:shape iarray local_value});
+    mlsize_t pairs = Wosize_val(%{aliases:alias iarray local_value});
     if (n == 0 || k == 0 || n > INT_MAX || k > INT_MAX)
       caml_invalid_argument("Openxla: invalid Triton kernel arity");
+    if (pairs > k) caml_invalid_argument("Openxla: more aliases than outputs");
     /* Own temporary storage in the OCaml heap in case validation raises.
        Take its address after the last allocation. */
     outputs = allocate_ops(k);
-    storage = caml_alloc_string(k * sizeof(ox_shape));
+    storage = caml_alloc_string(k * sizeof(ox_shape) + pairs * sizeof(ox_alias));
     ox_shape *shapes = (ox_shape *)Bytes_val(storage);
+    ox_alias *mapping = (ox_alias *)(shapes + k);
+    copy_aliases(%{aliases}, mapping);
     for (mlsize_t i = 0; i < k; ++i) {
       value shape = Field(%{result_shapes}, i);
       shapes[i].dtype = Int_val(Field(shape, 0));
@@ -571,7 +583,8 @@ let triton_call config (operands @ local) (result_shapes @ local) =
     }
     void **args = tuple_storage(%{operands}, Atom(0), k);
     void **out = args + n;
-    int status = api->triton_call(String_val(%{config:string value}), args, (int)n, shapes, (int)k, out);
+    int status = api->triton_call(String_val(%{config:string value}), args, (int)n,
+                                  shapes, (int)k, mapping, (int)pairs, out);
     finish_tuple(status, args, out, outputs);
     CAMLreturn(outputs);
   |}
@@ -806,11 +819,7 @@ let computation (roots @ local) tuple (aliases @ local) =
       caml_raise_out_of_memory();
     }
     for (mlsize_t i = 0; i < count; ++i) values[i] = OP(Field(%{roots}, i));
-    for (mlsize_t i = 0; i < pairs; ++i) {
-      value pair = Field(%{aliases}, i);
-      mapping[i].parameter = Long_val(Field(pair, 0));
-      mapping[i].output = Long_val(Field(pair, 1));
-    }
+    copy_aliases(%{aliases}, mapping);
     int status = api->computation_build(values, count, Bool_val(%{tuple:bool value}),
                                         mapping, pairs, &Handle(result)->pointer);
     free(mapping);

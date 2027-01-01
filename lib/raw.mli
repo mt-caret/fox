@@ -71,7 +71,14 @@ val binary : int -> op -> op -> op
 val dot : precision:int -> batched:bool -> f32_output:bool -> op -> op -> op
 val cudnn_attention : backward:bool -> rate:float -> op iarray @ local -> op iarray
 val unary : int -> op -> op
-val triton_call : string -> op iarray @ local -> shape iarray @ local -> op iarray
+
+val triton_call
+  :  string
+  -> op iarray @ local
+  -> shape iarray @ local
+  -> alias iarray @ local
+  -> op iarray
+
 val optimization_barrier_many : op iarray @ local -> op iarray
 val select : op -> op -> op -> op
 val slice : op -> int iarray @ local -> int iarray @ local -> int iarray @ local -> op
