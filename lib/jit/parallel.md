@@ -228,7 +228,7 @@ individual `Fox.Parallel.Group.all_gather`. It does not make unrelated
 collectives replayable.
 
 With replay enabled, the forward block waits for its external inputs
-before gathering the parameter. This prevents XLA from gathering every
+before gathering the parameter, even in inference or a JVP. This prevents XLA from gathering every
 layer at once when later layers depend on earlier activations. Existing
 barriers from a nested derivative take precedence. See the
 [fully sharded example](../../example/data_parallel/README.md#shard-the-parameters-and-the-moments)

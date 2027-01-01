@@ -33,6 +33,29 @@ let%fox loss ~(replay_in_remat : (bool[@static])) (shard : (Value.t[@shape [ 2; 
 
 let gradient ~replay_in_remat = Fox.grad_and_value (Fox.remat (loss ~replay_in_remat))
 
+let%expect_test "gathers wait for the other layer inputs even without a pullback" =
+  let layer = Fox.remat (loss ~replay_in_remat:true) in
+  let shard = Value_tree.Def.leaf_of_shape (Sharding.local_shape layout) in
+  let show fn ~in_tree_def =
+    let expr =
+      Fox_effect.Private.with_axis_size ~replicas:4 ~f:(fun () ->
+        Fox.Fn.trace fn ~in_tree_def)
+    in
+    let gathers =
+      List.filter_map expr.equations ~f:(fun { var; op } ->
+        match op with
+        | Grouped { operation = All_gather _; axis; value = _ } ->
+          Some (Mesh.Axis.name axis, Map.find expr.replay_blocks var)
+        | _ -> None)
+    in
+    print_s [%sexp (gathers : (string * int option) list)]
+  in
+  show layer ~in_tree_def:shard;
+  [%expect {| ((row (0)) (column (0))) |}];
+  show (Fox.jvp layer) ~in_tree_def:(Value_tree.Def.pair shard shard);
+  [%expect {| ((row (0)) (row (0)) (column (0)) (column (0))) |}]
+;;
+
 let%expect_test "replay gathers both dimensions in tensor order and retains other \
                  collectives"
   =

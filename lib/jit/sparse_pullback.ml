@@ -119,17 +119,21 @@ let plan (expr : Value.t Expr.t) =
     =
     find expr
   in
-  (* Restrict the rewrite to the prefix before the first replay. No operation may cross a
-     replay boundary or move its operands outside a barrier. *)
+  let replaced (eq : Value.t Expr.Eq.t) =
+    Set.mem internal eq.var || Var.equal eq.var selected || Var.equal eq.var gradient
+  in
+  (* Earlier gathered layers can have their own forward barriers. Leave them in place.
+     Starting at the first equation we would replace, stop at the next barrier. This keeps
+     the entire rewrite and every delayed consumer in one unprotected region. *)
   let prefix, suffix =
     if Map.is_empty expr.replay_blocks
     then expr.equations, []
-    else
-      List.split_while expr.equations ~f:(fun eq ->
-        not (Map.mem expr.replay_blocks eq.var))
-  in
-  let replaced (eq : Value.t Expr.Eq.t) =
-    Set.mem internal eq.var || Var.equal eq.var selected || Var.equal eq.var gradient
+    else (
+      let earlier, rest = List.split_while expr.equations ~f:(Fn.non replaced) in
+      let region, suffix =
+        List.split_while rest ~f:(fun eq -> not (Map.mem expr.replay_blocks eq.var))
+      in
+      earlier @ region, suffix)
   in
   let%bind () = Option.some_if (not (List.exists suffix ~f:replaced)) () in
   let removed, other = List.partition_tf prefix ~f:replaced in
@@ -274,6 +278,16 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
         match source with
         | `Input -> grad_and_value' ~x ~f:loss
         | `Checkpoint -> grad_and_value' ~x ~f:(fun x -> loss (remat ~f:Value.sin x))
+        | `Checkpoint_gather ->
+          let mesh = Mesh.create ~axes:[: "model", 2 :] ~devices:[: 0; 1 :] in
+          let axis = Mesh.axis mesh ~name:"model" in
+          let layer shard =
+            Value.Parallel.Group.all_gather ~axis ~replay_in_remat:true shard
+            |> Value.sum ~dims:(`Just [ 0 ])
+            |> Value.sin
+          in
+          Fox_effect.Private.with_axis_size ~replicas:2 ~f:(fun () ->
+            grad_and_value' ~x ~f:(fun x -> loss (remat ~f:layer x)))
         | `Checkpoint_loss -> grad_and_value' ~x ~f:(remat ~f:loss)
         | (`Projection | `Shared | `Returned) as use ->
           let ones = Value.broadcast (Value.scalar_like x 1.) ~dims:[: 2; 2 :] in
@@ -310,6 +324,8 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
   show `Returned ~classes:50_304 ~labels:1 ~f:scaled;
   [%expect {| (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits false)) |}];
   show `Checkpoint ~classes:50_304 ~labels:1 ~f:scaled;
+  [%expect {| (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits false)) |}];
+  show `Checkpoint_gather ~classes:50_304 ~labels:1 ~f:scaled;
   [%expect {| (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits false)) |}];
   show `Checkpoint_loss ~classes:50_304 ~labels:1 ~f:scaled;
   [%expect {| separate |}];

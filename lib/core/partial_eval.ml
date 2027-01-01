@@ -115,7 +115,7 @@ module Tracer = struct
 
   let remat ~f x =
     match Effect.perform Current with
-    | exception Effect.Unhandled Current -> f x
+    | exception Effect.Unhandled Current -> Staging.with_gather_barrier ~f:(fun () -> f x)
     | t ->
       (match !(t.checkpoint) with
        | Some _ -> f x
