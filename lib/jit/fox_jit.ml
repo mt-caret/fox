@@ -49,6 +49,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
       (* For example, [x * x] reads the same element twice in one operation. *)
       Hashtbl.incr uses x
     | _ -> List.iter (Op.to_list op) ~f:count);
+  List.iter expr.regions ~f:(fun r -> List.iter r.operands ~f:count);
   let outputs = Nonempty_list.to_list expr.return_vals in
   List.iter outputs ~f:count;
   let donors = Hashtbl.create (module Expr.Var) in
@@ -142,10 +143,33 @@ let gather_index_bounds ~replicas (expr : Value.t Expr.t) =
     | None -> bounds)
 ;;
 
-let index_bounds ~replicas ~check_indices expr =
-  match check_indices with
-  | true -> gather_index_bounds ~replicas expr
-  | false -> Expr.Var.Map.empty
+(* Only unconditional checks in this expression can be discharged on the host. Nested
+   regions return validity only for the path they executed. *)
+module Bounds = struct
+  type t =
+    { here : int Expr.Var.Map.t
+    ; nested : bool
+    }
+
+  let empty = { here = Expr.Var.Map.empty; nested = false }
+  let is_empty t = (not t.nested) && Map.is_empty t.here
+end
+
+let rec index_bounds ~replicas ~check_indices (expr : Value.t Expr.t) =
+  if not check_indices
+  then Bounds.empty
+  else (
+    let checked body =
+      not (Bounds.is_empty (index_bounds ~replicas ~check_indices body))
+    in
+    let nested =
+      List.exists expr.regions ~f:(fun region ->
+        match region.body with
+        | Cond { on_true; on_false; inputs = _ } -> checked on_true || checked on_false
+        | Scan { steps; body; reverse = _; carry = _; items = _ } ->
+          steps > 0 && checked body)
+    in
+    { Bounds.here = gather_index_bounds ~replicas expr; nested })
 ;;
 
 let index_vector (indices, shape) =
@@ -335,7 +359,29 @@ let fused_attention qkv ~seed ~rate ~pass =
     A.backward call ~cotangent
 ;;
 
-let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+let control_parameter builder ~index shape =
+  fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
+;;
+
+let rec contains_collective (expr : Value.t Expr.t) =
+  List.exists expr.equations ~f:(fun eq -> Op.is_collective eq.op)
+  || List.exists expr.regions ~f:(fun region ->
+    match region.body with
+    | Scan { steps; body; reverse = _; carry = _; items = _ } ->
+      steps > 0 && contains_collective body
+    | Cond { inputs = _; on_true; on_false } ->
+      contains_collective on_true || contains_collective on_false)
+;;
+
+let rec lower
+  ~cuda
+  ~replicas
+  (expr : Value.t Expr.t)
+  arguments
+  ~const_ops
+  ~builder
+  ~(bounds : Bounds.t)
+  =
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -439,8 +485,83 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
     | Value _ -> true
     | Var var -> Hash_set.mem constants var
   in
+  let checks = ref [] in
+  let region env { Expr.Region.after = _; operands; results; body } =
+    let arguments = List.map operands ~f:(fun atom -> fst (read_atom ~env atom)) in
+    let child builder (body : Value.t Expr.t) args =
+      let bounds = index_bounds ~replicas ~check_indices:bounds.nested body in
+      let arguments =
+        List.map2_exn body.parameters args ~f:(fun var x -> x, Expr.Var.shape var)
+      in
+      let values, _, valid =
+        lower
+          ~cuda
+          ~replicas
+          body
+          arguments
+          ~const_ops:Expr.Var.Map.empty
+          ~builder
+          ~bounds
+      in
+      values, valid
+    in
+    let values, valid =
+      match body with
+      | Expr.Cond { inputs; on_true; on_false } ->
+        let predicate = List.hd_exn arguments in
+        let #(args, captures) = List.split_n (List.tl_exn arguments) inputs in
+        let #(yes, no) =
+          List.split_n captures (List.length on_true.parameters - inputs)
+        in
+        let branch name body captured : Control.branch =
+          if replicas > 1 && contains_collective body
+          then
+            invalid_arg
+              "Fox.Control.cond: put collectives outside data-dependent branches";
+          let builder = Openxla.Builder.create name in
+          let parameters =
+            List.mapi body.parameters ~f:(fun index var ->
+              control_parameter builder ~index (Expr.Var.shape var))
+          in
+          let outputs, valid = child builder body parameters in
+          { builder; operands = args @ captured; outputs; valid }
+        in
+        let ~outputs, ~valid =
+          Control.conditional
+            ~predicate
+            ~on_true:(branch "then" on_true yes)
+            ~on_false:(branch "else" on_false no)
+        in
+        outputs, valid
+      | Expr.Scan { steps; reverse; carry; items; body } ->
+        let #(states, rest) =
+          List.split_n (List.map body.parameters ~f:Expr.Var.shape) carry
+        in
+        let #(items, captures) = List.split_n rest items in
+        let outputs =
+          List.drop (Nonempty_list.to_list body.return_vals) carry
+          |> List.map ~f:Expr.Atom.shape
+        in
+        Scan_loop.lower
+          ~arguments
+          ~reverse
+          builder
+          ~parameter:control_parameter
+          ~steps
+          ~carry:states
+          ~items
+          ~outputs
+          ~captures
+          ~step:(fun builder ~arguments ~captures ->
+            child builder body (arguments @ captures))
+    in
+    Option.iter valid ~f:(fun flag -> checks := flag :: !checks);
+    List.fold2_exn (Nonempty_list.to_list results) values ~init:env ~f:(fun env var x ->
+      Map.add_exn env ~key:var ~data:(x, Expr.Var.shape var))
+  in
+  let fold ~f = Sparse_pullback.fold ~cuda expr ~read:read_atom ~init:env ~region ~f in
   let env =
-    Sparse_pullback.fold ~cuda expr ~read:read_atom ~init:env ~f:(fun env { var; op } ->
+    fold ~f:(fun env { var; op } ->
       let constant =
         match op with
         | Axis_index -> false
@@ -646,34 +767,27 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
     |> Nonempty_list.to_list
     |> List.unzip
   in
-  ops, shapes, indices_valid ~builder ~env bounds
-;;
-
-(* Every process must either continue or raise. Checking just the local flag would leave a
-   peer blocked in the next collective after a bad index on this rank. *)
-let all_valid builder ~replicas valid =
-  if replicas = 1
-  then valid
-  else
-    let module X = Openxla.Op in
-    let zero = X.scalar_s64 builder #0L in
-    let error = X.select ~mask:valid ~on_true:zero ~on_false:(X.scalar_s64 builder #1L) in
-    X.eq (X.all_reduce_sum error) zero
+  let valid =
+    let indices =
+      Option.map (indices_valid ~builder ~env bounds.here) ~f:Device_check.indices
+    in
+    Device_check.all builder (Option.to_list indices @ !checks)
+  in
+  ops, shapes, valid
 ;;
 
 let xla_subcomp ~cuda ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds =
   let ops, shapes, valid =
     lower ~cuda ~replicas expr arguments ~const_ops ~builder ~bounds
   in
-  let ops, shapes =
-    match valid with
-    | None -> ops, shapes
-    | Some valid ->
-      ( ops @ [ all_valid builder ~replicas valid ]
-      , shapes @ [ { Shape.dims = [::]; type_ = T Bool } ] )
+  let ~outputs, ~out_shapes, ~check =
+    Device_check.finish builder ~replicas ~outputs:ops ~shapes valid
   in
   let aliases = Iarray.Local.of_list aliases in
-  Openxla.Computation.tuple_iarray ~aliases (Iarray.Local.of_list ops), shapes
+  let computation =
+    Openxla.Computation.tuple_iarray ~aliases (Iarray.Local.of_list outputs)
+  in
+  ~computation, ~out_shapes, ~check
 ;;
 
 let donation_aliases expr = infer_aliases ~donate_captures:true expr
@@ -751,7 +865,7 @@ let build_computation
     |> Expr.Var.Map.of_alist_exn
   in
   let aliases = aliases_with_donors ~donate_captures expr donors in
-  let computation, out_shapes =
+  let ~computation, ~out_shapes, ~check =
     xla_subcomp
       ~cuda:(is_cuda client)
       ~replicas
@@ -764,20 +878,14 @@ let build_computation
   in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
-  ~computation, ~out_shapes
+  ~computation, ~out_shapes, ~check
 ;;
 
 let compile ?client ?print_hlo ?donate_captures ?dispatch ~donors ~bounds expr =
-  let ~computation, ~out_shapes =
+  let ~computation, ~out_shapes, ~check =
     build_computation ?client ?print_hlo ?donate_captures ~replicas:1 ~donors ~bounds expr
   in
-  Runtime.compile
-    ?client
-    ?dispatch
-    ~out_shapes
-    ~checked:(not (Map.is_empty bounds))
-    ~donors
-    computation
+  Runtime.compile ?client ?dispatch ~out_shapes ~check ~donors computation
 ;;
 
 (* A slice or reshape introduces no new indices. Group checks by their source so a proof
@@ -845,7 +953,7 @@ let embed_small_captures ?(keep = Value.On_id.Set.empty) expr =
 let prepare_checked ~replicas ~check_indices expr =
   let bounds = index_bounds ~replicas ~check_indices expr in
   let keep =
-    Map.fold bounds ~init:Value.On_id.Set.empty ~f:(fun ~key ~data:_ keep ->
+    Map.fold bounds.here ~init:Value.On_id.Set.empty ~f:(fun ~key ~data:_ keep ->
       match Map.find expr.Expr.consts key with
       | None -> keep
       | Some value -> Set.add keep value)
@@ -999,22 +1107,24 @@ let specialize
   (expr : Value.t Expr.t)
   =
   let bounds = index_bounds ~replicas:1 ~check_indices expr in
-  let checks = checks_by_source expr bounds in
+  let checks = checks_by_source expr bounds.here in
   let check_host_indices = check_host_indices ~direct:`Validate checks in
   let expr, after_captures =
-    if Map.is_empty bounds
-    then expr, bounds
+    if Map.is_empty bounds.here
+    then expr, bounds.here
     else (
-      let remaining = ref bounds in
+      let remaining = ref bounds.here in
       let expr =
         Expr.mapi_consts expr ~f:(fun ~key ~data -> check_host_indices remaining key data)
       in
       expr, !remaining)
   in
-  (* Every checked call reads one scalar. Share one fallback across all combinations of
-     input proofs. Only fixed captures can permanently discharge a check, since retracing
-     can supply different captures to the same executable. *)
-  let fallback_bounds = if retrace then bounds else after_captures in
+  (* Share one executable with device index checks across all combinations of input
+     proofs. Only fixed captures can permanently discharge a check, since retracing can
+     supply different captures to the same executable. *)
+  let fallback_bounds =
+    if retrace then bounds else { bounds with here = after_captures }
+  in
   let expr =
     if retrace then expr else embed_small_captures expr |> snapshot ?client ~transfers
   in
@@ -1022,20 +1132,18 @@ let specialize
   fun ~donors inputs ->
     let inputs, device_index_checks =
       if Map.is_empty after_captures
-      then inputs, false
+      then inputs, bounds.nested
       else (
         let remaining = ref after_captures in
         let inputs =
           List.map2_exn expr.parameters inputs ~f:(check_host_indices remaining)
         in
-        inputs, not (Map.is_empty !remaining))
+        inputs, bounds.nested || not (Map.is_empty !remaining))
     in
     let key : Cache_key.t = { donor_positions = donors; device_index_checks } in
     let callable =
       Hashtbl.find_or_add cache key ~default:(fun () ->
-        let bounds =
-          if device_index_checks then fallback_bounds else Expr.Var.Map.empty
-        in
+        let bounds = if device_index_checks then fallback_bounds else Bounds.empty in
         compile ?client ?print_hlo ~dispatch ~donate_captures:retrace ~donors ~bounds expr)
     in
     callable ~transfers ~result inputs consts, expr.out_tree_def
@@ -1099,11 +1207,12 @@ let jit
    satisfy a bound. Keep the collective check in that case, even if every local input is
    known to be valid. *)
 let replica_checks ~all_local (expr : Value.t Expr.t) ~bounds ~consts =
-  if Map.is_empty bounds
+  if Bounds.is_empty bounds
   then fun inputs -> inputs, false
-  else if not all_local
+  else if bounds.nested || not all_local
   then fun inputs -> inputs, true
   else (
+    let bounds = bounds.here in
     let checks = checks_by_source expr bounds in
     let snapshot = check_host_indices ~direct:`Snapshot checks in
     let keys = Map.keys expr.consts in
@@ -1209,8 +1318,8 @@ let pmap
     let compile
       ({ donor_positions = donors; device_index_checks = checked } : Cache_key.t)
       =
-      let bounds = if checked then bounds else Expr.Var.Map.empty in
-      let ~computation, ~out_shapes =
+      let bounds = if checked then bounds else Bounds.empty in
+      let ~computation, ~out_shapes, ~check =
         build_computation
           ~client
           ?print_hlo
@@ -1220,13 +1329,7 @@ let pmap
           ~bounds
           expr
       in
-      Runtime.compile_replicated
-        ~client
-        ~dispatch
-        ~out_shapes
-        ~checked
-        ~donors
-        computation
+      Runtime.compile_replicated ~client ~dispatch ~out_shapes ~check ~donors computation
     in
     fun ~donors inputs ->
       let inputs, device_index_checks = prepare inputs in
@@ -1265,10 +1368,6 @@ let jit'
     ()
 ;;
 
-let control_parameter builder ~index shape =
-  fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
-;;
-
 let lower_body
   ?client
   ~replicas
@@ -1291,6 +1390,9 @@ let lower_body
 ;;
 
 include Control.Make (struct
+    type bounds = Bounds.t
+
+    let unchecked = Bounds.empty
     let parameter = control_parameter
     let prepare = prepare_checked ~replicas:1
 
@@ -1412,11 +1514,8 @@ let pmap_scan
       in
       (* A valid initial carry says nothing about indices produced by later steps. Reduce
          validity across replicas once, after the last iteration. *)
-      let valid = Option.map valid ~f:(all_valid main ~replicas) in
-      let checked = Option.is_some valid in
-      let out_shapes =
-        Def.flatten def
-        @ if checked then [ { Shape.dims = [::]; type_ = T Bool } ] else []
+      let ~outputs, ~out_shapes, ~check =
+        Device_check.finish main ~replicas ~outputs:values ~shapes:(Def.flatten def) valid
       in
       let aliases =
         List.map donors ~f:(fun parameter ->
@@ -1426,19 +1525,11 @@ let pmap_scan
         |> Iarray.of_list
       in
       let computation =
-        Openxla.Computation.tuple_iarray
-          ~aliases
-          (Iarray.of_list (values @ Option.to_list valid))
+        Openxla.Computation.tuple_iarray ~aliases (Iarray.of_list outputs)
       in
       if print_hlo
       then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
-      Runtime.compile_replicated
-        ~client
-        ~dispatch
-        ~out_shapes
-        ~checked
-        ~donors
-        computation
+      Runtime.compile_replicated ~client ~dispatch ~out_shapes ~check ~donors computation
     in
     fun ~donors inputs ->
       let run = Hashtbl.find_or_add cache donors ~default:(fun () -> compile donors) in
@@ -1695,4 +1786,225 @@ let%expect_test "explicit retracing feeds each call's own constants in order" =
   let r2 = jitted (Value.of_float 2.) in
   print_s [%message (r1 : Value.t) (r2 : Value.t)];
   [%expect {| ((r1 (Tensor 11 Float)) (r2 (Tensor 120 Float))) |}]
+;;
+
+let%expect_test "device checks follow the chosen branch, every iteration and every \
+                 replica"
+  =
+  let module X = Openxla.Op in
+  let client = Openxla.Client.cpus ~count:2 in
+  let scalar : Shape.t = { type_ = T Int64; dims = [::] } in
+  let setup ~steps ~indices =
+    let main = Openxla.Builder.create "check" in
+    let init = X.scalar_s64 main #0L in
+    let inputs = control_parameter main ~index:0 (Scan_loop.prepend steps scalar) in
+    (* Only the negative branch has a capacity limit. -2 succeeds there and 0 succeeds in
+       the opposite branch. An untaken arm must never cause an error. *)
+    let step body ~arguments ~captures:_ =
+      let item = List.nth_exn arguments 1 in
+      let arm name f : Control.branch =
+        let builder = Openxla.Builder.create name in
+        let x = control_parameter builder ~index:0 scalar in
+        { builder; operands = [ item ]; outputs = [ x ]; valid = f builder x }
+      in
+      let ~outputs, ~valid =
+        Control.conditional
+          ~predicate:(X.lt item (X.scalar_s64 body #0L))
+          ~on_true:
+            (arm "packed" (fun b x ->
+               Some
+                 (Device_check.capacity
+                    ~overflow:(X.ne x (X.scalar_s64 b (I64.of_int (-2)))))))
+          ~on_false:
+            (arm "ordinary" (fun b x ->
+               if indices
+               then Some (Device_check.indices (X.eq x (X.scalar_s64 b #0L)))
+               else None))
+      in
+      outputs, valid
+    in
+    let outputs, valid =
+      Scan_loop.lower
+        ~arguments:[ init; inputs ]
+        main
+        ~parameter:control_parameter
+        ~steps
+        ~carry:[ scalar ]
+        ~items:[ scalar ]
+        ~outputs:[]
+        ~captures:[]
+        ~step
+    in
+    let ~outputs, ~out_shapes, ~check =
+      Device_check.finish main ~replicas:2 ~outputs ~shapes:[ scalar ] valid
+    in
+    let run =
+      Runtime.compile_replicated
+        ~client
+        ~dispatch:`Async
+        ~out_shapes
+        ~check
+        ~donors:[]
+        (Openxla.Computation.tuple_iarray (Iarray.of_list outputs))
+    in
+    fun ~result ~left ~right ->
+      let transfers = Transfers.create () in
+      let outcome =
+        Or_error.try_with (fun () ->
+          run
+            ~transfers
+            ~result
+            ~inputs:[: [ Value.indices left ]; [ Value.indices right ] :]
+            ~consts:[: []; [] :]
+          |> Iarray.iter ~f:(List.iter ~f:release))
+      in
+      print_s
+        [%message
+          (outcome : unit Or_error.t)
+            ~downloads:(Transfers.downloads transfers : int)
+            ~elements:(Transfers.downloaded_elements transfers : int)]
+  in
+  let ok = [: 0; -2; 0 :] in
+  let overflow = [: 0; -1; 0 :] in
+  let invalid = [: 0; 1; 0 :] in
+  let capacity = setup ~steps:3 ~indices:false ~result:`Device in
+  capacity ~left:ok ~right:invalid;
+  [%expect {| ((outcome (Ok ())) (downloads 1) (elements 1)) |}];
+  capacity ~left:ok ~right:overflow;
+  [%expect
+    {|
+    ((outcome
+      (Error
+       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+     (downloads 1) (elements 1))
+    |}];
+  let both = setup ~steps:3 ~indices:true in
+  let mixed = both ~result:`Device in
+  mixed ~left:ok ~right:invalid;
+  [%expect
+    {|
+    ((outcome (Error (Invalid_argument "Fox: index out of bounds")))
+     (downloads 1) (elements 2))
+    |}];
+  mixed ~left:overflow ~right:ok;
+  [%expect
+    {|
+    ((outcome
+      (Error
+       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+     (downloads 1) (elements 2))
+    |}];
+  mixed ~left:invalid ~right:overflow;
+  [%expect
+    {|
+    ((outcome
+      (Error
+       (Invalid_argument
+        "Fox: index out of bounds and packed attention exceeded document capacity")))
+     (downloads 1) (elements 2))
+    |}];
+  mixed ~left:ok ~right:ok;
+  [%expect {| ((outcome (Ok ())) (downloads 1) (elements 2)) |}];
+  both ~result:`Host ~left:ok ~right:overflow;
+  [%expect
+    {|
+    ((outcome
+      (Error
+       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+     (downloads 1) (elements 2))
+    |}];
+  both ~result:`Host ~left:ok ~right:ok;
+  [%expect {| ((outcome (Ok ())) (downloads 3) (elements 4)) |}];
+  setup ~steps:0 ~indices:true ~result:`Device ~left:[::] ~right:[::];
+  [%expect {| ((outcome (Ok ())) (downloads 0) (elements 0)) |}];
+  Openxla.Client.shutdown client
+;;
+
+let%expect_test "a mandatory check survives combining flags from the same computation" =
+  let module X = Openxla.Op in
+  let main = Openxla.Builder.create "combined" in
+  let scalar : Shape.t = { type_ = T Bool; dims = [::] } in
+  let valid = control_parameter main ~index:0 scalar in
+  let overflow = control_parameter main ~index:1 scalar in
+  let flags =
+    Device_check.all main [ Device_check.indices valid; Device_check.capacity ~overflow ]
+  in
+  let batch = { scalar with dims = [: 1024 :] } in
+  let expanded = X.broadcast_in_dim_iarray valid ~dims:batch.dims ~axes:[::] in
+  let ~outputs, ~out_shapes, ~check =
+    Device_check.finish
+      main
+      ~replicas:1
+      ~outputs:[ valid; expanded ]
+      ~shapes:[ scalar; batch ]
+      flags
+  in
+  let run =
+    Runtime.compile
+      ~dispatch:`Async
+      ~out_shapes
+      ~check
+      ~donors:[]
+      (Openxla.Computation.tuple_iarray (Iarray.of_list outputs))
+  in
+  let show ~result ~valid ~overflow =
+    let transfers = Transfers.create () in
+    let value x = Value.of_tensor (Tensor.of_lit Bool x) in
+    let outcome =
+      Or_error.try_with (fun () ->
+        run ~transfers ~result [ value valid; value overflow ] [] |> List.iter ~f:release)
+    in
+    print_s
+      [%message
+        (outcome : unit Or_error.t)
+          ~downloads:(Transfers.downloads transfers : int)
+          ~elements:(Transfers.downloaded_elements transfers : int)]
+  in
+  show ~result:`Device ~valid:true ~overflow:true;
+  [%expect
+    {|
+    ((outcome
+      (Error
+       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+     (downloads 1) (elements 2))
+    |}];
+  show ~result:`Device ~valid:false ~overflow:false;
+  [%expect
+    {|
+    ((outcome (Error (Invalid_argument "Fox: index out of bounds")))
+     (downloads 1) (elements 2))
+    |}];
+  show ~result:`Device ~valid:true ~overflow:false;
+  [%expect {| ((outcome (Ok ())) (downloads 1) (elements 2)) |}];
+  show ~result:`Host ~valid:false ~overflow:false;
+  [%expect
+    {|
+    ((outcome (Error (Invalid_argument "Fox: index out of bounds")))
+     (downloads 1) (elements 2))
+    |}];
+  show ~result:`Host ~valid:true ~overflow:false;
+  [%expect {| ((outcome (Ok ())) (downloads 3) (elements 1027)) |}]
+;;
+
+let%expect_test "device checks require scalar predicate inputs" =
+  let module X = Openxla.Op in
+  let b = Openxla.Builder.create "flags" in
+  let yes = X.scalar_pred b true in
+  let vector = X.reshape_iarray yes [: 1 :] in
+  let show f =
+    let result = Or_error.try_with (fun () -> ignore (f () : Device_check.t)) in
+    print_s [%sexp (result : unit Or_error.t)]
+  in
+  show (fun () -> Device_check.indices vector);
+  [%expect
+    {|
+    (Error
+     ("Device_check requires a scalar predicate" (name indices) (shape pred[1])))
+    |}];
+  show (fun () -> Device_check.capacity ~overflow:(X.scalar_s64 b #0L));
+  [%expect
+    {|
+    (Error
+     ("Device_check requires a scalar predicate" (name capacity) (shape s64[])))
+    |}]
 ;;

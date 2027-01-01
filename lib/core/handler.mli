@@ -3,6 +3,9 @@ open! Core
 (** Runs [f], evaluating each tensor op eagerly on the [Tensor] backend. *)
 val eval : f:(unit -> 'a) -> 'a
 
+(** Interpret control flow eagerly, using [handle] for each primitive. *)
+val eval_with : f:(unit -> 'a) -> handle:(Value.t Op.t -> Value.t) -> 'a
+
 (** [remat ~f x] runs [f x]. During [linearize] and reverse-mode differentiation,
     intermediate results inside [f] are recomputed from their inputs when needed by the
     linear map or pullback. Input tensors and closed-over values should stay unchanged.

@@ -34,13 +34,13 @@ val snapshot_indices : Value.t -> Value.t * int option
 val block_until_ready : Value.t -> unit
 val release : Value.t -> unit
 
-(** [donors] are parameter positions. If [checked], the last output is the bounds
-    predicate. It is read by the runtime and never returned to the caller. *)
+(** [donors] are parameter positions. If [check] is present, the last output holds the
+    validity flags. It is read by the runtime and never returned to the caller. *)
 val compile
   :  ?client:Openxla.Client.t
   -> ?dispatch:[ `Blocking | `Async ]
   -> out_shapes:Shape.t list
-  -> checked:bool
+  -> check:Device_check.kind option
   -> donors:int list
   -> Openxla.Computation.t
   -> transfers:Transfers.t
@@ -50,12 +50,12 @@ val compile
   -> Value.t list
 
 (** One argument list per local device. All devices share one executable and donation
-    layout. The bounds predicate, if present, is global. *)
+    layout. The validity flags, if present, cover every replica. *)
 val compile_replicated
   :  client:Openxla.Client.t
   -> dispatch:[ `Blocking | `Async ]
   -> out_shapes:Shape.t list
-  -> checked:bool
+  -> check:Device_check.kind option
   -> donors:int list
   -> Openxla.Computation.t
   -> transfers:Transfers.t

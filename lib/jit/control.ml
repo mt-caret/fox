@@ -9,6 +9,36 @@ module Def = Value_tree.Def
 let flag_shape : Shape.t = { dims = [::]; type_ = T Bool }
 let tuple ops = C.tuple_iarray (Iarray.of_list ops)
 
+type branch =
+  { builder : Openxla.Builder.t
+  ; operands : Openxla.Op.t list
+  ; outputs : Openxla.Op.t list
+  ; valid : Device_check.t option
+  }
+
+(* Return just the executed branch's check. An unchecked arm contributes true when its
+   sibling has a check. The outer launchers and staged calls share this rule. *)
+let conditional ~predicate ~on_true ~on_false =
+  let check = Device_check.common ~on_true:on_true.valid ~on_false:on_false.valid in
+  let branch { builder; operands; outputs; valid } =
+    let outputs =
+      match check with
+      | None -> outputs
+      | Some kind -> outputs @ [ Device_check.align builder kind valid ]
+    in
+    tuple outputs, Iarray.of_list operands
+  in
+  let roots =
+    C.conditional ~predicate ~on_true:(branch on_true) ~on_false:(branch on_false)
+    |> Iarray.to_list
+  in
+  match check with
+  | None -> ~outputs:roots, ~valid:None
+  | Some kind ->
+    let #(outputs, flags) = List.split_n roots (List.length on_true.outputs) in
+    ~outputs, ~valid:(Some { Device_check.kind; valid = List.hd_exn flags })
+;;
+
 (* Check before looking up a specialization. The cache key only contains shapes and types,
    so an enclosing trace can otherwise look just like a concrete invocation. *)
 let concrete_inputs tree =
@@ -26,12 +56,11 @@ let outputs def ~unpack values =
 ;;
 
 module Make (Lower : sig
-    val parameter : Builder.t -> index:int -> Shape.t -> X.t
+    type bounds
 
-    val prepare
-      :  check_indices:bool
-      -> Value.t Expr.t
-      -> Value.t Expr.t * int Expr.Var.Map.t
+    val unchecked : bounds
+    val parameter : Builder.t -> index:int -> Shape.t -> X.t
+    val prepare : check_indices:bool -> Value.t Expr.t -> Value.t Expr.t * bounds
 
     val snapshot
       :  ?client:Openxla.Client.t
@@ -43,21 +72,19 @@ module Make (Lower : sig
       :  ?client:Openxla.Client.t
       -> Builder.t
       -> Value.t Expr.t
-      -> bounds:int Expr.Var.Map.t
+      -> bounds:bounds
       -> arguments:X.t list
       -> captures:X.t list
-      -> X.t list * X.t option
+      -> X.t list * Device_check.t option
   end) =
 struct
-  let compile ?client ~print_hlo ~transfers ~result ~checked ~shapes ~captures roots =
-    let computation = tuple roots in
-    if print_hlo then C.to_hlo_text computation |> String.strip |> print_endline;
-    let out_shapes =
-      match checked with
-      | true -> shapes @ [ flag_shape ]
-      | false -> shapes
+  let compile ?client ~print_hlo ~transfers ~result ~valid ~shapes ~captures main roots =
+    let ~outputs, ~out_shapes, ~check =
+      Device_check.finish main ~replicas:1 ~outputs:roots ~shapes valid
     in
-    let run = Runtime.compile ?client ~checked ~donors:[] ~out_shapes computation in
+    let computation = tuple outputs in
+    if print_hlo then C.to_hlo_text computation |> String.strip |> print_endline;
+    let run = Runtime.compile ?client ~check ~donors:[] ~out_shapes computation in
     (* Only upload once lowering and compilation have succeeded. A single snapshot owns
        all new uploads and rolls them back together on failure. *)
     let captures = Lower.snapshot ?client ~transfers captures in
@@ -118,27 +145,13 @@ struct
         let operands = args @ List.map constants ~f:(Map.find_exn parameters) in
         let captures = params builder shapes ~start:(List.length args) in
         let ops, valid = Lower.lower ?client builder expr ~bounds ~arguments ~captures in
-        let finish ~checked =
-          let ops =
-            match checked with
-            | true ->
-              ops
-              @ [ Option.value_or_thunk valid ~default:(fun () ->
-                    X.scalar_pred builder true)
-                ]
-            | false -> ops
-          in
-          tuple ops, Iarray.of_list operands
-        in
-        finish, Option.is_some valid
+        { builder; operands; outputs = ops; valid }
       in
-      let yes_ops, yes_checked = branch "then" yes ~bounds:yes_bounds in
-      let no_ops, no_checked = branch "else" no ~bounds:no_bounds in
-      (* A conditional returns just the executed branch's check, including when the same
-         indices are valid for one branch but invalid for the other. *)
-      let checked = yes_checked || no_checked in
-      let roots =
-        C.conditional ~predicate ~on_true:(yes_ops ~checked) ~on_false:(no_ops ~checked)
+      let ~outputs:roots, ~valid =
+        conditional
+          ~predicate
+          ~on_true:(branch "then" yes ~bounds:yes_bounds)
+          ~on_false:(branch "else" no ~bounds:no_bounds)
       in
       let run =
         compile
@@ -146,10 +159,11 @@ struct
           ~transfers
           ~result
           ~print_hlo
-          ~checked
+          ~valid
           ~shapes:(Def.flatten def)
           ~captures
-          (Iarray.to_list roots)
+          main
+          roots
       in
       fun inputs -> outputs def ~unpack:Out.t_of_tree (run inputs)
     in
@@ -220,7 +234,7 @@ struct
       let def = pair carry_def ys in
       let main = Builder.create "scan" in
       let expr, bounds =
-        if n = 0 then expr, Expr.Var.Map.empty else Lower.prepare ~check_indices expr
+        if n = 0 then expr, Lower.unchecked else Lower.prepare ~check_indices expr
       in
       let captures = if n = 0 then [] else Map.data expr.consts in
       let roots, valid =
@@ -243,8 +257,9 @@ struct
           ~result
           ~captures
           ~shapes:(Def.flatten def)
-          ~checked:(Option.is_some valid)
-          (roots @ Option.to_list valid)
+          ~valid
+          main
+          roots
       in
       fun inputs -> outputs def ~unpack:Pair.t_of_tree (execute inputs)
     in

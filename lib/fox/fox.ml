@@ -179,6 +179,60 @@ let remat (type a b) (Fn.Fn fn : (a -> b, _, _, _) Fn.descriptor) =
   Fn.Fn { fn with body = (fun ~check_shape -> Fox_core.remat ~f:(fn.body ~check_shape)) }
 ;;
 
+let custom_jvp
+  (type a b)
+  (Fn.Fn fn : (a -> b, _, _, _) Fn.descriptor)
+  ~(tangent : ((input:a * primal:b * tangent:a) -> b, _, _, _) Fn.descriptor)
+  =
+  let body ~check_shape input =
+    let primal x =
+      fn.body ~check_shape (Spec.t_of_tree fn.input x) |> Spec.tree_of_t fn.output
+    in
+    let tangent ~input ~primal ~tangent:dx =
+      Fn.call
+        tangent
+        ( ~input:(Spec.t_of_tree fn.input input)
+        , ~primal:(Spec.t_of_tree fn.output primal)
+        , ~tangent:(Spec.t_of_tree fn.input dx) )
+      |> Spec.tree_of_t fn.output
+    in
+    Spec.tree_of_t fn.input input
+    |> Fox_core.Private.Derivatives.custom_jvp ~primal ~tangent
+    |> Spec.t_of_tree fn.output
+  in
+  Fn.Fn { fn with body }
+;;
+
+let custom_vjp
+  (type a b r)
+  (Fn.Fn fn : (a -> b, _, _, _) Fn.descriptor)
+  ~residuals:(saved : r Spec.t)
+  ~(forward : (a -> value:b * residuals:r, _, _, _) Fn.descriptor)
+  ~(backward : ((residuals:r * cotangents:b) -> a, _, _, _) Fn.descriptor)
+  =
+  let body ~check_shape input =
+    let primal x =
+      fn.body ~check_shape (Spec.t_of_tree fn.input x) |> Spec.tree_of_t fn.output
+    in
+    let forward x =
+      let ~value, ~residuals = Fn.call forward (Spec.t_of_tree fn.input x) in
+      ignore (Spec.check_input saved residuals : Spec.bindings);
+      ~value:(Spec.tree_of_t fn.output value), ~residuals:(Spec.tree_of_t saved residuals)
+    in
+    let backward ~residuals ~cotangents =
+      Fn.call
+        backward
+        ( ~residuals:(Spec.t_of_tree saved residuals)
+        , ~cotangents:(Spec.t_of_tree fn.output cotangents) )
+      |> Spec.tree_of_t fn.input
+    in
+    Spec.tree_of_t fn.input input
+    |> Fox_core.Private.Derivatives.custom_vjp ~primal ~forward ~backward
+    |> Spec.t_of_tree fn.output
+  in
+  Fn.Fn { fn with body }
+;;
+
 let jit_uncurried
   (type a b)
   ?client
@@ -352,6 +406,133 @@ let grad t =
     ~output:Core.Fn.id
     ~result:(fun _ dy -> dy)
 ;;
+
+module Control = struct
+  module Def = Value_tree.Def
+  module Flow = Fox_core.Private.Control_flow
+
+  let cond
+    (type a b c)
+    ~(on_true : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
+    ~(on_false : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
+    ~predicate
+    =
+    let (Fn.Fn fn) = on_true in
+    fn.calls.curry (fun input ->
+      let tree = Spec.tree_of_t fn.input input in
+      let def = Value_tree.to_def tree in
+      let output = Set_once.create () in
+      let branch f values =
+        let tree =
+          Value_tree.unflatten values ~def
+          |> Spec.t_of_tree fn.input
+          |> Fn.call f
+          |> Spec.tree_of_t fn.output
+        in
+        let actual = Value_tree.to_def tree in
+        (match Set_once.get output with
+         | None -> Set_once.set_exn output ~here:[%here] actual
+         | Some expected ->
+           if not ([%compare.equal: Def.t] expected actual)
+           then
+             raise_s
+               [%message
+                 "Fox.Control.cond: branch outputs differ"
+                   ~on_true:(expected : Def.t)
+                   ~on_false:(actual : Def.t)]);
+        Value_tree.flatten tree
+      in
+      let values =
+        Flow.cond
+          { predicate
+          ; inputs = Value_tree.flatten tree
+          ; on_true = branch on_true
+          ; on_false = branch on_false
+          }
+      in
+      Value_tree.unflatten values ~def:(Set_once.get_exn output)
+      |> Spec.t_of_tree fn.output)
+  ;;
+
+  let scan
+    (type a b c)
+    (step : ((carry:a * input:b) -> carry:a * output:c, _, _, _) Fn.descriptor)
+    ~init
+    inputs
+    =
+    let pair tree =
+      match Value_tree.to_pair tree with
+      | Some fields -> fields
+      | None -> invalid_arg "Fox.Control.scan: expected exactly two fields, fst and snd"
+    in
+    let ~first:initial, ~second:inputs =
+      Spec.tree_of_t (Fn.input step) (~carry:init, ~input:inputs) |> pair
+    in
+    let carry_def = Value_tree.to_def initial in
+    let steps =
+      match Value_tree.flatten inputs with
+      | [] -> invalid_arg "Fox.Control.scan: inputs need at least one tensor"
+      | x :: _ -> Flow.Scan.steps x
+    in
+    let item_def =
+      Def.map (Value_tree.to_def inputs) ~f:(fun shape ->
+        let dims = shape.dims in
+        if Iarray.is_empty dims || dims.:(0) <> steps
+        then invalid_arg "Fox.Control.scan: input lengths must agree";
+        { shape with dims = Iarray.sub dims ~pos:1 ~len:(Iarray.length dims - 1) })
+    in
+    let output_def = Set_once.create () in
+    let result = Fn.output step in
+    let step ~carry ~input =
+      let args =
+        Value_tree.pair
+          (Value_tree.unflatten carry ~def:carry_def)
+          (Value_tree.unflatten input ~def:item_def)
+      in
+      let ((~carry:_, ~output) as values) =
+        Fn.call step (Spec.t_of_tree (Fn.input step) args)
+      in
+      let ~first:next, ~second:stack = Spec.tree_of_t result values |> pair in
+      (* Hand-written specs can put the carry second even if both fields have the same
+         shapes. Round-trip fresh identities to distinguish it from an aliased output. *)
+      let probe =
+        Value_tree.map args ~f:(fun (Value.T { value; type_id; shape; id = _ }) ->
+          Value.create ~value ~type_id ~shape)
+      in
+      let ~carry, ~input:_ = Spec.t_of_tree (Fn.input step) probe in
+      let first x = Value_tree.get_exn x "fst" |> Value_tree.flatten in
+      if not
+           (List.equal
+              phys_equal
+              (first probe)
+              (first (Spec.tree_of_t result (~carry, ~output))))
+      then invalid_arg "Fox.Control.scan: both step specs must put the carry first";
+      if not ([%compare.equal: Def.t] carry_def (Value_tree.to_def next))
+      then invalid_arg "Fox.Control.scan: the carry must keep its tree, shapes and types";
+      Set_once.set_exn output_def ~here:[%here] (Value_tree.to_def stack);
+      ~carry:(Value_tree.flatten next), ~output:(Value_tree.flatten stack)
+    in
+    let ~carry, ~outputs =
+      Flow.scan
+        { steps
+        ; reverse = false
+        ; init = Value_tree.flatten initial
+        ; inputs = Value_tree.flatten inputs
+        ; step
+        }
+    in
+    let outputs_def =
+      Def.map (Set_once.get_exn output_def) ~f:(Flow.Scan.prepend steps)
+    in
+    let ~carry, ~output =
+      Value_tree.pair
+        (Value_tree.unflatten carry ~def:carry_def)
+        (Value_tree.unflatten outputs ~def:outputs_def)
+      |> Spec.t_of_tree result
+    in
+    ~carry, ~outputs:output
+  ;;
+end
 
 let cond
   (type a b c)
