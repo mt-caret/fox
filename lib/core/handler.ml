@@ -428,6 +428,14 @@ let eval_expr_transposed
      contain a known [x @ zero] summand whose value the pullback never needs. *)
   let materialize = materializer ~blocks in
   let replay = replayer ~blocks in
+  (* A staged pullback can produce a missing cotangent with one scalar constant.
+     Differentiating a constant function also works with no operation handler at all. *)
+  let cotangent ct_env var =
+    Map.find ct_env var
+    |> Option.value_or_thunk ~default:(fun () ->
+      let shape = Expr.Var.shape var in
+      if Staging.is_active () then Jvp.broadcast_zero shape else Jvp.zero_tangent shape)
+  in
   let accum_gradient ~ct_env var value =
     Map.update ct_env var ~f:(function
       | None -> value
@@ -453,11 +461,7 @@ let eval_expr_transposed
     else
       replay (Nonempty_list.hd results) ~f:(fun () ->
         let cotangents =
-          Nonempty_list.to_list results
-          |> List.map ~f:(fun var ->
-            Map.find ct_env var
-            |> Option.value_or_thunk ~default:(fun () ->
-              Jvp.broadcast_zero (Expr.Var.shape var)))
+          Nonempty_list.to_list results |> List.map ~f:(cotangent ct_env)
         in
         let ct_env = Nonempty_list.fold results ~init:ct_env ~f:Map.remove in
         let gradients = apply_linear ~materialize body cotangents in
@@ -702,9 +706,7 @@ let eval_expr_transposed
                   (op : Value.t Expr.Atom.t Op.t)
                   ~expr:(Expr.to_string_hum expr ~value_to_string:Value.to_string)])))
   in
-  List.map args ~f:(fun var ->
-    Map.find ct_env var
-    |> Option.value_or_thunk ~default:(fun () -> Jvp.broadcast_zero (Expr.Var.shape var)))
+  List.map args ~f:(cotangent ct_env)
 ;;
 
 let pullback_regions =
