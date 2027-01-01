@@ -291,6 +291,12 @@ type scope = Tracer.t
 
 let current () = Effect.perform Tracer.Current
 
+let is_known scope x =
+  match Tracer.lift scope x with
+  | Known _ -> true
+  | Unknown _ -> false
+;;
+
 let primal scope x =
   match Tracer.lift scope x with
   | Known value -> value

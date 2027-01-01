@@ -122,8 +122,9 @@ val%fox document_attention
 (** Fused causal self-attention over separate BF16 queries, keys and values in a CUDA JIT.
     A single key and value head implements multi-query attention. Set [window] to a
     positive number of positions including the current token to restrict the context.
-    First-order reverse mode requires [time >= 2]. Use [grouped_causal_attention] for
-    higher derivatives or forward mode. *)
+    Differentiating the attention inputs requires [time >= 2]. A frozen block used while
+    differentiating other parameters only needs the forward pass. Use
+    [grouped_causal_attention] for higher derivatives or forward mode. *)
 val%fox fused_grouped_causal_attention
   :  ?window:(int[@static])
   -> (unit[@static])
@@ -143,11 +144,11 @@ val%fox fused_grouped_causal_attention
 
 (** [fused_document_attention] shares the Boolean start mask convention of
     [document_attention]. It uses the same CUDA kernel family and has the same
-    restrictions as [fused_grouped_causal_attention]. Each row starts a document
-    implicitly. The capacity for the whole batch is [batch * slots_per_row]. A single row
-    may use more slots if other rows use fewer. Choose a bound between two and [time].
-    Exceeding the capacity raises at run time, even with index checks disabled. Choosing
-    [time] avoids this check.
+    restrictions as [fused_grouped_causal_attention]. Packing requires [time >= 2] even in
+    the forward pass. Each row starts a document implicitly. The capacity for the whole
+    batch is [batch * slots_per_row]. A single row may use more slots if other rows use
+    fewer. Choose a bound between two and [time]. Exceeding the capacity raises at run
+    time, even with index checks disabled. Choosing [time] avoids this check.
 
     The pinned cuDNN frontend cannot run a deterministic backward pass for packed
     documents on SM8x and SM12x. Use [document_attention] in that case. *)
@@ -162,7 +163,7 @@ val%fox fused_document_attention
   -> (Value.t[@shape [ batch; time; q_heads; depth ]])
 [@@requires
   batch > 0
-  && time > 0
+  && time >= 2
   && kv_heads > 0
   && q_heads > 0
   && q_heads mod kv_heads = 0
@@ -178,9 +179,10 @@ val%fox fused_document_attention
     visible entries on a B300. Some kernels share mask decisions across query rows, as
     observed on Ada.
 
-    The forward pass accepts a single time step. First-order reverse mode requires at
-    least two time steps, with or without dropout. Use ordinary attention for single-step
-    gradients, forward-mode differentiation, higher derivatives or other backends. *)
+    The forward pass accepts a single time step, including when differentiating only
+    downstream parameters. A gradient with respect to [qkv] requires at least two time
+    steps, with or without dropout. Use ordinary attention for single-step gradients,
+    forward-mode differentiation, higher derivatives or other backends. *)
 val%fox fused_causal_attention
   :  dropout:(float[@static])
   -> ?key:(Value.t[@shape []])

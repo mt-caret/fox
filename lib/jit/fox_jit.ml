@@ -1818,6 +1818,70 @@ let%expect_test "explicit retracing feeds each call's own constants in order" =
   [%expect {| ((r1 (Tensor 11 Float)) (r2 (Tensor 120 Float))) |}]
 ;;
 
+let%expect_test "only active attention inputs need a cuDNN pullback" =
+  (* Build CUDA HLO on the CPU. Only the head is differentiated, even when the encoder
+     uses the same initial data. *)
+  let show ~time ~encode =
+    let shape : Shape.t = { dims = [: 1; time; 1; 64 :]; type_ = T Bfloat16 } in
+    let expr =
+      build_expr
+        (module Value)
+        (module Value)
+        ~in_tree_def:(Value_tree.Def.leaf_of_shape shape)
+        ~f:(fun x ->
+          grad' ~x ~f:(fun head -> Value.mul head (encode ~features:x ~head) |> Value.sum))
+      |> Expr.inline_consts ~f:Option.some
+    in
+    let builder = Openxla.Builder.create "head_gradient" in
+    let input = parameter builder ~index:0 ~name:"x" shape in
+    let ~computation:_, ~out_shapes, ~check =
+      xla_subcomp
+        ~cuda:true
+        ~replicas:1
+        ~aliases:[]
+        expr
+        [ input ]
+        ~const_ops:Expr.Var.Map.empty
+        ~builder
+        ~bounds:Bounds.empty
+    in
+    let calls =
+      List.count expr.equations ~f:(fun { op; var = _ } ->
+        match op with
+        | Fused_attention _ | Fused_grouped_attention _ -> true
+        | _ -> false)
+    in
+    let head = (List.hd_exn out_shapes).dims in
+    let capacity = Option.is_some check in
+    print_s [%message (calls : int) (head : int iarray) (capacity : bool)]
+  in
+  let group ?documents ~key features =
+    Value.For_backend.fused_grouped_attention
+      { inputs = { query = features; key; value = features }
+      ; documents
+      ; window = None
+      ; pass = Forward
+      }
+  in
+  show ~time:1 ~encode:(fun ~features ~head:_ -> group ~key:features features);
+  [%expect {| ((calls 1) (head (1 1 1 64)) (capacity false)) |}];
+  show ~time:4 ~encode:(fun ~features ~head:_ ->
+    let qkv =
+      Value.reshape features ~dims:[: 1; 4; 1; 1; 64 :]
+      |> Value.broadcast ~dims:[: 1; 4; 3; 1; 64 :]
+    in
+    Value.For_backend.fused_attention qkv ~seed:(Value.of_i64 #0L) ~rate:0. ~pass:`Forward);
+  [%expect {| ((calls 1) (head (1 4 1 64)) (capacity false)) |}];
+  show ~time:4 ~encode:(fun ~features ~head:_ ->
+    let starts =
+      Value.of_tensor (Tensor.of_lit Bool false) |> Value.broadcast ~dims:[: 1; 4 :]
+    in
+    group ~documents:{ starts; slots_per_row = 2 } ~key:(Value.neg features) features);
+  [%expect {| ((calls 1) (head (1 4 1 64)) (capacity true)) |}];
+  show ~time:4 ~encode:(fun ~features ~head -> group ~key:head features);
+  [%expect {| ((calls 2) (head (1 4 1 64)) (capacity false)) |}]
+;;
+
 let%expect_test "device checks follow the chosen branch, every iteration and every \
                  replica"
   =

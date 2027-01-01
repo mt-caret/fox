@@ -304,7 +304,7 @@ let%fox fused_document_attention
     }
 [@@requires
   batch > 0
-  && time > 0
+  && time >= 2
   && kv_heads > 0
   && q_heads > 0
   && q_heads mod kv_heads = 0

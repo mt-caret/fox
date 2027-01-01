@@ -87,10 +87,9 @@ val release : Value.t -> unit
     Index bounds are checked by default. Where the upload cannot establish a bound, [jit]
     checks the actual device indices. [~check_indices:false] skips only index validation.
     Packed attention with fewer slots than tokens per row still checks document capacity.
-    Fox reads one Boolean for either check, or both Booleans in a single transfer.
-    Gather, scatter-add, [take_along_axis] and
-    [scatter_add_along_axis] still clamp to the nearest endpoint of the indexed axis.
-    Shape and type checks always run.
+    Fox reads one Boolean for either check, or both Booleans in a single transfer. Gather,
+    scatter-add, [take_along_axis] and [scatter_add_along_axis] still clamp to the nearest
+    endpoint of the indexed axis. Shape and type checks always run.
 
     Donation choices and device index checks can select a different executable for the
     same trace. Both host and device inputs are accepted. Device inputs and captured
@@ -186,10 +185,10 @@ val donation_aliases : 'a Expr.t -> Openxla.Computation.alias list
 (** Trace both branches once per typed input tree, then run only the selected branch on
     the device. The predicate is a scalar Bool. Branches must return the same tree of
     shapes and types. Only the selected branch contributes index checks, including checks
-    on captured indices. [~check_indices:false] skips only index validation. Index clamping
-    and packed document capacity checks remain active.
-    As with [jit], call the staged function outside a trace. The call always waits for the
-    selected branch to finish. *)
+    on captured indices. [~check_indices:false] skips only index validation. Index
+    clamping and packed document capacity checks remain active. As with [jit], call the
+    staged function outside a trace. The call always waits for the selected branch to
+    finish. *)
 val cond
   :  (module Treeable.S with type t = 'a)
   -> (module Treeable.S with type t = 'b)

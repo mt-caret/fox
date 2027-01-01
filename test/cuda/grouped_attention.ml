@@ -161,7 +161,41 @@ let conditional client =
   check "inactive branch" ~expected:query ~actual:(run false)
 ;;
 
+(* A single position has a unique causal value. Only the head is active, so this needs
+   neither an attention JVP nor the two-token cuDNN backward. *)
+let frozen_encoder client =
+  let%fox head_gradient
+    ~(query : (Value.t[@shape [ 1; 1; 2; 64 ]]))
+    ~(key : (Value.t[@shape [ 1; 1; 1; 64 ]]))
+    ~(value : (Value.t[@shape [ 1; 1; 1; 64 ]]))
+    : (Value.t[@shape [ 1; 1; 2; 64 ]])
+    =
+    let%fox loss (head : (Value.t[@shape [ 1; 1; 2; 64 ]])) : (Value.t[@shape []]) =
+      let encoded =
+        (Fox_nn.fused_grouped_causal_attention () [@fox])
+          ~query
+          ~key
+          ~value:(Value.neg value)
+      in
+      Value.mul head encoded |> Value.sum
+    in
+    (Fox.grad loss [@fox]) query
+  in
+  let draw seed ~heads =
+    Fox_random.normal ~type_:Bfloat16 ~dims:[: 1; 1; heads; 64 :] (Fox_random.key seed)
+  in
+  let query = draw 1 ~heads:2 in
+  let key = draw 2 ~heads:1 in
+  let value = draw 3 ~heads:1 in
+  let expected =
+    eval ~f:(fun () -> Value.broadcast (Value.neg value) ~dims:(Value.dims query))
+  in
+  let actual = Fox.jit ~client ~result:`Host head_gradient ~query ~key ~value in
+  check "frozen single-token encoder" ~expected ~actual
+;;
+
 let run client =
+  frozen_encoder client;
   List.iter [ 6; 2; 1 ] ~f:(fun kv_heads ->
     let window = Option.some_if (kv_heads = 2) 5 in
     exercise client ~kv_heads ~slots_per_row:None ~window;
