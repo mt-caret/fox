@@ -41,6 +41,7 @@ module Make (Lower : sig
 
     val lower
       :  ?client:Openxla.Client.t
+      -> print_hlo:bool
       -> Builder.t
       -> Value.t Expr.t
       -> bounds:int Expr.Var.Map.t
@@ -117,7 +118,9 @@ struct
         let shapes = List.map constants ~f:Value.shape in
         let operands = args @ List.map constants ~f:(Map.find_exn parameters) in
         let captures = params builder shapes ~start:(List.length args) in
-        let ops, valid = Lower.lower ?client builder expr ~bounds ~arguments ~captures in
+        let ops, valid =
+          Lower.lower ?client ~print_hlo builder expr ~bounds ~arguments ~captures
+        in
         let finish ~checked =
           let ops =
             match checked with
@@ -233,7 +236,7 @@ struct
           ~outputs:[ y ]
           ~captures:(List.map captures ~f:Value.shape)
           ~step:(fun body ~arguments ~captures ->
-            Lower.lower ?client body expr ~bounds ~arguments ~captures)
+            Lower.lower ?client ~print_hlo body expr ~bounds ~arguments ~captures)
       in
       let execute =
         compile

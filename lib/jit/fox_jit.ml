@@ -346,9 +346,35 @@ let xla_argmax builder (value, shape) ~dim ~keep_dims =
   |> X.reduce_min_iarray ~axes ~keep_dims
 ;;
 
-let is_cuda = function
-  | Some client -> String.Caseless.equal (Openxla.Client.platform_name client) "cuda"
-  | None -> false
+type target =
+  { cuda : bool
+  ; report : (kernel:string -> Sexp.t -> unit) option
+  }
+
+let cuda_target ~print_hlo ~capability =
+  let report =
+    if print_hlo
+    then
+      Some
+        (fun ~kernel decision ->
+          eprint_s
+            [%message
+              "Fox_jit.lower"
+                (kernel : string)
+                ~capability:
+                  (Lazy.force capability : Openxla.Client.Cuda_capability.t option)
+                (decision : Sexp.t)])
+    else None
+  in
+  { cuda = true; report }
+;;
+
+let target ~print_hlo = function
+  | Some client when String.Caseless.equal (Openxla.Client.platform_name client) "cuda" ->
+    (* Query the common capability only when reporting the first loss kernel. It is
+       diagnostic information, never a condition of kernel selection. *)
+    cuda_target ~print_hlo ~capability:(lazy (Openxla.Client.cuda_capability client))
+  | Some _ | None -> { cuda = false; report = None }
 ;;
 
 let fused_attention qkv ~seed ~rate ~pass =
@@ -366,7 +392,8 @@ let fused_attention qkv ~seed ~rate ~pass =
     A.backward call ~cotangent
 ;;
 
-let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+let lower ~target ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+  let { cuda; report } = target in
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -471,8 +498,9 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
     | Value _ -> true
     | Var var -> Hash_set.mem constants var
   in
+  let fold = Sparse_pullback.fold ?report ~cuda expr ~read:read_atom ~init:env in
   let env =
-    Sparse_pullback.fold ~cuda expr ~read:read_atom ~init:env ~f:(fun env { var; op } ->
+    fold ~f:(fun env { var; op } ->
       let constant =
         match op with
         | Axis_index -> false
@@ -530,7 +558,7 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
           soft_cap builder ~dims:(Expr.Var.dims var) ~limit ~part value
         | Online_log_softmax (input, _) ->
           if not cuda then invalid_arg "Fox.online_log_softmax: requires a CUDA jit";
-          Online_log_softmax.lower input
+          Online_log_softmax.lower ?report input
         | Fused_qkv { qkv = qkv, _; cos = cos, _; sin = sin, _; eps; query_scale; pass }
           ->
           if not cuda then invalid_arg "Fox.fused_qkv: requires a CUDA jit";
@@ -713,9 +741,9 @@ let all_valid builder ~replicas valid =
     X.eq (X.all_reduce_sum error) zero
 ;;
 
-let xla_subcomp ~cuda ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds =
+let xla_subcomp ~target ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds =
   let ops, shapes, valid =
-    lower ~cuda ~replicas expr arguments ~const_ops ~builder ~bounds
+    lower ~target ~replicas expr arguments ~const_ops ~builder ~bounds
   in
   let ops, shapes =
     match valid with
@@ -805,7 +833,7 @@ let build_computation
   let aliases = aliases_with_donors ~donate_captures expr donors in
   let computation, out_shapes =
     xla_subcomp
-      ~cuda:(is_cuda client)
+      ~target:(target ~print_hlo client)
       ~replicas
       ~aliases
       expr
@@ -1323,6 +1351,7 @@ let control_parameter builder ~index shape =
 
 let lower_body
   ?client
+  ~print_hlo
   ~replicas
   builder
   (expr : Value.t Expr.t)
@@ -1336,8 +1365,9 @@ let lower_body
     List.map2_exn (Map.keys expr.consts) captures ~f:(fun var op -> var, pair var op)
     |> Expr.Var.Map.of_alist_exn
   in
+  let target = target ~print_hlo client in
   let ops, _, valid =
-    lower ~cuda:(is_cuda client) ~replicas expr arguments ~const_ops ~builder ~bounds
+    lower ~target ~replicas expr arguments ~const_ops ~builder ~bounds
   in
   ops, valid
 ;;
@@ -1459,8 +1489,8 @@ let pmap_scan
           ~items:(Def.flatten items)
           ~outputs:(Def.flatten outputs)
           ~captures:(List.map captures ~f:Value.shape)
-          ~step:(fun builder ~arguments ~captures ->
-            lower_body ~client ~replicas builder expr ~bounds ~arguments ~captures)
+          ~step:(fun builder ->
+            lower_body ~client ~print_hlo ~replicas builder expr ~bounds)
       in
       (* A valid initial carry says nothing about indices produced by later steps. Reduce
          validity across replicas once, after the last iteration. *)
@@ -1515,6 +1545,79 @@ let scan (type a) (module State : Treeable.S with type t = a) =
 ;;
 
 let foo x = Value.O.(x * (x + Value.of_float 3.))
+
+let%expect_test "loss kernel diagnostics during HLO construction" =
+  (* Building a CUDA computation does not require compiling it on a device. *)
+  let show ~print_hlo ~width ~capability ~grouped =
+    let target = cuda_target ~print_hlo ~capability in
+    let builder = Openxla.Builder.create "diagnostic" in
+    let shape : Shape.t = { dims = [: 2; 3; width :]; type_ = T Bfloat16 } in
+    let logits = parameter builder ~index:0 ~name:"logits" shape in
+    let expr =
+      build_expr
+        (module Value)
+        (module Value.With_gradient)
+        ~in_tree_def:(Value_tree.Def.leaf_of_shape shape)
+        ~f:(fun x ->
+          grad_and_value' ~x ~f:(fun x ->
+            let indices =
+              Value.indices [: 1; 2; 3; 4; 5; 6 :] |> Value.reshape ~dims:[: 2; 3; 1 :]
+            in
+            let log_p =
+              if grouped
+              then (
+                let capped = Value.For_backend.soft_cap x ~limit:15. ~part:`Value in
+                let x = Value.cast capped Float32 in
+                let offsets =
+                  Value.broadcast (Value.scalar_like x 1.) ~dims:[: 2; 1; width :]
+                in
+                Value.add x (Value.broadcast offsets ~dims:shape.dims)
+                |> Value.log_softmax ~dim:(-1))
+              else Value.For_backend.online_log_softmax x
+            in
+            Value.take_along_axis log_p ~dim:(-1) ~indices |> Value.sum))
+      |> Expr.inline_consts ~f:Option.some
+    in
+    xla_subcomp
+      ~target
+      ~replicas:1
+      ~aliases:[]
+      expr
+      [ logits ]
+      ~const_ops:Expr.Var.Map.empty
+      ~builder
+      ~bounds:Expr.Var.Map.empty
+    |> ignore
+  in
+  let unavailable = lazy (failwith "unexpected query") in
+  show ~grouped:false ~print_hlo:false ~width:4097 ~capability:unavailable;
+  [%expect {| |}];
+  let sm89 = lazy (Some { Openxla.Client.Cuda_capability.major = 8; minor = 9 }) in
+  show ~grouped:false ~print_hlo:true ~width:4097 ~capability:sm89;
+  [%expect
+    {|
+    (Fox_jit.lower (kernel sparse_loss) (capability (((major 8) (minor 9))))
+     (decision
+      (selected (rows 6) (width 4097) (block 4096) (labels 1) (offsets ())
+       (cap ()) (reuse_logits false))))
+    |}];
+  show ~grouped:true ~print_hlo:true ~width:6144 ~capability:(lazy None);
+  [%expect
+    {|
+    (Fox_jit.lower (kernel sparse_loss) (capability ())
+     (decision
+      (selected (rows 6) (width 6144) (block 4096) (labels 1)
+       (offsets ((Grouped (rows_per_group 3)))) (cap (15)) (reuse_logits false))))
+    |}];
+  show ~grouped:false ~print_hlo:true ~width:65537 ~capability:(lazy None);
+  [%expect
+    {|
+    (Fox_jit.lower (kernel sparse_loss) (capability ())
+     (decision (separate (reason (Unsupported_class_axis (2 3 65537))))))
+    (Fox_jit.lower (kernel online_log_softmax) (capability ())
+     (decision (selected (rows 6) (width 65537))))
+    |}]
+;;
 
 let%expect_test "jit'" =
   (* Suppresses noisy XLA log message *)

@@ -20,6 +20,7 @@ type t =
 type offset_layout =
   | Shared
   | Grouped of { rows_per_group : int }
+[@@deriving sexp_of]
 
 (* The CUDA grid flattens all axes except the vocabulary. A grouped table repeats each
    vector of offsets over a contiguous run of rows. Other broadcasts use ordinary XLA
@@ -228,6 +229,18 @@ let adjusted_normalizer ~(get : Var.t -> Value.t Expr.Atom.t Op.t option) normal
   Some (~normalizer, ~logits, ~offsets:(Some offsets), ~extra)
 ;;
 
+type skip =
+  | No_normalizer
+  | Unsupported_class_axis of int iarray
+  | No_supported_gather
+  | No_matching_pullback
+  | No_matching_capped_pullback
+  | Checkpoint_replay
+  | Invalid_shapes
+  | Shared_intermediate
+  | Input_depends_on_output
+[@@deriving sexp_of]
+
 (* Sparse online cross entropy selects a few log probabilities per row. Transposing
    [take_along_axis (online_log_softmax x)] gives
 
@@ -244,7 +257,7 @@ let find (expr : Value.t Expr.t) =
     lazy (List.map equations ~f:(fun { var; op } -> var, op) |> Var.Map.of_alist_exn)
   in
   let get var = Map.find (Lazy.force definitions) var in
-  let%bind ~normalizer, ~logits, ~offsets, ~extra =
+  let%bind.Result ~normalizer, ~logits, ~offsets, ~extra =
     List.find_map equations ~f:(fun { var; op } ->
       match op with
       | Online_log_softmax logits ->
@@ -252,14 +265,17 @@ let find (expr : Value.t Expr.t) =
       | Take_along_axis { value = Var normalizer; indices = _; dim = _ } ->
         adjusted_normalizer ~get normalizer
       | _ -> None)
+    |> Result.of_option ~error:No_normalizer
   in
   let dims = Var.dims normalizer in
   let axis = Iarray.length dims - 1 in
-  let%bind () =
-    Option.some_if (axis >= 0 && Int.between dims.:(axis) ~low:1 ~high:65_536) ()
+  let%bind.Result () =
+    Result.ok_if_true
+      (axis >= 0 && Int.between dims.:(axis) ~low:1 ~high:65_536)
+      ~error:(Unsupported_class_axis dims)
   in
   let width = dims.:(axis) in
-  let%bind ~selected, ~indices, ~labels =
+  let%bind.Result ~selected, ~indices, ~labels =
     List.find_map equations ~f:(fun { var; op } ->
       match op with
       | Take_along_axis { value = Var value; dim; indices }
@@ -272,6 +288,7 @@ let find (expr : Value.t Expr.t) =
            && Iarray.equal Int.equal shape (Iarray.set dims axis labels))
           (~selected:var, ~indices, ~labels)
       | _ -> None)
+    |> Result.of_option ~error:No_supported_gather
   in
   let correction ~scatter ~exponent ~factor =
     match get exponent, get factor with
@@ -338,30 +355,30 @@ let find (expr : Value.t Expr.t) =
            | _ -> None)
        | _ -> None)
   in
+  (* Multiple targets or adjusted classes need the bounded kernel. *)
+  let needs_cap = labels > 1 || Option.is_some offsets in
   List.find_map equations ~f:(fun { var = gradient; op } ->
     match op with
     | Cast (Var value, T Bfloat16) ->
       let%bind update, internal = match_add value in
       let internal = Set.union internal extra in
-      let%bind logits, cap, gradient, internal =
+      let%map logits, cap, gradient, internal =
         match cap_and_slope ~gradient ~internal with
         | Some _ as result -> result
-        | None ->
-          Option.some_if (Option.is_none offsets) (logits, None, gradient, internal)
+        | None -> Option.some_if (not needs_cap) (logits, None, gradient, internal)
       in
-      (* The unbounded kernel handles one target. The bounded kernel can also accumulate a
-         short list without a second scan of the vocabulary. *)
-      let%map () = Option.some_if (labels = 1 || Option.is_some cap) () in
       let reuse_logits =
         private_projection expr ~get ~capped:(Option.is_some cap) ~update logits
       in
       ( { logits; offsets; indices; update; selected; gradient; reuse_logits; cap }
       , internal )
     | _ -> None)
+  |> Result.of_option
+       ~error:(if needs_cap then No_matching_capped_pullback else No_matching_pullback)
 ;;
 
 let plan (expr : Value.t Expr.t) =
-  let open Option.Let_syntax in
+  let open Result.Let_syntax in
   let%bind ( ({ selected
               ; gradient
               ; logits
@@ -387,17 +404,19 @@ let plan (expr : Value.t Expr.t) =
   let replaced (eq : Value.t Expr.Eq.t) =
     Set.mem internal eq.var || Var.equal eq.var selected || Var.equal eq.var gradient
   in
-  let%bind () = Option.some_if (not (List.exists suffix ~f:replaced)) () in
+  let%bind () =
+    Result.ok_if_true (not (List.exists suffix ~f:replaced)) ~error:Checkpoint_replay
+  in
   let removed, other = List.partition_tf prefix ~f:replaced in
   (* The ordinary lowering infers each result shape. Check the equations we would bypass
      here too, including the broadcast and the dimensions of the update. *)
   let%bind () =
-    Option.some_if
+    Result.ok_if_true
       (List.for_all removed ~f:(fun { var; op } ->
          match Op.infer_shape (Op.map op ~f:Expr.Atom.shape) with
          | Ok shape -> Fox_core.Shape.equal shape (Var.shape var)
          | Error _ -> false))
-      ()
+      ~error:Invalid_shapes
   in
   (* Keep the ordinary graph if any other output needs an intermediate result. *)
   let hidden (atom : Value.t Expr.Atom.t) =
@@ -408,13 +427,13 @@ let plan (expr : Value.t Expr.t) =
   let needs_hidden (eq : Value.t Expr.Eq.t) = List.exists (Op.to_list eq.op) ~f:hidden in
   let arguments = [ logits; update; indices ] @ Option.to_list offsets in
   let%bind () =
-    Option.some_if
+    Result.ok_if_true
       (not
          (List.exists arguments ~f:hidden
           || Nonempty_list.exists expr.return_vals ~f:hidden
           || List.exists other ~f:needs_hidden
           || List.exists suffix ~f:needs_hidden))
-      ()
+      ~error:Shared_intermediate
   in
   (* Delay all consumers of the two outputs until the incoming cotangent is available. For
      a nonlinear loss that cotangent can itself depend on the selected log probability. In
@@ -440,7 +459,11 @@ let plan (expr : Value.t Expr.t) =
         if collective then delayed_collective := true);
       wait)
   in
-  let%map () = Option.some_if (not (List.exists arguments ~f:delayed)) () in
+  let%map () =
+    Result.ok_if_true
+      (not (List.exists arguments ~f:delayed))
+      ~error:Input_depends_on_output
+  in
   let after = if List.is_empty suffix then after else after @ suffix in
   ~before, ~call, ~after
 ;;
@@ -501,7 +524,10 @@ let adjusted_kernel layout ir =
        ~with_:(if adjusted then "%adjusted_y" else "%y")
 ;;
 
+let kernel = "sparse_loss"
+
 let lower
+  ?report
   { logits; offsets; indices; update; selected; gradient; reuse_logits; cap }
   ~read
   env
@@ -576,7 +602,7 @@ let lower
   match
     X.unsafe_triton_call
       ~aliases
-      ~name:"sparse_loss"
+      ~name:kernel
       ~ir
       ~grid:(~x:rows, ~y:1, ~z:1)
       ~num_warps:(Int.max 1 (block / 512))
@@ -585,6 +611,18 @@ let lower
       inputs
   with
   | [: y; dx :] ->
+    Option.iter report ~f:(fun f ->
+      f
+        ~kernel
+        [%message
+          "selected"
+            (rows : int)
+            (width : int)
+            (block : int)
+            ~labels:(Iarray.last_exn (Var.dims selected) : int)
+            ~offsets:(layout : offset_layout option)
+            (cap : float option)
+            (reuse_logits : bool)]);
     Map.add_exn env ~key:selected ~data:(y, Var.shape selected)
     |> Map.add_exn ~key:gradient ~data:(dx, Var.shape gradient)
   | _ -> assert false
@@ -594,11 +632,15 @@ module Env = struct
   type t = (Openxla.Op.t * Fox_core.Shape.t) Expr.Var.Map.t
 end
 
-let fold ~cuda (expr : Value.t Expr.t) ~init ~read ~f =
-  match if cuda then plan expr else None with
-  | None -> List.fold expr.equations ~init ~f
-  | Some (~before, ~call, ~after) ->
-    let env = List.fold before ~init ~f |> lower call ~read in
+let fold ?report ~cuda (expr : Value.t Expr.t) ~init ~read ~f =
+  match if cuda then plan expr else Error No_normalizer with
+  | Error No_normalizer -> List.fold expr.equations ~init ~f
+  | Error reason ->
+    Option.iter report ~f:(fun report ->
+      report ~kernel [%message "separate" (reason : skip)]);
+    List.fold expr.equations ~init ~f
+  | Ok (~before, ~call, ~after) ->
+    let env = List.fold before ~init ~f |> lower ?report call ~read in
     List.fold after ~init:env ~f
 ;;
 
@@ -658,8 +700,8 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
           ~value, ~gradient)
     in
     match plan expr with
-    | None -> print_endline "separate"
-    | Some
+    | Error reason -> print_s [%message "separate" (reason : skip)]
+    | Ok
         ( ~before:_
         , ~call:{ selected
                 ; gradient
@@ -687,9 +729,9 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
     (fused (selected (2 3)) (gradient (2 6144)) (reuse_logits true))
     |}];
   show ~adjust:true `Projection ~classes:8 ~labels:1 ~f:scaled;
-  [%expect {| separate |}];
+  [%expect {| (separate (reason No_matching_capped_pullback)) |}];
   show ~adjust:true ~limit:21. `Projection ~classes:8 ~labels:1 ~f:scaled;
-  [%expect {| separate |}];
+  [%expect {| (separate (reason No_matching_capped_pullback)) |}];
   show ~limit:15. `Projection ~classes:50_304 ~labels:1 ~f:scaled;
   [%expect
     {|
@@ -735,11 +777,11 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
   show `Checkpoint ~classes:50_304 ~labels:1 ~f:scaled;
   [%expect {| (fused (selected (2 1)) (gradient (2 50304)) (reuse_logits false)) |}];
   show `Checkpoint_loss ~classes:50_304 ~labels:1 ~f:scaled;
-  [%expect {| separate |}];
+  [%expect {| (separate (reason No_matching_pullback)) |}];
   show `Input ~classes:50_304 ~labels:1 ~f:(fun x -> Value.mul x x);
-  [%expect {| separate |}];
+  [%expect {| (separate (reason Input_depends_on_output)) |}];
   show `Input ~classes:50_304 ~labels:2 ~f:scaled;
-  [%expect {| separate |}];
+  [%expect {| (separate (reason No_matching_capped_pullback)) |}];
   show ~limit:15. `Projection ~classes:50_304 ~labels:3 ~f:scaled;
   [%expect
     {|
@@ -753,9 +795,9 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
     (fused (selected (2 2)) (gradient (2 1)) (reuse_logits false))
     |}];
   show ~limit:15. `Input ~classes:50_304 ~labels:5 ~f:scaled;
-  [%expect {| separate |}];
+  [%expect {| (separate (reason No_supported_gather)) |}];
   show `Input ~classes:65_537 ~labels:1 ~f:scaled;
-  [%expect {| separate |}]
+  [%expect {| (separate (reason (Unsupported_class_axis (2 65537)))) |}]
 ;;
 
 let%expect_test "a classifier can share one vector of offsets per group" =
@@ -779,8 +821,8 @@ let%expect_test "a classifier can share one vector of offsets per group" =
         grad_and_value' ~x ~f:loss)
     in
     match plan expr with
-    | None -> print_endline "separate"
-    | Some (~before:_, ~call, ~after:_) ->
+    | Error _ -> print_endline "separate"
+    | Ok (~before:_, ~call, ~after:_) ->
       let offsets = (Expr.Atom.shape (Option.value_exn call.offsets)).dims in
       print_s [%message "fused" (offsets : int iarray)]
   in
@@ -836,8 +878,8 @@ let%expect_test "classifier columns used to construct the incoming cotangent" =
         ~value, ~gradient)
     in
     match plan expr with
-    | None -> print_endline "separate"
-    | Some (~before:_, ~call, ~after:_) ->
+    | Error _ -> print_endline "separate"
+    | Ok (~before:_, ~call, ~after:_) ->
       print_s [%message "fused" ~reuse_logits:(call.reuse_logits : bool)]
   in
   show `Private;
@@ -882,7 +924,7 @@ let%expect_test "fusing the loss preserves the order of replica collectives" =
       | Pmean _ -> Some "pmean"
       | _ -> None)
   in
-  let ~before, ~call:_, ~after = Option.value_exn (plan expr) in
+  let ~before, ~call:_, ~after = plan expr |> Result.ok |> Option.value_exn in
   print_s [%sexp (collectives (before @ after) : string list)];
   [%expect {| (psum pmean) |}]
 ;;
@@ -908,7 +950,7 @@ let%expect_test "a captured label tensor can be embedded before the sparse rewri
       grad_and_value' ~x ~f:loss)
     |> Expr.inline_consts ~f:Option.some
   in
-  let show expr = print_s [%message "" ~fused:(Option.is_some (plan expr) : bool)] in
+  let show expr = print_s [%message "" ~fused:(Result.is_ok (plan expr) : bool)] in
   show expr;
   [%expect {| (fused true) |}];
   (* A different tensor in the scatter does not establish that its labels match the

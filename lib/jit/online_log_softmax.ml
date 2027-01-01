@@ -3,7 +3,7 @@ open! Ox_kernel
 module X = Openxla.Op
 module Shape = Openxla.Shape
 
-let lower input =
+let lower ?report input =
   (* Both consumers must see the same rounded logits. Otherwise XLA can remove a Float32
      -> Bfloat16 -> Float32 cast on the subtraction path while the row statistics kernel
      still receives Bfloat16. A one-class loss can go negative. *)
@@ -19,9 +19,10 @@ let lower input =
       ~pattern:"$WIDTH"
       ~with_:(Int.to_string width)
   in
+  let kernel = "online_log_softmax" in
   match
     X.unsafe_triton_call
-      ~name:"online_log_softmax"
+      ~name:kernel
       ~ir
       ~grid:(~x:rows, ~y:1, ~z:1)
       ~num_warps:4
@@ -30,6 +31,8 @@ let lower input =
       [: input :]
   with
   | [: peak; log_total :] ->
+    Option.iter report ~f:(fun f ->
+      f ~kernel [%message "selected" (rows : int) (width : int)]);
     (* Leave this elementwise work in XLA. Its sparse gather and pullback can fuse these
        subtractions without writing the dense Float32 log probabilities. *)
     let axes = Iarray.init (Iarray.length dims - 1) ~f:Fn.id in

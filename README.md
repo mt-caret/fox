@@ -102,6 +102,23 @@ Pass changing weights, learning rates and random keys as inputs.
 If your function needs to read a reference on every call, use
 `~retrace:true`. Fox can still reuse compiled code for equivalent traces.
 
+### Inspecting the CUDA classifier loss
+
+Pass `~print_hlo:true` to see the HLO on stdout. For CUDA, Fox also writes
+loss kernel decisions to stderr when lowering a recognized normalizer.
+Each decision includes the kernel name and the common CUDA capability
+(`()` if unknown or mixed). It applies to the trace and its compiled uses.
+
+A selected `sparse_loss` combines target selection with the pullback.
+The diagnostic reports the rows, classes per row, block size, number of
+targets per row, class offset layout, cap and whether the gradient may
+reuse the logits buffer. A `separate` decision gives the first failed
+condition. For example, above 65,536 classes the sparse rewrite declines
+and an explicit `online_log_softmax` still computes the row statistics.
+The ordinary sparse gather must select one to four classes on the last
+axis. Multiple targets or class offsets require a matching capped pullback.
+Graphs without a recognized normalizer emit no loss diagnostics.
+
 ### Compiled loops and branches
 
 `Fox.scan` compiles a `let%fox` step into a single XLA loop over the leading

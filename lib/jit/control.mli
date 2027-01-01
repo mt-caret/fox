@@ -20,6 +20,7 @@ module Make (_ : sig
 
     val lower
       :  ?client:Openxla.Client.t
+      -> print_hlo:bool
       -> Openxla.Builder.t
       -> Value.t Expr.t
       -> bounds:int Expr.Var.Map.t
