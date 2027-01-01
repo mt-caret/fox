@@ -197,6 +197,24 @@ let%expect_test "multi-GPU workers preserve the requested order and own equal gr
     |}]
 ;;
 
+let%expect_test "a worker must use local GPU ordinals before contacting its peers" =
+  launch {|--devices 1 -- env OPENXLA_LIBRARY=/missing ./distributed_worker.exe 3|};
+  [%expect
+    {|
+    Openxla: list all launcher GPUs in local order starting at 0
+    openxla-run: process 0 exited with status 2
+    (status 2)
+    |}];
+  launch
+    {|--devices 1,0 --devices-per-process 2 -- env OPENXLA_LIBRARY=/missing ./distributed_worker.exe 0 2|};
+  [%expect
+    {|
+    Openxla: list all launcher GPUs in local order starting at 0
+    openxla-run: process 0 exited with status 2
+    (status 2)
+    |}]
+;;
+
 let%expect_test "an occupied coordinator port prevents all workers from starting" =
   let socket = Process.socket PF_INET SOCK_STREAM 0 in
   Exn.protect
