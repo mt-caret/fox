@@ -27,7 +27,16 @@ type mode =
   | Replicated
   | Retain
   | Replay
+  | Scan
 [@@deriving sexp_of]
+
+(* Keep one leaf per unrolled matrix. Scanning puts the local shards in one leaf with a
+   leading layer dimension. The optimizer sees the same layout as the model. *)
+let prepare mode weights =
+  match mode with
+  | Replicated | Retain | Replay -> weights
+  | Scan -> [: Fox.stack_host (module Value) weights :]
+;;
 
 let weights_spec = Fox.Spec.tree (module Weights)
 let state_spec = Fox.Spec.tree (module State)
@@ -37,18 +46,18 @@ let leaves state = State.tree_of_t state |> Value_tree.flatten
 let%fox block
   ~(layout : (Sharding.t[@static]))
   ~(replay_in_remat : (bool[@static]))
-  ~(weight : (Value.t[@shape [ rows; width ]]))
-  (x : (Value.t[@shape [ batch; width ]]))
-  : (Value.t[@shape [ batch; width ]])
+  ~(carry : (Value.t[@shape [ batch; width ]]))
+  ~(input : (Value.t[@shape [ rows; width ]]))
+  : carry:(Value.t[@shape [ batch; width ]]) * output:unit
   =
-  let weight = (Fox_nn.gather_shards ~layout ~replay_in_remat () [@fox]) weight in
-  Value.tanh (Value.matmul x weight)
+  let weight = (Fox_nn.gather_shards ~layout ~replay_in_remat () [@fox]) input in
+  ~carry:(Value.tanh (Value.matmul carry weight)), ~output:()
 ;;
 
 let%fox step
   ~(matrix : (Sharding.t[@static]))
   ~(params : (Layout.t[@static]))
-  ~(replay_in_remat : (bool[@static]))
+  ~(mode : (mode[@static]))
   ~(state : (State.t[@fox.spec state_spec]))
   ~(examples : (Value.t[@shape [ 1; 1; batch; width ]]))
   ~(corrections : first_moment:(Value.t[@shape []]) * second_moment:(Value.t[@shape []]))
@@ -56,10 +65,25 @@ let%fox step
   =
   let dims = Iarray.subo (Value.dims examples) ~pos:2 in
   let x = Value.reshape examples ~dims in
+  let replay_in_remat =
+    match mode with
+    | Replicated | Retain -> false
+    | Replay | Scan -> true
+  in
   let layer = Fox.remat (block ~layout:matrix ~replay_in_remat) in
   let%fox loss (weights : (Weights.t[@fox.spec weights_spec])) : (Value.t[@shape []]) =
-    let apply = layer [@fox] in
-    let y = Iarray.fold weights ~init:x ~f:(fun x weight -> apply ~weight x) in
+    let y =
+      match mode, weights with
+      | Scan, [: stack :] ->
+        let ~carry, ~outputs:() = Fox.Control.scan layer ~init:x stack in
+        carry
+      | Scan, _ -> invalid_arg "Expected a single stack of parameter shards"
+      | (Replicated | Retain | Replay), _ ->
+        let apply = layer [@fox] in
+        Iarray.fold weights ~init:x ~f:(fun carry input ->
+          let ~carry, ~output:() = apply ~carry ~input in
+          carry)
+    in
     let error = Value.sub y x in
     Value.mean (Value.mul error error)
   in
@@ -75,7 +99,7 @@ let%fox step
     state
 ;;
 
-let initial matrix ~layers ~replica =
+let initial matrix ~mode ~layers ~replica =
   let dims = (Sharding.local_shape matrix).dims in
   let { Sharding.offsets; lengths } = Sharding.slice matrix ~replica in
   let weight salt =
@@ -88,7 +112,7 @@ let initial matrix ~layers ~replica =
         Float32.of_float (Float.sin phase /. Float.sqrt (Float.of_int dims.:(1)))))
     |> Value.of_tensor
   in
-  Adam.init (Iarray.init layers ~f:(fun i -> weight (i + 1)))
+  Iarray.init layers ~f:(fun i -> weight (i + 1)) |> prepare mode |> Adam.init
 ;;
 
 let batch ~replica ~batch_size ~width =
@@ -99,11 +123,10 @@ let batch ~replica ~batch_size ~width =
 ;;
 
 let train ~client ~mesh ~width ~layers ~batch_size ~steps mode ~after =
-  let fsdp, replay_in_remat =
+  let fsdp =
     match mode with
-    | Replicated -> None, false
-    | Retain -> Some "fsdp", false
-    | Replay -> Some "fsdp", true
+    | Replicated -> None
+    | Retain | Replay | Scan -> Some "fsdp"
   in
   let replicas = Mesh.replicas mesh in
   let size axis = Mesh.Axis.size (Mesh.axis mesh ~name:axis) in
@@ -116,7 +139,18 @@ let train ~client ~mesh ~width ~layers ~batch_size ~steps mode ~after =
       ~axes:[: fsdp; None :]
   in
   let params =
-    List.init layers ~f:(fun i -> Int.to_string i, Layout.leaf matrix) |> Layout.node
+    match mode with
+    | Replicated | Retain | Replay ->
+      List.init layers ~f:(fun i -> Int.to_string i, Layout.leaf matrix) |> Layout.node
+    | Scan ->
+      let stack =
+        Sharding.create
+          mesh
+          ~padding:`Zero
+          ~global:(shape [: layers; width; width :])
+          ~axes:[: None; fsdp; None :]
+      in
+      Layout.node [ "0", Layout.leaf stack ]
   in
   let state =
     Layout.node [ "params", params; "first_moment", params; "second_moment", params ]
@@ -140,7 +174,7 @@ let train ~client ~mesh ~width ~layers ~batch_size ~steps mode ~after =
       ~output:state
       ~donate:(fun (~state, ~examples:_, ~corrections:_) -> leaves state)
       ~transfers
-      (step ~matrix ~params ~replay_in_remat)
+      (step ~matrix ~params ~mode)
   in
   let rank = Client.process_index client in
   let local = Client.local_device_count client in
@@ -149,7 +183,7 @@ let train ~client ~mesh ~width ~layers ~batch_size ~steps mode ~after =
     Iarray.init local ~f:(fun i -> batch ~replica:(first + i) ~batch_size ~width)
   in
   let states =
-    ref (Fox_jit.device_put_sharded (module State) ~client (initial matrix ~layers))
+    ref (Fox_jit.device_put_sharded (module State) ~client (initial matrix ~mode ~layers))
   in
   Exn.protect
     ~finally:(fun () ->
@@ -219,10 +253,16 @@ let run ~cuda ~distributed ~fsdp_size ~width ~layers ~batch_size ~steps ~only =
       | Some mode -> train mode ~after:(fun ~layout:_ _ -> ())
       | None ->
         let ~layout:_, ~host = train Replicated ~after:download in
-        let reference = host.:(0) in
+        let ~params, ~first_moment, ~second_moment = State.t_of_tree host.:(0) in
         let first = Client.process_index client * Client.local_device_count client in
-        List.iter [ Retain; Replay ] ~f:(fun mode ->
+        List.iter [ Retain; Replay; Scan ] ~f:(fun mode ->
           let ~layout, ~host = train mode ~after:download in
+          let reference =
+            State.tree_of_t
+              ( ~params:(prepare mode params)
+              , ~first_moment:(prepare mode first_moment)
+              , ~second_moment:(prepare mode second_moment) )
+          in
           Iarray.iteri host ~f:(fun device actual ->
             let replica = first + device in
             let expected = Layout.partition layout ~replica reference in
@@ -241,7 +281,7 @@ let run ~cuda ~distributed ~fsdp_size ~width ~layers ~batch_size ~steps ~only =
                         (mode : mode)
                         (replica : int)])));
         if Client.process_index client = 0
-        then print_endline "Both sharded updates match replicated AdamW")
+        then print_endline "All sharded updates match replicated AdamW")
 ;;
 
 let () =
@@ -250,7 +290,8 @@ let () =
       | "replicated" -> Replicated
       | "retain" -> Retain
       | "replay" -> Replay
-      | _ -> invalid_arg "Expected replicated, retain or replay")
+      | "scan" -> Scan
+      | _ -> invalid_arg "Expected replicated, retain, replay or scan")
   in
   Command.basic
     ~summary:"Compare retained and replayed parameter gathers"
@@ -259,12 +300,15 @@ let () =
      and fsdp_size =
        flag "-fsdp-size" (optional_with_default 2 int) ~doc:"N Ranks per parameter group"
      and width = flag "-width" (optional_with_default 9 int) ~doc:"N Matrix width"
-     and layers = flag "-layers" (optional_with_default 2 int) ~doc:"N Unrolled blocks"
+     and layers = flag "-layers" (optional_with_default 2 int) ~doc:"N Blocks"
      and batch_size =
        flag "-batch" (optional_with_default 4 int) ~doc:"N Examples per replica"
      and steps = flag "-steps" (optional_with_default 3 int) ~doc:"N AdamW updates"
      and only =
-       flag "-only" (optional mode) ~doc:"MODE Profile replicated, retain or replay alone"
+       flag
+         "-only"
+         (optional mode)
+         ~doc:"MODE Profile replicated, retain, replay or scan alone"
      in
      fun () -> run ~cuda ~distributed ~fsdp_size ~width ~layers ~batch_size ~steps ~only)
   |> Command_unix.run

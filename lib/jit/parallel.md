@@ -242,6 +242,13 @@ Branching on process-local state while staging can leave workers waiting
 for different collectives. The [two-axis replay test](../../test/training/test_gather_shards.ml)
 shows both schedules and their gradients.
 
+In a `Fox.Control.scan`, pass the local parameter stack as the scanned input
+and put `Fox.remat` on the step. Keep the layer axis local and specify the
+layout of one matrix when gathering it. The [two-layer test](../../test/training/test_scanned_shards.ml)
+checks that the replay barrier waits for both the carry and the auxiliary
+loss cotangents. The step count is static. Put collectives outside
+`Fox.Control.cond` branches so ranks cannot choose different rendezvous.
+
 ## Clipping mixed gradients
 
 If every replica contributes an equal-sized batch and all split parameters

@@ -92,6 +92,15 @@ before global clipping. AdamW updates the local state and donates it to the
 next call. The example compares two policies for the gathered matrix, holding
 it for backward or permitting a second gather during replay.
 
+The `scan` mode changes how the replay policy runs. It stacks the local
+weights and both moment trees on the host, with shapes
+`[layers, local_rows, width]`. One `Fox.Control.scan` step receives
+`[local_rows, width]` and the current activation. Checkpointing that step
+lets the reverse loop read its shard from the original stack, gather
+a matrix again and reduce-scatter its gradient before writing to the
+local gradient stack. Only the outer update donates the three stacks.
+Every worker must use the same depth and sequence of collectives.
+
 ### Inspect the memory schedule
 
 Run one mode per process with `-only` to skip the final host comparison.
@@ -101,7 +110,7 @@ for two mesh shapes on four virtual CPU devices.
 ```bash
 out=$(mktemp -d)
 for size in 2 4; do
-  for mode in replicated retain replay; do
+  for mode in replicated retain replay scan; do
     dir="$out/$size-$mode"
     XLA_FLAGS="--xla_dump_to=$dir --xla_dump_hlo_as_text" opam exec -- \
       "$fsdp" -only "$mode" -fsdp-size "$size" -layers 8 -width 512 -batch 8 -steps 2
@@ -122,12 +131,14 @@ devices can schedule the same graph differently.
 | 2 | replicated | 43,008,016 | 50,610,781 |
 | 2 | retain | 21,135,417 | 25,313,789 |
 | 2 | replay | 21,512,208 | 25,313,789 |
+| 2 | scan | 25,182,224 | 26,231,145 |
 | 4 | replicated | 43,008,016 | 50,610,685 |
 | 4 | retain | 14,843,925 | 15,073,569 |
 | 4 | replay | 10,551,725 | 11,371,489 |
+| 4 | scan | 12,599,312 | 13,123,849 |
 
-All 24 parameter and moment outputs share allocations with their donated
-inputs. In four-way replay, the first full matrix gradient lives from
+In the unrolled modes all 24 parameter and moment outputs share allocations
+with their donated inputs. In four-way replay, the first full matrix gradient lives from
 schedule positions 81 to 83. Its reduce-scatter finishes with that input
 before the next matrix gradient appears at 95. Each of the eight full
 gradients is reduced separately. The program gathers the weights eight
@@ -138,6 +149,14 @@ occurs during optimization when several arrays of local shards remain live.
 Saving gathered weights earlier does not reduce the space reserved by XLA.
 Inspect both the schedule and communication cost on the intended system
 before enabling replay.
+
+Scanning produces two `while` loops. Each body has one matrix all-gather,
+and the reverse body also has one reduce-scatter. In the four-way run,
+both loops carry `[8,128,512]` local shards and `[8,8,512]` activation
+history. Neither carries `[8,512,512]` full weights or full gradients.
+All three optimizer outputs reuse their input allocations. Scanning still
+raises the peak here. At the optimizer step several complete stacks of
+local shards overlap. Choose it to bound the traced graph as depth grows.
 
 ## Processes and replicas
 
