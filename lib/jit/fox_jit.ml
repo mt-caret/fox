@@ -144,7 +144,7 @@ let gather_index_bounds ~replicas (expr : Value.t Expr.t) =
 ;;
 
 (* Only unconditional checks in this expression can be discharged on the host. Nested
-   regions return one combined validity bit for the path they executed. *)
+   regions return validity only for the path they executed. *)
 module Bounds = struct
   type t =
     { here : int Expr.Var.Map.t
@@ -768,38 +768,26 @@ let rec lower
     |> List.unzip
   in
   let valid =
-    List.reduce
-      (Option.to_list (indices_valid ~builder ~env bounds.here) @ !checks)
-      ~f:Openxla.Op.bit_and
+    let indices =
+      Option.map (indices_valid ~builder ~env bounds.here) ~f:Device_check.indices
+    in
+    Device_check.all builder (Option.to_list indices @ !checks)
   in
   ops, shapes, valid
-;;
-
-(* Every process must either continue or raise. Checking just the local flag would leave a
-   peer blocked in the next collective after a bad index on this rank. *)
-let all_valid builder ~replicas valid =
-  if replicas = 1
-  then valid
-  else
-    let module X = Openxla.Op in
-    let zero = X.scalar_s64 builder #0L in
-    let error = X.select ~mask:valid ~on_true:zero ~on_false:(X.scalar_s64 builder #1L) in
-    X.eq (X.all_reduce_sum error) zero
 ;;
 
 let xla_subcomp ~cuda ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds =
   let ops, shapes, valid =
     lower ~cuda ~replicas expr arguments ~const_ops ~builder ~bounds
   in
-  let ops, shapes =
-    match valid with
-    | None -> ops, shapes
-    | Some valid ->
-      ( ops @ [ all_valid builder ~replicas valid ]
-      , shapes @ [ { Shape.dims = [::]; type_ = T Bool } ] )
+  let ~outputs, ~out_shapes, ~check =
+    Device_check.finish builder ~replicas ~outputs:ops ~shapes valid
   in
   let aliases = Iarray.Local.of_list aliases in
-  Openxla.Computation.tuple_iarray ~aliases (Iarray.Local.of_list ops), shapes
+  let computation =
+    Openxla.Computation.tuple_iarray ~aliases (Iarray.Local.of_list outputs)
+  in
+  ~computation, ~out_shapes, ~check
 ;;
 
 let donation_aliases expr = infer_aliases ~donate_captures:true expr
@@ -877,7 +865,7 @@ let build_computation
     |> Expr.Var.Map.of_alist_exn
   in
   let aliases = aliases_with_donors ~donate_captures expr donors in
-  let computation, out_shapes =
+  let ~computation, ~out_shapes, ~check =
     xla_subcomp
       ~cuda:(is_cuda client)
       ~replicas
@@ -890,20 +878,14 @@ let build_computation
   in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
-  ~computation, ~out_shapes
+  ~computation, ~out_shapes, ~check
 ;;
 
 let compile ?client ?print_hlo ?donate_captures ?dispatch ~donors ~bounds expr =
-  let ~computation, ~out_shapes =
+  let ~computation, ~out_shapes, ~check =
     build_computation ?client ?print_hlo ?donate_captures ~replicas:1 ~donors ~bounds expr
   in
-  Runtime.compile
-    ?client
-    ?dispatch
-    ~out_shapes
-    ~checked:(not (Bounds.is_empty bounds))
-    ~donors
-    computation
+  Runtime.compile ?client ?dispatch ~out_shapes ~check ~donors computation
 ;;
 
 (* A slice or reshape introduces no new indices. Group checks by their source so a proof
@@ -1137,9 +1119,9 @@ let specialize
       in
       expr, !remaining)
   in
-  (* Every checked call reads one scalar. Share one fallback across all combinations of
-     input proofs. Only fixed captures can permanently discharge a check, since retracing
-     can supply different captures to the same executable. *)
+  (* Share one executable with device index checks across all combinations of input
+     proofs. Only fixed captures can permanently discharge a check, since retracing can
+     supply different captures to the same executable. *)
   let fallback_bounds =
     if retrace then bounds else { bounds with here = after_captures }
   in
@@ -1337,7 +1319,7 @@ let pmap
       ({ donor_positions = donors; device_index_checks = checked } : Cache_key.t)
       =
       let bounds = if checked then bounds else Bounds.empty in
-      let ~computation, ~out_shapes =
+      let ~computation, ~out_shapes, ~check =
         build_computation
           ~client
           ?print_hlo
@@ -1347,13 +1329,7 @@ let pmap
           ~bounds
           expr
       in
-      Runtime.compile_replicated
-        ~client
-        ~dispatch
-        ~out_shapes
-        ~checked
-        ~donors
-        computation
+      Runtime.compile_replicated ~client ~dispatch ~out_shapes ~check ~donors computation
     in
     fun ~donors inputs ->
       let inputs, device_index_checks = prepare inputs in
@@ -1538,11 +1514,8 @@ let pmap_scan
       in
       (* A valid initial carry says nothing about indices produced by later steps. Reduce
          validity across replicas once, after the last iteration. *)
-      let valid = Option.map valid ~f:(all_valid main ~replicas) in
-      let checked = Option.is_some valid in
-      let out_shapes =
-        Def.flatten def
-        @ if checked then [ { Shape.dims = [::]; type_ = T Bool } ] else []
+      let ~outputs, ~out_shapes, ~check =
+        Device_check.finish main ~replicas ~outputs:values ~shapes:(Def.flatten def) valid
       in
       let aliases =
         List.map donors ~f:(fun parameter ->
@@ -1552,19 +1525,11 @@ let pmap_scan
         |> Iarray.of_list
       in
       let computation =
-        Openxla.Computation.tuple_iarray
-          ~aliases
-          (Iarray.of_list (values @ Option.to_list valid))
+        Openxla.Computation.tuple_iarray ~aliases (Iarray.of_list outputs)
       in
       if print_hlo
       then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
-      Runtime.compile_replicated
-        ~client
-        ~dispatch
-        ~out_shapes
-        ~checked
-        ~donors
-        computation
+      Runtime.compile_replicated ~client ~dispatch ~out_shapes ~check ~donors computation
     in
     fun ~donors inputs ->
       let run = Hashtbl.find_or_add cache donors ~default:(fun () -> compile donors) in
@@ -1821,4 +1786,175 @@ let%expect_test "explicit retracing feeds each call's own constants in order" =
   let r2 = jitted (Value.of_float 2.) in
   print_s [%message (r1 : Value.t) (r2 : Value.t)];
   [%expect {| ((r1 (Tensor 11 Float)) (r2 (Tensor 120 Float))) |}]
+;;
+
+let%expect_test "device checks follow the chosen branch, every iteration and every \
+                 replica"
+  =
+  let module X = Openxla.Op in
+  let client = Openxla.Client.cpus ~count:2 in
+  let scalar : Shape.t = { type_ = T Int64; dims = [::] } in
+  let setup ~steps ~indices =
+    let main = Openxla.Builder.create "check" in
+    let init = X.scalar_s64 main #0L in
+    let inputs = control_parameter main ~index:0 (Scan_loop.prepend steps scalar) in
+    (* Only the negative branch has a capacity limit. -2 succeeds there and 0 succeeds in
+       the opposite branch. An untaken arm must never cause an error. *)
+    let step body ~arguments ~captures:_ =
+      let item = List.nth_exn arguments 1 in
+      let arm name f : Control.branch =
+        let builder = Openxla.Builder.create name in
+        let x = control_parameter builder ~index:0 scalar in
+        { builder; operands = [ item ]; outputs = [ x ]; valid = f builder x }
+      in
+      let ~outputs, ~valid =
+        Control.conditional
+          ~predicate:(X.lt item (X.scalar_s64 body #0L))
+          ~on_true:
+            (arm "packed" (fun b x ->
+               Some
+                 (Device_check.capacity
+                    ~overflow:(X.ne x (X.scalar_s64 b (I64.of_int (-2)))))))
+          ~on_false:
+            (arm "ordinary" (fun b x ->
+               if indices
+               then Some (Device_check.indices (X.eq x (X.scalar_s64 b #0L)))
+               else None))
+      in
+      outputs, valid
+    in
+    let outputs, valid =
+      Scan_loop.lower
+        ~arguments:[ init; inputs ]
+        main
+        ~parameter:control_parameter
+        ~steps
+        ~carry:[ scalar ]
+        ~items:[ scalar ]
+        ~outputs:[]
+        ~captures:[]
+        ~step
+    in
+    let ~outputs, ~out_shapes, ~check =
+      Device_check.finish main ~replicas:2 ~outputs ~shapes:[ scalar ] valid
+    in
+    let run =
+      Runtime.compile_replicated
+        ~client
+        ~dispatch:`Async
+        ~out_shapes
+        ~check
+        ~donors:[]
+        (Openxla.Computation.tuple_iarray (Iarray.of_list outputs))
+    in
+    fun ~left ~right ->
+      let transfers = Transfers.create () in
+      let outcome =
+        Or_error.try_with (fun () ->
+          run
+            ~transfers
+            ~result:`Device
+            ~inputs:[: [ Value.indices left ]; [ Value.indices right ] :]
+            ~consts:[: []; [] :]
+          |> Iarray.iter ~f:(List.iter ~f:release))
+      in
+      print_s
+        [%message
+          (outcome : unit Or_error.t)
+            ~downloads:(Transfers.downloads transfers : int)
+            ~elements:(Transfers.downloaded_elements transfers : int)]
+  in
+  let ok = [: 0; -2; 0 :] in
+  let overflow = [: 0; -1; 0 :] in
+  let invalid = [: 0; 1; 0 :] in
+  let capacity = setup ~steps:3 ~indices:false in
+  capacity ~left:ok ~right:invalid;
+  [%expect {| ((outcome (Ok ())) (downloads 1) (elements 1)) |}];
+  capacity ~left:ok ~right:overflow;
+  [%expect
+    {|
+    ((outcome
+      (Error
+       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+     (downloads 1) (elements 1))
+    |}];
+  let mixed = setup ~steps:3 ~indices:true in
+  mixed ~left:ok ~right:invalid;
+  [%expect
+    {|
+    ((outcome (Error (Invalid_argument "Fox: index out of bounds")))
+     (downloads 1) (elements 2))
+    |}];
+  mixed ~left:overflow ~right:ok;
+  [%expect
+    {|
+    ((outcome
+      (Error
+       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+     (downloads 1) (elements 2))
+    |}];
+  mixed ~left:invalid ~right:overflow;
+  [%expect
+    {|
+    ((outcome
+      (Error
+       (Invalid_argument
+        "Fox: index out of bounds and packed attention exceeded document capacity")))
+     (downloads 1) (elements 2))
+    |}];
+  mixed ~left:ok ~right:ok;
+  [%expect {| ((outcome (Ok ())) (downloads 1) (elements 2)) |}];
+  setup ~steps:0 ~indices:true ~left:[::] ~right:[::];
+  [%expect {| ((outcome (Ok ())) (downloads 0) (elements 0)) |}];
+  Openxla.Client.shutdown client
+;;
+
+let%expect_test "a mandatory check survives combining flags from the same computation" =
+  let module X = Openxla.Op in
+  let main = Openxla.Builder.create "combined" in
+  let scalar : Shape.t = { type_ = T Bool; dims = [::] } in
+  let valid = control_parameter main ~index:0 scalar in
+  let overflow = control_parameter main ~index:1 scalar in
+  let flags =
+    Device_check.all main [ Device_check.indices valid; Device_check.capacity ~overflow ]
+  in
+  let ~outputs, ~out_shapes, ~check =
+    Device_check.finish main ~replicas:1 ~outputs:[ valid ] ~shapes:[ scalar ] flags
+  in
+  let run =
+    Runtime.compile
+      ~dispatch:`Async
+      ~out_shapes
+      ~check
+      ~donors:[]
+      (Openxla.Computation.tuple_iarray (Iarray.of_list outputs))
+  in
+  let show ~valid ~overflow =
+    let transfers = Transfers.create () in
+    let value x = Value.of_tensor (Tensor.of_lit Bool x) in
+    let outcome =
+      Or_error.try_with (fun () ->
+        run ~transfers ~result:`Device [ value valid; value overflow ] []
+        |> List.iter ~f:release)
+    in
+    print_s
+      [%message
+        (outcome : unit Or_error.t) ~downloads:(Transfers.downloads transfers : int)]
+  in
+  show ~valid:true ~overflow:true;
+  [%expect
+    {|
+    ((outcome
+      (Error
+       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+     (downloads 1))
+    |}];
+  show ~valid:false ~overflow:false;
+  [%expect
+    {|
+    ((outcome (Error (Invalid_argument "Fox: index out of bounds")))
+     (downloads 1))
+    |}];
+  show ~valid:true ~overflow:false;
+  [%expect {| ((outcome (Ok ())) (downloads 1)) |}]
 ;;

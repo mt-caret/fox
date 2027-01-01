@@ -51,7 +51,6 @@ let lower
     (* The changing fields come first, so the final state and outputs form one contiguous
        range. Sequences and captures pass through unchanged. *)
     let index : Shape.t = { dims = [::]; type_ = T Int64 } in
-    let flag : Shape.t = { dims = [::]; type_ = T Bool } in
     let constants = outer captures ~start:(carry_count + List.length items) in
     let shapes = [ index ] @ carry @ output_shapes @ input_shapes @ captures in
     let flag_index = List.length shapes in
@@ -86,6 +85,7 @@ let lower
       X.dynamic_update_slice buffer ~update ~starts [@nontail]
     in
     let written = List.map3_exn buffers ys outputs ~f:write in
+    let flag (check : Device_check.t) = Device_check.shape check.kind in
     let with_flag fields ~f =
       match check with
       | None -> fields
@@ -95,23 +95,23 @@ let lower
       with_flag
         ([ X.add i (X.scalar_s64 body #1L) ] @ next @ written @ sequences @ captured)
         ~f:(fun check ->
-          let valid = parameter body ~index:flag_index flag in
-          X.bit_and valid check)
+          let valid = parameter body ~index:flag_index (flag check) in
+          X.bit_and valid check.valid)
       |> Iarray.of_list
       |> C.tuple_iarray
     in
     let init =
       with_flag
         ([ X.scalar_s64 main #0L ] @ initial @ stacks @ inputs @ constants)
-        ~f:(fun _ -> X.scalar_pred main true)
+        ~f:(fun check -> Device_check.align main check.kind None)
       |> Iarray.of_list
     in
     let cond = Builder.create "scan_condition" in
-    let i = List.hd_exn (params cond (with_flag shapes ~f:(fun _ -> flag))) in
+    let i = List.hd_exn (params cond (with_flag shapes ~f:flag)) in
     let condition = C.build (X.lt i (X.scalar_s64 cond (I64.of_int steps))) in
     let result = C.while_loop ~init ~condition ~body in
     let values =
       Iarray.sub result ~pos:1 ~len:(carry_count + List.length outputs) |> Iarray.to_list
     in
-    values, Option.map check ~f:(fun _ -> result.:(flag_index)))
+    values, Option.map check ~f:(fun check -> { check with valid = result.:(flag_index) }))
 ;;
