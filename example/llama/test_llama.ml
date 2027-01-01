@@ -4,7 +4,7 @@ open! Fox_core
 open! Expect_test_helpers_core
 
 let json =
-  Yojson.Basic.from_string
+  Yojson.Raw.from_string
     {|{"model_type":"llama","hidden_act":"silu","attention_bias":false,
           "mlp_bias":false,"tie_word_embeddings":false,"hidden_size":8,
           "num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,
@@ -14,15 +14,17 @@ let json =
 
 let config = Config.parse json
 
+let with_setting name setting =
+  let fields = Yojson.Raw.Util.to_assoc json in
+  `Assoc ((name, setting) :: List.Assoc.remove fields name ~equal:String.equal)
+;;
+
+let change name setting =
+  require_does_raise (fun () -> Config.parse (with_setting name setting))
+;;
+
 let%expect_test "reject incompatible head geometry and alternate model behavior" =
-  let change name setting =
-    let fields = Yojson.Basic.Util.to_assoc json in
-    let json =
-      `Assoc ((name, setting) :: List.Assoc.remove fields name ~equal:String.equal)
-    in
-    require_does_raise (fun () -> Config.parse json)
-  in
-  change "num_key_value_heads" (`Int 3);
+  change "num_key_value_heads" (`Intlit "3");
   [%expect
     {|
     ("Incompatible head counts"
@@ -30,7 +32,7 @@ let%expect_test "reject incompatible head geometry and alternate model behavior"
       (heads    4)
       (kv_heads 3))
     |}];
-  change "rope_scaling" (`Assoc [ "factor", `Int 2 ]);
+  change "rope_scaling" (`Assoc [ "factor", `Intlit "2" ]);
   [%expect
     {|
     ("Unsupported Llama setting"
@@ -38,7 +40,7 @@ let%expect_test "reject incompatible head geometry and alternate model behavior"
       (expected null)
       (actual   "{\"factor\":2}"))
     |}];
-  change "partial_rotary_factor" (`Float 0.5);
+  change "partial_rotary_factor" (`Floatlit "0.5");
   [%expect {| (Invalid_argument "Expected full-depth rotary embeddings") |}];
   change "attention_bias" (`Bool true);
   [%expect
@@ -48,6 +50,26 @@ let%expect_test "reject incompatible head geometry and alternate model behavior"
       (expected false)
       (actual   true))
     |}]
+;;
+
+let%expect_test "reject overflowing dimensions and invalid Float32 constants" =
+  change "num_hidden_layers" (Yojson.Raw.from_string "46116860184273879041");
+  [%expect
+    {|
+    ("Expected a positive dimension representable as an int"
+     (name  num_hidden_layers)
+     (value 46116860184273879041))
+    |}];
+  change "rms_norm_eps" (`Floatlit "1e-60");
+  [%expect {| (Invalid_argument "Expected finite positive Float32 rms_norm_eps") |}];
+  change "rope_theta" (`Intlit "0");
+  [%expect {| (Invalid_argument "Expected finite positive Float32 rope_theta") |}];
+  change "rope_theta" (`Floatlit "NaN");
+  [%expect {| (Invalid_argument "Expected finite positive Float32 rope_theta") |}];
+  change
+    "rope_parameters"
+    (Yojson.Raw.from_string {|{"rope_type":"default","rope_theta":1e60}|});
+  [%expect {| (Invalid_argument "Expected finite positive Float32 rope_theta") |}]
 ;;
 
 let tensors =

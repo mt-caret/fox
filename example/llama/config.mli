@@ -16,4 +16,4 @@ type t = private
   }
 
 val load_exn : string -> t
-val parse : Yojson.Basic.t -> t
+val parse : Yojson.Raw.t -> t

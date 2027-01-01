@@ -33,25 +33,23 @@ let command =
          ~doc:" Emit full and incremental logits for the reference check"
      and cuda = flag "-cuda" no_arg ~doc:" Use CUDA" in
      fun () ->
+       if scores && Option.is_some length
+       then invalid_arg "Use either -scores or -generate";
+       let length = Option.value length ~default:8 in
+       if length <= 0 then invalid_arg "-generate must be positive";
+       if List.exists prompt ~f:(fun id -> id < 0)
+       then invalid_arg "-prompt IDs must be nonnegative";
        let config, model = Model.load directory |> Or_error.ok_exn in
        let client = if cuda then Openxla.Client.gpu () else Openxla.Client.cpu () in
-       match scores, length with
-       | true, Some _ -> invalid_arg "Use either -scores or -generate"
-       | true, None ->
+       if scores
+       then (
          let ~full, ~cached = Decoder.compare_logits ~client config model ~ids:prompt in
          Yojson.Basic.to_channel
            Out_channel.stdout
-           (`Assoc [ "full", json_logits full; "cached", json_logits cached ])
-       | false, _ ->
-         let ids =
-           Decoder.generate
-             ~client
-             config
-             model
-             ~prompt
-             ~length:(Option.value length ~default:8)
-         in
-         print_endline (String.concat ~sep:"," (List.map ids ~f:Int.to_string)))
+           (`Assoc [ "full", json_logits full; "cached", json_logits cached ]))
+       else (
+         let ids = Decoder.generate ~client config model ~prompt ~length in
+         print_endline (String.concat ~sep:"," (List.map ids ~f:Int.to_string))))
 ;;
 
 let () = Command_unix.run command

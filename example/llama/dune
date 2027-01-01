@@ -31,3 +31,6 @@
   yojson)
  (preprocess
   (pps ppx_jane)))
+
+(cram
+ (deps generate.exe))
