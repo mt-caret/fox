@@ -30,6 +30,38 @@ let compare_result name ~expected ~actual =
             (actual : Float32.t)])
 ;;
 
+(* The copy gate slices one column and gathers the target. Both reads must keep the
+   intermediate Bfloat16 rounding when the capped scores are widened for subtraction. *)
+let check_capped_columns client =
+  let%fox scores
+    ~(targets : (Value.t[@shape [ rows ]]))
+    (raw : (Value.t[@shape [ rows; classes ]]))
+    : gate:(Value.t[@shape [ rows; 1 ]]) * target:(Value.t[@shape [ rows; 1 ]])
+    =
+    let%fox cap (x : (Value.t[@shape [ rows; 1 ]])) : (Value.t[@shape [ rows; 1 ]]) =
+      Value.cast (Value.For_backend.soft_cap x ~limit:15. ~part:`Value) Float32
+    in
+    let stop = (Value.dims raw).:(1) in
+    let indices = Value.reshape targets ~dims:[: (Value.dims raw).:(0); 1 :] in
+    ( ~gate:((cap [@fox]) (Value.slice raw ~dim:1 ~start:(stop - 1) ~stop))
+    , ~target:((cap [@fox]) (Value.take_along_axis raw ~dim:1 ~indices)) )
+  in
+  let raw =
+    [ [ 0.; -0.5 ]; [ 0.; 1.5 ] ]
+    |> List.map ~f:(List.map ~f:Bfloat16.of_float)
+    |> Tensor.of_list2_exn Bfloat16
+    |> Value.of_tensor
+  in
+  let expected =
+    Tensor.of_list2_exn Float32 [ [ -0.5s ]; [ 1.4921875s ] ] |> Value.of_tensor
+  in
+  let ~gate, ~target =
+    Fox.jit ~client ~result:`Host scores ~targets:(Value.indices [: 1; 1 :]) raw
+  in
+  compare_result "capped gate" ~expected ~actual:gate;
+  compare_result "capped target" ~expected ~actual:target
+;;
+
 let check_rounded_logits client ~classes =
   (* 1.003 rounds to 1 in Bfloat16. Every class is equally likely, even when the
      classifier computes its logits in Float32 and narrows them inside the jit. *)
@@ -359,6 +391,7 @@ let run client =
   check_indices client;
   check_rounded_logits client ~classes:1;
   check_rounded_logits client ~classes:2;
+  check_capped_columns client;
   let tied ~row:_ ~col:_ = 1e30 in
   check client ~classes:1 ~targets:[: 0 :] ~logit:tied;
   check client ~classes:3 ~targets:[: 2; -1; 0 :] ~logit:tied;
