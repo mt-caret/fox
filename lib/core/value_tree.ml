@@ -61,6 +61,12 @@ let to_option_exn (t : t) =
   | Leaf _ | Node _ -> raise_s [%message "Expected an option node" (t : t)]
 ;;
 
+let find (t : t) name =
+  match t with
+  | Node children -> Map.find children name
+  | Leaf _ -> None
+;;
+
 let get_exn = General.get_exn ~sexp_of_value:Value0.sexp_of_t
 let of_value value = General.leaf value
 

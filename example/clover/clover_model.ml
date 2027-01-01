@@ -301,18 +301,36 @@ module Block = struct
 end
 
 module Blocks = struct
-  type t = Block.t iarray
+  type t =
+    | Unrolled of Block.t iarray
+    | Stacked of Block.t
 
-  let tree_of_t blocks =
-    Iarray.mapi blocks ~f:(fun i b -> Int.to_string i, Block.tree_of_t b)
-    |> Iarray.to_list
-    |> String.Map.of_alist_exn
-    |> Value_tree.node
+  let length = function
+    | Unrolled blocks -> Iarray.length blocks
+    | Stacked blocks -> (Value.dims blocks.query).:(0)
+  ;;
+
+  (* Keep the numbered keys of existing checkpoints. In a scanned run each block field has
+     one leading layer dimension from initialization through the optimizer update. *)
+  let tree_of_t = function
+    | Unrolled blocks ->
+      Iarray.mapi blocks ~f:(fun i b -> Int.to_string i, Block.tree_of_t b)
+      |> Iarray.to_list
+      |> String.Map.of_alist_exn
+      |> Value_tree.node
+    | Stacked blocks -> Fox.Spec.node [ "stacked", Block.tree_of_t blocks ]
   ;;
 
   let t_of_tree tree =
-    Iarray.init (Value_tree.num_children_exn tree) ~f:(fun i ->
-      Value_tree.get_exn tree (Int.to_string i) |> Block.t_of_tree)
+    match Value_tree.find tree "stacked" with
+    | None ->
+      Unrolled
+        (Iarray.init (Value_tree.num_children_exn tree) ~f:(fun i ->
+           Value_tree.get_exn tree (Int.to_string i) |> Block.t_of_tree))
+    | Some params ->
+      if Value_tree.num_children_exn tree <> 1
+      then invalid_arg "CloverLM: mixed block layouts";
+      Stacked (Block.t_of_tree params)
   ;;
 end
 
@@ -331,24 +349,32 @@ let create ~config ~seed =
   let key = Fox_random.key seed in
   let key i = Fox_random.fold_in key i in
   { embedding = matrix (key 0) ~input:width ~output:config.vocabulary
-  ; blocks = Iarray.init config.layers ~f:(fun i -> Block.create config (key (i + 1)))
+  ; blocks =
+      Unrolled (Iarray.init config.layers ~f:(fun i -> Block.create config (key (i + 1))))
   ; final_gain = gain width
   }
 ;;
 
-let%fox forward
+let stack model =
+  match model.blocks with
+  | Stacked _ -> model
+  | Unrolled xs -> { model with blocks = Stacked (Fox.stack_host (module Block) xs) }
+;;
+
+let%fox run
+  ~(diagnostic : (bool[@static]))
   ~(config : (Config.t[@static]))
   ~(execution : (Execution.t[@static]))
   ~(key : (Value.t[@shape []]))
   ({ embedding; blocks; final_gain } : t)
   (ids : (Value.t[@shape [ batch; time ]]))
-  : (Value.t[@shape [ batch; time; vocabulary ]])
+  : logits:(Value.t[@shape [ batch; time; vocabulary ]]) * auxiliary:(Value.t[@shape []])
   =
   Config.validate config;
   let time = (Value.dims ids).:(1) in
   if time = 0 || time > config.context
   then invalid_arg "CloverLM: context length outside the configured range";
-  if Iarray.length blocks <> config.layers
+  if Blocks.length blocks <> config.layers
      || not
           (Iarray.equal
              Int.equal
@@ -366,23 +392,90 @@ let%fox forward
   in
   let rope = Fox_nn.Rotary.create ~theta:1024. ~time ~depth:config.depth () in
   let block = Block.forward ~config ~execution ~rope in
-  let block =
-    match execution.checkpoint with
-    | true -> Fox.remat block
-    | false -> block
+  let%fox step
+    ~(carry : (Value.t[@shape [ batch; time; width ]]))
+    ~(input : weights:Block.t * keys:(Value.t[@shape [ 6 ]]))
+    : carry:(Value.t[@shape [ batch; time; width ]])
+      * output:(Value.t option[@fox.spec Fox.Spec.option Fox.Spec.scalar])
+    =
+    let ~weights, ~keys = input in
+    let carry = (block [@fox]) ~keys weights carry in
+    (* The parity probe deliberately reads one learned weight in every layer. Ordinary
+       training emits no per-layer output. *)
+    let output =
+      if diagnostic
+      then (
+        let gain = Value.broadcast final_gain ~dims:(Value.dims carry) in
+        let entries = Iarray.fold (Value.dims carry) ~init:config.layers ~f:( * ) in
+        Value.O.(gain * (carry * carry))
+        |> Value.sum ~dims:`All ~keep_dims:false
+        |> fun energy -> Some (Value.scale energy (1. /. Float.of_int entries)))
+      else None
+    in
+    ~carry, ~output
   in
+  let step = if execution.checkpoint then Fox.remat step else step in
   let input = (Fox_nn.embedding [@fox]) ~weight:embedding ids in
-  let hidden =
-    Iarray.foldi blocks ~init:input ~f:(fun i x params ->
-      let keys = Value.slice keys ~dim:0 ~start:(6 * i) ~stop:(6 * (i + 1)) in
-      (block [@fox]) ~keys params x)
+  let zero = Value.of_float ~type_:Float32 0. in
+  let ~carry:hidden, ~auxiliary =
+    match blocks with
+    | Unrolled blocks ->
+      Iarray.foldi
+        blocks
+        ~init:(~carry:input, ~auxiliary:zero)
+        ~f:(fun i (~carry, ~auxiliary) weights ->
+          let keys = Value.slice keys ~dim:0 ~start:(6 * i) ~stop:(6 * (i + 1)) in
+          let ~carry, ~output = (step [@fox]) ~carry ~input:(~weights, ~keys) in
+          ( ~carry
+          , ~auxiliary:(Option.value_map
+                          output
+                          ~default:auxiliary
+                          ~f:(Value.add auxiliary)) ))
+    | Stacked weights ->
+      let keys = Value.reshape keys ~dims:[: config.layers; 6 :] in
+      let ~carry, ~outputs = Fox.Control.scan step ~init:input (~weights, ~keys) in
+      let auxiliary =
+        Option.value_map outputs ~default:zero ~f:(Value.sum ~dims:`All ~keep_dims:false)
+      in
+      ~carry, ~auxiliary
   in
   let head_precision =
     match precision with
     | Float32 -> Precision.Float32
     | Bfloat16 | Custom _ -> Precision.Bfloat16
   in
-  (rms_norm ~precision:Float32 [@fox]) ~gain:final_gain hidden
-  |> (linear ~precision:head_precision [@fox]) ~key ~weight:embedding
-  |> fun logits -> Value.cast logits Float32
+  let logits =
+    (rms_norm ~precision:Float32 [@fox]) ~gain:final_gain hidden
+    |> (linear ~precision:head_precision [@fox]) ~key ~weight:embedding
+    |> fun logits -> Value.cast logits Float32
+  in
+  ~logits, ~auxiliary
 ;;
+
+let%fox forward
+  ~(config : (Config.t[@static]))
+  ~(execution : (Execution.t[@static]))
+  ~(key : (Value.t[@shape []]))
+  (params : t)
+  (ids : (Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape [ batch; time; vocabulary ]])
+  =
+  let ~logits, ~auxiliary:_ =
+    (run ~diagnostic:false ~config ~execution [@fox]) ~key params ids
+  in
+  logits
+;;
+
+module For_testing = struct
+  let%fox with_readout
+    ~(config : (Config.t[@static]))
+    ~(execution : (Execution.t[@static]))
+    ~(key : (Value.t[@shape []]))
+    (params : t)
+    (ids : (Value.t[@shape [ batch; time ]]))
+    : logits:(Value.t[@shape [ batch; time; vocabulary ]])
+      * auxiliary:(Value.t[@shape []])
+    =
+    (run ~diagnostic:true ~config ~execution [@fox]) ~key params ids
+  ;;
+end

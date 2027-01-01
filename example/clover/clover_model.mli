@@ -65,6 +65,10 @@ type t [@@deriving fox]
     one and each learned attention scale starts at the square root of the head depth. *)
 val create : config:Config.t -> seed:int -> t
 
+(** Stack each field of the host block parameters once. The resulting model runs the same
+    layers with [Fox.Control.scan] and keeps this layout in the optimizer. *)
+val stack : t -> t
+
 (** Pass a fresh scalar Int64 [key] for each microbatch. The built-in precisions are
     deterministic. Both return Float32 logits. Fused causal attention uses CUDA and
     Bfloat16 and its pullback requires at least two time steps. *)
@@ -75,3 +79,16 @@ val%fox forward
   -> t
   -> (Value.t[@shape [ batch; time ]])
   -> (Value.t[@shape [ batch; time; vocabulary ]])
+
+module For_testing : sig
+  (** Also return the mean squared hidden activations across the layers, weighted at every
+      step by the shared final RMS gain. *)
+  val%fox with_readout
+    :  config:(Config.t[@static])
+    -> execution:(Execution.t[@static])
+    -> key:(Value.t[@shape []])
+    -> t
+    -> (Value.t[@shape [ batch; time ]])
+    -> logits:(Value.t[@shape [ batch; time; vocabulary ]])
+       * auxiliary:(Value.t[@shape []])
+end

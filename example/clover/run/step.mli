@@ -5,7 +5,7 @@ open! Ox
 open! Fox_core
 module State : Treeable.S
 
-val initial : recipe:Recipe.t -> seed:int -> State.t
+val initial : recipe:Recipe.t -> seed:int -> scan:bool -> State.t
 
 type t = private
   { train_step : unit -> float

@@ -7,6 +7,10 @@ val pair : t -> t -> t
 val to_pair : t -> (first:t * second:t) option
 val of_option : t option -> t
 val to_option_exn : t -> t option
+
+(** Look up a named child, returning [None] for a leaf or an absent field. *)
+val find : t -> string -> t option
+
 val get_exn : t -> string -> t
 
 (** Number of immediate children, for example the blocks in a variable-depth model. Raises

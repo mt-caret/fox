@@ -12,8 +12,9 @@ module Adam =
 
 module State = Adam.State
 
-let initial ~(recipe : Recipe.t) ~seed =
-  Adam.init (Clover_model.create ~config:recipe.config ~seed)
+let initial ~(recipe : Recipe.t) ~seed ~scan =
+  let params = Clover_model.create ~config:recipe.config ~seed in
+  Adam.init (if scan then Clover_model.stack params else params)
 ;;
 
 (* Moments may be flat shards, while parameters and gradients share their full shapes. *)

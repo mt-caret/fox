@@ -80,6 +80,37 @@ every 20,000 updates and at the end. Use `-resume FILE` to restore all weights,
 Adam moments, the seed and the completed step count. Keep the same batch and
 replica layout. `-steps` includes completed updates.
 
+## Scan the layers
+
+Pass `-scan` to stack each kind of block weight on the host before the first
+update. Adam, its moments and the gradients keep that layout between steps.
+The layer loop carries the evolving hidden state. Each iteration reads its own
+weights and six projection keys. Add `-remat` to replay a block from its input
+during backpropagation. The input stack already contains the layer weights.
+Use the same `-scan` setting when resuming from a checkpoint.
+
+```sh
+dune exec example/clover/run/train.exe -- -scan -remat -steps 8
+dune exec example/clover/check/layers.exe -- -layers 8
+```
+
+The second command compares unrolling, a scan and a checkpointed scan using
+identical weights and a two-sequence batch. It adds a diagnostic scalar from
+each layer to exercise gradients of stacked outputs. This scalar is the mean
+squared hidden activation weighted by the shared final gain, with a coefficient
+of 0.01 in the loss. The trainer uses the original language modeling loss.
+
+The check prints Fox graph sizes, elapsed seconds for tracing, XLA lowering
+plus compilation and one blocking host-to-host call, then the absolute loss
+and largest absolute parameter-gradient differences from unrolling. The CPU
+case uses Float32 at the tiny width. Add `-cuda` for Bfloat16 projections
+and fused attention at width 512 and context 128. Weight initialization and
+stacking precede the measurements. For timing independent of run order, use a
+fresh process per `-mode unrolled`, `-mode scan` or `-mode remat`. To inspect
+the optimized loop and static memory plan separately, set `XLA_FLAGS` to
+`--xla_dump_to=/tmp/clover --xla_dump_hlo_as_text --xla_dump_hlo_module_re=xla_call`.
+Dumping the graph adds work to compilation.
+
 ## Check against PyTorch
 
 The normal Fox test suite runs without Python. For a separate numerical check,

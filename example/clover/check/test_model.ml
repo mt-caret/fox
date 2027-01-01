@@ -151,3 +151,124 @@ let%expect_test "checkpointed projection injection preserves mixed-precision gra
     [%message "" ~loss:(rounded value : Tensor.t) ~replayed:(rounded replayed : Tensor.t)];
   [%expect {| ((loss 2.79674) (replayed 2.79674)) |}]
 ;;
+
+(* Distinguish the per-projection keys in the numerical result itself. Reading an OCaml
+   counter would only count traces of the step. *)
+module Signed = struct
+  let%fox linear
+    ~(key : (Value.t[@shape []]))
+    ~(weight : (Value.t[@shape [ output; input ]]))
+    (x : (Value.t[@shape [ tokens; input ]]))
+    : (Value.t[@shape [ tokens; output ]])
+    =
+    let y = (Bf16.linear [@fox]) ~key ~weight x in
+    let mask = Value.gt key (Value.of_i64 #0L) |> Value.broadcast ~dims:(Value.dims y) in
+    Value.select ~mask ~on_true:y ~on_false:(Value.neg y)
+  ;;
+end
+
+let%expect_test "the scanned objective matches all unrolled layer and shared gradients" =
+  let run execution params =
+    let%fox loss (weights : Clover_model.t) : (Value.t[@shape []]) =
+      let ~logits, ~auxiliary =
+        (Clover_model.For_testing.with_readout ~config ~execution [@fox])
+          ~key
+          weights
+          inputs
+      in
+      let loss = (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits in
+      Value.add loss (Value.scale auxiliary 0.01)
+    in
+    Fox.jit ~result:`Host (Fox.grad_and_value loss) params
+  in
+  let compare ~precision =
+    let execution = { Execution.float32 with precision } in
+    let ~value, ~gradient = run execution params in
+    let leaves x = tree_of_t (Clover_model.stack x) |> Value_tree.flatten in
+    let expected = leaves gradient in
+    let stacked = Clover_model.stack params in
+    let check ~checkpoint =
+      let ~value:loss, ~gradient = run { execution with checkpoint } stacked in
+      let actual = leaves gradient in
+      let matches =
+        List.count (List.zip_exn expected actual) ~f:(fun (a, b) ->
+          Tensor.allclose (Value.to_tensor_exn a) (Value.to_tensor_exn b))
+      in
+      print_s
+        [%message
+          (checkpoint : bool)
+            ~expected:(rounded value : Tensor.t)
+            ~loss:(rounded loss : Tensor.t)
+            (matches : int)
+            ~leaves:(List.length expected : int)]
+    in
+    check
+  in
+  let fp32 = compare ~precision:Float32 in
+  fp32 ~checkpoint:false;
+  [%expect
+    {|
+    ((checkpoint false) (expected 2.80726) (loss 2.80726) (matches 11)
+     (leaves 11))
+    |}];
+  fp32 ~checkpoint:true;
+  [%expect
+    {|
+    ((checkpoint true) (expected 2.80726) (loss 2.80726) (matches 11)
+     (leaves 11))
+    |}];
+  let keyed = compare ~precision:(Custom (module Signed)) in
+  keyed ~checkpoint:false;
+  [%expect
+    {| ((checkpoint false) (expected 2.7803) (loss 2.7803) (matches 11) (leaves 11)) |}];
+  keyed ~checkpoint:true;
+  [%expect
+    {| ((checkpoint true) (expected 2.7803) (loss 2.7803) (matches 11) (leaves 11)) |}]
+;;
+
+type graph =
+  { parameters : int
+  ; outer : int
+  ; bodies : int list
+  }
+[@@deriving equal]
+
+let%expect_test "layer depth changes stack lengths without unrolling the loop body" =
+  let trace layers =
+    let config = { config with layers } in
+    let weights = create ~config ~seed:7 |> Clover_model.stack in
+    let execution = { Execution.float32 with checkpoint = true } in
+    let%fox loss (weights : Clover_model.t) : (Value.t[@shape []]) =
+      (forward ~config ~execution [@fox]) ~key weights inputs
+      |> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets
+    in
+    let expr =
+      Fox.Fn.trace (Fox.grad loss) ~in_tree_def:(Value_tree.to_def (tree_of_t weights))
+    in
+    let signature =
+      List.map expr.regions ~f:(fun r ->
+        match r.body with
+        | Cond _ -> failwith "unexpected branch in CloverLM"
+        | Scan { steps; reverse; carry; items; body } ->
+          if not reverse
+          then
+            print_s
+              [%message
+                (steps : int)
+                  (carry : int)
+                  (items : int)
+                  ~visible_and_saved:(Nonempty_list.length r.results : int)];
+          List.length body.equations)
+    in
+    { parameters = List.length expr.parameters
+    ; outer = List.length expr.equations
+    ; bodies = signature
+    }
+  in
+  let first = trace 2 in
+  [%expect {| ((steps 2) (carry 1) (items 10) (visible_and_saved 2)) |}];
+  let second = trace 29 in
+  [%expect {| ((steps 29) (carry 1) (items 10) (visible_and_saved 2)) |}];
+  print_s [%message "graph" ~same_size:(equal_graph first second : bool)];
+  [%expect {| (graph (same_size true)) |}]
+;;

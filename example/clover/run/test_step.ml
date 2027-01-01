@@ -36,7 +36,7 @@ let%expect_test "resume restores Adam, the schedule and the next sampled window"
           ~data
       in
       let seed = 42 in
-      let initial = Step.initial ~recipe ~seed in
+      let initial = Step.initial ~recipe ~seed ~scan:false in
       let expected =
         run ~seed ~start:0 initial ~f:(fun trainer ->
           let before = rounded (trainer.validation_loss ()) in
@@ -64,7 +64,7 @@ let%expect_test "two accumulated microbatches with sharded Adam agree with one l
       let recipe = Recipe.create ~micro_batch_size Tiny in
       let seed = 42 in
       let data = Climbmix.synthetic ~vocabulary:recipe.config.vocabulary in
-      let state = Step.initial ~recipe ~seed in
+      let state = Step.initial ~recipe ~seed ~scan:false in
       Step.with_trainer
         ~client
         ~recipe
@@ -102,4 +102,37 @@ let%expect_test "two accumulated microbatches with sharded Adam agree with one l
         then raise_s [%message "Mismatched optimizer state" (index : int)]);
     print_s [%message (replicated : float) (sharded : float)];
     [%expect {| ((replicated 3.7832) (sharded 3.7832)) |}])
+;;
+
+let%expect_test "stacked layers train and resume with sharded Adam" =
+  with_cpus ~count:2 ~f:(fun client ->
+    with_checkpoint ~f:(fun path ->
+      let recipe = Recipe.create ~micro_batch_size:2 Tiny in
+      let seed = 42 in
+      let initial = Step.initial ~recipe ~seed ~scan:true in
+      let data = Climbmix.synthetic ~vocabulary:recipe.config.vocabulary in
+      let run =
+        Step.with_trainer
+          ~client
+          ~recipe
+          ~execution:{ Clover_model.Execution.float32 with checkpoint = true }
+          ~shard_optimizer:true
+          ~online_loss:false
+          ~data
+      in
+      let expected =
+        run ~seed ~start:0 initial ~f:(fun trainer ->
+          let before = rounded (trainer.validation_loss ()) in
+          let after = train trainer ~updates:8 in
+          print_s [%message (before : float) (after : float)];
+          [%expect {| ((before 4.1657) (after 3.7208)) |}];
+          trainer.save ~path;
+          train trainer ~updates:2)
+      in
+      let ~step, ~seed, ~state =
+        Fox_checkpoint.load_exn (module Step.State) ~path ~like:initial
+      in
+      let resumed = run ~seed ~start:step state ~f:(train ~updates:2) in
+      print_s [%message (step : int) (expected : float) (resumed : float)];
+      [%expect {| ((step 8) (expected 3.572) (resumed 3.572)) |}]))
 ;;

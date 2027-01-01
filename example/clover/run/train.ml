@@ -80,6 +80,7 @@ let train
   ~fused_attention
   ~online_loss
   ~remat
+  ~scan
   ~shard_optimizer
   ~seed
   ~resume
@@ -101,12 +102,13 @@ let train
           (precision : Precision.t)
           (fused_attention : bool)
           (online_loss : bool)
+          (scan : bool)
           (remat : bool)
           (shard_optimizer : bool)]);
   let execution : Clover_model.Execution.t =
     { precision = Precision.model precision; fused_attention; checkpoint = remat }
   in
-  let initial = Step.initial ~recipe ~seed in
+  let initial = Step.initial ~recipe ~seed ~scan in
   let ~step:start, ~seed, ~state =
     match resume with
     | None -> ~step:0, ~seed, ~state:initial
@@ -122,6 +124,7 @@ let train
      ; "kv_heads", int recipe.config.kv_heads
      ; "depth", int recipe.config.depth
      ; "layers", int recipe.config.layers
+     ; "scan", flag scan
      ; "vocabulary", int recipe.config.vocabulary
      ; "train_tokens", int (Climbmix.length data ~split:`Train)
      ; "validation_tokens", int (Climbmix.length data ~split:`Validation)
@@ -203,6 +206,7 @@ let command =
          "-online-loss"
          no_arg
          ~doc:" Use the CUDA online cross-entropy kernel with Bfloat16"
+     and scan = flag "-scan" no_arg ~doc:" Stage the stacked layers as a loop"
      and remat = flag "-remat" no_arg ~doc:" Recompute each block during backpropagation"
      and shard_optimizer =
        flag "-shard-optimizer" no_arg ~doc:" Distribute the Adam moments over replicas"
@@ -274,6 +278,7 @@ let command =
                ~fused_attention
                ~online_loss
                ~remat
+               ~scan
                ~shard_optimizer
                ~seed
                ~resume
