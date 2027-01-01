@@ -37,6 +37,14 @@
  (preprocess
   (pps ppx_jane ppx_fox)))
 
+(library
+ (name mirrored_shards)
+ (modules mirrored_shards)
+ (libraries core fox fox_core fox_nn openxla ox)
+ (inline_tests)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
 (executable
  (name fsdp)
  (modules fsdp)
@@ -48,6 +56,7 @@
   fox_jit
   fox_nn
   fox_optim
+  mirrored_shards
   openxla
   ox
   training_launch)
@@ -60,7 +69,8 @@
   (progn
    (run %{exe:train.exe})
    (run %{exe:sharded.exe})
-   (run %{exe:fsdp.exe}))))
+   (run %{exe:fsdp.exe})
+   (run %{exe:fsdp.exe} -width 2 -layers 3 -fsdp-size 4))))
 
 (rule
  (alias runtest-multi-gpu)

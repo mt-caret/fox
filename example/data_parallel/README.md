@@ -84,9 +84,10 @@ opam exec -- "$fsdp"
 ```
 
 The GPU commands use two ranks in one parameter group. Four visible devices
-can reproduce the CPU topology with `--devices 0,1,2,3`. A worker initializes
-only its own shards, including zero padding. Each checkpointed block gathers
-one matrix. Its pullback reduces and scatters that matrix's gradient.
+can reproduce the CPU topology with `--devices 0,1,2,3`. In the fully sharded
+modes each worker initializes only its own shards, including zero
+padding. Each checkpointed block gathers one matrix. Its pullback
+reduces and scatters that matrix's gradient.
 [Average the remaining axes](../../lib/jit/parallel.md#clipping-mixed-gradients)
 before global clipping. AdamW updates the local state and donates it to the
 next call. The example compares two policies for the gathered matrix, holding
@@ -101,6 +102,28 @@ a matrix again and reduce-scatter its gradient before writing to the
 local gradient stack. Only the outer update donates the three stacks.
 Every worker must use the same depth and sequence of collectives.
 
+### Keep replicated weights with ZeRO-2
+
+Use `-only zero2-scan` when each replica can keep the weights and you
+want to shard gradients and AdamW moments. Each replica starts with
+identical weights. [Mirrored_shards](mirrored_shards.mli) lets the
+example keep the same layer and optimizer code.
+
+1. Select the local parameter rows from the weight stack. Differentiate
+   the loss with respect to these shards.
+2. Pass each shard and its full matrix to the scanned block. `read` uses
+   the full matrix in the forward pass and in checkpoint replay. Its
+   tangent rule gathers the shard tangents. Fox transposes that rule
+   into a reduce-scatter inside the reverse loop. Each block writes
+   just its local gradient rows.
+3. Average over the remaining data axis, clip, and apply AdamW locally.
+   Gather the updated stack once so that the replicas stay identical.
+
+The full matrix is a cache of the current shards. Always refresh it
+after a change. The example checks the result against replicated AdamW
+when you omit `-only`. Run `"$fsdp" -width 2 -layers 3 -fsdp-size 4`
+on CPU to include two replicas with no logical parameter rows.
+
 ### Inspect the memory schedule
 
 Run one mode per process with `-only` to skip the final host comparison.
@@ -110,7 +133,7 @@ for two mesh shapes on four virtual CPU devices.
 ```bash
 out=$(mktemp -d)
 for size in 2 4; do
-  for mode in replicated retain replay scan; do
+  for mode in replicated retain replay scan zero2-scan; do
     dir="$out/$size-$mode"
     XLA_FLAGS="--xla_dump_to=$dir --xla_dump_hlo_as_text" opam exec -- \
       "$fsdp" -only "$mode" -fsdp-size "$size" -layers 8 -width 512 -batch 8 -steps 2
@@ -132,10 +155,12 @@ devices can schedule the same graph differently.
 | 2 | retain | 21,135,417 | 25,313,789 |
 | 2 | replay | 21,512,208 | 25,313,789 |
 | 2 | scan | 25,182,224 | 26,231,145 |
+| 2 | zero2-scan | 29,376,564 | 30,425,481 |
 | 4 | replicated | 43,008,016 | 50,610,685 |
 | 4 | retain | 14,843,925 | 15,073,569 |
 | 4 | replay | 10,551,725 | 11,371,489 |
 | 4 | scan | 12,599,312 | 13,123,849 |
+| 4 | zero2-scan | 14,696,456 | 23,085,289 |
 
 In the unrolled modes all 24 parameter and moment outputs share allocations
 with their donated inputs. In four-way replay, the first full matrix gradient lives from
@@ -150,13 +175,20 @@ Saving gathered weights earlier does not reduce the space reserved by XLA.
 Inspect both the schedule and communication cost on the intended system
 before enabling replay.
 
-Scanning produces two `while` loops. Each body has one matrix all-gather,
-and the reverse body also has one reduce-scatter. In the four-way run,
+Fully sharded `scan` produces two `while` loops. Each body has one matrix
+all-gather. The reverse body also has one reduce-scatter. In the four-way run,
 both loops carry `[8,128,512]` local shards and `[8,8,512]` activation
 history. Neither carries `[8,512,512]` full weights or full gradients.
 All three optimizer outputs reuse their input allocations. Scanning still
 raises the peak here. At the optimizer step several complete stacks of
 local shards overlap. Choose it to bound the traced graph as depth grows.
+
+In the four-way `zero2-scan` plan the reverse loop carries a full
+`[8,512,512]` weight stack and a local `[8,128,512]` gradient stack.
+Neither loop gathers parameters. The optimizer refreshes the replicas
+with one all-gather outside the loops. This trades extra storage for
+fewer parameter transfers. The assigned plan still includes temporary
+storage during the update.
 
 ## Processes and replicas
 
