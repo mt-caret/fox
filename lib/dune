@@ -35,3 +35,9 @@
   (with-stdout-to
    %{target}
    (run %{bin:ppx-c-bindings} raw.ml))))
+
+; Keep the dotted findlib name while installing Async support separately.
+
+(deprecated_library_name
+ (old_public_name openxla.async)
+ (new_public_name openxla_async))

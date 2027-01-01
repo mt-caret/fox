@@ -43,3 +43,17 @@
   core_unix
   dune
   ppx_jane))
+
+(package
+ (name openxla_async)
+ (synopsis "Wait for OpenXLA buffers, copy results and compile from Async")
+ (depends
+  (ocaml (>= 5.4))
+  oxcaml
+  async
+  core
+  dune
+  (openxla (= :version))
+  ox
+  ppx_jane
+  unique))
