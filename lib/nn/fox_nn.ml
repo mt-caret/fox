@@ -227,3 +227,9 @@ let%fox gelu_tanh (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =
 ;;
 
 let%fox silu (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) = Value.silu x
+
+let%fox swiglu ~(gate : (Value.t[@shape dims])) ~(up : (Value.t[@shape dims]))
+  : (Value.t[@shape dims])
+  =
+  Value.mul (Value.silu gate) up
+;;
