@@ -134,10 +134,11 @@ val custom_jvp
     indices or masks themselves.
 
     Each live call runs [backward] once per pullback, with accumulated output cotangents
-    and zeros for unused results. [remat] keeps explicit residuals. Higher derivatives
-    differentiate [forward] and [backward] using their own operations, including the
-    dependence of residuals on the input. Direct [jvp] and [Fox_core.linearize] require a
-    forward rule and raise on a VJP-only rule. *)
+    and zeros for unused results. [remat] can recompute explicit residuals under the same
+    rules as ordinary operations. Higher derivatives differentiate [forward] and
+    [backward] using their own operations, including the dependence of residuals on the
+    input. Direct [jvp] and [Fox_core.linearize] require a forward rule and raise on a
+    VJP-only rule. *)
 val custom_vjp
   :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
   -> residuals:'r Spec.t

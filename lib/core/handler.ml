@@ -355,7 +355,8 @@ let eval_expr_transposed
               Jvp.broadcast_zero (Expr.Var.shape var)))
         in
         let ct_env = Nonempty_list.fold results ~init:ct_env ~f:Map.remove in
-        let gradients = body.apply ~residuals:body.residuals ~cotangents in
+        let residuals = List.map body.residuals ~f:materialize in
+        let gradients = body.apply ~residuals ~cotangents in
         List.fold2_exn operands gradients ~init:ct_env ~f:(fun ct_env atom gradient ->
           match atom with
           | Expr.Atom.Value _ -> ct_env

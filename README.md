@@ -436,10 +436,11 @@ let custom_cube =
 ```
 
 Every live call accumulates all its output cotangents before applying the
-pullback once, passing zero for each unused output. `Fox.remat` retains
-explicit residuals. Their dependence on the primal is preserved when taking
-higher derivatives. Calling `Fox.jvp` or `Fox_core.linearize` directly on a
-VJP-only rule raises an error.
+pullback once, passing zero for each unused output. Inside `Fox.remat`, a
+pullback recomputes residuals made from replayable operations. It keeps
+values such as collective results that cannot be replayed. Higher derivatives
+preserve the dependence on the primal. Calling `Fox.jvp` or
+`Fox_core.linearize` directly on a VJP-only rule raises an error.
 
 ### Replica collectives
 

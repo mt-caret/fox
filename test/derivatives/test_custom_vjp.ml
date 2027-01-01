@@ -440,3 +440,29 @@ let%expect_test "the primal output may have a different representation in a rule
     18
     |}]
 ;;
+
+let%expect_test "a checkpoint recomputes a custom residual in the pullback" =
+  let show_trace f =
+    let expr = Fox.Fn.trace (Fox.grad f) ~in_tree_def:(Value.tree_def ~dims:[::]) in
+    let products =
+      List.filter_map expr.equations ~f:(fun { var; op } ->
+        match op with
+        | Binary (Mul, _, _) -> Some (Map.find expr.replay_blocks var)
+        | _ -> None)
+    in
+    print_s [%message (products : int option list)]
+  in
+  show_trace custom;
+  [%expect {|
+    (products (
+      ()
+      ()))
+    |}];
+  show_trace (Fox.remat custom);
+  [%expect {|
+    (products (
+      ()
+      (0)
+      (0)))
+    |}]
+;;

@@ -153,15 +153,15 @@ module Tracer = struct
     |> Option.value ~default:(Partial_value.Known value)
   ;;
 
+  let residual t value =
+    match !(t.checkpoint) with
+    | None -> value
+    | Some checkpoint -> Checkpoint.residual checkpoint value
+  ;;
+
   let value_to_atom t = function
     | Partial_value.Unknown var -> Expr.Atom.Var var
-    | Known value ->
-      let residual =
-        match !(t.checkpoint) with
-        | None -> value
-        | Some checkpoint -> Checkpoint.residual checkpoint value
-      in
-      Value residual
+    | Known value -> Value (residual t value)
   ;;
 
   let bind t ~shape =
@@ -174,12 +174,12 @@ module Tracer = struct
   let record_pullback ~tangents ~residuals ~output_shapes ~apply =
     let t = Effect.perform Current in
     let operands = List.map tangents ~f:(fun x -> value_to_atom t (lift t x)) in
-    (* Keep explicit residuals even under remat. Peeling just the current wrapper retains
-       the outer derivative of each residual for higher-order AD. *)
+    (* Apply the same checkpoint policy to explicit and inferred residuals. A value
+       without a recipe (for example a collective result) stays live. *)
     let residuals =
       List.map residuals ~f:(fun x ->
         match lift t x with
-        | Known value -> value
+        | Known value -> residual t value
         | Unknown _ -> invalid_arg "Fox: a residual cannot depend on a tangent")
     in
     let results = Nonempty_list.map output_shapes ~f:(fun shape -> bind t ~shape) in
