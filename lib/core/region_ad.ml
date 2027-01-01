@@ -161,17 +161,16 @@ module Branch = struct
           linearize t ~parent ~primals:args ~f
         in
         let reuse = Value.On_id.Map.of_alist_exn (List.zip_exn args inputs) in
-        let saved, run =
+        let ~reuse, ~saved, ~run =
           match derivative ~evaluate ~differentiate ~linear ~locals ~reuse with
-          | None -> [], None
-          | Some (~reuse, ~save, ~run) ->
-            save, Some (fun ~residuals -> run ~residuals:(reuse @ residuals))
+          | None -> ~reuse:[], ~saved:[], ~run:None
+          | Some (~reuse, ~save, ~run) -> ~reuse, ~saved:save, ~run:(Some run)
         in
-        Set_once.set_exn info ~here:[%here] (~captures, ~saved, ~run);
+        Set_once.set_exn info ~here:[%here] (~captures, ~reuse, ~saved, ~run);
         primals @ saved)
     in
-    let ~captures, ~saved, ~run = Set_once.get_exn info in
-    { body; captures; saved; run }
+    let ~captures, ~reuse, ~saved, ~run = Set_once.get_exn info in
+    { body; captures; saved; run }, reuse
   ;;
 end
 
@@ -183,8 +182,8 @@ let cond ~direction ~trace ~evaluate ~differentiate t (request : Control_flow.Co
   let ~primals, ~tangents = split t request.inputs in
   let inputs = List.map primals ~f:(PE.primal parent) in
   let branch = Branch.trace t ~parent ~stage:trace ~evaluate ~differentiate ~inputs in
-  let yes = branch ~f:request.on_true in
-  let no = branch ~f:request.on_false in
+  let yes, yes_inputs = branch ~f:request.on_true in
+  let no, no_inputs = branch ~f:request.on_false in
   let count = Nonempty_list.length (fst yes.body).return_vals - List.length yes.saved in
   (* Both arms must have one output signature. Reserve a separate residual slice for each
      and fill the other with zeros. Only the selected body ever executes. *)
@@ -203,14 +202,16 @@ let cond ~direction ~trace ~evaluate ~differentiate t (request : Control_flow.Co
     match yes.run, no.run with
     | None, None -> List.map floating ~f:zero
     | _ ->
+      (* Pass reused operands through partial evaluation too. Closing over them would
+         retain intermediates that an enclosing checkpoint can recompute. *)
+      let #(yes_saved, no_saved) = List.split_n saved (List.length yes.saved) in
+      let n_left = List.length yes_inputs + List.length yes_saved in
       let apply ~residuals args =
         let predicate = List.hd_exn residuals in
+        let #(left, right) = List.split_n (List.tl_exn residuals) n_left in
         let n_input = List.length tangents in
         let n_yes = List.length yes.captures in
         let run ~positive args =
-          let #(left, right) =
-            List.split_n (List.tl_exn residuals) (List.length yes.saved)
-          in
           let residuals, branch = if positive then left, yes else right, no in
           let eval args ~zeros =
             match branch.run with
@@ -239,7 +240,7 @@ let cond ~direction ~trace ~evaluate ~differentiate t (request : Control_flow.Co
       in
       PE.record_call
         ~tangents:(tangents @ yes.captures @ no.captures)
-        ~residuals:(predicate :: saved)
+        ~residuals:(predicate :: (yes_inputs @ yes_saved @ no_inputs @ no_saved))
         ~output_shapes:(Nonempty_list.of_list_exn (List.map floating ~f:Value.shape))
         ~apply
   in

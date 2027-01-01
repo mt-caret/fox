@@ -194,3 +194,48 @@ let%expect_test "the scalar predicate and both signatures are checked" =
       (on_false (Leaf ((dims (1)) (type_ Float)))))
     |}]
 ;;
+
+let%expect_test "a checkpoint replays a computed branch input from the scan item" =
+  let%fox square (x : (Value.t[@shape []])) : (Value.t[@shape []]) = Value.mul x x in
+  let%fox negate (x : (Value.t[@shape []])) : (Value.t[@shape []]) = Value.neg x in
+  let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+    : carry:(Value.t[@shape []]) * output:unit
+    =
+    let term =
+      Fox.Control.cond
+        ~predicate:(Value.gt input (scalar 0.))
+        ~on_true:square
+        ~on_false:negate
+        (Value.mul input input)
+    in
+    ~carry:(Value.add carry term), ~output:()
+  in
+  let run ~checkpoint =
+    let step = if checkpoint then Fox.remat step else step in
+    let%fox total (xs : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+      let ~carry, ~outputs:() = Fox.Control.scan step ~init:(scalar 0.) xs in
+      carry
+    in
+    let both = Fox.grad_and_value total in
+    let ~value, ~gradient = Fox.jit ~result:`Host both (vector [ 2.; -3. ]) in
+    show value;
+    show gradient;
+    let trace = Fox.Fn.trace both ~in_tree_def:(Value.tree_def ~dims:[: 2 :]) in
+    let forward = List.hd_exn trace.regions in
+    (* The only visible result is the final carry. *)
+    let saved = Nonempty_list.length forward.results - 1 in
+    print_s [%message (saved : int)]
+  in
+  run ~checkpoint:false;
+  [%expect {|
+    7
+    (32 6)
+    (saved 2)
+    |}];
+  run ~checkpoint:true;
+  [%expect {|
+    7
+    (32 6)
+    (saved 0)
+    |}]
+;;
