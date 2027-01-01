@@ -25,6 +25,17 @@ val load
   -> like:'a
   -> (step:int * seed:int * state:'a) Or_error.t
 
+(** As [load], with an expected tree definition instead of a populated template. For
+    instance, pass [out_tree_def] from tracing the state initializer. Use a trusted
+    definition that describes the tree returned by the supplied module. The file's field
+    names, dimensions and element types are checked before allocating payload tensors. An
+    error is also returned if decoding changes the tree definition. *)
+val load_from_def
+  :  (module Treeable.S with type t = 'a)
+  -> path:string
+  -> def:Value_tree.Def.t
+  -> (step:int * seed:int * state:'a) Or_error.t
+
 (** Like [load], raising on error. *)
 val load_exn
   :  (module Treeable.S with type t = 'a)

@@ -30,6 +30,50 @@ module Fixture = struct
   [@@deriving fox]
 end
 
+let%expect_test "check a checkpoint against a definition before allocating its leaves" =
+  with_file (fun path ->
+    Fox_checkpoint.save (module Value) ~path ~step:7 ~seed:42 (Value.of_f32 #1.5s);
+    let read dims =
+      let def = Value_tree.Def.leaf_of_shape { dims; type_ = T Float32 } in
+      Fox_checkpoint.load_from_def (module Value) ~path ~def |> Or_error.ok_exn
+    in
+    let ~step, ~seed, ~state = read [::] in
+    print_s [%message (step : int) (seed : int) (state : Value.t)];
+    [%expect
+      {|
+      ((step 7)
+       (seed 42)
+       (state (Tensor 1.5 Float32)))
+      |}];
+    require_does_raise ~sanitize:(sanitize ~path) (fun () -> read [: 2 :]);
+    [%expect
+      {|
+      ((Fox_checkpoint.load (path state.ckpt))
+       "Checkpoint field names, shapes or element types do not match the template")
+      |}])
+;;
+
+let%expect_test "a decoder cannot silently drop checkpoint fields" =
+  let module First = struct
+    type t = Value.t
+
+    let tree_of_t = Value.tree_of_t
+    let t_of_tree tree = fst (Value.Tuple2.t_of_tree tree)
+  end
+  in
+  with_file (fun path ->
+    let pair = Value.of_float 1., Value.of_float 2. in
+    Fox_checkpoint.save (module Value.Tuple2) ~path ~step:0 ~seed:0 pair;
+    let def = Value.Tuple2.tree_of_t pair |> Value_tree.to_def in
+    require_does_raise ~sanitize:(sanitize ~path) (fun () ->
+      Fox_checkpoint.load_from_def (module First) ~path ~def |> Or_error.ok_exn);
+    [%expect
+      {|
+      ((Fox_checkpoint.load (path state.ckpt))
+       "Checkpoint decoder changed the expected tree")
+      |}])
+;;
+
 let%expect_test "FOXCKPT1 header, named leaves, little-endian data and load errors" =
   with_file (fun path ->
     let like : Fixture.t =

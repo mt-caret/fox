@@ -131,8 +131,7 @@ let save (type a) (module T : Treeable.S with type t = a) ~path ~step ~seed (sta
     Exn.raise_with_original_backtrace exn backtrace
 ;;
 
-let read (type a) (module T : Treeable.S with type t = a) ~path ~(like : a) =
-  let def = Value_tree.to_def (T.tree_of_t like) in
+let read (type a) (module T : Treeable.S with type t = a) ~path ~def =
   In_channel.with_file path ~f:(fun input ->
     let next_char () =
       match In_channel.input_char input with
@@ -179,9 +178,25 @@ let read (type a) (module T : Treeable.S with type t = a) ~path ~(like : a) =
     ~step, ~seed, ~state:(T.t_of_tree (Value_tree.unflatten values ~def)))
 ;;
 
-let load state ~path ~like =
-  Or_error.try_with (fun () -> read state ~path ~like)
+let with_load_error ~path ~f =
+  Or_error.try_with f
   |> Or_error.tag_s ~tag:[%message "Fox_checkpoint.load" (path : string)]
+;;
+
+let load_from_def (type a) (module T : Treeable.S with type t = a) ~path ~def =
+  with_load_error ~path ~f:(fun () ->
+    let ~step, ~seed, ~state = read (module T) ~path ~def in
+    (* A hand-written decoder can project away fields of a separately supplied tree. *)
+    let actual = Value_tree.to_def (T.tree_of_t state) in
+    if not ([%compare.equal: Value_tree.Def.t] def actual)
+    then raise_s [%message "Checkpoint decoder changed the expected tree"];
+    ~step, ~seed, ~state)
+;;
+
+let load (type a) (module T : Treeable.S with type t = a) ~path ~like =
+  with_load_error ~path ~f:(fun () ->
+    let def = Value_tree.to_def (T.tree_of_t like) in
+    read (module T) ~path ~def)
 ;;
 
 let load_exn state ~path ~like = load state ~path ~like |> Or_error.ok_exn
