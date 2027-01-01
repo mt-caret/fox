@@ -111,8 +111,12 @@ val remat
     Use sums, products with coefficients independent of [~tangent], linear shape
     operations and selection on primal predicates. Fox conservatively rejects operations
     without a known linear transpose on a tangent-dependent path. Use a literal zero or
-    its broadcast for a constant output's tangent. Pass all traced tensors explicitly.
-    Close over static configuration when constructing the descriptors. *)
+    its broadcast for a constant output's tangent. Pass all traced tensors explicitly. A
+    rule may take [Int64] and [Bool] operands such as indices and masks alongside
+    differentiated floats. Read them from [~input]. Their slots in [~tangent] contain
+    zeros of the original type. Differentiate an enclosing function with respect to its
+    floating-point arguments. Close over static configuration when constructing the
+    descriptors. *)
 val custom_jvp
   :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
   -> tangent:((input:'a * primal:'b * tangent:'a) -> 'b, _, _, _) Fn.descriptor

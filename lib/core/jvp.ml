@@ -17,6 +17,18 @@ type t = { id : Id.t }
 let create () = { id = Id.create () }
 let zero_tangent shape = Tensor.zeros_of_shape shape |> Value.of_tensor
 
+let broadcast_zero ({ Shape.dims; type_ } as shape) =
+  if Iarray.is_empty dims || Iarray.mem dims 0 ~equal:Int.equal
+  then zero_tangent shape
+  else Value.broadcast (zero_tangent { dims = [::]; type_ }) ~dims
+;;
+
+let current_dual t value =
+  match Value.coerce value ~type_id:Dual_number.type_id with
+  | Some x when Id.equal t.id x.id -> Some x
+  | Some _ | None -> None
+;;
+
 let dual_number t ~primal ~tangent : Dual_number.t =
   Option.iter tangent ~f:(fun tangent ->
     match Value.type_ primal with
@@ -31,18 +43,17 @@ let lift_value t ~operand value : Dual_number.t =
     (* Build zeros for captured arrays from a scalar. An operand already requires an
        operation handler, but a function returning a bare device constant can run without
        one. *)
-    let dims = Value.dims value in
     let can_broadcast =
       Option.is_some (Value.coerce value ~type_id:Expr.Var.type_id)
       || (operand && Value.Private.is_device value)
     in
-    if can_broadcast && not (Iarray.mem dims 0 ~equal:Int.equal)
-    then Value.broadcast (Value.scalar_like value 0.) ~dims
+    if can_broadcast
+    then broadcast_zero (Value.shape value)
     else zero_tangent (Value.shape value)
   in
-  match Value.coerce value ~type_id:Dual_number.type_id with
-  | Some x when Id.equal t.id x.id -> x
-  | Some _ | None ->
+  match current_dual t value with
+  | Some x -> x
+  | None ->
     (match Value.type_ value with
      | T Float | T Float32 | T Bfloat16 ->
        dual_number t ~primal:value ~tangent:(Some (zeros ()))
@@ -125,16 +136,7 @@ let division_tangent ~a ~b ~quotient da db =
   Value.O.((da - (numerator * (db / denominator))) / b)
 ;;
 
-let rule t ({ primal; tangent } : Fox_effect.Private.Rule.t) inputs =
-  let duals = List.map (Value_tree.flatten inputs) ~f:(lift_value t ~operand:true) in
-  let tree f = Value_tree.unflatten (List.map duals ~f) ~def:(Value_tree.to_def inputs) in
-  let input = tree Dual_number.primal in
-  let tangents =
-    tree (fun x ->
-      match Dual_number.tangent x with
-      | None -> invalid_arg "Fox.custom_jvp: only float inputs have tangents"
-      | Some dx -> dx)
-  in
+let apply_rule t ({ primal; tangent } : Fox_effect.Private.Rule.t) ~input ~tangents =
   let primal = primal input in
   let tangent = tangent ~input ~primal ~tangent:tangents in
   let def = Value_tree.to_def primal in
@@ -148,6 +150,31 @@ let rule t ({ primal; tangent } : Fox_effect.Private.Rule.t) inputs =
         dual_number t ~primal ~tangent:(Some tangent) |> Dual_number.to_value)
   in
   Some (Value_tree.unflatten outputs ~def)
+;;
+
+let rule t (rule : Fox_effect.Private.Rule.t) inputs =
+  (* Lift would supply zeros even for constants and outer duals. First check whether this
+     trace owns any differentiable argument. Otherwise pass the rule through to the
+     enclosing trace, stripping only our own non-differentiable wrappers. *)
+  let primals, tangents =
+    Value_tree.flatten inputs
+    |> List.map ~f:(fun value ->
+      match current_dual t value with
+      | None -> value, None
+      | Some dual -> dual.primal, dual.tangent)
+    |> List.unzip
+  in
+  let def = Value_tree.to_def inputs in
+  let input = Value_tree.unflatten primals ~def in
+  if List.for_all tangents ~f:Option.is_none
+  then Some (rule.primal input)
+  else (
+    let tangents =
+      List.map2_exn primals tangents ~f:(fun x dx ->
+        Option.value_or_thunk dx ~default:(fun () -> broadcast_zero (Value.shape x)))
+      |> Value_tree.unflatten ~def
+    in
+    apply_rule t rule ~input ~tangents)
 ;;
 
 let handle t ~f =

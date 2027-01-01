@@ -81,6 +81,8 @@ module Dependency = struct
       else if is_zero on_true && is_zero on_false
       then Zero
       else Constant
+    | Binary (Mul, Zero, Zero)
+    | Matmul { lhs = Zero; rhs = Zero; precision = _; out_type = _ } -> Zero
     | Binary (Mul, Linear, Linear)
     | Matmul { lhs = Linear; rhs = Linear; precision = _; out_type = _ } -> reject ()
     | Binary (Mul, _, _) | Matmul _ | Binary (Div, _, (Zero | Constant)) ->
@@ -120,10 +122,13 @@ let checked ~linear_output ~f =
     let result = rule.primal (Value_tree.map tree ~f:coefficient) in
     Some (Value_tree.map result ~f:(tag Constant))
   in
+  let linear x =
+    match Value.type_ x with
+    | T (Float | Float32 | Bfloat16) -> tag Linear x
+    | T (Int64 | Bool) -> tag Constant x
+  in
   let f () =
-    f
-      ~constant:(Value_tree.map ~f:(tag Constant))
-      ~linear:(Value_tree.map ~f:(tag Linear))
+    f ~constant:(Value_tree.map ~f:(tag Constant)) ~linear:(Value_tree.map ~f:linear)
   in
   Fox_effect.Private.handle_jvp ~f ~custom ~rule ~handle
   |> Value_tree.map ~f:(fun x ->

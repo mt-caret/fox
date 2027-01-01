@@ -222,3 +222,136 @@ let%expect_test "retracing refreshes static coefficients and tangent rules toget
     4
     |}]
 ;;
+
+let%expect_test "a call independent of this derivative skips the tangent rule" =
+  let f = make ~f:(fun ~primal ~tangent -> Value.div tangent primal) in
+  let%fox add_zero (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    Value.add x ((f [@fox]) (scalar 0.))
+  in
+  let ~value, ~tangent =
+    eval ~f:(fun () -> (Fox.jvp add_zero [@fox]) (scalar 3.) ~tangents:(scalar 2.))
+  in
+  show value;
+  show tangent;
+  [%expect {|
+    3
+    2
+    |}]
+;;
+
+let%expect_test "widening a matrix product also widens both transposed products" =
+  let%fox product ~(x : (Value.t[@shape [ 1; 1 ]])) ~(y : (Value.t[@shape [ 1; 1 ]]))
+    : (Value.t[@shape [ 1; 1 ]])
+    =
+    Value.matmul ~out_type:(T Float32) x y
+  in
+  let%fox tangent
+    ~(input : x:(Value.t[@shape [ 1; 1 ]]) * y:(Value.t[@shape [ 1; 1 ]]))
+    ~(primal : (Value.t[@shape [ 1; 1 ]]))
+    ~(tangent : x:(Value.t[@shape [ 1; 1 ]]) * y:(Value.t[@shape [ 1; 1 ]]))
+    : (Value.t[@shape [ 1; 1 ]])
+    =
+    let _ = primal in
+    let ~x, ~y = input in
+    let ~x:dx, ~y:dy = tangent in
+    Value.add ((product [@fox]) ~x:dx ~y) ((product [@fox]) ~x ~y:dy)
+  in
+  let f = Fox.custom_jvp product ~tangent in
+  let matrix type_ x =
+    Tensor.of_float ~type_ x |> Tensor.reshape ~dims:[: 1; 1 :] |> Value.of_tensor
+  in
+  let x = matrix Bfloat16 3. in
+  let y = matrix Bfloat16 5. in
+  let show v =
+    print_s [%sexp (Value.type_ v : Type.Packed.t), (Value.to_tensor_exn v : Tensor.t)]
+  in
+  let ~value, ~tangent =
+    eval ~f:(fun () -> (Fox.jvp f [@fox]) ~x ~y ~tangents:(~x, ~y))
+  in
+  show value;
+  show tangent;
+  [%expect {|
+    (Float32 ((15)))
+    (Float32 ((30)))
+    |}];
+  (* The seed rounds to one in Bfloat16. Both products must use it before rounding. *)
+  let ~value:_, ~cotangent:(~x, ~y) =
+    Fox.jit ~result:`Host (Fox.vjp f) ~x ~y ~cotangents:(matrix Float32 1.00390625)
+  in
+  show x;
+  show y;
+  [%expect {|
+    (Bfloat16 ((5.03125)))
+    (Bfloat16 ((3.015625)))
+    |}]
+;;
+
+let%expect_test "runtime masks and indices remain coefficients in both directions" =
+  let%fox pick
+    ~(x : (Value.t[@shape []]))
+    ~(mask : (Value.t[@shape []]))
+    ~(ids : (Value.t[@shape [ 1 ]]))
+    : (Value.t[@shape []])
+    =
+    let choices = Value.of_tensor (Tensor.of_list Float [ 3.; 5. ]) in
+    let rate = Value.gather choices ~dim:0 ~indices:ids |> Value.reshape ~dims:[::] in
+    Value.select ~mask ~on_true:(Value.mul x rate) ~on_false:(scalar 0.)
+  in
+  let%fox tangent
+    ~(input :
+        x:(Value.t[@shape []]) * mask:(Value.t[@shape []]) * ids:(Value.t[@shape [ 1 ]]))
+    ~(primal : (Value.t[@shape []]))
+    ~(tangent :
+        x:(Value.t[@shape []]) * mask:(Value.t[@shape []]) * ids:(Value.t[@shape [ 1 ]]))
+    : (Value.t[@shape []])
+    =
+    let _ = primal in
+    let ~x:_, ~mask, ~ids = input in
+    let ~x, ~mask:_, ~ids:_ = tangent in
+    (pick [@fox]) ~x ~mask ~ids
+  in
+  let f = Fox.custom_jvp pick ~tangent in
+  let%fox both (x : (Value.t[@shape []])) ~(ids : (Value.t[@shape [ 1 ]]))
+    : tangent:(Value.t[@shape []]) * gradient:(Value.t[@shape []])
+    =
+    let%fox apply (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+      (f [@fox]) ~x ~mask:(Value.gt x (scalar 0.)) ~ids
+    in
+    let ~value:_, ~tangent = (Fox.jvp apply [@fox]) x ~tangents:(scalar 2.) in
+    ~tangent, ~gradient:((Fox.grad apply [@fox]) x)
+  in
+  let run = Fox.jit ~result:`Host both in
+  let test x ~id =
+    let ~tangent, ~gradient = run (scalar x) ~ids:(Value.indices [: id :]) in
+    show tangent;
+    show gradient
+  in
+  test 1. ~id:1;
+  [%expect {|
+    10
+    5
+    |}];
+  test 1. ~id:0;
+  [%expect {|
+    6
+    3
+    |}];
+  test (-1.) ~id:0;
+  [%expect {|
+    0
+    0
+    |}]
+;;
+
+let%expect_test "products of two zero constants are homogeneous" =
+  let check f =
+    let rule = make ~f:(fun ~primal:_ ~tangent -> Value.add tangent (f (scalar 0.))) in
+    show (eval ~f:(fun () -> (Fox.grad rule [@fox]) (scalar 2.)))
+  in
+  check (fun x -> Value.mul x x);
+  [%expect {| 1 |}];
+  check (fun x ->
+    let matrix = Value.reshape x ~dims:[: 1; 1 :] in
+    Value.matmul matrix matrix |> Value.reshape ~dims:[::]);
+  [%expect {| 1 |}]
+;;

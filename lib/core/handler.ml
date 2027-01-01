@@ -271,7 +271,7 @@ let sum_to_dims cotangent ~dims =
     Value.sum cotangent ~dims:(`Just axes) ~keep_dims:true |> reshape_if_needed ~dims
 ;;
 
-let transpose_matmul ~precision ~side var v cotangent =
+let transpose_matmul_same_type ~precision ~side var v cotangent =
   let matmul = Value.matmul ~precision in
   let dims = Expr.Var.dims var in
   let lhs, rhs =
@@ -296,6 +296,16 @@ let transpose_matmul ~precision ~side var v cotangent =
        let a = reshape_if_needed v ~dims:shape.lhs in
        matmul (Value.transpose a) dy |> sum_to_dims ~dims:shape.rhs)
     |> reshape_if_needed ~dims
+;;
+
+let transpose_matmul ~precision ~(out_type : Type.Packed.t option) ~side var v cotangent =
+  let transpose = transpose_matmul_same_type ~precision ~side var in
+  (* A custom tangent can contain a widening product directly. Keep the upstream Float32
+     cotangent through the product and any reduction of broadcast axes. *)
+  match out_type, Value.type_ v with
+  | Some (T Float32), T Bfloat16 ->
+    Value.cast (transpose (Value.cast v Float32) cotangent) Bfloat16
+  | _ -> transpose v cotangent
 ;;
 
 let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
@@ -408,16 +418,28 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
             (match dw with
              | Value _ -> ct_env
              | Var var -> accum_gradient ~ct_env var (gradient `Weight))
-          | Matmul { lhs = Var var; rhs = Value v; precision; out_type = _ } ->
+          | Matmul { lhs = Var var; rhs = Value v; precision; out_type } ->
             accum_gradient
               ~ct_env
               var
-              (transpose_matmul ~precision ~side:`Left var (materialize v) cotangent)
-          | Matmul { lhs = Value v; rhs = Var var; precision; out_type = _ } ->
+              (transpose_matmul
+                 ~precision
+                 ~out_type
+                 ~side:`Left
+                 var
+                 (materialize v)
+                 cotangent)
+          | Matmul { lhs = Value v; rhs = Var var; precision; out_type } ->
             accum_gradient
               ~ct_env
               var
-              (transpose_matmul ~precision ~side:`Right var (materialize v) cotangent)
+              (transpose_matmul
+                 ~precision
+                 ~out_type
+                 ~side:`Right
+                 var
+                 (materialize v)
+                 cotangent)
           (* Both replica reductions have symmetric matrices. Their adjoints communicate
              the incoming cotangents across the same replicas. *)
           | Psum (Var var) -> accum_gradient ~ct_env var (Value.Parallel.psum cotangent)
