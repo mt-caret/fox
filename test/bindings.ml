@@ -497,7 +497,10 @@ let invalid_attention () =
   let seed = parameter ~index:4 S64 [: 1 :] in
   expect_error (fun () -> ignore (A.forward ~dropout:(~rate:0.2, ~seed) qkv));
   let call = A.forward qkv in
-  expect_error (fun () -> ignore (A.backward call ~cotangent:qkv))
+  expect_error (fun () -> ignore (A.backward call ~cotangent:qkv));
+  let singleton = parameter ~index:5 BF16 [: 1; 1; 3; 2; 64 :] in
+  let call = A.forward singleton in
+  expect_error (fun () -> ignore (A.backward call ~cotangent:(A.output call)))
 ;;
 
 let invalid_graphs () =

@@ -313,7 +313,8 @@ module Op : sig
 
     (** Differentiate the forward call, reusing its softmax statistics and dropout seed.
         The cotangent must match the output. The result is the packed gradient with the
-        same shape and type as the argument to [forward]. *)
+        same shape and type as the argument to [forward]. cuDNN requires at least two time
+        steps for the backward pass, with or without dropout. *)
     val backward : t -> cotangent:op -> op
   end
 

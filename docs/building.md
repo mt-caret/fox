@@ -141,11 +141,15 @@ pulls in the XLA coordination service and gRPC dependencies.
 
 `Op.Cudnn_attention.forward` reads BF16 or F16 queries, keys and values from
 a single projection in `[batch, time, 3, heads, depth]` order. Its pullback
-writes the gradient directly into the same layout. Compile with the matching
-CUDA plugin and a supported cuDNN attention engine. The plugin requires cuDNN
-9.29 or later in the 9.x series. Rerun CUDA preparation and rebuild the
-plugin after changing the pin. When upgrading from the CPU adapter that
-predates packed attention, also prepare and rebuild that adapter.
+writes the gradient directly into the same layout. The forward pass can
+use a single time step. Use unfused attention to differentiate a single
+time step, since cuDNN requires at least two for the backward pass.
+
+Compile with the matching CUDA plugin and a supported cuDNN attention
+engine. The plugin requires cuDNN 9.29 or later in the 9.x series. Rerun
+CUDA preparation and rebuild the plugin after changing the pin. When
+upgrading from the CPU adapter that predates packed attention, also
+prepare and rebuild that adapter.
 
 The pinned Bazel toolchain lists cuDNN versions through 9.22. The
 redistribution patch adds the digest of [NVIDIA’s 9.29 redistribution manifest](https://developer.download.nvidia.com/compute/cudnn/redist/redistrib_9.29.0.json).
