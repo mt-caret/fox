@@ -223,6 +223,20 @@ let%expect_test "new files respect the umask and replacements preserve permissio
   [%expect {| umask 022, new 644, replaced 666 |}]
 ;;
 
+let%expect_test "a directory destination fails before downloading any weights" =
+  with_file (fun file ->
+    let path = Filename.dirname file in
+    let backend =
+      Value.Private.Backend.create
+        ~shape:(fun () -> Value.shape (Value.of_float 0.))
+        ~download:(fun () -> failwith "unnecessary download")
+    in
+    let value = Value.Private.of_buffer backend () in
+    require_does_raise ~sanitize:(sanitize ~path) (fun () ->
+      Fox_checkpoint.save (module Value) ~path ~step:0 ~seed:0 value));
+  [%expect {| ("Output path is a directory" (path state.ckpt)) |}]
+;;
+
 let%expect_test "a missing temporary file does not mask an earlier download failure" =
   with_file (fun path ->
     let dir = Filename.dirname path in

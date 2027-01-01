@@ -11,6 +11,8 @@ type channel =
 let replace ~in_dir ~path ~f =
   let existing_perm =
     match Core_unix.stat path with
+    | { st_kind = S_DIR; _ } ->
+      raise_s [%message "Output path is a directory" (path : string)]
     | { st_perm; _ } -> Some (st_perm land 0o777)
     | exception Core_unix.Unix_error (ENOENT, _, _) -> None
   in
@@ -41,7 +43,7 @@ let replace ~in_dir ~path ~f =
 
 let with_atomic_output ~path ~f =
   let in_dir = Filename.dirname path in
-  let directory = Core_unix.openfile in_dir ~mode:[ O_RDONLY ] in
+  let directory = Core_unix.openfile in_dir ~mode:[ O_RDONLY; O_CLOEXEC ] in
   Exn.protect
     ~finally:(fun () -> Core_unix.close directory)
     ~f:(fun () ->
