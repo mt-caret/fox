@@ -19,15 +19,31 @@ let empty builder (shape : Shape.t) =
   X.broadcast_in_dim_iarray zero ~dims:shape.dims ~axes:[::]
 ;;
 
-let lower main ~parameter ~steps ~carry ~items ~outputs ~captures ~step =
+let lower
+  ?arguments
+  ?(reverse = false)
+  main
+  ~parameter
+  ~steps
+  ~carry
+  ~items
+  ~outputs
+  ~captures
+  ~step
+  =
   let params ?(start = 0) builder shapes =
     List.mapi shapes ~f:(fun i shape -> parameter builder ~index:(start + i) shape)
+  in
+  let outer ?(start = 0) shapes =
+    match arguments with
+    | None -> params main ~start shapes
+    | Some args -> List.sub args ~pos:start ~len:(List.length shapes)
   in
   let carry_count = List.length carry in
   let input_shapes = List.map items ~f:(prepend steps) in
   let output_shapes = List.map outputs ~f:(prepend steps) in
-  let initial = params main carry in
-  let inputs = params main input_shapes ~start:carry_count in
+  let initial = outer carry in
+  let inputs = outer input_shapes ~start:carry_count in
   let stacks = List.map output_shapes ~f:(empty main) in
   if steps = 0
   then initial @ stacks, None
@@ -36,7 +52,7 @@ let lower main ~parameter ~steps ~carry ~items ~outputs ~captures ~step =
        range. Sequences and captures pass through unchanged. *)
     let index : Shape.t = { dims = [::]; type_ = T Int64 } in
     let flag : Shape.t = { dims = [::]; type_ = T Bool } in
-    let constants = params main captures ~start:(carry_count + List.length items) in
+    let constants = outer captures ~start:(carry_count + List.length items) in
     let shapes = [ index ] @ carry @ output_shapes @ input_shapes @ captures in
     let flag_index = List.length shapes in
     let body = Builder.create "scan_body" in
@@ -48,7 +64,10 @@ let lower main ~parameter ~steps ~carry ~items ~outputs ~captures ~step =
     let #(state, fields) = List.split_n fields carry_count in
     let #(buffers, fields) = List.split_n fields (List.length outputs) in
     let #(sequences, captured) = List.split_n fields (List.length items) in
-    let indices = X.reshape_iarray i [: 1 :] in
+    let position =
+      if reverse then X.sub (X.scalar_s64 body (I64.of_int (steps - 1))) i else i
+    in
+    let indices = X.reshape_iarray position [: 1 :] in
     let slice sequence item =
       X.index_select sequence ~axis:0 ~indices
       |> fun v -> X.reshape_iarray v (Shape.dims item)
@@ -62,7 +81,7 @@ let lower main ~parameter ~steps ~carry ~items ~outputs ~captures ~step =
       let update = X.reshape_iarray y dims in
       let starts =
         Iarray.Local.init (Iarray.length dims) ~f:(fun axis ->
-          if axis = 0 then i else zero)
+          if axis = 0 then position else zero)
       in
       X.dynamic_update_slice buffer ~update ~starts [@nontail]
     in

@@ -49,6 +49,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
       (* For example, [x * x] reads the same element twice in one operation. *)
       Hashtbl.incr uses x
     | _ -> List.iter (Op.to_list op) ~f:count);
+  List.iter expr.regions ~f:(fun r -> List.iter r.operands ~f:count);
   let outputs = Nonempty_list.to_list expr.return_vals in
   List.iter outputs ~f:count;
   let donors = Hashtbl.create (module Expr.Var) in
@@ -143,10 +144,33 @@ let gather_index_bounds ~replicas (expr : Value.t Expr.t) =
     | None -> bounds)
 ;;
 
-let index_bounds ~replicas ~check_indices expr =
-  match check_indices with
-  | true -> gather_index_bounds ~replicas expr
-  | false -> Expr.Var.Map.empty
+(* Only unconditional checks in this expression can be discharged on the host. Nested
+   regions return one combined validity bit for the path they executed. *)
+module Bounds = struct
+  type t =
+    { here : int Expr.Var.Map.t
+    ; nested : bool
+    }
+
+  let empty = { here = Expr.Var.Map.empty; nested = false }
+  let is_empty t = (not t.nested) && Map.is_empty t.here
+end
+
+let rec index_bounds ~replicas ~check_indices (expr : Value.t Expr.t) =
+  if not check_indices
+  then Bounds.empty
+  else (
+    let checked body =
+      not (Bounds.is_empty (index_bounds ~replicas ~check_indices body))
+    in
+    let nested =
+      List.exists expr.regions ~f:(fun region ->
+        match region.body with
+        | Cond { on_true; on_false; inputs = _ } -> checked on_true || checked on_false
+        | Scan { steps; body; reverse = _; carry = _; items = _ } ->
+          steps > 0 && checked body)
+    in
+    { Bounds.here = gather_index_bounds ~replicas expr; nested })
 ;;
 
 let index_vector (indices, shape) =
@@ -336,7 +360,29 @@ let fused_attention qkv ~seed ~rate ~pass =
     A.backward call ~cotangent
 ;;
 
-let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+let control_parameter builder ~index shape =
+  fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
+;;
+
+let rec contains_collective (expr : Value.t Expr.t) =
+  List.exists expr.equations ~f:(fun eq -> Op.is_collective eq.op)
+  || List.exists expr.regions ~f:(fun region ->
+    match region.body with
+    | Scan { steps; body; reverse = _; carry = _; items = _ } ->
+      steps > 0 && contains_collective body
+    | Cond { inputs = _; on_true; on_false } ->
+      contains_collective on_true || contains_collective on_false)
+;;
+
+let rec lower
+  ~cuda
+  ~replicas
+  (expr : Value.t Expr.t)
+  arguments
+  ~const_ops
+  ~builder
+  ~(bounds : Bounds.t)
+  =
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -441,8 +487,83 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
     | Value _ -> true
     | Var var -> Hash_set.mem constants var
   in
+  let checks = ref [] in
+  let region env { Expr.Region.after = _; operands; results; body } =
+    let arguments = List.map operands ~f:(fun atom -> fst (read_atom ~env atom)) in
+    let child builder (body : Value.t Expr.t) args =
+      let bounds = index_bounds ~replicas ~check_indices:bounds.nested body in
+      let arguments =
+        List.map2_exn body.parameters args ~f:(fun var x -> x, Expr.Var.shape var)
+      in
+      let values, _, valid =
+        lower
+          ~cuda
+          ~replicas
+          body
+          arguments
+          ~const_ops:Expr.Var.Map.empty
+          ~builder
+          ~bounds
+      in
+      values, valid
+    in
+    let values, valid =
+      match body with
+      | Expr.Cond { inputs; on_true; on_false } ->
+        let predicate = List.hd_exn arguments in
+        let #(args, captures) = List.split_n (List.tl_exn arguments) inputs in
+        let #(yes, no) =
+          List.split_n captures (List.length on_true.parameters - inputs)
+        in
+        let branch name body captured : Control.branch =
+          if replicas > 1 && contains_collective body
+          then
+            invalid_arg
+              "Fox.Control.cond: put collectives outside data-dependent branches";
+          let builder = Openxla.Builder.create name in
+          let parameters =
+            List.mapi body.parameters ~f:(fun index var ->
+              control_parameter builder ~index (Expr.Var.shape var))
+          in
+          let outputs, valid = child builder body parameters in
+          { builder; operands = args @ captured; outputs; valid }
+        in
+        let ~outputs, ~valid =
+          Control.conditional
+            ~predicate
+            ~on_true:(branch "then" on_true yes)
+            ~on_false:(branch "else" on_false no)
+        in
+        outputs, valid
+      | Expr.Scan { steps; reverse; carry; items; body } ->
+        let #(states, rest) =
+          List.split_n (List.map body.parameters ~f:Expr.Var.shape) carry
+        in
+        let #(items, captures) = List.split_n rest items in
+        let outputs =
+          List.drop (Nonempty_list.to_list body.return_vals) carry
+          |> List.map ~f:Expr.Atom.shape
+        in
+        Scan_loop.lower
+          ~arguments
+          ~reverse
+          builder
+          ~parameter:control_parameter
+          ~steps
+          ~carry:states
+          ~items
+          ~outputs
+          ~captures
+          ~step:(fun builder ~arguments ~captures ->
+            child builder body (arguments @ captures))
+    in
+    Option.iter valid ~f:(fun flag -> checks := flag :: !checks);
+    List.fold2_exn (Nonempty_list.to_list results) values ~init:env ~f:(fun env var x ->
+      Map.add_exn env ~key:var ~data:(x, Expr.Var.shape var))
+  in
+  let fold ~f = Sparse_pullback.fold ~cuda expr ~read:read_atom ~init:env ~region ~f in
   let env =
-    Sparse_pullback.fold ~cuda expr ~read:read_atom ~init:env ~f:(fun env { var; op } ->
+    fold ~f:(fun env { var; op } ->
       let constant =
         match op with
         | Axis_index -> false
@@ -664,7 +785,12 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
     |> Nonempty_list.to_list
     |> List.unzip
   in
-  ops, shapes, indices_valid ~builder ~env bounds
+  let valid =
+    List.reduce
+      (Option.to_list (indices_valid ~builder ~env bounds.here) @ !checks)
+      ~f:Openxla.Op.bit_and
+  in
+  ops, shapes, valid
 ;;
 
 (* Every process must either continue or raise. Checking just the local flag would leave a
@@ -793,7 +919,7 @@ let compile ?client ?print_hlo ?donate_captures ?dispatch ~donors ~bounds expr =
     ?client
     ?dispatch
     ~out_shapes
-    ~checked:(not (Map.is_empty bounds))
+    ~checked:(not (Bounds.is_empty bounds))
     ~donors
     computation
 ;;
@@ -863,7 +989,7 @@ let embed_small_captures ?(keep = Value.On_id.Set.empty) expr =
 let prepare_checked ~replicas ~check_indices expr =
   let bounds = index_bounds ~replicas ~check_indices expr in
   let keep =
-    Map.fold bounds ~init:Value.On_id.Set.empty ~f:(fun ~key ~data:_ keep ->
+    Map.fold bounds.here ~init:Value.On_id.Set.empty ~f:(fun ~key ~data:_ keep ->
       match Map.find expr.Expr.consts key with
       | None -> keep
       | Some value -> Set.add keep value)
@@ -1017,13 +1143,13 @@ let specialize
   (expr : Value.t Expr.t)
   =
   let bounds = index_bounds ~replicas:1 ~check_indices expr in
-  let checks = checks_by_source expr bounds in
+  let checks = checks_by_source expr bounds.here in
   let check_host_indices = check_host_indices ~direct:`Validate checks in
   let expr, after_captures =
-    if Map.is_empty bounds
-    then expr, bounds
+    if Map.is_empty bounds.here
+    then expr, bounds.here
     else (
-      let remaining = ref bounds in
+      let remaining = ref bounds.here in
       let expr =
         Expr.mapi_consts expr ~f:(fun ~key ~data -> check_host_indices remaining key data)
       in
@@ -1032,7 +1158,9 @@ let specialize
   (* Every checked call reads one scalar. Share one fallback across all combinations of
      input proofs. Only fixed captures can permanently discharge a check, since retracing
      can supply different captures to the same executable. *)
-  let fallback_bounds = if retrace then bounds else after_captures in
+  let fallback_bounds =
+    if retrace then bounds else { bounds with here = after_captures }
+  in
   let expr =
     if retrace then expr else embed_small_captures expr |> snapshot ?client ~transfers
   in
@@ -1040,20 +1168,18 @@ let specialize
   fun ~donors inputs ->
     let inputs, device_index_checks =
       if Map.is_empty after_captures
-      then inputs, false
+      then inputs, bounds.nested
       else (
         let remaining = ref after_captures in
         let inputs =
           List.map2_exn expr.parameters inputs ~f:(check_host_indices remaining)
         in
-        inputs, not (Map.is_empty !remaining))
+        inputs, bounds.nested || not (Map.is_empty !remaining))
     in
     let key : Cache_key.t = { donor_positions = donors; device_index_checks } in
     let callable =
       Hashtbl.find_or_add cache key ~default:(fun () ->
-        let bounds =
-          if device_index_checks then fallback_bounds else Expr.Var.Map.empty
-        in
+        let bounds = if device_index_checks then fallback_bounds else Bounds.empty in
         compile ?client ?print_hlo ~dispatch ~donate_captures:retrace ~donors ~bounds expr)
     in
     callable ~transfers ~result inputs consts, expr.out_tree_def
@@ -1117,11 +1243,12 @@ let jit
    satisfy a bound. Keep the collective check in that case, even if every local input is
    known to be valid. *)
 let replica_checks ~all_local (expr : Value.t Expr.t) ~bounds ~consts =
-  if Map.is_empty bounds
+  if Bounds.is_empty bounds
   then fun inputs -> inputs, false
-  else if not all_local
+  else if bounds.nested || not all_local
   then fun inputs -> inputs, true
   else (
+    let bounds = bounds.here in
     let checks = checks_by_source expr bounds in
     let snapshot = check_host_indices ~direct:`Snapshot checks in
     let keys = Map.keys expr.consts in
@@ -1227,7 +1354,7 @@ let pmap
     let compile
       ({ donor_positions = donors; device_index_checks = checked } : Cache_key.t)
       =
-      let bounds = if checked then bounds else Expr.Var.Map.empty in
+      let bounds = if checked then bounds else Bounds.empty in
       let ~computation, ~out_shapes =
         build_computation
           ~client
@@ -1283,10 +1410,6 @@ let jit'
     ()
 ;;
 
-let control_parameter builder ~index shape =
-  fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
-;;
-
 let lower_body
   ?client
   ~replicas
@@ -1309,6 +1432,9 @@ let lower_body
 ;;
 
 include Control.Make (struct
+    type bounds = Bounds.t
+
+    let unchecked = Bounds.empty
     let parameter = control_parameter
     let prepare = prepare_checked ~replicas:1
 

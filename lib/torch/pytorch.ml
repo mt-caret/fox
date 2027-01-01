@@ -277,7 +277,7 @@ module For_testing = struct
 end
 
 let handle ~f =
-  Fox_effect.handle ~f ~handle:(fun op ->
+  Fox_core.eval_with ~f ~handle:(fun op ->
     Op.map op ~f:(fun value -> Value.to_tensor_exn value |> of_tensor)
     |> Op.eval (module Backend)
     |> to_tensor

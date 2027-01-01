@@ -143,9 +143,52 @@ checks from all executed iterations into one scalar read. Pass
 indices still clamp to the nearest endpoint. Shape and type checks remain
 active.
 
-Use `scan` and `cond` as the outermost compilation step. You can compute a
-gradient inside a step or branch. Differentiating the compiled call and
-nesting it inside `jit` are unsupported.
+Use `Fox.scan` and `Fox.cond` as the outermost compilation step. You can
+compute a gradient inside a step or branch. Differentiating the compiled
+call and nesting it inside `jit` are unsupported.
+
+Inside a Fox function use `Fox.Control.scan`. It stages the step once and
+lowers to a loop inside the surrounding executable. The input and output
+can be trees of stacked tensors. Return `~output:()` to store no outputs.
+For example, use the same `prefix` step to differentiate a running total.
+
+```ocaml
+let%fox total (xs : (Value.t[@shape [n]])) : (Value.t[@shape []]) =
+  let ~carry, ~outputs:_ =
+    Fox.Control.scan prefix ~init:(Value.scalar_like xs 0.) xs
+  in
+  carry
+;;
+
+let push = Fox.jit (Fox.jvp total)
+let gradient = Fox.jit (Fox.grad total)
+```
+
+A step may capture tensors from the enclosing function. Fox passes these
+values to each iteration as loop invariants. Tangents follow floating-point
+leaves, including initially constant state that can acquire a tangent later.
+Boolean and integer leaves travel only in the primal.
+
+Reverse mode runs a second loop backwards. It reads cotangents of the final
+carry and the stacked outputs, writes each input gradient at its original
+position, and sums contributions to shared weights. To trade computation
+for memory, use `Fox.Control.scan (Fox.remat step) ~init inputs`. Each step
+can then recompute its intermediate values from the pre-step carry and its
+slice of the original inputs. This includes custom VJP residuals computed
+from those values. Fox retains required collective results. Returned
+output stacks still take space.
+
+Use `Fox.Control.cond ~predicate ~on_true ~on_false` inside the function
+for a scalar Boolean decision. Pass the arguments just as you would to
+either branch. Both branches trace with the same inputs and must return
+matching trees, shapes and types. Only the selected branch runs. Its index
+checks and pullback follow the same predicate. In replicated computations,
+keep collectives outside these branches so replicas stay in sync.
+
+On CUDA, Fox can fuse online sparse cross entropy with its pullback
+within a sequence of primitive operations. A scan, conditional or replay
+boundary between them prevents that fusion. A loop body or branch can
+also fuse its own loss and pullback.
 
 ## Examples
 
@@ -373,6 +416,74 @@ For a scalar input, `run` returns the derivative with respect to `x`,
 which is 3. A capture is fixed for the inner derivative. If the captured
 value is an input of an enclosing Fox function, differentiating that
 outer function can still propagate gradients through the capture.
+
+### Custom derivatives
+
+`Fox.custom_jvp` attaches a linear tangent rule to a descriptor. For example, the
+following straight-through estimator clamps negative inputs in the forward pass
+and propagates the entire incoming tangent through the clamp.
+
+```ocaml
+let%fox clamp (x : (Value.t[@shape [n]])) : (Value.t[@shape [n]]) =
+  Value.maximum x (Value.broadcast (Value.scalar_like x 0.) ~dims:(Value.dims x))
+;;
+
+let%fox straight_through
+  ~(input : (Value.t[@shape [n]]))
+  ~(primal : (Value.t[@shape [n]]))
+  ~(tangent : (Value.t[@shape [n]]))
+  : (Value.t[@shape [n]])
+  =
+  let _ = input, primal in
+  tangent
+;;
+
+let clamp_st = Fox.custom_jvp clamp ~tangent:straight_through
+```
+
+The rule receives the packed inputs, the result of the primal, and the input
+tangents. It must return the output's tree, shapes and floating-point types.
+`Fox.grad` and `Fox.vjp` transpose this map. Coefficients and selection
+predicates may depend on primal values. Fox checks linearity conservatively,
+rejecting products of two tangents and comparisons on tangents. Pass traced
+tensors explicitly to the descriptor. Static configuration can stay in a
+closure. The usual `Fox.jit` purity and retracing rules apply.
+
+Use `Fox.custom_vjp` when you have an explicit pullback. The forward rule
+computes the same output as the original function and returns the residual
+tree needed by the backward rule.
+
+```ocaml
+let%fox cube (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+  Value.O.(x * x * x)
+;;
+
+let%fox save (x : (Value.t[@shape []]))
+  : value:(Value.t[@shape []]) * residuals:(Value.t[@shape []])
+  =
+  let square = Value.mul x x in
+  ~value:(Value.mul square x), ~residuals:square
+;;
+
+let%fox pull
+  ~(residuals : (Value.t[@shape []]))
+  ~(cotangents : (Value.t[@shape []]))
+  : (Value.t[@shape []])
+  =
+  Value.scale (Value.mul residuals cotangents) 3.
+;;
+
+let custom_cube =
+  Fox.custom_vjp cube ~residuals:Fox.Spec.scalar ~forward:save ~backward:pull
+;;
+```
+
+Every live call accumulates all its output cotangents before applying the
+pullback once, passing zero for each unused output. Inside `Fox.remat`, a
+pullback recomputes residuals made from replayable operations. It keeps
+values such as collective results that cannot be replayed. Higher derivatives
+preserve the dependence on the primal. Calling `Fox.jvp` or
+`Fox_core.linearize` directly on a VJP-only rule raises an error.
 
 ### Replica collectives
 

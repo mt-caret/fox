@@ -31,6 +31,16 @@ type t = Value0.t General.t [@@deriving sexp_of]
 
 let node = General.node
 let pair = General.pair
+
+let to_pair : t -> _ = function
+  | Node children when Map.length children = 2 ->
+    let open Option.Let_syntax in
+    let%map first = Map.find children "fst"
+    and second = Map.find children "snd" in
+    ~first, ~second
+  | Leaf _ | Node _ -> None
+;;
+
 let map = General.map
 
 let num_children_exn : t -> int = function

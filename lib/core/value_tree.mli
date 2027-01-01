@@ -4,6 +4,7 @@ type t [@@deriving sexp_of]
 
 val node : t String.Map.t -> t
 val pair : t -> t -> t
+val to_pair : t -> (first:t * second:t) option
 val of_option : t option -> t
 val to_option_exn : t -> t option
 val get_exn : t -> string -> t

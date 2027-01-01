@@ -23,14 +23,8 @@ let flatten_function
   , out_tree_def )
 ;;
 
-let eval ~f =
-  Fox_effect.handle ~f ~handle:(fun op ->
-    Op.map op ~f:Value.to_tensor_exn
-    |> Op.eval (module Tensor : Operators_intf.S with type t = Tensor.t)
-    |> Value.of_tensor)
-;;
-
-let jvp
+let jvp_with_mode
+  ~mode
   (type in_ out)
   (module In : Treeable_intf.S with type t = in_)
   (module Out : Treeable_intf.S with type t = out)
@@ -38,7 +32,7 @@ let jvp
   ~(primals : in_)
   ~(tangents : in_)
   =
-  let jvp = Jvp.create () in
+  let jvp = Jvp.create ~mode in
   let primals_tree, tangents_tree = In.tree_of_t primals, In.tree_of_t tangents in
   let primals_tree_def, tangents_tree_def =
     Value_tree.to_def primals_tree, Value_tree.to_def tangents_tree
@@ -71,6 +65,10 @@ let jvp
   let out_tree_def = Set_once.get_exn out_tree_def in
   ( ~value:(Out.t_of_tree (Value_tree.unflatten primals ~def:out_tree_def))
   , ~tangent:(Out.t_of_tree (Value_tree.unflatten tangents ~def:out_tree_def)) )
+;;
+
+let jvp input output ~f ~primals ~tangents =
+  jvp_with_mode ~mode:`Forward input output ~f ~primals ~tangents
 ;;
 
 let jvp' ~f ~primal ~tangent =
@@ -110,18 +108,11 @@ let build_expr
     Staging.handle staging ~f:(fun () ->
       List.map parameters ~f:(Staging.value_of_var staging) |> f)
   in
-  let return_vals =
-    match Nonempty_list.of_list result with
-    | None -> invalid_arg "Fox: a staged result needs at least one tensor"
-    | Some values -> Nonempty_list.map values ~f:(Staging.intern_value staging)
-  in
-  Expr.create
+  Staging.finish
+    staging
     ~parameters
-    ~consts:(Staging.consts_map staging)
-    ~equations:(Staging.equations staging)
-    ~return_vals
+    ~outputs:result
     ~out_tree_def:(Set_once.get_exn out_tree_def)
-  |> fun expr -> Expr.with_replay_blocks expr (Staging.replay_blocks staging)
 ;;
 
 let build_expr' ~f ~in_dims =
@@ -147,10 +138,18 @@ let replayer ~blocks =
        | Some block -> replay ~block ~f)
 ;;
 
-let eval_expr_flat ?blocks (expr : Value.t Expr.t) (input : Value.t list) =
+let eval_program_flat
+  ?(checkpoints = Expr.Var.Map.empty)
+  (expr : (Value.t, _) Expr.program)
+  (input : Value.t list)
+  ~blocks
+  ~call
+  =
   let blocks = Option.value blocks ~default:expr.replay_blocks in
   let materialize = materializer ~blocks in
   let replay = replayer ~blocks in
+  let restore = Remat_scope.restore checkpoints in
+  let run var ~f = restore var ~f:(fun () -> replay var ~f) in
   let eval_atom (atom : Value.t Expr.Atom.t) ~env =
     match atom with
     | Var var -> Map.find_exn env var
@@ -167,14 +166,118 @@ let eval_expr_flat ?blocks (expr : Value.t Expr.t) (input : Value.t list) =
     |> Expr.Var.Map.of_alist_exn
     |> Map.merge_disjoint_exn expr.consts
   in
+  let region env { Expr.Region.after = _; operands; results; body } =
+    run (Nonempty_list.hd results) ~f:(fun () ->
+      let operands = List.map operands ~f:(eval_atom ~env) in
+      let values = call ~materialize body operands in
+      List.fold2_exn
+        (Nonempty_list.to_list results)
+        values
+        ~init:env
+        ~f:(fun env var value -> Map.add_exn env ~key:var ~data:value))
+  in
   let env =
-    List.fold expr.equations ~init:env ~f:(fun env { var; op } ->
-      let result =
-        replay var ~f:(fun () -> Op.map op ~f:(eval_atom ~env) |> Op.eval (module Value))
-      in
-      Map.add_exn env ~key:var ~data:result)
+    Expr.fold
+      expr
+      ~direction:`Forward
+      ~init:env
+      ~region
+      ~primitive:(fun env { var; op } ->
+        run var ~f:(fun () ->
+          let result = Op.map op ~f:(eval_atom ~env) |> Op.eval (module Value) in
+          Map.add_exn env ~key:var ~data:result))
   in
   Nonempty_list.map expr.return_vals ~f:(eval_atom ~env) |> Nonempty_list.to_list
+;;
+
+let rec eval_expr_flat (expr : Value.t Expr.t) input =
+  eval_program_flat expr input ~blocks:None ~call:(fun ~materialize:_ body operands ->
+    match body with
+    | Expr.Cond { inputs; on_true; on_false } ->
+      Control_flow.call_cond
+        ~inputs
+        ~true_captures:(List.length on_true.parameters - inputs)
+        ~on_true:(eval_expr_flat on_true)
+        ~on_false:(eval_expr_flat on_false)
+        operands
+    | Expr.Scan { steps; reverse; carry; items; body } ->
+      Control_flow.call_scan
+        ~steps
+        ~reverse
+        ~carry
+        ~items
+        ~body:(eval_expr_flat body)
+        operands)
+;;
+
+let apply_linear ~materialize (body : Partial_eval.Linear_call.t) values =
+  let residuals = List.map body.residuals ~f:materialize in
+  body.apply ~residuals values
+;;
+
+let eval_linear expr ~blocks input =
+  eval_program_flat expr input ~blocks:(Some blocks) ~call:apply_linear
+;;
+
+let eager_scan request =
+  let { Control_flow.Scan.steps; reverse; init; inputs; step = _ } = request in
+  let body = Staging.trace_scan request in
+  let carry_count = List.length init in
+  let output_shapes =
+    Nonempty_list.to_list body.return_vals
+    |> Fn.flip List.drop carry_count
+    |> List.map ~f:Expr.Atom.shape
+  in
+  let slice i x =
+    let dims = Value.dims x in
+    let dims = Iarray.sub dims ~pos:1 ~len:(Iarray.length dims - 1) in
+    Value.slice x ~dim:0 ~start:i ~stop:(i + 1) |> Value.reshape ~dims
+  in
+  let rec loop k carry outputs =
+    if k = steps
+    then ~carry, ~outputs
+    else (
+      let i = if reverse then steps - k - 1 else k in
+      let result = eval_expr_flat body (carry @ List.map inputs ~f:(slice i)) in
+      let #(next, items) = List.split_n result carry_count in
+      let outputs = List.map2_exn items outputs ~f:List.cons in
+      loop (k + 1) next outputs)
+  in
+  let ~carry, ~outputs = loop 0 init (List.map output_shapes ~f:(fun _ -> [])) in
+  let stack shape xs =
+    let xs = if reverse then xs else List.rev xs in
+    match Nonempty_list.of_list xs with
+    | None ->
+      Control_flow.Scan.prepend 0 shape |> Tensor.zeros_of_shape |> Value.of_tensor
+    | Some xs ->
+      let dims = (Control_flow.Scan.prepend 1 shape).dims in
+      Nonempty_list.map xs ~f:(Value.reshape ~dims) |> Value.concat ~dim:0
+  in
+  ~carry, ~outputs:(List.map2_exn output_shapes outputs ~f:stack)
+;;
+
+let eager_cond request =
+  let ~on_true, ~on_false = Staging.trace_cond request in
+  let predicate = Tensor.item_exn Bool (Value.to_tensor_exn request.predicate) in
+  eval_expr_flat (if predicate then on_true else on_false) request.inputs
+;;
+
+let eval_with ~f ~handle =
+  let rec run : type a. (unit -> a) -> a =
+    fun f ->
+    Control_flow.handle
+      ~scan:(fun request -> run (fun () -> eager_scan request))
+      ~cond:(fun request -> run (fun () -> eager_cond request))
+      ~f:(fun () -> Fox_effect.handle ~f ~handle)
+  in
+  run f
+;;
+
+let eval ~f =
+  eval_with ~f ~handle:(fun op ->
+    Op.map op ~f:Value.to_tensor_exn
+    |> Op.eval (module Tensor : Operators_intf.S with type t = Tensor.t)
+    |> Value.of_tensor)
 ;;
 
 let eval_expr
@@ -193,6 +296,27 @@ let eval_expr
 ;;
 
 let eval_expr' = eval_expr (module Value) (module Value)
+
+let evaluate_body ((body, marks) : Staging.Derivative.t) =
+  eval_program_flat
+    ~checkpoints:marks.checkpoints
+    body
+    ~blocks:(Some marks.replays)
+    ~call:(fun ~materialize:_ f -> f)
+;;
+
+let trace_body = Staging.Derivative.trace ~evaluate:evaluate_body ~primal:eval_expr_flat
+
+let pushforward_regions =
+  Region_ad.rules
+    ~direction:`Forward
+    ~evaluate:evaluate_body
+    ~trace:trace_body
+    ~differentiate:(fun { expr; blocks; primal_outputs = _ } ->
+      trace_body
+        ~shapes:(List.map expr.parameters ~f:Expr.Var.shape)
+        ~f:(eval_linear expr ~blocks))
+;;
 
 let linearize
   (type in_ out)
@@ -219,7 +343,8 @@ let linearize
     partially_apply_expr_flat inputs ~f:(fun inputs ->
       let #(primals, tangents) = List.split_n inputs primals_length in
       let ~value:out_primal, ~tangent:out_tangent =
-        jvp
+        jvp_with_mode
+          ~mode:(`Linearize pushforward_regions)
           (module In)
           (module Out)
           ~f
@@ -240,7 +365,7 @@ let linearize
   let f_lin (tangents : in_) =
     In.tree_of_t tangents
     |> Value_tree.flatten
-    |> eval_expr_flat ~blocks expr
+    |> eval_linear expr ~blocks
     |> Value_tree.unflatten ~def:expr.out_tree_def
     |> Out.t_of_tree
   in
@@ -272,7 +397,7 @@ let sum_to_dims cotangent ~dims =
     Value.sum cotangent ~dims:(`Just axes) ~keep_dims:true |> reshape_if_needed ~dims
 ;;
 
-let transpose_matmul ~precision ~side var v cotangent =
+let transpose_matmul_same_type ~precision ~side var v cotangent =
   let matmul = Value.matmul ~precision in
   let dims = Expr.Var.dims var in
   let lhs, rhs =
@@ -297,6 +422,16 @@ let transpose_matmul ~precision ~side var v cotangent =
        let a = reshape_if_needed v ~dims:shape.lhs in
        matmul (Value.transpose a) dy |> sum_to_dims ~dims:shape.rhs)
     |> reshape_if_needed ~dims
+;;
+
+let transpose_matmul ~precision ~(out_type : Type.Packed.t option) ~side var v cotangent =
+  let transpose = transpose_matmul_same_type ~precision ~side var in
+  (* A custom tangent can contain a widening product directly. Keep the upstream Float32
+     cotangent through the product and any reduction of broadcast axes. *)
+  match out_type, Value.type_ v with
+  | Some (T Float32), T Bfloat16 ->
+    Value.cast (transpose (Value.cast v Float32) cotangent) Bfloat16
+  | _ -> transpose v cotangent
 ;;
 
 (* The transpose visits the slices of a split projection from right to left. Join adjacent
@@ -346,13 +481,26 @@ module Gradient = struct
   ;;
 end
 
-let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
+let eval_expr_transposed
+  (expr : (Value.t, Partial_eval.Linear_call.t) Expr.program)
+  args
+  ~cotangents
+  ~blocks
+  =
   (* Only replay values read by the transpose. For example, the tangent of [x @ w] can
      contain a known [x @ zero] summand whose value the pullback never needs. *)
   let materialize = materializer ~blocks in
   let replay = replayer ~blocks in
   let accum_gradient ~ct_env var value = Gradient.accumulate ~ct_env var (Full value) in
   let find ct_env var = Map.find ct_env var |> Option.map ~f:(Gradient.value var) in
+  (* A staged pullback can produce a missing cotangent with one scalar constant.
+     Differentiating a constant function also works with no operation handler at all. *)
+  let cotangent ct_env var =
+    find ct_env var
+    |> Option.value_or_thunk ~default:(fun () ->
+      let shape = Expr.Var.shape var in
+      if Staging.is_active () then Jvp.broadcast_zero shape else Jvp.zero_tangent shape)
+  in
   let ct_env =
     List.zip_exn (Nonempty_list.to_list expr.return_vals) cotangents
     |> List.fold ~init:Expr.Var.Map.empty ~f:(fun ct_env (return_val, cotangent) ->
@@ -363,9 +511,28 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
         ct_env
       | Var var -> accum_gradient ~ct_env var cotangent)
   in
+  let region
+    ct_env
+    ({ after = _; operands; results; body } :
+      (_, Partial_eval.Linear_call.t) Expr.Region.t)
+    =
+    if not (Nonempty_list.exists results ~f:(Map.mem ct_env))
+    then ct_env
+    else
+      replay (Nonempty_list.hd results) ~f:(fun () ->
+        let cotangents =
+          Nonempty_list.to_list results |> List.map ~f:(cotangent ct_env)
+        in
+        let ct_env = Nonempty_list.fold results ~init:ct_env ~f:Map.remove in
+        let gradients = apply_linear ~materialize body cotangents in
+        List.fold2_exn operands gradients ~init:ct_env ~f:(fun ct_env atom gradient ->
+          match atom with
+          | Expr.Atom.Value _ -> ct_env
+          | Var var -> accum_gradient ~ct_env var gradient))
+  in
+  let transpose = Expr.fold expr ~direction:`Reverse ~init:ct_env ~region in
   let ct_env =
-    List.rev expr.equations
-    |> List.fold ~init:ct_env ~f:(fun ct_env { var; op } ->
+    transpose ~primitive:(fun ct_env { var; op } ->
       (* An unused result has no path to the output. Transposing it with a numerical zero
          could replay a failed operation or introduce a NaN. *)
       Option.value_map (find ct_env var) ~default:ct_env ~f:(fun cotangent ->
@@ -471,16 +638,28 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
             (match dw with
              | Value _ -> ct_env
              | Var var -> accum_gradient ~ct_env var (gradient `Weight))
-          | Matmul { lhs = Var var; rhs = Value v; precision; out_type = _ } ->
+          | Matmul { lhs = Var var; rhs = Value v; precision; out_type } ->
             accum_gradient
               ~ct_env
               var
-              (transpose_matmul ~precision ~side:`Left var (materialize v) cotangent)
-          | Matmul { lhs = Value v; rhs = Var var; precision; out_type = _ } ->
+              (transpose_matmul
+                 ~precision
+                 ~out_type
+                 ~side:`Left
+                 var
+                 (materialize v)
+                 cotangent)
+          | Matmul { lhs = Value v; rhs = Var var; precision; out_type } ->
             accum_gradient
               ~ct_env
               var
-              (transpose_matmul ~precision ~side:`Right var (materialize v) cotangent)
+              (transpose_matmul
+                 ~precision
+                 ~out_type
+                 ~side:`Right
+                 var
+                 (materialize v)
+                 cotangent)
           (* Both replica reductions have symmetric matrices. Their adjoints communicate
              the incoming cotangents across the same replicas. *)
           | Psum (Var var) -> accum_gradient ~ct_env var (Value.Parallel.psum cotangent)
@@ -597,9 +776,20 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
                   (op : Value.t Expr.Atom.t Op.t)
                   ~expr:(Expr.to_string_hum expr ~value_to_string:Value.to_string)])))
   in
-  List.map args ~f:(fun var ->
-    find ct_env var
-    |> Option.value_or_thunk ~default:(fun () -> Jvp.zero_tangent (Expr.Var.shape var)))
+  List.map args ~f:(cotangent ct_env)
+;;
+
+let pullback_regions =
+  Region_ad.rules
+    ~direction:`Reverse
+    ~evaluate:evaluate_body
+    ~trace:trace_body
+    ~differentiate:(fun { expr; blocks; primal_outputs = _ } ->
+      let shapes =
+        Nonempty_list.to_list expr.return_vals |> List.map ~f:Expr.Atom.shape
+      in
+      trace_body ~shapes ~f:(fun cotangents ->
+        eval_expr_transposed expr expr.parameters ~cotangents ~blocks))
 ;;
 
 let vjp
@@ -627,7 +817,8 @@ let vjp
     partially_apply_expr_flat inputs ~f:(fun inputs ->
       let #(primals, tangents) = List.split_n inputs primals_length in
       let ~value:out_primal, ~tangent:out_tangent =
-        jvp
+        jvp_with_mode
+          ~mode:(`Reverse pullback_regions)
           (module In)
           (module Out)
           ~f
