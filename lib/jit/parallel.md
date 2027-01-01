@@ -227,6 +227,14 @@ the reverse pass needs the full parameter. You can also opt in on an
 individual `Fox.Parallel.Group.all_gather`. It does not make unrelated
 collectives replayable.
 
+With replay enabled, the forward block waits for its external inputs
+before gathering the parameter. This prevents XLA from gathering every
+layer at once when later layers depend on earlier activations. Existing
+barriers from a nested derivative take precedence. See the
+[fully sharded example](../../example/data_parallel/README.md#shard-the-parameters-and-the-moments)
+for an eight-layer comparison, including a case where replay increases
+peak live memory.
+
 The policy and group ordering must be identical on every worker. Use
 the same static block structure and call the same pullbacks in the same
 order. Fox traces a fixed collective schedule for the replicas in a call.
@@ -235,6 +243,14 @@ for different collectives. The [two-axis replay test](../../test/training/test_g
 shows both schedules and their gradients.
 
 ## Clipping mixed gradients
+
+If every replica contributes an equal-sized batch and all split parameters
+use `Fox_nn.gather_shards`, call
+`Optim.average_sharded_gradients ~layout` on the local gradient tree.
+The gather pullback has already summed contributions on split axes.
+This helper sums the remaining axes for each leaf, then divides by the
+total replica count. For example, on a 2 × 2 mesh a sharded matrix may
+need only the data-axis sum while a replicated bias needs both sums.
 
 After combining independent examples, copies of a gradient shard must
 agree along replicated axes. Pass the gradient layout to

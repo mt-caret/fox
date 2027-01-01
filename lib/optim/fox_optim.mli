@@ -52,6 +52,17 @@ module Make_with_betas (Params : Treeable.S) (_ : Betas) : sig
     -> (Params.t[@fox.spec params_spec])
     -> (Params.t[@fox.spec params_spec])
 
+  (** Gradient of the mean of one equally weighted scalar loss per replica. Start from the
+      gradients of the local inputs, after differentiating any communication in the model.
+      Each split shard has its own gradient. Sum contributions for copies of that shard
+      along its replicated axes only, then divide by the total replica count. The pullback
+      of [Fox_nn.gather_shards] already sums on split axes. A fully replicated leaf gets
+      the ordinary mean. Do not pre-average the gradients. *)
+  val%fox average_sharded_gradients
+    :  layout:(Sharding.Tree.t[@static])
+    -> (Params.t[@fox.spec params_spec])
+    -> (Params.t[@fox.spec params_spec])
+
   (** Clip a tree of local gradient shards against the norm of the global tensors. First
       average or sum the contributions of different examples, so copies of the same
       logical shard agree. A replicated leaf counts once. Padding contributes nothing and

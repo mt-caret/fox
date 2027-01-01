@@ -66,6 +66,79 @@ can affect these numbers. Peak memory also depends on temporary buffers.
    workers. Process zero receives a full host state that can be reloaded
    with a different replica count.
 
+## Shard the parameters and the moments
+
+[fsdp.ml](fsdp.ml) trains a stack of square linear layers with tanh activations
+on an identity task. The CPU default uses a 2 × 2 mesh, a different batch per
+replica, and nine rows per matrix. Two ranks split each matrix, padding the odd
+row count. Two data groups hold independent copies of each shard. Every worker
+compares its final weight and moment shards to slices of the replicated update.
+
+```bash
+opam exec -- dune build example/data_parallel/fsdp.exe
+fsdp=_build/default/example/data_parallel/fsdp.exe
+opam exec -- "$fsdp"
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- "$fsdp" -cuda
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- \
+  openxla-run --devices 0,1 --timeout-seconds 120 -- "$fsdp" -distributed
+```
+
+The GPU commands use two ranks in one parameter group. Four visible devices
+can reproduce the CPU topology with `--devices 0,1,2,3`. A worker initializes
+only its own shards, including zero padding. Each checkpointed block gathers
+one matrix. Its pullback reduces and scatters that matrix's gradient.
+[Average the remaining axes](../../lib/jit/parallel.md#clipping-mixed-gradients)
+before global clipping. AdamW updates the local state and donates it to the
+next call. The example compares two policies for the gathered matrix, holding
+it for backward or permitting a second gather during replay.
+
+### Inspect the memory schedule
+
+Run one mode per process with `-only` to skip the final host comparison.
+These commands generate optimized HLO, allocation and live-range reports
+for two mesh shapes on four virtual CPU devices.
+
+```bash
+out=$(mktemp -d)
+for size in 2 4; do
+  for mode in replicated retain replay; do
+    dir="$out/$size-$mode"
+    XLA_FLAGS="--xla_dump_to=$dir --xla_dump_hlo_as_text" opam exec -- \
+      "$fsdp" -only "$mode" -fsdp-size "$size" -layers 8 -width 512 -batch 8 -steps 2
+    grep -E 'all-gather.*\{\}:|reduce-scatter.*\{\}:|peak usage' "$dir"/*live-range.txt
+    grep -c 'parameter .*maybe-live-out' "$dir"/*buffer-assignment.txt
+    grep 'Total bytes:' "$dir"/*memory-usage-report.txt
+  done
+done
+```
+
+The pinned CPU compiler produced the following peak live bytes and assigned
+bytes **per replica** for this Float32 step. Both figures come from XLA's
+schedule, excluding process and allocator overhead. Different compilers and
+devices can schedule the same graph differently.
+
+| Shard group size | Mode | Peak live bytes | Assigned bytes |
+| ---: | --- | ---: | ---: |
+| 2 | replicated | 43,008,016 | 50,610,781 |
+| 2 | retain | 21,135,417 | 25,313,789 |
+| 2 | replay | 21,512,208 | 25,313,789 |
+| 4 | replicated | 43,008,016 | 50,610,685 |
+| 4 | retain | 14,843,925 | 15,073,569 |
+| 4 | replay | 10,551,725 | 11,371,489 |
+
+All 24 parameter and moment outputs share allocations with their donated
+inputs. In four-way replay, the first full matrix gradient lives from
+schedule positions 81 to 83. Its reduce-scatter finishes with that input
+before the next matrix gradient appears at 95. Each of the eight full
+gradients is reduced separately. The program gathers the weights eight
+extra times and keeps at most one full weight live at once.
+
+Two-way replay costs a little more peak memory in this example. The peak
+occurs during optimization when several arrays of local shards remain live.
+Saving gathered weights earlier does not reduce the space reserved by XLA.
+Inspect both the schedule and communication cost on the intended system
+before enabling replay.
+
 ## Processes and replicas
 
 Following the [multi-controller JAX model](https://docs.jax.dev/en/latest/multi_process.html),

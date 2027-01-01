@@ -345,6 +345,36 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     ~params, ~first_moment:(zeros ()), ~second_moment:(zeros ())
   ;;
 
+  let gradient_layouts ~def tree =
+    Sharding.Tree.check_local tree def;
+    let layouts =
+      List.map (Sharding.Tree.leaves tree) ~f:(fun (~path:_, ~layout) -> layout)
+    in
+    let mesh = Sharding.mesh (List.hd_exn layouts) in
+    Sharding.Tree.check_mesh tree ~mesh;
+    if Mesh.replicas mesh <> Fox.Parallel.axis_size ()
+    then invalid_arg "Fox_optim: mesh and replica count differ";
+    layouts
+  ;;
+
+  let%fox average_sharded_gradients
+    ~(layout : (Sharding.Tree.t[@static]))
+    (gradients : (Params.t[@fox.spec params_spec]))
+    : (Params.t[@fox.spec params_spec])
+    =
+    let def, type_, values = flatten gradients in
+    let count = Value.of_float ~type_ (Float.of_int (Fox.Parallel.axis_size ())) in
+    let layouts = gradient_layouts ~def layout in
+    List.map2_exn layouts values ~f:(fun layout gradient ->
+      (* Distinct shards have independent coordinates. Only copies share a gradient. *)
+      let sum =
+        Iarray.fold (Sharding.replicated_axes layout) ~init:gradient ~f:(fun g axis ->
+          Fox.Parallel.Group.psum ~axis g)
+      in
+      Value.div sum (expand ~like:sum count))
+    |> unflatten def
+  ;;
+
   let%fox clip
     ~(distribution : (distribution[@static]))
     ~(max_norm : (float[@static]))
@@ -355,16 +385,7 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     let layouts =
       match distribution with
       | Local | Disjoint -> None
-      | Mesh tree ->
-        Sharding.Tree.check_local tree def;
-        let layouts =
-          List.map (Sharding.Tree.leaves tree) ~f:(fun (~path:_, ~layout) -> layout)
-        in
-        let mesh = Sharding.mesh (List.hd_exn layouts) in
-        Sharding.Tree.check_mesh tree ~mesh;
-        if Mesh.replicas mesh <> Fox.Parallel.axis_size ()
-        then invalid_arg "Fox_optim: mesh and replica count differ";
-        Some layouts
+      | Mesh tree -> Some (gradient_layouts ~def tree)
     in
     let map_layouts values ~f =
       match layouts with

@@ -23,11 +23,16 @@ let tensor ~dims ~axes =
   |> Layout.leaf
 ;;
 
+let row_layout =
+  Sharding.create
+    ~padding:`Zero
+    mesh
+    ~global:{ Shape.dims = [: 1; 3 :]; type_ = T Float }
+    ~axes:[: None; Some "model" :]
+;;
+
 let layout =
-  Layout.node
-    [ "row", tensor ~dims:[: 1; 3 :] ~axes:[: None; Some "model" :]
-    ; "bias", tensor ~dims:[::] ~axes:[::]
-    ]
+  Layout.node [ "row", Layout.leaf row_layout; "bias", tensor ~dims:[::] ~axes:[::] ]
 ;;
 
 let clip =
@@ -128,5 +133,33 @@ let%expect_test "an empty Float32 shard does not change the norm of large gradie
     (Tensor ((0 0)) (dims (1 2)) (type_ Float))
     (Tensor ((0.6 0)) (dims (1 2)) (type_ Float))
     (Tensor ((0.8 0)) (dims (1 2)) (type_ Float))
+    |}]
+;;
+
+let%expect_test "the gather adjoint already summed the split axis, the bias needs both" =
+  let%fox step ~(parameters : Gradients.t) ~(target : (Value.t[@shape []])) : Gradients.t =
+    let%fox loss (params : Gradients.t) : (Value.t[@shape []]) =
+      let whole =
+        (Fox_nn.gather_shards ~layout:row_layout ~replay_in_remat:true () [@fox])
+          params.row
+      in
+      let error = Value.sub whole (Value.broadcast target ~dims:(Value.dims whole)) in
+      let offset = Value.sub params.bias target in
+      Value.add (Value.sum (Value.mul error error)) (Value.mul offset offset)
+    in
+    (Fox.grad (Fox.remat loss) [@fox]) parameters
+    |> (Optim.average_sharded_gradients ~layout [@fox])
+  in
+  let inputs =
+    Iarray.mapi (shards ~first:1. ~last:3. ~bias:0.) ~f:(fun replica parameters ->
+      ~parameters, ~target:(Value.of_float (Float.of_int (replica + 1))))
+  in
+  show (Fox.pmap ~client ~result:`Host step inputs);
+  [%expect
+    {|
+    ((row (Tensor ((-3 -5)) (dims (1 2)) (type_ Float))) (bias (Tensor -5 Float)))
+    ((row (Tensor ((1 0)) (dims (1 2)) (type_ Float))) (bias (Tensor -5 Float)))
+    ((row (Tensor ((-3 -5)) (dims (1 2)) (type_ Float))) (bias (Tensor -5 Float)))
+    ((row (Tensor ((1 0)) (dims (1 2)) (type_ Float))) (bias (Tensor -5 Float)))
     |}]
 ;;
