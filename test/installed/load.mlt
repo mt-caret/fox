@@ -5,6 +5,7 @@
 #require "fox.optim";;
 #require "fox.random";;
 #require "fox.checkpoint";;
+#require "fox.data";;
 [%%expect {| |}]
 
 let () = Core.print_s (Fox_core.Value.sexp_of_t (Fox_core.Value.of_float 1.));;
