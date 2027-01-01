@@ -108,3 +108,22 @@ at a time into independent host storage. Both APIs check the entire header
 and byte ranges first and accept `~max_bytes` to bound the file size.
 The model chooses names, dimension order and device placement. Save
 optimizer state and the training cursor with `Fox_checkpoint`.
+
+To export weights, give `save` the same record that `load` returns. For
+example, this saves a projection matrix with its model-specific name.
+
+```ocaml
+let save_projection ~path weight =
+  let tensors =
+    String.Map.singleton "lm_head.weight" (Value.to_tensor_exn weight)
+  in
+  let metadata = String.Map.singleton "format" "pt" in
+  Fox_safetensors.save ~path { tensors; metadata }
+```
+
+`Value.to_tensor_exn` downloads a device value if needed. Keep the host
+tensors unchanged during the call. The writer sorts by decreasing element
+width and then by name to keep offsets aligned and deterministic. It
+buffers the JSON header, streams the payload in 64 KiB chunks and replaces
+the destination atomically on success. Tensor names and metadata must be
+UTF-8. The format reserves the tensor name `__metadata__`.

@@ -8,6 +8,37 @@ type channel =
   | Read of In_channel.t
   | Write of Out_channel.t
 
+let with_atomic_output ~path ~f =
+  let existing_perm =
+    match Core_unix.stat path with
+    | { st_perm; _ } -> Some (st_perm land 0o777)
+    | exception Core_unix.Unix_error (ENOENT, _, _) -> None
+  in
+  let tmp, out =
+    Filename_unix.open_temp_file
+      ~in_dir:(Filename.dirname path)
+      ~perm:(Option.value existing_perm ~default:0o666)
+      "fox"
+      ".tmp"
+  in
+  try
+    f out;
+    Out_channel.flush out;
+    let fd = Core_unix.descr_of_out_channel out in
+    (* Respect the umask for new files, but retain existing access on replacement. *)
+    Option.iter existing_perm ~f:(fun perm -> Core_unix.fchmod fd ~perm);
+    Core_unix.fsync fd;
+    Out_channel.close out;
+    Core_unix.rename ~src:tmp ~dst:path
+  with
+  | exn ->
+    let backtrace = Backtrace.Exn.most_recent () in
+    Out_channel.close_no_err out;
+    (try Core_unix.unlink tmp with
+     | _ -> ());
+    Exn.raise_with_original_backtrace exn backtrace
+;;
+
 let read_exact input buf ~len =
   match In_channel.really_input input ~buf ~pos:0 ~len with
   | Some () -> ()
@@ -70,14 +101,15 @@ let transfer channel buf (Tensor.T tensor) =
       ~decode:(fun i p -> a.{i} <- Binary.get_int64_le buf p)
   | Bool ->
     let a = flat (Tensor.Private.to_char_bigarray tensor) in
+    let checked i = function
+      | ('\000' | '\001') as x -> x
+      | byte ->
+        raise_s
+          [%message
+            "Invalid Boolean payload" ~index:(i : int) ~byte:(Char.to_int byte : int)]
+    in
     chunks
       1
-      ~encode:(fun i p -> Bytes.set buf p a.{i})
-      ~decode:(fun i p ->
-        match Bytes.get buf p with
-        | ('\000' | '\001') as x -> a.{i} <- x
-        | byte ->
-          raise_s
-            [%message
-              "Invalid Boolean payload" ~index:(i : int) ~byte:(Char.to_int byte : int)])
+      ~encode:(fun i p -> Bytes.set buf p (checked i a.{i}))
+      ~decode:(fun i p -> a.{i} <- checked i (Bytes.get buf p))
 ;;

@@ -1,4 +1,4 @@
-(** Read named CPU tensors from a single SafeTensors file. Supports F64, F32, BF16, I64
+(** Exchange named CPU tensors in a single SafeTensors file. Supports F64, F32, BF16, I64
     and BOOL, including scalars and empty tensors. All dimensions and byte ranges are
     checked before reading any tensor. The file must remain unchanged until the call
     returns. No file handles or mapped views escape. *)
@@ -29,3 +29,13 @@ val fold
 val load : ?max_bytes:int -> string -> t Or_error.t
 
 val load_exn : ?max_bytes:int -> string -> t
+
+(** [save ~path t] writes host tensors in decreasing element width, then name order. Names
+    and metadata must be UTF-8. The tensor name [__metadata__] is reserved. Do not mutate
+    tensor storage during the call. The writer buffers the header and streams the payload
+    in bounded chunks, preserving all bits including BF16 NaNs. It syncs the temporary
+    file before atomically replacing [path]. Replacements keep existing permissions. New
+    files use [0o666] subject to the process umask. *)
+val save : path:string -> t -> unit Or_error.t
+
+val save_exn : path:string -> t -> unit

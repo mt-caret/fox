@@ -48,13 +48,35 @@ module Header = struct
     | _ -> invalid_arg "Expected a nonnegative integer"
   ;;
 
-  let element_type = function
-    | "F64" -> Type.Packed.T Float, 8
-    | "F32" -> T Float32, 4
-    | "BF16" -> T Bfloat16, 2
-    | "I64" -> T Int64, 8
-    | "BOOL" -> T Bool, 1
-    | dtype -> raise_s [%message "Unsupported SafeTensors dtype" (dtype : string)]
+  let encoding (type_ : Type.Packed.t) =
+    match type_ with
+    | T Float -> "F64", 8
+    | T Float32 -> "F32", 4
+    | T Bfloat16 -> "BF16", 2
+    | T Int64 -> "I64", 8
+    | T Bool -> "BOOL", 1
+  ;;
+
+  let element_type dtype =
+    match
+      List.find Type.Packed.all ~f:(fun type_ ->
+        String.equal dtype (fst (encoding type_)))
+    with
+    | Some type_ -> type_
+    | None -> raise_s [%message "Unsupported SafeTensors dtype" (dtype : string)]
+  ;;
+
+  let byte_size ~width dims =
+    (* Check products even if another axis is empty. A zero dimension must not hide a
+       stride that cannot be represented in the host indexing type. *)
+    let size_without_empty_axes =
+      Iarray.fold dims ~init:width ~f:(fun acc dim ->
+        let dim = Int.max dim 1 in
+        if acc > Int.max_value / dim
+        then invalid_arg "Tensor byte size overflows"
+        else acc * dim)
+    in
+    if Iarray.exists dims ~f:(( = ) 0) then 0 else size_without_empty_axes
   ;;
 
   let entry ~name json =
@@ -64,7 +86,7 @@ module Header = struct
       | Some x -> x
       | None -> raise_s [%message "Missing tensor field" (key : string)]
     in
-    let type_, width = element_type (field "dtype" |> string) in
+    let type_ = element_type (field "dtype" |> string) in
     let dims =
       match field "shape" with
       | `List dims when List.length dims <= 16 -> List.map dims ~f:size |> Iarray.of_list
@@ -76,16 +98,8 @@ module Header = struct
       | _ -> invalid_arg "Expected two data offsets"
     in
     if Map.length fields <> 3 then invalid_arg "Unexpected tensor field";
-    (* Check products even if another axis is empty. A zero dimension must not hide a
-       stride that cannot be represented in the host indexing type. *)
-    let size_without_empty_axes =
-      Iarray.fold dims ~init:width ~f:(fun acc dim ->
-        let dim = Int.max dim 1 in
-        if acc > Int.max_value / dim
-        then invalid_arg "Tensor byte size overflows"
-        else acc * dim)
-    in
-    let bytes = if Iarray.exists dims ~f:(( = ) 0) then 0 else size_without_empty_axes in
+    let _, width = encoding type_ in
+    let bytes = byte_size ~width dims in
     if stop - start <> bytes
     then
       raise_s [%message "Tensor size mismatch" (bytes : int) (start : int) (stop : int)];
@@ -133,6 +147,58 @@ module Header = struct
     in
     scan 0 ~depth:0;
     object_fields (Yojson.Basic.from_string json)
+  ;;
+
+  let write out ({ metadata; tensors } : t) =
+    if Map.mem tensors "__metadata__"
+    then invalid_arg "SafeTensors reserves the tensor name __metadata__";
+    (* Align every payload without gaps. [Map.to_alist] supplies the name tie-break. *)
+    let width tensor = snd (encoding (Tensor.type_ tensor)) in
+    let ordered =
+      Map.to_alist tensors
+      |> List.stable_sort ~compare:(fun (_, a) (_, b) -> Int.compare (width b) (width a))
+    in
+    let total, fields =
+      List.fold_map ordered ~init:0 ~f:(fun start (name, tensor) ->
+        check_utf8 name;
+        let { Shape.dims; type_ } = Tensor.shape tensor in
+        let dtype, width = encoding type_ in
+        let bytes = byte_size ~width dims in
+        if bytes > Int.max_value - start then invalid_arg "SafeTensors payload too large";
+        let stop = start + bytes in
+        let field =
+          `Assoc
+            [ "dtype", `String dtype
+            ; "shape", `List (List.map (Iarray.to_list dims) ~f:(fun d -> `Int d))
+            ; "data_offsets", `List [ `Int start; `Int stop ]
+            ]
+        in
+        stop, (name, field))
+    in
+    let fields =
+      if Map.is_empty metadata
+      then fields
+      else (
+        let items =
+          Map.to_alist metadata
+          |> List.map ~f:(fun (key, value) ->
+            check_utf8 key;
+            check_utf8 value;
+            key, `String value)
+        in
+        ("__metadata__", `Assoc items) :: fields)
+    in
+    let json = Yojson.Basic.to_string (`Assoc fields) in
+    let len = String.length json in
+    let padded = Int.round_up len ~to_multiple_of:8 in
+    if padded > max_header_bytes then invalid_arg "SafeTensors header too large";
+    if total > Int.max_value - 8 - padded then invalid_arg "SafeTensors file too large";
+    let prefix = Bytes.create 8 in
+    Stdlib.Bytes.set_int64_le prefix 0 (Int64.of_int padded);
+    Out_channel.output out ~buf:prefix ~pos:0 ~len:8;
+    Out_channel.output_string out json;
+    Out_channel.output_string out (String.make (padded - len) ' ');
+    ordered
   ;;
 
   let read input ~length =
@@ -208,3 +274,15 @@ let load ?max_bytes path =
 ;;
 
 let load_exn ?max_bytes path = load ?max_bytes path |> Or_error.ok_exn
+
+let save ~path t =
+  Or_error.try_with (fun () ->
+    Fox_tensor_io.with_atomic_output ~path ~f:(fun out ->
+      let ordered = Header.write out t in
+      let buf = Bytes.create 65536 in
+      List.iter ordered ~f:(fun (_, tensor) ->
+        Fox_tensor_io.transfer (Write out) buf tensor)))
+  |> Or_error.tag_s ~tag:[%message "Fox_safetensors.save" (path : string)]
+;;
+
+let save_exn ~path t = save ~path t |> Or_error.ok_exn

@@ -305,3 +305,102 @@ let%expect_test "shape and offset integers cannot wrap into the host range" =
     print_s [%sexp (metadata : string String.Map.t)]);
   [%expect {| ((step 46116860184273879044)) |}]
 ;;
+
+let%expect_test "export in decreasing element width then name order, with no gaps" =
+  with_file fixture ~f:(fun path ->
+    let weights = Fox_safetensors.load_exn path in
+    Fox_safetensors.save_exn ~path weights;
+    let data = In_channel.read_all path in
+    let length = Stdlib.String.get_int64_le data 0 |> Int64.to_int_exn in
+    let payload = String.drop_prefix data (8 + length) in
+    let aligned = length % 8 = 0 in
+    print_s [%message (aligned : bool)];
+    print_endline (String.Hexdump.to_string_hum payload);
+    [%expect
+      {|
+      (aligned true)
+      00000000  00 00 00 00 00 00 04 40  01 00 00 00 00 00 00 00  |.......@........|
+      00000010  00 00 c0 3f 00 00 20 c0  80 3f 01 00              |...?.. ..?..|
+      |}];
+    let loaded = Fox_safetensors.load_exn path in
+    print_s [%sexp (loaded.metadata : string String.Map.t)];
+    print_s [%sexp (loaded.tensors : Tensor.t String.Map.t)];
+    [%expect
+      {|
+      ((format pt)
+       (text   "escaped \" }"))
+      ((bias 2.5)
+       (empty ((dims (3 0))))
+       (scale (1))
+       (step 1)
+       (valid (true false))
+       (weight ((1.5 -2.5))))
+      |}];
+    Fox_safetensors.save ~path loaded |> Or_error.ok_exn;
+    let identical = String.equal data (In_channel.read_all path) in
+    print_s [%message (identical : bool)];
+    [%expect {| (identical true) |}])
+;;
+
+let%expect_test "UTF-8 names, escaped metadata and every BF16 bit pattern" =
+  let name = "μ.weight" in
+  let tensor =
+    Tensor.init Bfloat16 ~dims:[: 65537 :] ~f:(fun index ->
+      Bfloat16.of_bits_exn (index.:(0) % 65536))
+  in
+  with_file "" ~f:(fun path ->
+    let metadata = String.Map.singleton "author" "Fox \"μ\"\n" in
+    Fox_safetensors.save_exn
+      ~path
+      { metadata; tensors = String.Map.singleton name tensor };
+    let loaded = Fox_safetensors.load_exn path in
+    print_string (Map.find_exn loaded.metadata "author");
+    [%expect {| Fox "μ" |}];
+    let restored = Map.find_exn loaded.tensors name in
+    Tensor.to_typed_exn Bfloat16 restored
+    |> Tensor.Typed.iteri ~f:(fun index x ->
+      require (Bfloat16.to_bits x = index.:(0) % 65536));
+    print_s [%sexp (Tensor.shape restored : Shape.t)];
+    [%expect {| ((dims (65537)) (type_ Bfloat16)) |}])
+;;
+
+let%expect_test "failed header validation and failed payload writes keep the old file" =
+  with_file "previous weights" ~f:(fun path ->
+    let reject t =
+      require_does_raise ~sanitize:(sanitize ~path) (fun () ->
+        Fox_safetensors.save_exn ~path t)
+    in
+    let one name tensor : Fox_safetensors.t =
+      { metadata = String.Map.empty; tensors = String.Map.singleton name tensor }
+    in
+    reject (one "__metadata__" (Tensor.of_lit Bool true));
+    [%expect
+      {|
+      ((Fox_safetensors.save (path fixture.safetensors))
+       (Invalid_argument "SafeTensors reserves the tensor name __metadata__"))
+      |}];
+    reject (one "bad\255" (Tensor.of_lit Float 0.));
+    [%expect
+      {|
+      ((Fox_safetensors.save (path fixture.safetensors))
+       (Invalid_argument "SafeTensors names and metadata must be UTF-8"))
+      |}];
+    reject { metadata = String.Map.singleton "bad" "\255"; tensors = String.Map.empty };
+    [%expect
+      {|
+      ((Fox_safetensors.save (path fixture.safetensors))
+       (Invalid_argument "SafeTensors names and metadata must be UTF-8"))
+      |}];
+    let invalid = Tensor.Typed.of_list Bool [ true; false ] in
+    Bigarray.Genarray.set (Tensor.Private.to_char_bigarray invalid) [| 1 |] '\002';
+    reject (one "mask" (Tensor.of_typed invalid));
+    [%expect
+      {|
+      ((Fox_safetensors.save (path fixture.safetensors))
+       ("Invalid Boolean payload"
+         (index 1)
+         (byte  2)))
+      |}];
+    print_endline (In_channel.read_all path);
+    [%expect {| previous weights |}])
+;;

@@ -13,19 +13,7 @@ let check_step step = if step < 0 then invalid_arg "Fox_checkpoint: negative ste
 let save (type a) (module T : Treeable.S with type t = a) ~path ~step ~seed (state : a) =
   check_step step;
   let tree = T.tree_of_t state in
-  let existing_perm =
-    match Core_unix.stat path with
-    | { st_perm; _ } -> Some (st_perm land 0o777)
-    | exception Core_unix.Unix_error (ENOENT, _, _) -> None
-  in
-  let tmp, out =
-    Filename_unix.open_temp_file
-      ~in_dir:(Filename.dirname path)
-      ~perm:(Option.value existing_perm ~default:0o666)
-      "fox"
-      ".tmp"
-  in
-  try
+  Fox_tensor_io.with_atomic_output ~path ~f:(fun out ->
     let buf = Bytes.create 65536 in
     Binary.set_int64_le buf 0 (Int64.of_int step);
     Binary.set_int64_le buf 8 (Int64.of_int seed);
@@ -34,21 +22,7 @@ let save (type a) (module T : Treeable.S with type t = a) ~path ~step ~seed (sta
     Out_channel.output out ~buf ~pos:0 ~len:16;
     Out_channel.output_string out (schema (Value_tree.to_def tree));
     List.iter (Value_tree.flatten tree) ~f:(fun leaf ->
-      Fox_tensor_io.transfer (Write out) buf (Value.to_tensor_exn leaf));
-    Out_channel.flush out;
-    let fd = Core_unix.descr_of_out_channel out in
-    (* Respect the umask for new files, but retain existing access on replacement. *)
-    Option.iter existing_perm ~f:(fun perm -> Core_unix.fchmod fd ~perm);
-    Core_unix.fsync fd;
-    Out_channel.close out;
-    Core_unix.rename ~src:tmp ~dst:path
-  with
-  | exn ->
-    let backtrace = Backtrace.Exn.most_recent () in
-    Out_channel.close_no_err out;
-    (try Core_unix.unlink tmp with
-     | _ -> ());
-    Exn.raise_with_original_backtrace exn backtrace
+      Fox_tensor_io.transfer (Write out) buf (Value.to_tensor_exn leaf)))
 ;;
 
 let read (type a) (module T : Treeable.S with type t = a) ~path ~(like : a) =

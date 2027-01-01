@@ -1,6 +1,6 @@
 (library
  (name fox_checkpoint)
  (public_name fox.checkpoint)
- (libraries core core_unix core_unix.filename_unix fox_core fox_tensor_io)
+ (libraries core fox_core fox_tensor_io)
  (preprocess
   (pps ppx_jane)))
