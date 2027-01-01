@@ -59,7 +59,7 @@ module Routed = struct
     in
     let gate = Value.slice packed ~dim:2 ~start:0 ~stop:middle in
     let up = Value.slice packed ~dim:2 ~start:middle ~stop:(2 * middle) in
-    let all = Value.mul (Value.silu gate) up |> linear ~weight:down in
+    let all = (Fox_nn.swiglu [@fox]) ~gate ~up |> linear ~weight:down in
     let scale =
       Value.scatter_add_along_axis weights ~dim:2 ~indices ~size:experts
       |> Value.reshape ~dims:[: tokens; experts :]

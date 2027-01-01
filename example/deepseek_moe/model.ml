@@ -163,7 +163,7 @@ let%fox swiglu
   =
   let gate = Value.slice x ~dim:2 ~start:0 ~stop:middle in
   let up = Value.slice x ~dim:2 ~start:middle ~stop:(2 * middle) in
-  Value.mul (Value.silu gate) up
+  (Fox_nn.swiglu [@fox]) ~gate ~up
 ;;
 
 module Dense = struct
