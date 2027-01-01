@@ -116,8 +116,25 @@ let%fox quantize
       ~on_true:(constant 1.)
       ~on_false:(Value.maximum step (constant 0x1p-126))
   in
+  let scale = (expand ~format ~operand [@fox]) ~scales ~like:x in
+  let values = Value.round_e4m3fn (Value.div x scale) in
   let values =
-    Value.div x ((expand ~format ~operand [@fox]) ~scales ~like:x) |> Value.round_e4m3fn
+    match format with
+    | Blockwise -> values
+    | Mxfp8 ->
+      (* With a 2^120 scale, finite magnitudes in [248, 256) round to 256.
+         Decoding would give 2^128. Use the adjacent E4M3 value 240 in those
+         lanes only. Infinities have code ±448 and retain their usual behavior. *)
+      let constant c = Value.broadcast (Value.scalar_like x c) ~dims:(Value.dims x) in
+      let magnitude = Value.maximum values (Value.neg values) in
+      Value.select
+        ~mask:(Value.eq scale (constant 0x1p120))
+        ~on_true:
+          (Value.select
+             ~mask:(Value.eq magnitude (constant 256.))
+             ~on_true:(Value.scale values (240. /. 256.))
+             ~on_false:values)
+        ~on_false:values
   in
   ~values, ~scales
 ;;

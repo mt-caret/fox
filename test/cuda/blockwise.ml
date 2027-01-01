@@ -7,7 +7,7 @@ let run client =
      one partial group and one nonfinite value in each row. *)
   let rows = 3 * 246 in
   let x =
-    Tensor.init Float32 ~dims:[: rows; 33 :] ~f:(fun i ->
+    Tensor.init Float32 ~dims:[: rows; 35 :] ~f:(fun i ->
       let row = i.:(0) in
       match i.:(1) with
       | 0 ->
@@ -15,6 +15,8 @@ let run client =
         Float32.of_float (Float.ldexp (448. +. delta) ((row / 3) - 126))
       | 1 -> Float32.nan
       | 32 -> Float32.infinity
+      | 33 -> Float32.of_float 0x1.fffffep127
+      | 34 -> Float32.of_float (-0x1.fp127)
       | _ -> 0.s)
     |> Value.of_tensor
   in

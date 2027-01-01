@@ -24,8 +24,10 @@ type operand =
     exactly representable in E8M0. Floor nonzero scales at 2^-126 for portable Float32
     arithmetic. Tiles with no finite nonzero input use a unit scale.
 
-    Round [x / scale] to nearest E4M3FN, ties to even. Preserve NaNs and saturate
-    infinities at ±448. A nonfinite input never changes a neighbour's scale. *)
+    Round [x / scale] to nearest E4M3FN, ties to even. At the largest [Mxfp8] scale
+    [2^120], limit finite inputs to ±240 after rounding. The next magnitude, 256, would
+    reconstruct as [2^128] and overflow Float32. Preserve NaNs and signed zeros and
+    saturate infinities at ±448. A nonfinite input never changes a neighbour's scale. *)
 val%fox quantize
   :  format:(format[@static])
   -> operand:(operand[@static])

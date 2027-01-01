@@ -107,6 +107,81 @@ let%expect_test "MX scale stays exact at every normal power-of-two transition" =
     |}]
 ;;
 
+let%expect_test "MX reconstruction stays finite at the last E4M3 rounding boundary" =
+  let inputs peak =
+    [ peak
+    ; -.peak
+    ; 248. *. 0x1p120
+    ; -248. *. 0x1p120
+    ; 224. *. 0x1p120
+    ; Float.infinity
+    ; Float.neg_infinity
+    ; Float.nan
+    ; -0.
+    ]
+  in
+  let rows peak = [ inputs peak; List.map (inputs peak) ~f:(fun x -> x *. 0.5) ] in
+  let f32 =
+    rows 0x1.fffffep127
+    |> List.map ~f:(List.map ~f:Float32.of_float)
+    |> Tensor.of_list2_exn Float32
+    |> Value.of_tensor
+  in
+  let bf16 =
+    rows 0x1.fep127
+    |> List.map ~f:(List.map ~f:Bfloat16.of_float)
+    |> Tensor.of_list2_exn Bfloat16
+    |> Value.of_tensor
+  in
+  let quantize = B.quantize ~format:Mxfp8 ~operand:Activation in
+  let dequantize = B.dequantize ~format:Mxfp8 ~operand:Activation in
+  let run ~quantize ~dequantize x =
+    let ~values, ~scales = quantize x in
+    let output = dequantize ~values ~scales in
+    let codes = List.init 8 ~f:(fun column -> at values ~row:0 ~column) in
+    let decoded = List.init 5 ~f:(fun column -> at output ~row:0 ~column /. 0x1p120) in
+    let smaller = at values ~row:1 ~column:0 in
+    let negative_zero =
+      Float.equal (1. /. at output ~row:0 ~column:8) Float.neg_infinity
+    in
+    print_s
+      [%message
+        (codes : float list)
+          (decoded : float list)
+          (smaller : float)
+          (negative_zero : bool)]
+  in
+  eval ~f:(fun () -> run ~quantize:(quantize [@fox]) ~dequantize:(dequantize [@fox]) f32);
+  [%expect
+    {|
+    ((codes (240 -240 240 -240 224 448 -448 NAN))
+     (decoded (240 -240 240 -240 224))
+     (smaller       256)
+     (negative_zero true))
+    |}];
+  let jit =
+    run
+      ~quantize:(Fox.jit ~result:`Host quantize)
+      ~dequantize:(Fox.jit ~result:`Host dequantize)
+  in
+  jit f32;
+  [%expect
+    {|
+    ((codes (240 -240 240 -240 224 448 -448 NAN))
+     (decoded (240 -240 240 -240 224))
+     (smaller       256)
+     (negative_zero true))
+    |}];
+  jit bf16;
+  [%expect
+    {|
+    ((codes (240 -240 240 -240 224 448 -448 NAN))
+     (decoded (240 -240 240 -240 224))
+     (smaller       256)
+     (negative_zero true))
+    |}]
+;;
+
 let%expect_test "zero and nonfinite values never make a scale zero, infinite or NaN" =
   let nonfinite = [ Float.infinity; Float.neg_infinity; Float.nan ] in
   let x =
