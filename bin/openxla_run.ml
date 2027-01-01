@@ -35,8 +35,6 @@ let parse () =
         | Some n when n >= 0 -> n
         | _ -> invalid_arg "Expected nonnegative GPU ordinals")
   in
-  if List.contains_dup ordinals ~compare:Int.compare
-  then invalid_arg "Duplicate GPU ordinal";
   let available =
     Option.map (Sys.getenv "CUDA_VISIBLE_DEVICES") ~f:(String.split ~on:',')
   in
@@ -49,6 +47,8 @@ let parse () =
          | Some id when not (String.is_empty id) -> id
          | _ -> invalid_arg "GPU ordinal outside CUDA_VISIBLE_DEVICES"))
   in
+  if List.contains_dup devices ~compare:String.compare
+  then invalid_arg "Workers must use distinct GPUs";
   let command = Array.of_list_rev !command in
   if Array.is_empty command then invalid_arg "Missing command";
   ~devices, ~command, ~port:!port, ~timeout:!timeout
@@ -84,21 +84,47 @@ let environment ~coordinator ~device ~process_id ~num_processes =
     (List.map bindings ~f:(fun (name, value) -> name ^ "=" ^ value) @ inherited)
 ;;
 
+let spawn ~env command =
+  match Unix.fork () with
+  | 0 ->
+    (* Keep a shell wrapper and its children in one worker-owned process group. On
+       failure, never unwind through the launcher's cleanup in this child. *)
+    Exn.protect
+      ~finally:(fun () -> Unix._exit 1)
+      ~f:(fun () ->
+        try
+          ignore (Unix.setsid () : int);
+          Unix.execvpe command.(0) command env
+        with
+        | Unix.Unix_error (err, _, arg) ->
+          Stdlib.Printf.eprintf "openxla-run: %s: %s\n%!" arg (Unix.error_message err);
+          1)
+  | pid -> pid
+;;
+
+let kill pid =
+  try Unix.kill pid Signal.sigkill with
+  | Unix.Unix_error (ESRCH, _, _) -> ()
+;;
+
 let run (~devices, ~command, ~port, ~timeout) =
   let coordinator =
     "127.0.0.1:" ^ Int.to_string (if port = 0 then free_port () else port)
   in
   let workers = Hashtbl.create (module Int) in
   let interrupted = Atomic.make 0 in
-  let signals = [ Signal.sigint; Signal.sigterm; Signal.sigalrm ] in
+  let signals =
+    [ Signal.sigint; Signal.sigterm; Signal.sighup; Signal.sigquit; Signal.sigalrm ]
+  in
   let trap handler =
     List.iter signals ~f:(fun signal -> Signal.Safe.set_signal signal handler)
   in
   let cleanup () =
     trap Signal.Signal_ignore;
     Hashtbl.iter_keys workers ~f:(fun pid ->
-      try Unix.kill pid Signal.sigkill with
-      | Unix.Unix_error (ESRCH, _, _) -> ());
+      (* The child may still be between fork and setsid. *)
+      kill pid;
+      kill (-pid));
     Hashtbl.iter_keys workers ~f:(fun pid ->
       ignore (Unix.waitpid [] pid : int * Unix.process_status))
   in
@@ -109,9 +135,7 @@ let run (~devices, ~command, ~port, ~timeout) =
       let env =
         environment ~coordinator ~device ~process_id ~num_processes:(List.length devices)
       in
-      let pid =
-        Unix.create_process_env command.(0) command env Unix.stdin Unix.stdout Unix.stderr
-      in
+      let pid = spawn ~env command in
       Hashtbl.add_exn workers ~key:pid ~data:process_id);
     let rec wait () =
       let signal = Atomic.get interrupted in
@@ -132,6 +156,7 @@ let run (~devices, ~command, ~port, ~timeout) =
         | pid, status ->
           let rank = Hashtbl.find_exn workers pid in
           Hashtbl.remove workers pid;
+          kill (-pid);
           (match status with
            | WEXITED 0 -> wait ()
            | WEXITED code ->

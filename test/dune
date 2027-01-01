@@ -113,7 +113,7 @@
    ../native/libopenxla.so
    (env_var OPENXLA_GPU_PLUGIN)
    (env_var OPENXLA_TEST_REPLICAS_GPU)))
- (libraries core expect_test_helpers_core openxla ox)
+ (libraries core expect_test_helpers_core openxla ox unix)
  (preprocess
   (pps ppx_jane)))
 

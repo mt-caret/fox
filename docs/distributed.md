@@ -16,9 +16,10 @@ tools/with-cuda "$cuda_work" openxla-run --devices 0,1 -- ./train.exe
 The launcher starts one process per selected device. Ordinals refer to
 the current `CUDA_VISIBLE_DEVICES`. For example, with
 `CUDA_VISIBLE_DEVICES=7,3`, `--devices 1,0` assigns GPU 3 to the first
-worker and GPU 7 to the second. Each worker sees a single GPU as device
-zero. Process zero hosts XLA's coordinator on a loopback port selected
-at startup. Use `--port 12345` to choose a specific port.
+worker and GPU 7 to the second. The selected device IDs must be distinct.
+Each worker sees a single GPU as device zero. Process zero hosts XLA's
+coordinator on a loopback port selected at startup. Use `--port 12345`
+to choose a specific port.
 
 ```ocaml
 open Openxla
@@ -46,7 +47,11 @@ no effect. An unhandled worker error should reach the launcher promptly.
 The launcher stops and reaps the other workers and reports the failing
 rank. Avoid waiting for a shutdown barrier while unwinding a failed
 worker. To bound the entire job, pass `--timeout-seconds N` before `--`.
-The launcher returns 124 on timeout.
+The launcher returns 124 on timeout. Each worker runs in its own process
+group. If you use a shell wrapper, keep it alive until the job completes.
+The launcher stops remaining processes in that group when the worker
+exits and stops all worker groups on interruption or timeout. Children
+that start new sessions need separate supervision.
 
 ## Several machines
 
