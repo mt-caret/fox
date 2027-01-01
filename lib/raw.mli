@@ -77,6 +77,9 @@ val select : op -> op -> op -> op
 val slice : op -> int iarray @ local -> int iarray @ local -> int iarray @ local -> op
 val dynamic_update_slice : op -> op -> op iarray @ local -> op
 val replica_id : builder -> op
+val all_gather : op -> axis:int -> replicas:int -> op
+val reduce_scatter_sum : op -> axis:int -> replicas:int -> op
+val collective_permute : op -> targets:int option iarray @ local -> op
 val iota : builder -> int -> int iarray @ local -> int -> op
 val argsort : op -> int -> bool -> op
 val gather : op -> int -> op -> op

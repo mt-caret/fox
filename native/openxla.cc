@@ -102,16 +102,18 @@ struct Builder {
   explicit Builder(const char* name) : value(name) {}
   xla::XlaBuilder value;
   bool built = false;
+  int required_replicas = 0;
   int64_t parameter_count = 0;
   int64_t max_parameter = -1;
 };
 using BuilderRef = std::shared_ptr<Builder>;
 struct Op { BuilderRef builder; xla::XlaOp value; };
 struct Computation {
-  Computation(xla::XlaComputation c, std::vector<ox_alias> a)
-      : value(std::move(c)), aliases(std::move(a)) {}
+  Computation(xla::XlaComputation c, std::vector<ox_alias> a, int replicas)
+      : value(std::move(c)), aliases(std::move(a)), required_replicas(replicas) {}
   xla::XlaComputation value;
   const std::vector<ox_alias> aliases;
+  const int required_replicas;
   std::mutex mutex;
   std::string hlo;
 };
@@ -174,6 +176,15 @@ absl::Status Invalid(const char* message) { return absl::InvalidArgumentError(me
 absl::Status Active(const BuilderRef& b) {
   return b->built ? Invalid("Builder has already been consumed by Computation.build")
                   : absl::OkStatus();
+}
+// Gather output sizes and permutation destinations depend on the global
+// replica count before the builder is associated with a client.
+absl::Status RequireReplicas(const BuilderRef& builder, int replicas) {
+  if (replicas == 0) return absl::OkStatus();
+  if (builder->required_replicas && builder->required_replicas != replicas)
+    return Invalid("Collectives require different replica counts");
+  builder->required_replicas = replicas;
+  return absl::OkStatus();
 }
 xla::PrimitiveType Type(int dtype) {
   switch (dtype) {
@@ -583,12 +594,64 @@ int ReplicaId(void* builder, void** out) {
     return SaveOp(b, xla::ConvertElementType(id, xla::S64), out);
   });
 }
+int AllGather(void* operand, int axis, int replicas, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& a = *static_cast<Op*>(operand);
+    CHECK_STATUS(Active(a.builder));
+    TRY(shape, a.builder->value.GetShape(a.value));
+    if (replicas <= 0 || axis < 0 || axis >= shape.dimensions_size())
+      return Invalid("Invalid all-gather replica count or axis");
+    CHECK_STATUS(RequireReplicas(a.builder, replicas));
+    // XLA's collective verifier infers the group size from the ratio of
+    // output and input sizes on this dimension.
+    auto value = shape.dimensions(axis) == 0 || replicas == 1
+        ? a.value : xla::AllGather(a.value, axis, replicas);
+    return SaveOp(a.builder, value, out);
+  });
+}
+int CollectivePermute(void* operand, const int64_t* targets, int replicas, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& a = *static_cast<Op*>(operand);
+    CHECK_STATUS(Active(a.builder));
+    std::vector<std::pair<int64_t, int64_t>> pairs;
+    std::vector<bool> used(replicas);
+    for (int i = 0; i < replicas; ++i) {
+      const int64_t target = targets[i];
+      if (target == INT64_MIN) continue;
+      if (target < 0 || target >= replicas) return Invalid("Replica target out of range");
+      if (used[target]) return Invalid("Duplicate replica target");
+      used[target] = true;
+      pairs.emplace_back(i, target);
+    }
+    CHECK_STATUS(RequireReplicas(a.builder, replicas));
+    auto value = pairs.empty() ? xla::ZerosLike(a.value) : xla::CollectivePermute(a.value, pairs);
+    return SaveOp(a.builder, value, out);
+  });
+}
 absl::StatusOr<xla::XlaComputation> ScalarAdd(xla::PrimitiveType type) {
   xla::XlaBuilder add("add");
   auto scalar = xla::ShapeUtil::MakeShape(type, {});
   auto left = xla::Parameter(&add, 0, scalar, "left");
   auto right = xla::Parameter(&add, 1, scalar, "right");
   return add.Build(xla::Add(left, right));
+}
+int ReduceScatterSum(void* operand, int axis, int replicas, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& a = *static_cast<Op*>(operand);
+    CHECK_STATUS(Active(a.builder));
+    TRY(shape, a.builder->value.GetShape(a.value));
+    if (replicas <= 0 || axis < 0 || axis >= shape.dimensions_size())
+      return Invalid("Invalid reduce-scatter replica count or axis");
+    if (shape.element_type() == xla::PRED)
+      return Invalid("Reduce-scatter sum requires a numeric operand");
+    if (shape.dimensions(axis) % replicas != 0)
+      return Invalid("Reduce-scatter dimension must be divisible by the replica count");
+    CHECK_STATUS(RequireReplicas(a.builder, replicas));
+    if (shape.dimensions(axis) == 0 || replicas == 1)
+      return SaveOp(a.builder, a.value, out);
+    TRY(add, ScalarAdd(shape.element_type()));
+    return SaveOp(a.builder, xla::ReduceScatter(a.value, add, axis, replicas), out);
+  });
 }
 int Unary(int operation, void* operand, void** out) {
   return Guard([&]() -> absl::Status {
@@ -909,7 +972,7 @@ int ComputationBuild(void* const* roots, int count, int tuple,
     }
     TRY(computation, b->value.Build(root));
     b->built = true;
-    *out = new Computation(std::move(computation), std::move(checked));
+    *out = new Computation(std::move(computation), std::move(checked), b->required_replicas);
     return absl::OkStatus();
   });
 }
@@ -946,6 +1009,7 @@ absl::StatusOr<Wrapped> Wrap(const BuilderRef& builder, const char* name,
   std::vector<xla::XlaOp> args;
   for (int i = 0; i < branch.count; ++i) args.push_back(xla::GetTupleElement(tuple, i));
   TRY(callee, wrapper.Build(xla::Call(&wrapper, computation->value, args)));
+  CHECK_STATUS(RequireReplicas(builder, computation->required_replicas));
   return Wrapped{std::move(callee), std::move(input), shape.result(), std::move(operands)};
 }
 
@@ -1157,8 +1221,10 @@ int Compile(void* client, void* computation, int replicated, void** out) {
     TRY(shape, program->value.GetProgramShape());
     xla::CompileOptions options;
     const int local = replicated ? c->value->addressable_device_count() : 1;
+    const int total = replicated ? c->value->device_count() : 1;
+    if (program->required_replicas && program->required_replicas != total)
+      return Invalid("The computation requires a different number of replicas");
     if (replicated) {
-      const int total = c->value->device_count();
       int64_t base = static_cast<int64_t>(c->value->process_index()) * local;
       if (local <= 0 || total % local != 0 || base < 0 || base + local > total)
         return Invalid("Replication requires equal numbers of devices per process");
@@ -1300,7 +1366,7 @@ const ox_api api = {
     ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
     BufferDonatedParameter, BufferDevice, BufferShape, BufferAwaitReady, BufferCopy, BuilderCreate,
     Parameter, Constant, Binary, Dot, Unary, OptimizationBarrierMany, Select, Slice,
-    ReplicaId, Iota, Argsort, Gather,
+    ReplicaId, AllGather, ReduceScatterSum, CollectivePermute, Iota, Argsort, Gather,
     IndexAdd, Concatenate, Reshape, Transpose,
     Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,

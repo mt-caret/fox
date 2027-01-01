@@ -79,8 +79,10 @@ To run the same computation on several devices, use
 `Client.cpus ~count:2` or `Client.gpus ~devices:[: 0; 1 :] ()` and
 `Executable.compile_replicated`. Upload each row of arguments to its local
 device with `Buffer.of_bigarray ~device`. [The replica examples](test/replicas.ml)
-show how `Op.replica_id` and `Op.all_reduce_sum` work with borrowed and
-donated inputs.
+show how to identify each replica with `Op.replica_id`, sum across replicas
+with `Op.all_reduce_sum`, concatenate with `Op.all_gather`, distribute a sum
+in slices with `Op.reduce_scatter_sum` and send values to selected peers with
+`Op.collective_permute`.
 
 For one OCaml process per GPU, [launch the workers](docs/distributed.md)
 with `openxla-run --devices 0,1 -- ./train.exe` and create the client with

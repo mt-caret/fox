@@ -7,11 +7,23 @@ let read (buffer @ local) = Genarray.get (Buffer.to_bigarray buffer ~kind:int64)
 
 let receive (results @ unique) =
   match results with
-  | [ [ id; sum ] ] ->
+  | [ [ id; sum; incoming; gathered; shard ] ] ->
     let replica = Buffer.with_release id read in
     let total = Buffer.with_release sum read in
-    [%message (replica : int64) (total : int64)]
-  | _ -> failwith "Expected a replica ID and a sum on one local GPU"
+    let peer = Buffer.with_release incoming read in
+    let values =
+      Buffer.with_release gathered (fun b ->
+        let a = array1_of_genarray (Buffer.to_bigarray b ~kind:int64) in
+        Array.init (Array1.dim a) ~f:(fun i -> a.{i}))
+    in
+    let shard = Buffer.with_release shard read in
+    [%message
+      (replica : int64)
+        (total : int64)
+        (peer : int64)
+        (values : int64 array)
+        (shard : int64)]
+  | _ -> failwith "Expected five results on one local GPU"
 ;;
 
 let run client =
@@ -20,8 +32,15 @@ let run client =
   let input = Op.parameter builder ~index:0 (Shape.create_iarray S64 [::]) in
   let id = Op.replica_id builder in
   let sum = Op.all_reduce_sum input in
+  let incoming = Op.collective_permute input ~targets:[: Some 1; Some 0 :] in
+  let gathered = Op.all_gather (Op.reshape_iarray input [: 1 :]) ~axis:0 ~replicas:2 in
+  let shard =
+    Op.reshape_iarray (Op.reduce_scatter_sum gathered ~axis:0 ~replicas:2) [::]
+  in
   let aliases = [: { Computation.parameter = 0; output = 1 } :] in
-  let computation = Computation.tuple_iarray ~aliases [: id; sum :] in
+  let computation =
+    Computation.tuple_iarray ~aliases [: id; sum; incoming; gathered; shard :]
+  in
   let executable = Executable.compile_replicated client computation in
   let host = Genarray.create int64 c_layout [||] in
   let submit ~offset : Buffer.t list list @ unique =
