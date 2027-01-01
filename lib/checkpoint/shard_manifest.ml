@@ -76,7 +76,14 @@ let validate t ~layout =
   if not (Sexp.equal t.tree (tree layout))
   then raise_s [%message "Sharded checkpoint field names, global shapes or types differ"];
   let source = Mesh.create ~axes:t.axes ~devices:t.devices in
-  List.iter2_exn (Layout.leaves layout) t.leaves ~f:(fun (~path, ~layout) entry ->
+  let leaves = Layout.leaves layout in
+  let expected = List.length leaves
+  and actual = List.length t.leaves in
+  if expected <> actual
+  then
+    raise_s
+      [%message "Sharded checkpoint leaf count differs" (expected : int) (actual : int)];
+  List.iter2_exn leaves t.leaves ~f:(fun (~path, ~layout) entry ->
     let original =
       Sharding.create
         ~padding:`Zero

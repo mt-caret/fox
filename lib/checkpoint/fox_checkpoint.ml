@@ -276,6 +276,9 @@ module Sharded = struct
       | _ -> ()
       | exception Core_unix.Unix_error (ENOENT, _, _) ->
         raise_s [%message "Incomplete checkpoint replica" (replica : int)]);
+    (* Each writer synced its own directory. Persist the entries for those directories in
+       the parent before making the manifest visible. *)
+    sync_directory t.path;
     Core_unix.rename ~src:(pending t) ~dst:(published t.path);
     sync_directory t.path
   ;;
@@ -290,10 +293,13 @@ module Sharded = struct
   ;;
 
   let bytes ~width dims =
-    Iarray.fold dims ~init:width ~f:(fun bytes dim ->
-      if dim > 0 && bytes > Int.max_value / dim
-      then raise_s [%message "Checkpoint shard size overflows"];
-      bytes * dim)
+    if Iarray.mem dims 0 ~equal:Int.equal
+    then 0
+    else
+      Iarray.fold dims ~init:width ~f:(fun bytes dim ->
+        if bytes > Int.max_value / dim
+        then raise_s [%message "Checkpoint shard size overflows"];
+        bytes * dim)
   ;;
 
   let read_leaf
@@ -353,6 +359,8 @@ module Sharded = struct
     let state =
       T.t_of_tree (Value_tree.unflatten values ~def:(Layout.local_def layout))
     in
+    (* A decoder may read just its own fields and silently drop extra leaves. *)
+    Layout.check_local layout (Value_tree.to_def (T.tree_of_t state));
     ~step:manifest.step, ~seed:manifest.seed, ~state
   ;;
 

@@ -53,14 +53,16 @@ module Sharded : sig
       the state unchanged until this returns. *)
   val write : t -> (module Treeable.S with type t = 'a) -> replica:int -> 'a -> unit
 
-  (** After all writers return, one coordinator checks every completion marker and
-      atomically publishes the manifest. A failure before publication leaves the directory
-      unreadable by [load]. Retry an interrupted save in a fresh directory. *)
+  (** After all writers return, one coordinator checks every completion marker, syncs the
+      directory entries and atomically publishes the manifest. A failure before
+      publication leaves the directory unreadable by [load]. Retry an interrupted save in
+      a fresh directory. *)
   val publish : t -> unit
 
   (** Load one replica onto the host. [layout] gives the new partition. Field names,
-      global shapes and element types must match. The mesh, axes and replica count can all
-      change. Reads only overlapping data and zeroes any new padding. *)
+      global shapes and element types must match. The reconstructed state must contain
+      every field of [layout]. The mesh, axes and replica count can all change. Reads only
+      overlapping data and zeroes any new padding. *)
   val load
     :  (module Treeable.S with type t = 'a)
     -> path:string

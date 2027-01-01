@@ -258,7 +258,46 @@ let%expect_test "the global schema and the exact slice cover are checked before 
          (replica 0))
        "Sharded checkpoint field names, global shapes or types differ")
       |}];
+    let module Counter = struct
+      type t = { counter : Value.t [@shape []] } [@@deriving fox]
+    end
+    in
+    Sharded.load (module Counter) ~path ~layout:target ~replica:0 |> show_error ~path;
+    [%expect
+      {|
+      ((Fox_checkpoint.Sharded.load
+         (path    snapshot)
+         (replica 0))
+       ("Sharding: unexpected tensor tree"
+         (expected (
+           Node (
+             (counter (Leaf ((dims ()) (type_ Int64))))
+             (gain (Leaf ((dims (3)) (type_ Bfloat16))))
+             (mask (Leaf ((dims (3)) (type_ Bool))))
+             (temperature (Leaf ((dims ()) (type_ Float))))
+             (weights (Leaf ((dims (3 3)) (type_ Float32)))))))
+         (actual (Node ((counter (Leaf ((dims ()) (type_ Int64)))))))))
+      |}];
     let manifest = Filename.concat path "manifest.sexp" in
+    let original = In_channel.read_all manifest |> Sexp.of_string in
+    let rec drop_leaf (x : Sexp.t) =
+      match x with
+      | List [ Atom "leaves"; List leaves ] ->
+        Sexp.List [ Atom "leaves"; List (List.drop_last_exn leaves) ]
+      | List children -> List (List.map children ~f:drop_leaf)
+      | Atom _ -> x
+    in
+    Out_channel.write_all manifest ~data:(Sexp.to_string_mach (drop_leaf original));
+    Sharded.load (module State) ~path ~layout:target ~replica:0 |> show_error ~path;
+    [%expect
+      {|
+      ((Fox_checkpoint.Sharded.load
+         (path    snapshot)
+         (replica 0))
+       ("Sharded checkpoint leaf count differs"
+         (expected 5)
+         (actual   4)))
+      |}];
     let rec displace (x : Sexp.t) =
       match x with
       | List [ Atom "offsets"; List (_ :: rest) ] ->
@@ -266,7 +305,7 @@ let%expect_test "the global schema and the exact slice cover are checked before 
       | List children -> List (List.map children ~f:displace)
       | Atom _ -> x
     in
-    let broken = In_channel.read_all manifest |> Sexp.of_string |> displace in
+    let broken = displace original in
     Out_channel.write_all manifest ~data:(Sexp.to_string_mach broken);
     Sharded.load (module State) ~path ~layout:target ~replica:0 |> show_error ~path;
     [%expect
@@ -313,4 +352,26 @@ let%expect_test "an older layout can be repartitioned on a new dimension" =
   [%expect {| ((dims (7 5 3)) (match_direct_slice (true true))) |}];
   round_trip ~dims:[: 2; 0; 5 :];
   [%expect {| ((dims (2 0 5)) (match_direct_slice (true true))) |}]
+;;
+
+let%expect_test "an empty trailing dimension needs no bytes, even for a wide prefix" =
+  with_snapshot ~f:(fun path ->
+    let dims = [: (Int.max_value / 8) + 1; 0 :] in
+    let layout = leaf two ~type_:(T Float) ~dims ~axes:[: None; None :] in
+    let empty = Tensor.zeros ~dims |> Value.of_tensor in
+    let plan = Sharded.plan ~path ~layout ~step:0 ~seed:7 in
+    Sharded.prepare plan;
+    Iarray.iter (Mesh.devices two) ~f:(fun replica ->
+      Sharded.write plan (module Value) ~replica empty);
+    Sharded.publish plan;
+    match Sharded.load (module Value) ~path ~layout ~replica:0 with
+    | Error _ as error -> show_error ~path error
+    | Ok (~step:_, ~seed:_, ~state) ->
+      let length = Tensor.length (Value.to_tensor_exn state) in
+      let same_shape = Iarray.equal Int.equal (Value.dims state) dims in
+      print_s [%message (same_shape : bool) (length : int)]);
+  [%expect {|
+    ((same_shape true)
+     (length     0))
+    |}]
 ;;
