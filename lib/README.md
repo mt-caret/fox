@@ -11,6 +11,7 @@ for the checked shape declarations in the example below.
 | [fox.random](random/fox_random.mli) | Splittable keys, Gaussian and Xavier initialization, dropout |
 | [fox.optim](optim/fox_optim.mli) | SGD, Adam, AdamW, global gradient clipping and cosine decay |
 | [fox.checkpoint](checkpoint/fox_checkpoint.mli) | Atomic snapshots of parameter and optimizer trees |
+| [fox.data](data/README.md) | Mapped token shards, reproducible global windows and replica slices |
 
 ## Layers and losses as Fox functions
 
