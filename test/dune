@@ -104,13 +104,14 @@
 
 (library
  (name replicas)
- (modules replicas distributed triton)
+ (modules replicas distributed triton bitcast)
  (inline_tests
   (enabled_if
    (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))
   (deps
    ../bin/openxla_run.exe
    ../native/libopenxla.so
+   distributed_worker.exe
    (env_var OPENXLA_GPU_PLUGIN)
    (env_var OPENXLA_TEST_REPLICAS_GPU)))
  (libraries core expect_test_helpers_core openxla ox unix)

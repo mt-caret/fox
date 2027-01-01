@@ -662,6 +662,10 @@ let () =
         let device = if Array.length argv > 2 then Int.of_string argv.(2) else 0 in
         let client = Client.gpu ~device ~memory_fraction:0.1 () in
         [%test_eq: string] (String.lowercase (Client.platform_name client)) "cuda";
+        (match Client.cuda_capability client with
+         | None -> failwith "Expected a compute capability from the bundled CUDA plugin"
+         | Some { major; minor } ->
+           Stdlib.Printf.printf "CUDA compute capability %d.%d\n%!" major minor);
         assert (Client.device_count client = 1);
         client
     in

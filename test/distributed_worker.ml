@@ -73,12 +73,16 @@ let run client =
 ;;
 
 let () =
-  let client =
-    Client.distributed_gpus_from_env
-      ~devices:[: 0 :]
-      ~memory_fraction:0.1
-      ~timeout_seconds:20
-      ()
+  let devices =
+    match Stdlib.Sys.argv with
+    | [| _ |] -> [: 0 :]
+    | args -> Iarray.init (Array.length args - 1) ~f:(fun i -> Int.of_string args.(i + 1))
   in
-  run client
+  match
+    Client.distributed_gpus_from_env ~devices ~memory_fraction:0.1 ~timeout_seconds:20 ()
+  with
+  | client -> run client
+  | exception Invalid_argument message ->
+    Stdlib.prerr_endline message;
+    Stdlib.exit 2
 ;;

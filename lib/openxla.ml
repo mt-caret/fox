@@ -249,7 +249,8 @@ module Client = struct
          | None -> Iarray.init count ~f:Fn.id
          | Some ids ->
            if Iarray.length ids <> count
-           then invalid_arg "Openxla: use every GPU assigned by the launcher";
+              || Iarray.Local.existsi ids ~f:(fun local ordinal -> local <> ordinal)
+           then invalid_arg "Openxla: list all launcher GPUs in local order starting at 0";
            ids)
     in
     distributed_gpus
@@ -272,6 +273,23 @@ module Client = struct
 
   let platform_name client = fst (Raw.client_info client)
   let device_kind client = snd (Raw.client_info client)
+
+  module Cuda_capability = struct
+    type t =
+      { major : int
+      ; minor : int
+      }
+    [@@deriving sexp_of]
+  end
+
+  let cuda_capability client =
+    let open Option.Let_syntax in
+    let%bind major, minor = String.lsplit2 (Raw.cuda_capability client) ~on:'.' in
+    let%bind major = Int.of_string_opt major in
+    let%bind minor = Int.of_string_opt minor in
+    if major <= 0 || minor < 0 then None else Some { Cuda_capability.major; minor }
+  ;;
+
   let device_count client = Raw.device_count client ~local_only:false
   let local_device_count client = Raw.device_count client ~local_only:true
   let process_index = Raw.process_index
@@ -759,6 +777,7 @@ module Op = struct
   ;;
 
   let convert op dtype = Raw.convert op (Element_type.to_int dtype)
+  let bitcast op dtype = Raw.bitcast op (Element_type.to_int dtype)
 
   let with_float_accumulator dtype op (f @ local) =
     match (dtype : Element_type.t) with
