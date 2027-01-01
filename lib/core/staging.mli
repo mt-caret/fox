@@ -31,8 +31,15 @@ val finish
 
 val flat_def : Value.t list -> Value_tree.Def.t
 
+(** A temporary program records both which operations belong to the current pullback and
+    which checkpoints the next derivative should re-establish. *)
+type marks =
+  { replays : int Expr.Var.Map.t
+  ; checkpoints : int Expr.Var.Map.t
+  }
+
 module Derivative : sig
-  type t = (Value.t, Value.t list -> Value.t list) Expr.program
+  type t = (Value.t, Value.t list -> Value.t list) Expr.program * marks
 
   val trace
     :  evaluate:(t -> Value.t list -> Value.t list)

@@ -7,14 +7,7 @@ let differentiable x =
   | T Int64 | T Bool -> false
 ;;
 
-let zero x =
-  let dims = Value.dims x in
-  if Iarray.mem dims 0 ~equal:Int.equal
-  then Jvp.zero_tangent (Value.shape x)
-  else (
-    let scalar = { (Value.shape x) with dims = [::] } in
-    Value.broadcast (Jvp.zero_tangent scalar) ~dims)
-;;
+let zero x = Jvp.broadcast_zero (Value.shape x)
 
 let split t values =
   let #(primals, tangents) = List.split_n (Jvp.pack t values) (List.length values) in
@@ -46,7 +39,7 @@ let derivative ~evaluate ~differentiate ~linear ~locals ~reuse =
   | None -> None
   | Some { PE.Linearization.expr = { parameters = []; _ }; _ } -> None
   | Some linear ->
-    let body : Staging.Derivative.t = differentiate linear in
+    let (body, marks) : Staging.Derivative.t = differentiate linear in
     let local =
       Map.to_alist body.consts |> List.filter ~f:(fun (_, x) -> Set.mem locals x)
     in
@@ -63,7 +56,7 @@ let derivative ~evaluate ~differentiate ~linear ~locals ~reuse =
         Expr.mapi_consts body ~f:(fun ~key ~data ->
           Map.find env key |> Option.value ~default:data)
       in
-      evaluate body inputs
+      evaluate (body, marks) inputs
     in
     Some (~reuse:(List.map reused ~f:snd), ~save:(List.map saved ~f:snd), ~run)
 ;;

@@ -1,10 +1,20 @@
 open! Core
 
+type marks =
+  { replays : int Expr.Var.Map.t
+  ; checkpoints : int Expr.Var.Map.t
+  }
+
+let no_marks = { replays = Expr.Var.Map.empty; checkpoints = Expr.Var.Map.empty }
+
 type 'body scope =
   { mutable regions : (Value.t, 'body) Expr.Region.t list
   ; mutable primitive_count : int
   ; mutable equations : Value.t Expr.Eq.t list
-  ; mutable replay_blocks : int Expr.Var.Map.t
+  ; mutable marks : marks
+  ; mutable next_marker : int
+  ; replay : int option ref
+  ; checkpoint : int option ref
   ; mutable var_name_counter : int
   ; mutable const_name_counter : int
   ; mutable vars : Expr.Var.t Value.On_id.Map.t
@@ -14,7 +24,7 @@ type 'body scope =
 type t = Value.t Expr.body scope
 type active = Active : _ scope -> active
 type call = Value.t list -> Value.t list
-type deferred = (Value.t, call) Expr.program
+type deferred = (Value.t, call) Expr.program * marks
 
 (* An AD transform stages a temporary derivative before it knows the residuals. Keep
    higher-order rules in that program. The final trace can only emit structural bodies. *)
@@ -30,7 +40,10 @@ let create () =
   { regions = []
   ; primitive_count = 0
   ; equations = []
-  ; replay_blocks = Expr.Var.Map.empty
+  ; marks = no_marks
+  ; next_marker = 0
+  ; replay = ref None
+  ; checkpoint = ref None
   ; var_name_counter = 0
   ; const_name_counter = 0
   ; vars = Value.On_id.Map.empty
@@ -38,10 +51,23 @@ let create () =
   }
 ;;
 
+let fresh_marker t =
+  let id = t.next_marker in
+  t.next_marker <- id + 1;
+  id
+;;
+
 let fresh_var t ~shape =
   let name = [%string "v_%{t.var_name_counter#Int}"] in
   t.var_name_counter <- t.var_name_counter + 1;
-  { Expr.Var.name; shape }
+  let var = { Expr.Var.name; shape } in
+  Option.iter !(t.replay) ~f:(fun data ->
+    let replays = Map.set t.marks.replays ~key:var ~data in
+    t.marks <- { t.marks with replays });
+  Option.iter !(t.checkpoint) ~f:(fun data ->
+    let checkpoints = Map.set t.marks.checkpoints ~key:var ~data in
+    t.marks <- { t.marks with checkpoints });
+  var
 ;;
 
 (* Each trace starts at [v_0]. Structural equality is useful for comparing programs, but
@@ -76,19 +102,14 @@ let current () =
 
 let is_active () = Option.is_some (current ())
 
-(* Record all equations emitted by [f], including those from intervening transformation
-   handlers. Use the position of the first emitted equation as a trace-local label. *)
+(* Mark binders as they are issued, including the results of a deferred call. A
+   trace-local label suffices because every replay is renamed at evaluation. *)
 let replay t ~blocks ~block ~f =
-  let start = t.primitive_count in
-  let result = f () in
-  let emitted = t.primitive_count - start in
-  if emitted > 0
-  then (
-    let block = Hashtbl.find_or_add blocks block ~default:(fun () -> start) in
-    List.take t.equations emitted
-    |> List.iter ~f:(fun eq ->
-      t.replay_blocks <- Map.set t.replay_blocks ~key:eq.var ~data:block));
-  result
+  match !(t.replay) with
+  | Some _ -> f ()
+  | None ->
+    let data = Hashtbl.find_or_add blocks block ~default:(fun () -> fresh_marker t) in
+    Ref.set_temporarily t.replay (Some data) ~f
 ;;
 
 let replayer () =
@@ -101,7 +122,7 @@ let replayer () =
     | Some (Active t, blocks) -> replay t ~blocks ~block ~f
 ;;
 
-let finish t ~parameters ~outputs ~out_tree_def =
+let finish_trace t ~parameters ~outputs ~out_tree_def =
   let return_vals =
     match Nonempty_list.of_list outputs with
     | None -> invalid_arg "Fox: a staged result needs at least one tensor"
@@ -114,7 +135,13 @@ let finish t ~parameters ~outputs ~out_tree_def =
     ~regions:(List.rev t.regions)
     ~return_vals
     ~out_tree_def
-  |> fun expr -> Expr.with_replay_blocks expr t.replay_blocks
+  |> fun expr -> expr, t.marks
+;;
+
+let final (expr, marks) = Expr.with_replay_blocks expr marks.replays
+
+let finish t ~parameters ~outputs ~out_tree_def =
+  finish_trace t ~parameters ~outputs ~out_tree_def |> final
 ;;
 
 let emit t ~body ~operands ~shapes =
@@ -163,6 +190,15 @@ let rec run : type a b. b target -> b scope -> f:(unit -> a) -> a =
   let effc : type a. a Effect.t -> ((a, _) Effect.Deep.continuation -> _) option
     = function
     | Current -> Some (fun k -> Effect.Deep.continue k (Active t))
+    | Remat_scope.Current ->
+      (match target with
+       | Final -> None
+       | Derivative _ ->
+         Some
+           (fun k ->
+             Effect.Deep.continue
+               k
+               (Remat_scope.bind t.checkpoint ~create:(fun () -> fresh_marker t))))
     | _ -> None
   in
   let f () = Effect.Deep.try_with f () { effc } in
@@ -177,7 +213,8 @@ let rec run : type a b. b target -> b scope -> f:(unit -> a) -> a =
   match target with
   | Final -> Fox_effect.handle ~f ~handle
   | Derivative { primal; evaluate = _ } ->
-    let defer = defer t ~trace:(program Final) ~evaluate:primal in
+    let trace ~shapes ~f = program Final ~shapes ~f |> final in
+    let defer = defer t ~trace ~evaluate:primal in
     let custom (rule : Fox_effect.Private.Unary_rule.t) x =
       let values = Value_tree.of_value in
       let value = Value_tree.to_value_exn in
@@ -198,15 +235,17 @@ let rec run : type a b. b target -> b scope -> f:(unit -> a) -> a =
     Fox_effect.Private.handle_jvp ~f ~custom ~rule ~handle
 
 and program
-  : type b. b target -> shapes:Shape.t list -> f:call -> (Value.t, b) Expr.program
+  : type b. b target -> shapes:Shape.t list -> f:call -> (Value.t, b) Expr.program * marks
   =
   fun target ~shapes ~f ->
   let t = create () in
   let parameters = List.map shapes ~f:(fun shape -> fresh_var t ~shape) in
   let outputs = run target t ~f:(fun () -> f (List.map parameters ~f:(value_of_var t))) in
-  finish t ~parameters ~outputs ~out_tree_def:(flat_def outputs)
+  finish_trace t ~parameters ~outputs ~out_tree_def:(flat_def outputs)
 
-and scan_body : type b. b target -> Control_flow.Scan.t -> (Value.t, b) Expr.program =
+and scan_body
+  : type b. b target -> Control_flow.Scan.t -> (Value.t, b) Expr.program * marks
+  =
   fun target request ->
   let module S = Control_flow.Scan in
   program target ~shapes:(S.shapes request) ~f:(S.step request)
@@ -214,7 +253,8 @@ and scan_body : type b. b target -> Control_flow.Scan.t -> (Value.t, b) Expr.pro
 and scan : type b. b target -> b scope -> Control_flow.Scan.t -> Control_flow.Scan.result =
   fun target t request ->
   let { Control_flow.Scan.steps; reverse; init; inputs; step = _ } = request in
-  let body, captures = scan_body target request |> Expr.lift_captures in
+  let body, marks = scan_body target request in
+  let body, captures = Expr.lift_captures body in
   let carry = List.length init in
   let items = List.length inputs in
   let shapes =
@@ -224,9 +264,9 @@ and scan : type b. b target -> b scope -> Control_flow.Scan.t -> Control_flow.Sc
   in
   let body : b =
     match target with
-    | Final -> Scan { steps; reverse; carry; items; body }
+    | Final -> Scan { steps; reverse; carry; items; body = final (body, marks) }
     | Derivative { evaluate; primal = _ } ->
-      Control_flow.call_scan ~steps ~reverse ~carry ~items ~body:(evaluate body)
+      Control_flow.call_scan ~steps ~reverse ~carry ~items ~body:(evaluate (body, marks))
   in
   let values = emit t ~body ~operands:(init @ inputs @ captures) ~shapes in
   let #(carry, outputs) = List.split_n values carry in
@@ -234,7 +274,7 @@ and scan : type b. b target -> b scope -> Control_flow.Scan.t -> Control_flow.Sc
 ;;
 
 let handle t ~f = run Final t ~f
-let trace_scan = scan_body Final
+let trace_scan request = scan_body Final request |> final
 
 module Derivative = struct
   type t = deferred

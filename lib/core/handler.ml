@@ -138,6 +138,7 @@ let replayer ~blocks =
 ;;
 
 let eval_program_flat
+  ?(checkpoints = Expr.Var.Map.empty)
   (expr : (Value.t, _) Expr.program)
   (input : Value.t list)
   ~blocks
@@ -146,6 +147,8 @@ let eval_program_flat
   let blocks = Option.value blocks ~default:expr.replay_blocks in
   let materialize = materializer ~blocks in
   let replay = replayer ~blocks in
+  let restore = Remat_scope.restore checkpoints in
+  let run var ~f = restore var ~f:(fun () -> replay var ~f) in
   let eval_atom (atom : Value.t Expr.Atom.t) ~env =
     match atom with
     | Var var -> Map.find_exn env var
@@ -163,13 +166,14 @@ let eval_program_flat
     |> Map.merge_disjoint_exn expr.consts
   in
   let region env { Expr.Region.after = _; operands; results; body } =
-    let operands = List.map operands ~f:(eval_atom ~env) in
-    let values = call body operands in
-    List.fold2_exn
-      (Nonempty_list.to_list results)
-      values
-      ~init:env
-      ~f:(fun env var value -> Map.add_exn env ~key:var ~data:value)
+    run (Nonempty_list.hd results) ~f:(fun () ->
+      let operands = List.map operands ~f:(eval_atom ~env) in
+      let values = call body operands in
+      List.fold2_exn
+        (Nonempty_list.to_list results)
+        values
+        ~init:env
+        ~f:(fun env var value -> Map.add_exn env ~key:var ~data:value))
   in
   let env =
     Expr.fold
@@ -178,11 +182,9 @@ let eval_program_flat
       ~init:env
       ~region
       ~primitive:(fun env { var; op } ->
-        let result =
-          replay var ~f:(fun () ->
-            Op.map op ~f:(eval_atom ~env) |> Op.eval (module Value))
-        in
-        Map.add_exn env ~key:var ~data:result)
+        run var ~f:(fun () ->
+          let result = Op.map op ~f:(eval_atom ~env) |> Op.eval (module Value) in
+          Map.add_exn env ~key:var ~data:result))
   in
   Nonempty_list.map expr.return_vals ~f:(eval_atom ~env) |> Nonempty_list.to_list
 ;;
@@ -280,8 +282,12 @@ let eval_expr
 
 let eval_expr' = eval_expr (module Value) (module Value)
 
-let evaluate_body (body : Staging.Derivative.t) =
-  eval_program_flat body ~blocks:None ~call:(fun f -> f)
+let evaluate_body ((body, marks) : Staging.Derivative.t) =
+  eval_program_flat
+    ~checkpoints:marks.checkpoints
+    body
+    ~blocks:(Some marks.replays)
+    ~call:(fun f -> f)
 ;;
 
 let trace_body = Staging.Derivative.trace ~evaluate:evaluate_body ~primal:eval_expr_flat
@@ -699,7 +705,7 @@ let eval_expr_transposed
   in
   List.map args ~f:(fun var ->
     Map.find ct_env var
-    |> Option.value_or_thunk ~default:(fun () -> Jvp.zero_tangent (Expr.Var.shape var)))
+    |> Option.value_or_thunk ~default:(fun () -> Jvp.broadcast_zero (Expr.Var.shape var)))
 ;;
 
 let pullback_regions =

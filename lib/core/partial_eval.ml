@@ -133,15 +133,7 @@ module Tracer = struct
      under all surrounding effect handlers, including JVP and staging. *)
   type _ Effect.t += Current : t Effect.t
 
-  let remat ~f x =
-    match Effect.perform Current with
-    | exception Effect.Unhandled Current -> f x
-    | t ->
-      (match !(t.checkpoint) with
-       | Some _ -> f x
-       | None ->
-         Ref.set_temporarily t.checkpoint (Some (Checkpoint.create ())) ~f:(fun () -> f x))
-  ;;
+  let remat ~f x = (Remat_scope.current ()).run ~f:(fun () -> f x)
 
   let fresh_var t ~shape =
     let name = [%string "p_%{t.name_counter#Int}"] in
@@ -263,6 +255,12 @@ module Tracer = struct
     let effc : type a. a Effect.t -> ((a, _) Effect.Deep.continuation -> _) option
       = function
       | Current -> Some (fun k -> Effect.Deep.continue k t)
+      | Remat_scope.Current ->
+        Some
+          (fun k ->
+            Effect.Deep.continue
+              k
+              (Remat_scope.bind t.checkpoint ~create:Checkpoint.create))
       | _ -> None
     in
     let f () = Effect.Deep.try_with f () { effc } in

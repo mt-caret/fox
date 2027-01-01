@@ -291,3 +291,85 @@ let%expect_test "custom JVP coefficients in a checkpointed step transpose" =
   show (Fox.jit ~result:`Host (Fox.grad f) x);
   [%expect {| 60 |}]
 ;;
+
+let%expect_test "a checkpoint inside a scanned pullback survives the next derivative" =
+  let%fox identity (x : (Value.t[@shape []])) : (Value.t[@shape []]) = x in
+  let%fox forward (x : (Value.t[@shape []]))
+    : value:(Value.t[@shape []]) * residuals:(Value.t[@shape []])
+    =
+    ~value:x, ~residuals:x
+  in
+  let%fox cube (x : (Value.t[@shape []])) : (Value.t[@shape []]) = Value.O.(x * x * x) in
+  let run ~checkpoint ~scan =
+    let cube = if checkpoint then Fox.remat cube else cube in
+    let%fox backward
+      ~(residuals : (Value.t[@shape []]))
+      ~(cotangents : (Value.t[@shape []]))
+      : (Value.t[@shape []])
+      =
+      Value.mul cotangents ((cube [@fox]) residuals)
+    in
+    let call = Fox.custom_vjp identity ~residuals:Fox.Spec.scalar ~forward ~backward in
+    let%fox total (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+      let term input = (call [@fox]) (Value.add x input) in
+      if scan
+      then (
+        let%fox step ~(carry : unit) ~(input : (Value.t[@shape []]))
+          : carry:unit * output:(Value.t[@shape []])
+          =
+          ~carry, ~output:(term input)
+        in
+        let ~carry:(), ~outputs = Fox.Control.scan step ~init:() (vector [ 1.; 2. ]) in
+        Value.sum outputs)
+      else Value.add (term (scalar 1.)) (term (scalar 2.))
+    in
+    (* The custom first derivative is (x + 1)^3 + (x + 2)^3. *)
+    let both = Fox.grad_and_value (Fox.grad total) in
+    let ~value, ~gradient = Fox.jit ~result:`Host both (scalar 1.) in
+    let expr = Fox.Fn.trace both ~in_tree_def:(Value.tree_def ~dims:[::]) in
+    let blocks expr = Map.length (Expr.replay_inputs expr) in
+    (* The second derivative traverses the pullback scan in forward order. Recomputing the
+       square saves one output stack in the reverse scan. *)
+    let replays, stacks =
+      List.fold
+        expr.regions
+        ~init:(blocks expr, 0)
+        ~f:(fun (replays, stacks) r ->
+          let (Scan { steps = _; reverse; carry; items = _; body }) = r.body in
+          if reverse
+          then replays, stacks + Nonempty_list.length r.results - carry
+          else replays + blocks body, stacks)
+    in
+    print_s
+      [%message
+        ""
+          ~first:(Value.to_float_exn value : float)
+          ~second:(Value.to_float_exn gradient : float)
+          (replays : int)
+          (stacks : int)]
+  in
+  run ~checkpoint:true ~scan:false;
+  [%expect
+    {|
+    ((first   35)
+     (second  39)
+     (replays 2)
+     (stacks  0))
+    |}];
+  run ~checkpoint:false ~scan:true;
+  [%expect
+    {|
+    ((first   35)
+     (second  39)
+     (replays 0)
+     (stacks  4))
+    |}];
+  run ~checkpoint:true ~scan:true;
+  [%expect
+    {|
+    ((first   35)
+     (second  39)
+     (replays 1)
+     (stacks  3))
+    |}]
+;;
