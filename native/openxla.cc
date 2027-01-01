@@ -113,6 +113,12 @@ struct DispatchGuard {
   }
 };
 
+struct DocumentLayout {
+  xla::XlaOp starts;
+  int64_t batch, time, capacity;
+  xla::XlaOp lengths, boundaries, overflow;
+};
+
 struct Builder {
   explicit Builder(const char* name) : value(name) {}
   xla::XlaBuilder value;
@@ -121,6 +127,7 @@ struct Builder {
   int required_replicas = 0;
   int64_t parameter_count = 0;
   int64_t max_parameter = -1;
+  std::vector<DocumentLayout> documents;
 };
 using BuilderRef = std::shared_ptr<Builder>;
 struct Op { BuilderRef builder; xla::XlaOp value; };
@@ -1341,11 +1348,6 @@ int CudnnAttention(int64_t window, double rate, int backward, void* const* opera
   });
 }
 
-struct DocumentLayout {
-  int64_t batch, time, capacity;
-  xla::XlaOp lengths, boundaries, overflow;
-};
-
 // Derive offsets here. A start mask can never address outside a projection,
 // even if more documents arrive than the caller reserved space for.
 absl::StatusOr<DocumentLayout> Documents(const Op& mask, int64_t slots) {
@@ -1358,6 +1360,11 @@ absl::StatusOr<DocumentLayout> Documents(const Op& mask, int64_t slots) {
   if (slots < 2 || slots > time || batch > INT32_MAX / 2 / time)
     return Invalid("Use between two and time slots per row and at most INT32_MAX/2 tokens");
   const int64_t n = batch * time, capacity = batch * slots;
+  // Forward, backward and the capacity check share one layout per start mask.
+  // XlaOp handles are local to this builder and never retain it.
+  for (const auto& layout : b->documents)
+    if (layout.capacity == capacity && layout.starts.IsIdenticalTo(mask.value))
+      return layout;
 
   // Reserve one start per row, then take the earliest remaining starts.
   // Restoring token order after truncation makes overflow prefix-stable.
@@ -1387,7 +1394,8 @@ absl::StatusOr<DocumentLayout> Documents(const Op& mask, int64_t slots) {
   auto overflow = capacity == n
       ? xla::ConstantR0<bool>(builder, false)
       : xla::Lt(xla::Reshape(slice(ordered, capacity, capacity + 1), {}), scalar(n));
-  return DocumentLayout{batch, time, capacity, lengths, boundaries, overflow};
+  b->documents.push_back({mask.value, batch, time, capacity, lengths, boundaries, overflow});
+  return b->documents.back();
 }
 
 // Separate projections in [batch,time,heads,depth] order. cuDNN groups

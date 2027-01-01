@@ -350,10 +350,10 @@ let check_separate ?(packed = false) ?(backward = true) client type_ ~kv_heads ~
     in
     let changed data =
       match perturb with
-      | false -> data
-      | true ->
+      | None -> data
+      | Some change ->
         Genarray.init float32 c_layout (Genarray.dims data) (fun i ->
-          if i.(0) = 0 && i.(1) < 5 then 0.25 else Genarray.get data i)
+          if i.(0) = 0 && change i.(1) then 0.25 else Genarray.get data i)
     in
     let q = changed hq
     and k = changed hk
@@ -368,7 +368,7 @@ let check_separate ?(packed = false) ?(backward = true) client type_ ~kv_heads ~
         | true -> [: upload q; upload k; upload v; upload dy; upload mask :])
       ~f:(fun _ buffer -> Buffer.to_bigarray buffer ~kind:float32)
   in
-  let results = run ~starts:is_start ~perturb:false in
+  let results = run ~starts:is_start ~perturb:None in
   let window = Option.value window ~default:time in
   let scale = 1. /. Float.sqrt (Float.of_int depth) in
   for b = 0 to batch - 1 do
@@ -431,10 +431,11 @@ let check_separate ?(packed = false) ?(backward = true) client type_ ~kv_heads ~
   done;
   if packed
   then (
-    (* Change Q, K, V and dO before one boundary. Compare every later output and gradient,
-       including the other batch row. Then overflow the same executable. *)
-    let changed = run ~starts:is_start ~perturb:true in
-    let overflow = run ~starts:(fun _ _ -> true) ~perturb:false in
+    (* Changing the suffix can leak through the key and value gradients even if the causal
+       forward pass appears correct. Perturb both sides independently. *)
+    let left = run ~starts:is_start ~perturb:(Some (fun i -> i < 5)) in
+    let right = run ~starts:is_start ~perturb:(Some (fun i -> i >= 5)) in
+    let overflow = run ~starts:(fun _ _ -> true) ~perturb:None in
     Iarray.iteri results ~f:(fun index result ->
       let width = (Genarray.dims result).(2) in
       for b = 0 to batch - 1 do
@@ -447,14 +448,17 @@ let check_separate ?(packed = false) ?(backward = true) client type_ ~kv_heads ~
                 raise_s
                   [%message
                     "Nonzero result after overflow" (index : int) (pos : int array)];
-              if (b > 0 || i >= 5)
-                 && not
-                      Float.(
-                        abs (Genarray.get changed.:(index) pos -. Genarray.get result pos)
-                        <= 0.001)
-              then
-                raise_s
-                  [%message "Cross-document dependency" (index : int) (pos : int array)]
+              let check changed =
+                if not
+                     Float.(
+                       abs (Genarray.get changed.:(index) pos -. Genarray.get result pos)
+                       <= 0.001)
+                then
+                  raise_s
+                    [%message "Cross-document dependency" (index : int) (pos : int array)]
+              in
+              if b > 0 || i >= 5 then check left;
+              if b > 0 || i < 5 then check right
             done
           done
         done

@@ -38,9 +38,19 @@ let%expect_test "the window is positive and does not change packed attention sha
     |}]
 ;;
 
-let show_config grad =
+let show_config ?(packed = false) grad =
   let hlo = Computation.build grad |> Computation.to_hlo_text in
   let fields = [ "custom_call_target="; {|"maskType":|}; {|"slidingWindowLength":|} ] in
+  let fields =
+    match packed with
+    | false -> fields
+    | true ->
+      let sorts =
+        String.split_lines hlo |> List.count ~f:(String.is_substring ~substring:" sort(")
+      in
+      print_s [%message (sorts : int)];
+      {|"maxSegPerBatch":|} :: fields
+  in
   String.split_lines hlo
   |> List.iter ~f:(fun line ->
     String.split line ~on:','
@@ -84,6 +94,39 @@ let%expect_test "both custom calls carry the same causal window" =
     "slidingWindowLength":5
     custom_call_target="__cudnn$fmhaSoftmaxBackward"
     "maskType":"CAUSAL"
+    "slidingWindowLength":5
+    |}]
+;;
+
+let%expect_test "the two layout sorts are shared by packed forward and backward" =
+  let module S = A.Separate in
+  let builder = Builder.create "document_window" in
+  let input ~index heads =
+    Op.parameter builder ~index (Shape.create_iarray BF16 [: 2; 17; heads; 64 :])
+  in
+  let starts = Op.parameter builder ~index:3 (Shape.create_iarray Pred [: 2; 17 :]) in
+  let segments = A.Segments.create ~slots_per_row:3 starts in
+  let t =
+    S.forward
+      ~window:5
+      ~segments
+      ~query:(input ~index:0 6)
+      ~key:(input ~index:1 2)
+      ~value:(input ~index:2 2)
+      ()
+  in
+  let ~query:_, ~key, ~value:_ = S.backward t ~cotangent:(S.output t) in
+  show_config ~packed:true key;
+  [%expect
+    {|
+    (sorts 2)
+    custom_call_target="__cudnn$fmhaSoftmax"
+    "maskType":"PADDING_CAUSAL"
+    "maxSegPerBatch":3
+    "slidingWindowLength":5
+    custom_call_target="__cudnn$fmhaSoftmaxBackward"
+    "maskType":"PADDING_CAUSAL"
+    "maxSegPerBatch":3
     "slidingWindowLength":5
     |}]
 ;;
