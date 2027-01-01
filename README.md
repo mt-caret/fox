@@ -75,8 +75,8 @@ Keep master weights and optimizer state in Float32. For this mixed product,
 XLA receives a Bfloat16 dot with a Float32 result. The derivative uses Float32
 products to retain the precision of the incoming cotangent. Gradients round
 to Bfloat16 at the operands, then widen back to Float32 through the explicit
-casts. On CUDA, XLA can remove this round trip through Bfloat16 and skip
-the rounding. Use Float32 inputs throughout to avoid Bfloat16 rounding
+casts. The pinned OpenXLA build preserves that intermediate rounding on
+CPU and CUDA. Use Float32 inputs throughout to avoid Bfloat16 rounding
 on every backend.
 
 `Tensor.Typed.F32`, `F64` and `I64` operate on the same tensors with unboxed

@@ -133,9 +133,9 @@ For a smoke test on two virtual CPU replicas, run
 dune exec example/gpt/speedrun/train.exe -- -tiny -devices 2 -optimizer normuon12 -record-rates
 ```
 
-For numerical checks against eager PyTorch, set
-`XLA_FLAGS=--xla_allow_excess_precision=false`. The default XLA configuration
-can retain additional precision between Bfloat16 operations.
+The pinned OpenXLA build preserves intermediate Bfloat16 rounding on CPU
+and CUDA. Comparisons with eager PyTorch can still differ because the two
+backends may accumulate products or reduce gradients in a different order.
 
 For the 3,300-step learning-rate horizon of the optimization track, measure
 validation every 125 updates including step 3,250. With one CUDA device and
