@@ -50,11 +50,27 @@ module Scan = struct
   ;;
 end
 
+module Cond = struct
+  type t =
+    { predicate : Value.t
+    ; inputs : Value.t list
+    ; on_true : Value.t list -> Value.t list
+    ; on_false : Value.t list -> Value.t list
+    }
+end
+
 type _ Effect.t += Scan : Scan.t -> Scan.result Effect.t
+type _ Effect.t += Cond : Cond.t -> Value.t list Effect.t
 
 let scan t = Effect.perform (Scan t)
 
-let handler ~(scan : Scan.t -> Scan.result) =
+let cond (t : Cond.t) =
+  if not (Shape.equal (Value.shape t.predicate) { dims = [::]; type_ = T Bool })
+  then invalid_arg "Fox.Control.cond: predicate must be a scalar Bool";
+  Effect.perform (Cond t)
+;;
+
+let handler ~(scan : Scan.t -> Scan.result) ~(cond : Cond.t -> Value.t list) =
   let run k ~f =
     match f () with
     | result -> Effect.Deep.continue k result
@@ -64,12 +80,13 @@ let handler ~(scan : Scan.t -> Scan.result) =
   let effc : type a. a Effect.t -> ((a, _) Effect.Deep.continuation -> _) option
     = function
     | Scan request -> Some (fun k -> run k ~f:(fun () -> scan request))
+    | Cond request -> Some (fun k -> run k ~f:(fun () -> cond request))
     | _ -> None
   in
   { Effect.Deep.effc }
 ;;
 
-let handle ~f ~scan = Effect.Deep.try_with f () (handler ~scan)
+let handle ~f ~scan ~cond = Effect.Deep.try_with f () (handler ~scan ~cond)
 
 let forwarding ~wrap ~unwrap ~handle:primitive =
   let pack = List.map ~f:wrap in
@@ -77,7 +94,7 @@ let forwarding ~wrap ~unwrap ~handle:primitive =
   (* Re-enter the original scope so the body can also use captured coefficients. *)
   let rec body call inputs =
     let f () = unpack (call (pack inputs)) in
-    primitive (handler ~scan:loop) ~f
+    primitive (handler ~scan:loop ~cond:branch) ~f
   and loop (request : Scan.t) =
     let step ~carry ~input =
       let values = body (Scan.step request) (carry @ input) in
@@ -89,8 +106,28 @@ let forwarding ~wrap ~unwrap ~handle:primitive =
         { request with init = unpack request.init; inputs = unpack request.inputs; step }
     in
     ~carry:(pack carry), ~outputs:(pack outputs)
+  and branch ({ predicate; inputs; on_true; on_false } : Cond.t) =
+    cond
+      { predicate = unwrap predicate
+      ; inputs = unpack inputs
+      ; on_true = body on_true
+      ; on_false = body on_false
+      }
+    |> pack
   in
-  handler ~scan:loop
+  handler ~scan:loop ~cond:branch
+;;
+
+let call_cond ~inputs ~true_captures ~on_true ~on_false operands =
+  let predicate = List.hd_exn operands in
+  let #(args, captures) = List.split_n (List.tl_exn operands) inputs in
+  let #(yes, no) = List.split_n captures true_captures in
+  cond
+    { predicate
+    ; inputs = args
+    ; on_true = (fun args -> on_true (args @ yes))
+    ; on_false = (fun args -> on_false (args @ no))
+    }
 ;;
 
 let call_scan ~steps ~reverse ~carry ~items ~body operands =

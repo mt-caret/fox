@@ -192,6 +192,13 @@ let eval_program_flat
 let rec eval_expr_flat (expr : Value.t Expr.t) input =
   eval_program_flat expr input ~blocks:None ~call:(fun ~materialize:_ body operands ->
     match body with
+    | Expr.Cond { inputs; on_true; on_false } ->
+      Control_flow.call_cond
+        ~inputs
+        ~true_captures:(List.length on_true.parameters - inputs)
+        ~on_true:(eval_expr_flat on_true)
+        ~on_false:(eval_expr_flat on_false)
+        operands
     | Expr.Scan { steps; reverse; carry; items; body } ->
       Control_flow.call_scan
         ~steps
@@ -248,11 +255,18 @@ let eager_scan request =
   ~carry, ~outputs:(List.map2_exn output_shapes outputs ~f:stack)
 ;;
 
+let eager_cond request =
+  let ~on_true, ~on_false = Staging.trace_cond request in
+  let predicate = Tensor.item_exn Bool (Value.to_tensor_exn request.predicate) in
+  eval_expr_flat (if predicate then on_true else on_false) request.inputs
+;;
+
 let eval_with ~f ~handle =
   let rec run : type a. (unit -> a) -> a =
     fun f ->
     Control_flow.handle
       ~scan:(fun request -> run (fun () -> eager_scan request))
+      ~cond:(fun request -> run (fun () -> eager_cond request))
       ~f:(fun () -> Fox_effect.handle ~f ~handle)
   in
   run f
@@ -296,6 +310,7 @@ let pushforward_regions =
   Region_ad.rules
     ~direction:`Forward
     ~evaluate:evaluate_body
+    ~trace:trace_body
     ~differentiate:(fun { expr; blocks; primal_outputs = _ } ->
       trace_body
         ~shapes:(List.map expr.parameters ~f:Expr.Var.shape)
@@ -713,6 +728,7 @@ let pullback_regions =
   Region_ad.rules
     ~direction:`Reverse
     ~evaluate:evaluate_body
+    ~trace:trace_body
     ~differentiate:(fun { expr; blocks; primal_outputs = _ } ->
       let shapes =
         Nonempty_list.to_list expr.return_vals |> List.map ~f:Expr.Atom.shape

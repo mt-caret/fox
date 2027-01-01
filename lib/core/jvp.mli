@@ -21,7 +21,10 @@ end
     [Dual_number]s, propagating tangents alongside primals. *)
 type t
 
-type regions = { scan : t -> Control_flow.Scan.t -> Control_flow.Scan.result }
+type regions =
+  { scan : t -> Control_flow.Scan.t -> Control_flow.Scan.result
+  ; cond : t -> Control_flow.Cond.t -> Value.t list
+  }
 
 val create : mode:[ `Forward | `Reverse of regions | `Linearize of regions ] -> t
 val zero_tangent : Shape.t -> Value.t

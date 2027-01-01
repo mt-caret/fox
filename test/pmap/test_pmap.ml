@@ -800,7 +800,11 @@ let%expect_test "a checkpointed scan retains its collective without replay" =
       Fox.Fn.trace grad ~in_tree_def:(Value.tree_def ~dims:[: 2 :]))
   in
   List.iter expr.regions ~f:(fun r ->
-    let (Scan { reverse; body; steps = _; items = _; carry = _ }) = r.body in
+    let ~reverse, ~body =
+      match r.body with
+      | Scan { reverse; body; steps = _; items = _; carry = _ } -> ~reverse, ~body
+      | Cond _ -> failwith "expected a scan"
+    in
     let collectives = List.count body.equations ~f:(fun e -> Op.is_collective e.op) in
     print_s [%message (reverse : bool) (collectives : int)]);
   [%expect
@@ -810,4 +814,51 @@ let%expect_test "a checkpointed scan retains its collective without replay" =
     ((reverse     true)
      (collectives 1))
     |}]
+;;
+
+let%expect_test "a divergent branch rejects a collective even inside a scan" =
+  let%fox choose (xs : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+    let%fox reduce (inputs : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+      let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+        : carry:(Value.t[@shape []]) * output:unit
+        =
+        ~carry:(Value.add carry (Fox.Parallel.psum input)), ~output:()
+      in
+      let ~carry, ~outputs:() = Fox.Control.scan step ~init:(Value.of_float 0.) inputs in
+      carry
+    in
+    let%fox local_sum (inputs : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+      Value.sum inputs ~dims:`All ~keep_dims:false
+    in
+    let predicate = Value.eq (Fox.Parallel.axis_index ()) (Value.of_i64 #0L) in
+    Fox.Control.cond ~predicate ~on_true:reduce ~on_false:local_sum xs
+  in
+  let run = Fox.pmap ~client ~result:`Host choose in
+  require_does_raise (fun () -> run [: vector [ 1.; 2. ]; vector [ 3.; 4. ] :]);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.Control.cond: put collectives outside data-dependent branches")
+    |}]
+;;
+
+let%expect_test "different local branches contribute only their own index checks" =
+  let%fox choose (index : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let%fox read (i : (Value.t[@shape []])) : (Value.t[@shape []]) =
+      Value.gather (vector [ 2.; 4. ]) ~dim:0 ~indices:i
+    in
+    let%fox skip (_ : (Value.t[@shape []])) : (Value.t[@shape []]) = Value.of_float 8. in
+    let predicate = Value.eq (Fox.Parallel.axis_index ()) (Value.of_i64 #0L) in
+    Fox.Control.cond ~predicate ~on_true:read ~on_false:skip index |> Fox.Parallel.psum
+  in
+  let run = Fox.pmap ~client ~result:`Host choose in
+  let good = Value.of_i64 #1L in
+  let bad = Value.of_i64 #2L in
+  show (run [: good; bad :]);
+  [%expect {|
+    ((Tensor 12 Float)
+     (Tensor 12 Float))
+    |}];
+  require_does_raise (fun () -> run [: bad; good :]);
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}]
 ;;

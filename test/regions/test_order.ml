@@ -86,3 +86,30 @@ let%expect_test "a hand-written scan spec must put the carry first even if outpu
      "Fox.Control.scan: expected exactly two fields, fst and snd")
     |}]
 ;;
+
+let%expect_test "a branch with a different spec keeps its labelled outputs" =
+  let body x = ~carry:x, ~output:(Value.neg x) in
+  let branch spec =
+    Fox.Fn.create ~name:"branch" ~input:Fox.Spec.scalar ~output:(output spec) body
+  in
+  let%fox call ~(predicate : (Value.t[@shape []])) (x : (Value.t[@shape []]))
+    : carry:(Value.t[@shape []]) * output:(Value.t[@shape []])
+    =
+    Fox.Control.cond ~predicate ~on_true:(branch pair) ~on_false:(branch reversed) x
+  in
+  let check predicate =
+    let predicate = Value.of_tensor (Tensor.of_lit Bool predicate) in
+    let ~carry, ~output = Fox.jit ~result:`Host call ~predicate (scalar 3.) in
+    print_s [%message (carry : Value.t) (output : Value.t)]
+  in
+  check true;
+  [%expect {|
+    ((carry  (Tensor 3  Float))
+     (output (Tensor -3 Float)))
+    |}];
+  check false;
+  [%expect {|
+    ((carry  (Tensor 3  Float))
+     (output (Tensor -3 Float)))
+    |}]
+;;

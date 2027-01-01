@@ -875,3 +875,32 @@ let%expect_test "scan runs the same body through eager Torch primitives" =
      (outputs (Tensor (2 9 30) (dims (3)) (type_ Float))))
     |}]
 ;;
+
+let%expect_test "a Torch pullback selects the same conditional as its primal" =
+  let%fox piecewise (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let%fox square (x : (Value.t[@shape []])) : (Value.t[@shape []]) = Value.mul x x in
+    let%fox negate (x : (Value.t[@shape []])) : (Value.t[@shape []]) = Value.neg x in
+    Fox.Control.cond
+      ~predicate:(Value.gt x (Value.of_float 0.))
+      ~on_true:square
+      ~on_false:negate
+      x
+  in
+  let run x =
+    let ~value, ~gradient =
+      Fox_torch.Pytorch.handle ~f:(fun () ->
+        (Fox.grad_and_value piecewise [@fox]) (Value.of_float x))
+    in
+    print_s [%message (value : Value.t) (gradient : Value.t)]
+  in
+  run 3.;
+  [%expect {|
+    ((value    (Tensor 9 Float))
+     (gradient (Tensor 6 Float)))
+    |}];
+  run (-3.);
+  [%expect {|
+    ((value    (Tensor 3  Float))
+     (gradient (Tensor -1 Float)))
+    |}]
+;;

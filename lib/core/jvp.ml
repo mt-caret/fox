@@ -17,7 +17,10 @@ type t =
   ; mode : [ `Forward | `Reverse of regions | `Linearize of regions ]
   }
 
-and regions = { scan : t -> Control_flow.Scan.t -> Control_flow.Scan.result }
+and regions =
+  { scan : t -> Control_flow.Scan.t -> Control_flow.Scan.result
+  ; cond : t -> Control_flow.Cond.t -> Value.t list
+  }
 
 let create ~mode = { id = Id.create (); mode }
 let zero_tangent shape = Tensor.zeros_of_shape shape |> Value.of_tensor
@@ -392,15 +395,35 @@ let unpack t ~count values =
 
 let rec handle : type a. t -> f:(unit -> a) -> a =
   fun t ~f ->
-  let scan =
+  let { scan; cond } =
     match t.mode with
-    | `Forward -> scan t
-    | `Linearize regions | `Reverse regions -> regions.scan t
+    | `Forward -> { scan; cond }
+    | `Linearize regions | `Reverse regions -> regions
   in
   (* The primitive and region handlers must leave scope together while interpreting a
      custom rule. Otherwise a scan inside its primal is differentiated a second time. *)
-  let regions = Control_flow.handler ~scan in
+  let regions = Control_flow.handler ~scan:(scan t) ~cond:(cond t) in
   handle_ops t ~regions ~f
+
+and cond t ({ predicate; inputs; on_true; on_false } : Control_flow.Cond.t) =
+  let count = List.length inputs in
+  let outputs = Set_once.create () in
+  let branch f values =
+    let values = unpack t ~count values in
+    let values = handle t ~f:(fun () -> f values) in
+    if Option.is_none (Set_once.get outputs)
+    then Set_once.set_exn outputs ~here:[%here] (List.length values);
+    pack t values
+  in
+  let results =
+    Control_flow.cond
+      { predicate = (lift t predicate).primal
+      ; inputs = pack t inputs
+      ; on_true = branch on_true
+      ; on_false = branch on_false
+      }
+  in
+  unpack t ~count:(Set_once.get_exn outputs) results
 
 and scan t ({ steps; reverse; init; inputs; step } : Control_flow.Scan.t) =
   let carry_count = List.length init in

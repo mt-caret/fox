@@ -249,6 +249,16 @@ val grad
 (** Tensor control flow inside a Fox function. Use the outer [scan] and [cond] launchers
     to compile and run stand-alone computations. *)
 module Control : sig
+  (** [cond ~on_true ~on_false ~predicate] keeps the labels and currying of the branches.
+      Both output trees must have matching shapes and types. The scalar Bool selects which
+      branch runs, including its checks and derivative. Inside [pmap], place collective
+      operations outside the branches so replicas cannot diverge. *)
+  val cond
+    :  on_true:('a -> 'b, ('a, 'b, 'calls, _, _) Fn.calls, _, _) Fn.descriptor
+    -> on_false:('a -> 'b, ('a, 'b, 'calls, _, _) Fn.calls, _, _) Fn.descriptor
+    -> predicate:Value.t
+    -> 'calls
+
   (** [scan step ~init inputs] runs [step ~carry ~input] over the leading axis shared by
       all input leaves. Use [~output:()] to omit the output stack. The carry keeps its
       tree, shapes and types. Use the usual [let%fox] pair encoding with the carry first

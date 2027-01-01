@@ -67,16 +67,17 @@ let%expect_test "a deferred custom rule joins the replay barrier of its caller" 
   let gradient = Fox.grad scanned in
   let trace = Fox.Fn.trace gradient ~in_tree_def:(Value.tree_def ~dims:[::]) in
   List.iter trace.regions ~f:(fun r ->
-    let (Scan { steps = _; reverse; carry = _; items = _; body }) = r.body in
-    if reverse
-    then (
+    match r.body with
+    | Cond _ -> failwith "expected a scan"
+    | Scan { reverse = false; _ } -> ()
+    | Scan { steps = _; reverse = true; carry = _; items = _; body } ->
       let products =
         List.filter_map body.equations ~f:(fun { var; op } ->
           match op with
           | Binary (Mul, _, _) -> Some (Map.find body.replay_blocks var)
           | _ -> None)
       in
-      print_s [%message (products : int option list)]));
+      print_s [%message (products : int option list)]);
   [%expect {| (products ((0) (0))) |}];
   let ~value, ~gradient =
     Fox.jit ~result:`Host (Fox.grad_and_value gradient) (scalar 2.)

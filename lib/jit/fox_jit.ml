@@ -165,6 +165,7 @@ let rec index_bounds ~replicas ~check_indices (expr : Value.t Expr.t) =
     let nested =
       List.exists expr.regions ~f:(fun region ->
         match region.body with
+        | Cond { on_true; on_false; inputs = _ } -> checked on_true || checked on_false
         | Scan { steps; body; reverse = _; carry = _; items = _ } ->
           steps > 0 && checked body)
     in
@@ -362,6 +363,16 @@ let control_parameter builder ~index shape =
   fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
 ;;
 
+let rec contains_collective (expr : Value.t Expr.t) =
+  List.exists expr.equations ~f:(fun eq -> Op.is_collective eq.op)
+  || List.exists expr.regions ~f:(fun region ->
+    match region.body with
+    | Scan { steps; body; reverse = _; carry = _; items = _ } ->
+      steps > 0 && contains_collective body
+    | Cond { inputs = _; on_true; on_false } ->
+      contains_collective on_true || contains_collective on_false)
+;;
+
 let rec lower
   ~cuda
   ~replicas
@@ -496,6 +507,32 @@ let rec lower
     in
     let values, valid =
       match body with
+      | Expr.Cond { inputs; on_true; on_false } ->
+        let predicate = List.hd_exn arguments in
+        let #(args, captures) = List.split_n (List.tl_exn arguments) inputs in
+        let #(yes, no) =
+          List.split_n captures (List.length on_true.parameters - inputs)
+        in
+        let branch name body captured : Control.branch =
+          if replicas > 1 && contains_collective body
+          then
+            invalid_arg
+              "Fox.Control.cond: put collectives outside data-dependent branches";
+          let builder = Openxla.Builder.create name in
+          let parameters =
+            List.mapi body.parameters ~f:(fun index var ->
+              control_parameter builder ~index (Expr.Var.shape var))
+          in
+          let outputs, valid = child builder body parameters in
+          { builder; operands = args @ captured; outputs; valid }
+        in
+        let ~outputs, ~valid =
+          Control.conditional
+            ~predicate
+            ~on_true:(branch "then" on_true yes)
+            ~on_false:(branch "else" on_false no)
+        in
+        outputs, valid
       | Expr.Scan { steps; reverse; carry; items; body } ->
         let #(states, rest) =
           List.split_n (List.map body.parameters ~f:Expr.Var.shape) carry

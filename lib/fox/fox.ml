@@ -386,6 +386,49 @@ module Control = struct
   module Def = Value_tree.Def
   module Flow = Fox_core.Private.Control_flow
 
+  let cond
+    (type a b c)
+    ~(on_true : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
+    ~(on_false : (a -> b, (a, b, c, _, _) Fn.calls, _, _) Fn.descriptor)
+    ~predicate
+    =
+    let (Fn.Fn fn) = on_true in
+    fn.calls.curry (fun input ->
+      let tree = Spec.tree_of_t fn.input input in
+      let def = Value_tree.to_def tree in
+      let output = Set_once.create () in
+      let branch f values =
+        let tree =
+          Value_tree.unflatten values ~def
+          |> Spec.t_of_tree fn.input
+          |> Fn.call f
+          |> Spec.tree_of_t fn.output
+        in
+        let actual = Value_tree.to_def tree in
+        (match Set_once.get output with
+         | None -> Set_once.set_exn output ~here:[%here] actual
+         | Some expected ->
+           if not ([%compare.equal: Def.t] expected actual)
+           then
+             raise_s
+               [%message
+                 "Fox.Control.cond: branch outputs differ"
+                   ~on_true:(expected : Def.t)
+                   ~on_false:(actual : Def.t)]);
+        Value_tree.flatten tree
+      in
+      let values =
+        Flow.cond
+          { predicate
+          ; inputs = Value_tree.flatten tree
+          ; on_true = branch on_true
+          ; on_false = branch on_false
+          }
+      in
+      Value_tree.unflatten values ~def:(Set_once.get_exn output)
+      |> Spec.t_of_tree fn.output)
+  ;;
+
   let scan
     (type a b c)
     (step : ((carry:a * input:b) -> carry:a * output:c, _, _, _) Fn.descriptor)

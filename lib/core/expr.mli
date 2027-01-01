@@ -67,6 +67,11 @@ type 'a body =
       ; items : int
       ; body : ('a, 'a body) program
       }
+  | Cond of
+      { inputs : int
+      ; on_true : ('a, 'a body) program
+      ; on_false : ('a, 'a body) program
+      }
 [@@deriving sexp_of, compare, hash]
 
 type 'a t = ('a, 'a body) program [@@deriving sexp_of, compare, hash]

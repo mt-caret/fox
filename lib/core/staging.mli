@@ -50,3 +50,4 @@ module Derivative : sig
 end
 
 val trace_scan : Control_flow.Scan.t -> Value.t Expr.t
+val trace_cond : Control_flow.Cond.t -> on_true:Value.t Expr.t * on_false:Value.t Expr.t

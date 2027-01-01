@@ -151,3 +151,71 @@ let%expect_test "an authored derivative in the pullback of a checkpointed step" 
     (reverse_over_reverse 12))
    |}]
 ;;
+
+let%fox negate (x : (Value.t[@shape []])) : (Value.t[@shape []]) = Value.neg x
+
+let%fox branch (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+  Fox.Control.cond ~predicate:(Value.gt x (scalar 0.)) ~on_true:special ~on_false:negate x
+;;
+
+let%expect_test "a branch preserves the rule used to differentiate a saved primal" =
+  (* Applying the ordinary square rule to the saved result would give 1 + 2x = 7. *)
+  check special;
+  [%expect
+    {|
+   ((gradient             12)
+    (forward_over_reverse 13)
+    (reverse_over_reverse 13))
+   |}];
+  check branch;
+  [%expect
+    {|
+   ((gradient             12)
+    (forward_over_reverse 13)
+    (reverse_over_reverse 13))
+   |}];
+  let inner = Fox.custom_jvp branch ~tangent:push in
+  check (Fox.custom_jvp inner ~tangent:push);
+  [%expect
+    {|
+   ((gradient             12)
+    (forward_over_reverse 13)
+    (reverse_over_reverse 13))
+   |}]
+;;
+
+let%expect_test "a custom VJP can choose a residual and scan in its pullback" =
+  let%fox forward (x : (Value.t[@shape []]))
+    : value:(Value.t[@shape []]) * residuals:(Value.t[@shape []])
+    =
+    ~value:((loop [@fox]) x), ~residuals:((branch [@fox]) x)
+  in
+  let%fox backward
+    ~(residuals : (Value.t[@shape []]))
+    ~(cotangents : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+    =
+    Value.mul ((loop [@fox]) residuals) cotangents
+  in
+  let f = Fox.custom_vjp loop ~residuals:Fox.Spec.scalar ~forward ~backward in
+  show (Fox.jit ~result:`Host (Fox.grad f) (scalar 2.));
+  [%expect {| 436 |}];
+  show (Fox.jit ~result:`Host (Fox.grad (Fox.grad f)) (scalar 2.));
+  [%expect {| 1878 |}]
+;;
+
+let%expect_test "a custom JVP coefficient can itself use control flow" =
+  let%fox tangent
+    ~(input : (Value.t[@shape []]))
+    ~(primal : (Value.t[@shape []]))
+    ~(tangent : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+    =
+    Value.O.(((branch [@fox]) input + (loop [@fox]) primal) * tangent)
+  in
+  let f = Fox.custom_jvp square ~tangent in
+  show (Fox.jit ~result:`Host (Fox.grad f) (scalar 2.));
+  [%expect {| 440 |}];
+  show (Fox.jit ~result:`Host (Fox.grad (Fox.grad f)) (scalar 2.));
+  [%expect {| 137726 |}]
+;;

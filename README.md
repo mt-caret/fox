@@ -178,6 +178,18 @@ slice of the original inputs. This includes custom VJP residuals computed
 from those values. Fox retains required collective results. Returned
 output stacks still take space.
 
+Use `Fox.Control.cond ~predicate ~on_true ~on_false` inside the function
+for a scalar Boolean decision. Pass the arguments just as you would to
+either branch. Both branches trace with the same inputs and must return
+matching trees, shapes and types. Only the selected branch runs. Its index
+checks and pullback follow the same predicate. In replicated computations,
+keep collectives outside these branches so replicas stay in sync.
+
+On CUDA, Fox can fuse online sparse cross entropy with its pullback
+within a sequence of primitive operations. A scan, conditional or replay
+boundary between them prevents that fusion. A loop body or branch can
+also fuse its own loss and pullback.
+
 ## Examples
 
 The [training libraries](lib/README.md) provide neural network layers, optimizers,

@@ -124,7 +124,12 @@ let%expect_test "a checkpoint stores pre-step carries and reuses the input stack
     show (Fox.jit ~result:`Host gradient (scalar 1.));
     let trace = Fox.Fn.trace gradient ~in_tree_def:(Value.tree_def ~dims:[::]) in
     List.iter trace.regions ~f:(fun r ->
-      let (Scan { steps; reverse; carry; items; body }) = r.body in
+      let ~steps, ~reverse, ~carry, ~items, ~body =
+        match r.body with
+        | Scan { steps; reverse; carry; items; body } ->
+          ~steps, ~reverse, ~carry, ~items, ~body
+        | Cond _ -> failwith "expected a scan"
+      in
       print_s
         [%message
           (steps : int)
@@ -335,10 +340,12 @@ let%expect_test "a checkpoint inside a scanned pullback survives the next deriva
         expr.regions
         ~init:(blocks expr, 0)
         ~f:(fun (replays, stacks) r ->
-          let (Scan { steps = _; reverse; carry; items = _; body }) = r.body in
-          if reverse
-          then replays, stacks + Nonempty_list.length r.results - carry
-          else replays + blocks body, stacks)
+          match r.body with
+          | Cond _ -> failwith "expected a scan"
+          | Scan { steps = _; reverse; carry; items = _; body } ->
+            if reverse
+            then replays, stacks + Nonempty_list.length r.results - carry
+            else replays + blocks body, stacks)
     in
     print_s
       [%message

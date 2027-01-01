@@ -4,6 +4,19 @@
 open! Core
 open! Fox_core
 
+type branch =
+  { builder : Openxla.Builder.t
+  ; operands : Openxla.Op.t list
+  ; outputs : Openxla.Op.t list
+  ; valid : Openxla.Op.t option
+  }
+
+val conditional
+  :  predicate:Openxla.Op.t
+  -> on_true:branch
+  -> on_false:branch
+  -> outputs:Openxla.Op.t list * valid:Openxla.Op.t option
+
 module Make (_ : sig
     type bounds
 

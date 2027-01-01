@@ -24,7 +24,8 @@ type 'body scope =
 type t = Value.t Expr.body scope
 type active = Active : _ scope -> active
 type call = Value.t list -> Value.t list
-type deferred = (Value.t, call) Expr.program * marks
+type 'a staged = (Value.t, 'a) Expr.program * marks
+type deferred = call staged
 
 (* An AD transform stages a temporary derivative before it knows the residuals. Keep
    higher-order rules in that program. The final trace can only emit structural bodies. *)
@@ -202,7 +203,7 @@ let rec run : type a b. b target -> b scope -> f:(unit -> a) -> a =
     | _ -> None
   in
   let f () = Effect.Deep.try_with f () { effc } in
-  let f () = Control_flow.handle ~f ~scan:(scan target t) in
+  let f () = Control_flow.handle ~f ~scan:(scan target t) ~cond:(cond target t) in
   let handle op =
     let shape = Op.map op ~f:Value.shape |> Op.infer_shape_exn in
     let binder = fresh_var t ~shape in
@@ -271,10 +272,55 @@ and scan : type b. b target -> b scope -> Control_flow.Scan.t -> Control_flow.Sc
   let values = emit t ~body ~operands:(init @ inputs @ captures) ~shapes in
   let #(carry, outputs) = List.split_n values carry in
   ~carry, ~outputs
+
+and branches
+  : type b. b target -> Control_flow.Cond.t -> on_true:b staged * on_false:b staged
+  =
+  fun target request ->
+  let shapes = List.map request.inputs ~f:Value.shape in
+  let on_true = program target ~shapes ~f:request.on_true in
+  let on_false = program target ~shapes ~f:request.on_false in
+  if not
+       ([%compare.equal: Value_tree.Def.t]
+          (fst on_true).out_tree_def
+          (fst on_false).out_tree_def)
+  then invalid_arg "Fox.Control.cond: branch outputs differ in shape or type";
+  ~on_true, ~on_false
+
+and cond : type b. b target -> b scope -> Control_flow.Cond.t -> Value.t list =
+  fun target t request ->
+  let ~on_true, ~on_false = branches target request in
+  let lift (expr, marks) =
+    let expr, captures = Expr.lift_captures expr in
+    (expr, marks), captures
+  in
+  let on_true, yes = lift on_true in
+  let on_false, no = lift on_false in
+  let inputs = List.length request.inputs in
+  let body : b =
+    match target with
+    | Final -> Cond { inputs; on_true = final on_true; on_false = final on_false }
+    | Derivative { evaluate; primal = _ } ->
+      Control_flow.call_cond
+        ~inputs
+        ~true_captures:(List.length yes)
+        ~on_true:(evaluate on_true)
+        ~on_false:(evaluate on_false)
+  in
+  emit
+    t
+    ~body
+    ~operands:((request.predicate :: request.inputs) @ yes @ no)
+    ~shapes:(Nonempty_list.map (fst on_true).return_vals ~f:Expr.Atom.shape)
 ;;
 
 let handle t ~f = run Final t ~f
 let trace_scan request = scan_body Final request |> final
+
+let trace_cond request =
+  let ~on_true, ~on_false = branches Final request in
+  ~on_true:(final on_true), ~on_false:(final on_false)
+;;
 
 module Derivative = struct
   type t = deferred

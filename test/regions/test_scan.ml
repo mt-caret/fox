@@ -84,10 +84,10 @@ let%expect_test "capture by identity when the inner and outer traces both start 
   in
   let compiled = Fox.jit ~result:`Host run in
   show (compiled (scalar 2.));
+  [%expect {| 19 |}];
   show (compiled (scalar 3.));
   print_s [%message (!calls : int)];
   [%expect {|
-    19
     45
     (!calls 1)
     |}];
@@ -196,7 +196,12 @@ let%expect_test "one structural body is retained at either depth" =
         ~in_tree_def:(Value.Tuple2.tree_def ~dims1:[::] ~dims2:[: depth :])
     in
     List.iter expr.regions ~f:(fun r ->
-      let (Scan { steps; body; reverse; carry; items }) = r.body in
+      let ~steps, ~body, ~reverse, ~carry, ~items =
+        match r.body with
+        | Scan { steps; body; reverse; carry; items } ->
+          ~steps, ~body, ~reverse, ~carry, ~items
+        | Cond _ -> failwith "expected a scan"
+      in
       print_s
         [%message
           (steps : int)

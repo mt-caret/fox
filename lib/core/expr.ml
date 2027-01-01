@@ -97,6 +97,11 @@ type 'a body =
       ; items : int
       ; body : ('a, 'a body) program
       }
+  | Cond of
+      { inputs : int
+      ; on_true : ('a, 'a body) program
+      ; on_false : ('a, 'a body) program
+      }
 [@@deriving sexp_of, compare, hash]
 
 type 'a t = ('a, 'a body) program [@@deriving sexp_of, compare, hash]
@@ -133,6 +138,8 @@ let lift_captures t =
 let rec map t ~f =
   let map_body = function
     | Scan s -> Scan { s with body = map s.body ~f }
+    | Cond { inputs; on_true; on_false } ->
+      Cond { inputs; on_true = map on_true ~f; on_false = map on_false ~f }
   in
   { t with
     consts = Map.map t.consts ~f
