@@ -64,6 +64,11 @@ module Transfers = struct
     t.uploaded_elements <- t.uploaded_elements + elements shape
   ;;
 
+  let record_donation (t @ local) (buffer @ local) =
+    if Option.is_some (Openxla.Buffer.donated_parameter buffer)
+    then t.donations <- t.donations + 1
+  ;;
+
   let download (t @ local) ~shape (buffer @ local) =
     let tensor = tensor_of_buffer buffer ~shape in
     t.downloads <- t.downloads + 1;
@@ -278,12 +283,15 @@ let arguments client ~device ~(transfers : Transfers.t) values =
   loop ignore values
 ;;
 
-let rec release_buffers (buffers @ unique) =
+(* A device check can reject an entire batch after PJRT consumed its donors. Record the
+   same aliases when discarding the results as when handing them to the caller. *)
+let rec release_buffers ~transfers (buffers @ unique) =
   match buffers with
   | [] -> ()
   | b :: rest ->
+    Transfers.record_donation transfers (borrow_ b);
     Openxla.Buffer.release b;
-    release_buffers rest
+    release_buffers ~transfers rest
 ;;
 
 (* Borrow the last buffer before creating device owners or downloading any results. Its
@@ -311,8 +319,7 @@ let results client ~device ~transfers ~result ~shapes ~check (buffers @ unique) 
            Openxla.Buffer.release b;
            acc)
          else (
-           if Option.is_some (Openxla.Buffer.donated_parameter (borrow_ b))
-           then transfers.donations <- transfers.donations + 1;
+           Transfers.record_donation transfers (borrow_ b);
            let value =
              match result with
              | `Host -> Value.of_tensor (download shape b)
@@ -322,7 +329,7 @@ let results client ~device ~transfers ~result ~shapes ~check (buffers @ unique) 
        with
        | acc -> loop (i + 1) acc rest
        | exception exn ->
-         release_buffers rest;
+         release_buffers ~transfers rest;
          List.iter acc ~f:release;
          raise exn)
   in
@@ -334,7 +341,7 @@ let results client ~device ~transfers ~result ~shapes ~check (buffers @ unique) 
      with
      | () -> loop 0 [] buffers
      | exception exn ->
-       release_buffers buffers;
+       release_buffers ~transfers buffers;
        raise exn)
   | _ -> loop 0 [] buffers
 ;;
@@ -418,7 +425,7 @@ let replicated_results client ~transfers ~result ~shapes ~check (buffers @ uniqu
     match rows with
     | [] -> ()
     | row :: rest ->
-      release_buffers row;
+      release_buffers ~transfers row;
       release_rows rest
   in
   let rec loop device acc (rows @ unique) =

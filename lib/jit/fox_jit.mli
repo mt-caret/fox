@@ -7,10 +7,8 @@ open! Fox_core
 
 module Transfers : sig
   (** Optional cumulative counters for calls sharing this tracker. Uploads and downloads
-      count physical transfers, including scalar bounds checks and explicit host reads.
-      Embedded literals do not count. Larger host captures count once per cached trace.
-      Donations count returned output buffers for which PJRT consumed an input. A failing
-      device check can still consume donated inputs. *)
+      count physical transfers, including device checks and explicit host reads. Embedded
+      literals do not count. Larger host captures count once per cached trace. *)
   type t [@@deriving sexp_of]
 
   (** [measure_uploads] waits for fresh input uploads before each execution. Use this only
@@ -25,6 +23,9 @@ module Transfers : sig
   val downloads : t -> int
   val uploaded_elements : t -> int
   val downloaded_elements : t -> int
+
+  (** Number of input buffers consumed for aliased outputs, including results discarded
+      when a device check fails. A host check runs before execution and consumes none. *)
   val donations : t -> int
 end
 
