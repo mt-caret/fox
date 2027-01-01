@@ -3,30 +3,25 @@
 import argparse
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[1]
+import openxla_cpu
+
+ROOT = openxla_cpu.ROOT
 
 
 def checkout(work):
-    packages = list((ROOT / "opam-overlay/packages/openxla").glob("*/opam"))
-    if len(packages) != 1:
-        raise SystemExit("Expected one OpenXLA package in opam-overlay")
-    pin = re.search(r'src:\s*"https://codeload\.github\.com/mt-caret/ocaml-openxla/tar\.gz/([0-9a-f]{40})"',
-                    packages[0].read_text())
-    if not pin:
-        raise SystemExit(f"Missing OpenXLA commit in {packages[0]}")
+    revision, _ = openxla_cpu.source()
 
     def git(*args):
         subprocess.run(["git", *args], cwd=work, check=True)
 
     git("init", "--quiet")
-    git("fetch", "--depth=1", "--no-tags", "https://github.com/mt-caret/ocaml-openxla.git", pin[1])
-    git("checkout", "--quiet", "--detach", pin[1])
+    git("fetch", "--depth=1", "--no-tags", "https://github.com/mt-caret/ocaml-openxla.git", revision)
+    git("checkout", "--quiet", "--detach", revision)
     git("submodule", "update", "--init", "--depth=1", "vendor/openxla")
 
 
@@ -71,9 +66,13 @@ def build(work, jobs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-j", "--jobs", type=int, help="Override the pinned Bazel job count")
+    parser.add_argument("--prebuilt", action="store_true",
+                        help="Try a pinned CPU release before building from source")
     args = parser.parse_args()
     if args.jobs is not None and args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.prebuilt and openxla_cpu.fetch():
+        return
     with tempfile.TemporaryDirectory(prefix="fox-openxla-") as tmp:
         build(Path(tmp).resolve(), args.jobs)
 

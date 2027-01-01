@@ -660,6 +660,21 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
+Use `tools/build-openxla --prebuilt --jobs 4` to try the immutable CPU
+release first. CI also takes this path before consulting its source build
+cache. A missing pin, an older glibc or a host without Linux x86-64-v3
+support selects the source build. Once Fox selects a release, a failed
+download, a stale pin, a bad digest or an ABI mismatch stops the build.
+The binary must pass both the ABI and table size checks. This option
+does not fetch a CUDA plugin.
+
+When updating the OpenXLA source pin to a released revision, run
+`python3 tools/openxla_cpu.py pin` on Linux x86-64 with a C compiler.
+It checks the source archive against the opam checksum, reads the ABI
+from the pinned header and checks that GitHub marked the release
+immutable. Review and commit `opam-overlay/openxla-cpu.json` alongside
+the overlay. Remove that file when moving to an unreleased revision.
+
 If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/cc22ee2c03c3882b5b8b8ae51e6461fb2a37983c)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
