@@ -374,6 +374,74 @@ which is 3. A capture is fixed for the inner derivative. If the captured
 value is an input of an enclosing Fox function, differentiating that
 outer function can still propagate gradients through the capture.
 
+### Custom derivatives
+
+`Fox.custom_jvp` attaches a linear tangent rule to a descriptor. For example, the
+following straight-through estimator clamps negative inputs in the forward pass
+and propagates the entire incoming tangent through the clamp.
+
+```ocaml
+let%fox clamp (x : (Value.t[@shape [n]])) : (Value.t[@shape [n]]) =
+  Value.maximum x (Value.broadcast (Value.scalar_like x 0.) ~dims:(Value.dims x))
+;;
+
+let%fox straight_through
+  ~(input : (Value.t[@shape [n]]))
+  ~(primal : (Value.t[@shape [n]]))
+  ~(tangent : (Value.t[@shape [n]]))
+  : (Value.t[@shape [n]])
+  =
+  let _ = input, primal in
+  tangent
+;;
+
+let clamp_st = Fox.custom_jvp clamp ~tangent:straight_through
+```
+
+The rule receives the packed inputs, the result of the primal, and the input
+tangents. It must return the output's tree, shapes and floating-point types.
+`Fox.grad` and `Fox.vjp` transpose this map. Coefficients and selection
+predicates may depend on primal values. Fox checks linearity conservatively,
+rejecting products of two tangents and comparisons on tangents. Pass traced
+tensors explicitly to the descriptor. Static configuration can stay in a
+closure. The usual `Fox.jit` purity and retracing rules apply.
+
+Use `Fox.custom_vjp` when you have an explicit pullback. The forward rule
+computes the same output as the original function and returns the residual
+tree needed by the backward rule.
+
+```ocaml
+let%fox cube (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+  Value.O.(x * x * x)
+;;
+
+let%fox save (x : (Value.t[@shape []]))
+  : value:(Value.t[@shape []]) * residuals:(Value.t[@shape []])
+  =
+  let square = Value.mul x x in
+  ~value:(Value.mul square x), ~residuals:square
+;;
+
+let%fox pull
+  ~(residuals : (Value.t[@shape []]))
+  ~(cotangents : (Value.t[@shape []]))
+  : (Value.t[@shape []])
+  =
+  Value.scale (Value.mul residuals cotangents) 3.
+;;
+
+let custom_cube =
+  Fox.custom_vjp cube ~residuals:Fox.Spec.scalar ~forward:save ~backward:pull
+;;
+```
+
+Every live call accumulates all its output cotangents before applying the
+pullback once, passing zero for each unused output. Inside `Fox.remat`, a
+pullback recomputes residuals made from replayable operations. It keeps
+values such as collective results that cannot be replayed. Higher derivatives
+preserve the dependence on the primal. Calling `Fox.jvp` or
+`Fox_core.linearize` directly on a VJP-only rule raises an error.
+
 ### Replica collectives
 
 [Data-parallel training](lib/jit/parallel.md) uses `Fox.pmap ~client step`

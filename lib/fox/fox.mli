@@ -103,6 +103,49 @@ val remat
   :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
   -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
 
+(** [custom_jvp fn ~tangent] preserves [fn]'s labels and shape contract. The [tangent]
+    descriptor receives [~input], [~primal] (the result of [fn]) and [~tangent] in that
+    order. Return a tangent with the same tree, shapes and floating-point types as
+    [~primal]. [vjp] and [grad] transpose this linear map.
+
+    Use sums, products with coefficients independent of [~tangent], linear shape
+    operations and selection on primal predicates. Fox conservatively rejects operations
+    without a known linear transpose on a tangent-dependent path. Use a literal zero or
+    its broadcast for a constant output's tangent. Pass all traced tensors explicitly. A
+    rule may take [Int64] and [Bool] operands such as indices and masks alongside
+    differentiated floats. Read them from [~input]. Their slots in [~tangent] contain
+    zeros of the original type. Differentiate an enclosing function with respect to its
+    floating-point arguments. Close over static configuration when constructing the
+    descriptors. *)
+val custom_jvp
+  :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+  -> tangent:((input:'a * primal:'b * tangent:'a) -> 'b, _, _, _) Fn.descriptor
+  -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+
+(** [custom_vjp fn ~residuals ~forward ~backward] calls [fn] for ordinary evaluation.
+    During reverse differentiation [forward] must produce the same floating-point result
+    and the saved values described by [~residuals]. Use [Spec.unit] when saving nothing.
+    [backward] takes [~residuals] and [~cotangents], in that order, and returns the input
+    cotangents with the original tree, shapes and element types.
+
+    Pass traced operands explicitly. When differentiating an enclosing function with
+    respect to its floating-point inputs, [Int64] and [Bool] arguments to the rule are
+    constants. Their slots in the result of [backward] are ignored. You can return the
+    indices or masks themselves.
+
+    Each live call runs [backward] once per pullback, with accumulated output cotangents
+    and zeros for unused results. [remat] can recompute explicit residuals under the same
+    rules as ordinary operations. Higher derivatives differentiate [forward] and
+    [backward] using their own operations, including the dependence of residuals on the
+    input. Direct [jvp] and [Fox_core.linearize] require a forward rule and raise on a
+    VJP-only rule. *)
+val custom_vjp
+  :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+  -> residuals:'r Spec.t
+  -> forward:('a -> value:'b * residuals:'r, _, _, _) Fn.descriptor
+  -> backward:((residuals:'r * cotangents:'b) -> 'a, _, _, _) Fn.descriptor
+  -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+
 (** Compile with the labels and currying of the declaration. By default each input tree,
     shape and element type is traced once. Contracts are checked during tracing.
 

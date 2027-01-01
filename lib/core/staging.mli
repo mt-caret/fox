@@ -15,6 +15,9 @@ val intern_value : t -> Value.t -> Value.t Expr.Atom.t
 
 val handle : t -> f:(unit -> 'a) -> 'a
 
+(** Whether an operation here would be traced into a program. *)
+val is_active : unit -> bool
+
 (** Create once per invocation of a checkpointed function's linear map or pullback. When
     staging, [f]'s equations join [block] in the active trace. *)
 val replayer : unit -> block:int -> f:(unit -> 'a) -> 'a

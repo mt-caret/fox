@@ -154,6 +154,60 @@ let remat (type a b) (Fn.Fn fn : (a -> b, _, _, _) Fn.descriptor) =
   Fn.Fn { fn with body = (fun ~check_shape -> Fox_core.remat ~f:(fn.body ~check_shape)) }
 ;;
 
+let custom_jvp
+  (type a b)
+  (Fn.Fn fn : (a -> b, _, _, _) Fn.descriptor)
+  ~(tangent : ((input:a * primal:b * tangent:a) -> b, _, _, _) Fn.descriptor)
+  =
+  let body ~check_shape input =
+    let primal x =
+      fn.body ~check_shape (Spec.t_of_tree fn.input x) |> Spec.tree_of_t fn.output
+    in
+    let tangent ~input ~primal ~tangent:dx =
+      Fn.call
+        tangent
+        ( ~input:(Spec.t_of_tree fn.input input)
+        , ~primal:(Spec.t_of_tree fn.output primal)
+        , ~tangent:(Spec.t_of_tree fn.input dx) )
+      |> Spec.tree_of_t fn.output
+    in
+    Spec.tree_of_t fn.input input
+    |> Fox_core.Private.Derivatives.custom_jvp ~primal ~tangent
+    |> Spec.t_of_tree fn.output
+  in
+  Fn.Fn { fn with body }
+;;
+
+let custom_vjp
+  (type a b r)
+  (Fn.Fn fn : (a -> b, _, _, _) Fn.descriptor)
+  ~residuals:(saved : r Spec.t)
+  ~(forward : (a -> value:b * residuals:r, _, _, _) Fn.descriptor)
+  ~(backward : ((residuals:r * cotangents:b) -> a, _, _, _) Fn.descriptor)
+  =
+  let body ~check_shape input =
+    let primal x =
+      fn.body ~check_shape (Spec.t_of_tree fn.input x) |> Spec.tree_of_t fn.output
+    in
+    let forward x =
+      let ~value, ~residuals = Fn.call forward (Spec.t_of_tree fn.input x) in
+      ignore (Spec.check_input saved residuals : Spec.bindings);
+      ~value:(Spec.tree_of_t fn.output value), ~residuals:(Spec.tree_of_t saved residuals)
+    in
+    let backward ~residuals ~cotangents =
+      Fn.call
+        backward
+        ( ~residuals:(Spec.t_of_tree saved residuals)
+        , ~cotangents:(Spec.t_of_tree fn.output cotangents) )
+      |> Spec.tree_of_t fn.input
+    in
+    Spec.tree_of_t fn.input input
+    |> Fox_core.Private.Derivatives.custom_vjp ~primal ~forward ~backward
+    |> Spec.t_of_tree fn.output
+  in
+  Fn.Fn { fn with body }
+;;
+
 let jit_uncurried
   (type a b)
   ?client
