@@ -99,7 +99,7 @@ jobs:
       - name: Install the minimum CPU probe and compiler swap
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-user
+          sudo apt-get install -y qemu-user libffi-dev
           sudo fallocate -l 12G /swapfile-ci
           sudo chmod 600 /swapfile-ci
           sudo mkswap /swapfile-ci
@@ -111,6 +111,11 @@ jobs:
           opam-repositories: |
             oxcaml: "git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529"
             default: "git+https://github.com/ocaml/opam-repository.git"
+      - name: Cache the locked local switch
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: _opam
+          key: cpu-switch-${{ runner.os }}-${{ runner.arch }}-${{ needs.native.outputs.image }}-${{ hashFiles('*.opam.locked', '.github/workflows/cpu.yml') }}
       - name: Install the locked dependencies
         env:
           OPAMJOBS: 2
@@ -119,11 +124,10 @@ jobs:
           opam install . --deps-only --with-test --locked
       - name: Test native code, bytecode, ownership, examples and formatting
         run: |
-          opam exec -- dune build --profile cpu-ci @install @runtest examples/vector_add.exe
+          OPENXLA_CI_INPUTS=1 opam exec -- dune build @install @runtest examples/vector_add.exe
           opam exec -- dune build @fmt
       - name: Execute a computation with the x86-64-v3 instruction set
         env:
           OPENXLA_LIBRARY: ${{ github.workspace }}/ci-inputs/libopenxla.so
         run: |
-          output=$(timeout 150 qemu-x86_64 -cpu Haswell-noTSX _build/default/examples/vector_add.exe)
-          test "$output" = '[5; 7; 9]'
+          timeout 180 qemu-x86_64 -cpu Haswell-noTSX _build/default/test/bindings.exe --cpu-baseline

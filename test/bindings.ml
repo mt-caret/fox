@@ -605,6 +605,11 @@ let () =
   let argv = Sys.get_argv () in
   let mode = if Array.length argv > 1 then argv.(1) else "" in
   match mode with
+  | "--cpu-baseline" ->
+    let client = Client.cpu () in
+    vector_add client;
+    matrix_math client;
+    Stdlib.print_endline "CPU baseline passed"
   | "--missing-backend" ->
     let shape = Shape.create F32 [| 2; 3 |] in
     assert (Shape.num_elements shape = 6);

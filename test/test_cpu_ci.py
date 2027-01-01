@@ -27,6 +27,8 @@ class Inputs(unittest.TestCase):
         self.git("commit", "-qm", "base", "--allow-empty")
         self.git("update-index", "--add", "--cacheinfo",
                  "160000," + cpu_ci.git("rev-parse", "HEAD") + ",vendor/openxla")
+        (self.root / "vendor/openxla").mkdir(parents=True)
+        self.change("native/pins.json", '{"bazel_sha256": "test"}')
         self.change("native/openxla.h", "#define OX_ABI_VERSION 33\n")
         self.change("native/build-flags.json", json.dumps(["--jobs=100", "--opt"]))
 
@@ -57,11 +59,33 @@ class Inputs(unittest.TestCase):
         self.git("commit", "-qm", "new XLA revision")
         self.assertNotEqual(key, cpu_ci.fingerprint("one"))
 
+    def test_dirty_input(self):
+        key = cpu_ci.fingerprint("one")
+        (self.root / "bindings.ml").touch()
+        self.assertEqual(key, cpu_ci.fingerprint("one"))
+        (self.root / "native/openxla.h").write_text("#define OX_ABI_VERSION 34\n")
+        for staged in [False, True]:
+            if staged:
+                self.git("add", "native/openxla.h")
+            with self.assertRaisesRegex(SystemExit, "differ from HEAD"):
+                cpu_ci.fingerprint("one")
+
+    def test_wrong_gitlink(self):
+        self.git("rm", "-q", "--cached", "vendor/openxla")
+        self.git("update-index", "--add", "--cacheinfo",
+                 "160000," + cpu_ci.git("rev-parse", "HEAD") + ",native/other")
+        (self.root / "native/other").mkdir()
+        self.git("commit", "-qm", "wrong gitlink")
+        with self.assertRaisesRegex(SystemExit, "Missing vendor/openxla"):
+            cpu_ci.fingerprint("one")
+
     def test_wrong_receipt_or_bytes(self):
         path = self.root / "library"
         path.write_bytes(b"abc")
         target = {"clang": ["clang version 22"], "glibc": "2.38.0"}
         info = dict(recipe=cpu_ci.RECIPE, platform=cpu_ci.PLATFORM, image="one", abi=33,
+                    build_revision=cpu_ci.git("rev-parse", "HEAD"),
+                    pins={"bazel_sha256": "test"}, bazel_version="8.8.2",
                     flags=cpu_ci.flags(), native_inputs=cpu_ci.fingerprint("one"),
                     openxla=cpu_ci.git("rev-parse", "HEAD:vendor/openxla"), size=3,
                     sha256=cpu_ci.common.digest(path), **target)

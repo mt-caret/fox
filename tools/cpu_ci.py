@@ -27,9 +27,16 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT).decode().strip()
 
 
+def ensure_clean_inputs():
+    if git("status", "--porcelain", "--ignore-submodules=none", "--", *INPUTS):
+        raise SystemExit("Native build inputs differ from HEAD")
+
+
 def fingerprint(image):
+    ensure_clean_inputs()
     records = git("ls-tree", "-rz", "HEAD", "--", *INPUTS)
-    if "160000 commit " not in records:
+    if not any(re.fullmatch(r"160000 commit [0-9a-f]{40}\tvendor/openxla", entry)
+               for entry in records.split("\0")):
         raise SystemExit("Missing vendor/openxla gitlink")
     return hashlib.sha256("\0".join([RECIPE, PLATFORM, image, records]).encode()).hexdigest()
 
@@ -68,8 +75,7 @@ def inspect_elf(library):
 def build(image):
     if git("-C", "vendor/openxla", "rev-parse", "HEAD") != git("rev-parse", "HEAD:vendor/openxla"):
         raise SystemExit("Expected the pinned vendor/openxla checkout")
-    if git("-C", "vendor/openxla", "status", "--porcelain") or git("status", "--porcelain", "--", *INPUTS):
-        raise SystemExit("Native build inputs differ from HEAD")
+    ensure_clean_inputs()
     config = common.manifest(cuda=False)
     with tempfile.TemporaryDirectory(prefix="openxla-cpu-") as tmp:
         work = Path(tmp)
@@ -91,13 +97,21 @@ def build(image):
         shutil.copy2(source / "bazel-bin" / package / name, library)
         metadata = dict(recipe=RECIPE, platform=PLATFORM, image=image, abi=abi(),
                         native_inputs=fingerprint(image), openxla=git("rev-parse", "HEAD:vendor/openxla"),
-                        build_revision=git("rev-parse", "HEAD"), flags=flags(), pins=config["pins"],
+                        build_revision=git("rev-parse", "HEAD"), flags=flags(), pins=common.read_json("pins.json"),
+                        bazel_version=config["pins"]["bazel_version"],
                         sha256=common.digest(library), size=library.stat().st_size, **inspect_elf(library))
         (PACKAGE / "build.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
 
 
 def verify(metadata, library, image):
+    # The original build may come from a cache for a different binding revision.
+    # Its native inputs, including the exact XLA gitlink, must still match.
+    if not re.fullmatch(r"[0-9a-f]{40}", str(metadata.get("build_revision", ""))):
+        raise SystemExit("Wrong build_revision in CPU adapter package")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", str(metadata.get("bazel_version", ""))):
+        raise SystemExit("Wrong bazel_version in CPU adapter package")
     expected = dict(recipe=RECIPE, platform=PLATFORM, image=image, abi=abi(),
+                    pins=common.read_json("pins.json"),
                     native_inputs=fingerprint(image), openxla=git("rev-parse", "HEAD:vendor/openxla"),
                     flags=flags(), size=library.stat().st_size, sha256=common.digest(library))
     for key, value in expected.items():

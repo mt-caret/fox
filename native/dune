@@ -1,13 +1,13 @@
 (rule
  (enabled_if
-  (= %{profile} cpu-ci))
+  (= %{env:OPENXLA_CI_INPUTS=0} 1))
  (target libopenxla.so)
  (action
   (copy ../ci-inputs/libopenxla.so %{target})))
 
 (rule
  (enabled_if
-  (<> %{profile} cpu-ci))
+  (<> %{env:OPENXLA_CI_INPUTS=0} 1))
  (targets libopenxla.so build-report.json)
  (deps
   ../tools/build.py
@@ -27,7 +27,7 @@
 (alias
  (name native)
  (enabled_if
-  (<> %{profile} cpu-ci))
+  (<> %{env:OPENXLA_CI_INPUTS=0} 1))
  (deps libopenxla.so build-report.json))
 
 (install

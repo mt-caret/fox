@@ -32,7 +32,8 @@ build can resume from a separate cache of completed Bazel actions.
 
 A clean second job checks the manifest digest and the library before
 running the CPU binding, bytecode, loader and ownership tests. It also
-runs vector addition on an emulated Haswell CPU without TSX. This
+runs vector addition and matrix multiplication on an emulated Haswell
+CPU without TSX. This
 exercises the adapter and a JIT computation with the baseline ISA.
 
 To repeat the test stage locally, use a trusted `openxla-cpu` CI
@@ -42,11 +43,12 @@ Use the value of `image` from the verified manifest.
 
 ```sh
 python3 tools/cpu_ci.py check --image "$image"
-dune build --profile cpu-ci @install @runtest examples/vector_add.exe
+OPENXLA_CI_INPUTS=1 dune build @install @runtest examples/vector_add.exe
 ```
 
-The `cpu-ci` Dune profile takes `ci-inputs/libopenxla.so` as an explicit
-input. Dune does not download or authenticate that file. Use the normal
+Setting `OPENXLA_CI_INPUTS=1` selects `ci-inputs/libopenxla.so` as a
+Dune dependency while keeping the development profile and its warnings.
+Dune does not download or authenticate that file. Use the normal
 source build for untrusted or unsupported packages.
 
 ## Native build

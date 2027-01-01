@@ -52,9 +52,16 @@
 
 (rule
  (alias check-driver)
- (deps test_prepare.py ../tools/prepare.py ../tools/common.py)
+ (deps
+  test_prepare.py
+  test_cpu_ci.py
+  ../tools/prepare.py
+  ../tools/cpu_ci.py
+  ../tools/common.py)
  (action
-  (run python3 test_prepare.py)))
+  (progn
+   (run python3 -B test_prepare.py)
+   (run python3 -B test_cpu_ci.py))))
 
 ; Give the toplevel the public interface from this build.
 
