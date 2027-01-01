@@ -130,7 +130,21 @@ let checked ~linear_output ~f =
   let f () =
     f ~constant:(Value_tree.map ~f:(tag Constant)) ~linear:(Value_tree.map ~f:linear)
   in
-  Fox_effect.Private.handle_jvp ~f ~custom ~rule ~handle
+  let run regions ~f =
+    Fox_effect.Private.handle_jvp_with regions ~f ~custom ~rule ~handle
+  in
+  (* A staged body receives its own binders. Preserve the rule's scope for captured
+     coefficients as well, without leaking wrappers to the enclosing trace. *)
+  let unwrap x =
+    let ~dependency, ~value = lift x in
+    if Dependency.is_linear dependency
+    then
+      invalid_arg
+        "Fox.custom_jvp: control flow may only compute tangent-independent coefficients";
+    value
+  in
+  let regions = Control_flow.forwarding ~wrap:(tag Constant) ~unwrap ~handle:run in
+  run regions ~f
   |> Value_tree.map ~f:(fun x ->
     let ~dependency, ~value = lift x in
     if linear_output then Dependency.homogeneous dependency;

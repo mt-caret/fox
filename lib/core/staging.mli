@@ -22,10 +22,12 @@ val is_active : unit -> bool
     staging, [f]'s equations join [block] in the active trace. *)
 val replayer : unit -> block:int -> f:(unit -> 'a) -> 'a
 
-val replay_blocks : t -> int Expr.Var.Map.t
+val finish
+  :  t
+  -> parameters:Expr.Var.t list
+  -> outputs:Value.t list
+  -> out_tree_def:Value_tree.Def.t
+  -> Value.t Expr.t
 
-(** The recorded equations, in evaluation order. *)
-val equations : t -> Value.t Expr.Eq.t list
-
-(** The hoisted constants, as a map from each const-var to its value. *)
-val consts_map : t -> Value.t Expr.Var.Map.t
+val trace : shapes:Shape.t list -> f:(Value.t list -> Value.t list) -> Value.t Expr.t
+val trace_scan : Control_flow.Scan.t -> Value.t Expr.t

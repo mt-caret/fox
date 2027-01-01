@@ -744,3 +744,32 @@ let%expect_test "step outputs can alias either argument without hiding a swapped
   [%expect
     {| (Invalid_argument "Fox.pmap_scan: expected exactly two fields, fst and snd") |}]
 ;;
+
+let%expect_test "each replica checks every step and reports a shared failure" =
+  let%fox gather (ids : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+    let table = vector [ 2.; 3.; 5. ] in
+    let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+      : carry:(Value.t[@shape []]) * output:unit
+      =
+      let x = Value.gather table ~dim:0 ~indices:input |> Fox.Parallel.psum in
+      ~carry:(Value.add carry x), ~output:()
+    in
+    let ~carry, ~outputs:() = Fox.Control.scan step ~init:(Value.of_float 0.) ids in
+    carry
+  in
+  let run = Fox.pmap ~client ~result:`Host gather in
+  let first = Value.indices [: 0; 1; 2 :] in
+  let valid = [: first; Value.indices [: 1; 1; 2 :] :] in
+  show (run valid);
+  [%expect {|
+    ((Tensor 21 Float)
+     (Tensor 21 Float))
+    |}];
+  require_does_raise (fun () -> run [: first; Value.indices [: 0; 3; 2 :] :]);
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  show (run valid);
+  [%expect {|
+    ((Tensor 21 Float)
+     (Tensor 21 Float))
+    |}]
+;;

@@ -111,12 +111,13 @@ val remat
     Use sums, products with coefficients independent of [~tangent], linear shape
     operations and selection on primal predicates. Fox conservatively rejects operations
     without a known linear transpose on a tangent-dependent path. Use a literal zero or
-    its broadcast for a constant output's tangent. Pass all traced tensors explicitly. A
-    rule may take [Int64] and [Bool] operands such as indices and masks alongside
-    differentiated floats. Read them from [~input]. Their slots in [~tangent] contain
-    zeros of the original type. Differentiate an enclosing function with respect to its
-    floating-point arguments. Close over static configuration when constructing the
-    descriptors. *)
+    its broadcast for a constant output's tangent. Structured control flow can compute
+    tangent-independent coefficients. For selection between two tangents use
+    [Value.select] on a primal predicate. Pass all traced tensors explicitly. A rule may
+    take [Int64] and [Bool] operands such as indices and masks alongside differentiated
+    floats. Read them from [~input]. Their slots in [~tangent] contain zeros of the
+    original type. Differentiate an enclosing function with respect to its floating-point
+    arguments. Close over static configuration when constructing the descriptors. *)
 val custom_jvp
   :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
   -> tangent:((input:'a * primal:'b * tangent:'a) -> 'b, _, _, _) Fn.descriptor
@@ -244,6 +245,20 @@ val grad_and_value
 val grad
   :  ('a -> Value.t, _, 'grad, 'both) Fn.descriptor
   -> ('a -> 'a, 'grad, 'grad, 'both) Fn.descriptor
+
+(** Tensor control flow inside a Fox function. Use the outer [scan] and [cond] launchers
+    to compile and run stand-alone computations. *)
+module Control : sig
+  (** [scan step ~init inputs] runs [step ~carry ~input] over the leading axis shared by
+      all input leaves. A result of [unit] in [~output] stores no history. The carry keeps
+      its tree, shapes and types. Use the usual [let%fox] pair encoding with the carry
+      first in both the argument and result. Fox checks the order when tracing the step. *)
+  val scan
+    :  ((carry:'a * input:'b) -> carry:'a * output:'c, _, _, _) Fn.descriptor
+    -> init:'a
+    -> 'b
+    -> carry:'a * outputs:'c
+end
 
 (** Compile a data-dependent branch. Each branch receives the same arguments, with labels
     and currying preserved. The scalar Bool predicate is a runtime input. Both contracts

@@ -14,7 +14,7 @@ end
 
 type t =
   { id : Id.t
-  ; mode : [ `Forward | `Reverse ]
+  ; mode : [ `Forward | `Reverse | `Linearize ]
   }
 
 let create ~mode = { id = Id.create (); mode }
@@ -175,7 +175,7 @@ let pullback ~input ~tangents ~forward ~backward =
 ;;
 
 let apply_rule t ({ primal; derivative } : Fox_effect.Private.Rule.t) ~input ~tangents =
-  let ~value:primal, ~tangent =
+  let apply () =
     match derivative with
     | Jvp tangent ->
       let primal = primal input in
@@ -189,8 +189,14 @@ let apply_rule t ({ primal; derivative } : Fox_effect.Private.Rule.t) ~input ~ta
       ~value:primal, ~tangent
     | Vjp { forward; backward } ->
       (match t.mode with
-       | `Forward -> invalid_arg "Fox.custom_vjp: forward mode requires a custom JVP"
+       | `Forward | `Linearize ->
+         invalid_arg "Fox.custom_vjp: forward mode requires a custom JVP"
        | `Reverse -> pullback ~input ~tangents ~forward ~backward)
+  in
+  let ~value:primal, ~tangent =
+    match t.mode with
+    | `Forward -> apply ()
+    | `Linearize | `Reverse -> Partial_eval.with_primal_control ~f:apply
   in
   let outputs =
     List.map2_exn
@@ -231,14 +237,14 @@ let rule t (rule : Fox_effect.Private.Rule.t) inputs =
     apply_rule t rule ~input ~tangents)
 ;;
 
-let handle t ~f =
+let handle_ops t ~regions ~f =
   let custom ({ primal; tangent } : Fox_effect.Private.Unary_rule.t) x =
     let x = lift_value t ~operand:true x in
     let primal = primal x.primal in
     let tangent = Option.map x.tangent ~f:(tangent ~input:x.primal ~primal) in
     Some (dual_number t ~primal ~tangent |> Dual_number.to_value)
   in
-  Fox_effect.Private.handle_jvp ~f ~rule:(rule t) ~custom ~handle:(fun op ->
+  Fox_effect.Private.handle_jvp_with regions ~f ~rule:(rule t) ~custom ~handle:(fun op ->
     let op = Op.map op ~f:(lift_value t ~operand:true) in
     (* Evaluate the primal first. If the caller catches an error, [linearize] must not
        record a tangent equation that replays the failed operation. *)
@@ -357,4 +363,55 @@ let handle t ~f =
         Option.map value.tangent ~f:(Value.scatter_add ~dim ~indices:indices.primal ~size)
     in
     dual_number t ~primal ~tangent |> Dual_number.to_value)
+;;
+
+(* Every floating carry gets a tangent, even a constant initial carry. A later iteration
+   may make it depend on a differentiable input or shared weight. *)
+let pack t values =
+  let duals = List.map values ~f:(lift_value t ~operand:true) in
+  List.map duals ~f:Dual_number.primal @ List.filter_map duals ~f:Dual_number.tangent
+;;
+
+let unpack t ~count values =
+  let #(primals, tangents) = List.split_n values count in
+  let tangents, duals =
+    List.fold_map primals ~init:tangents ~f:(fun tangents primal ->
+      let tangent, rest =
+        match Value.type_ primal with
+        | T Bool | T Int64 -> None, tangents
+        | T Float | T Float32 | T Bfloat16 ->
+          Some (List.hd_exn tangents), List.tl_exn tangents
+      in
+      rest, Dual_number.to_value (dual_number t ~primal ~tangent))
+  in
+  assert (List.is_empty tangents);
+  duals
+;;
+
+let rec handle : type a. t -> f:(unit -> a) -> a =
+  fun t ~f ->
+  (* The primitive and region handlers must leave scope together while interpreting a
+     custom rule. Otherwise a scan inside its primal is differentiated a second time. *)
+  let regions = Control_flow.handler ~scan:(scan t) in
+  handle_ops t ~regions ~f
+
+and scan t ({ steps; reverse; init; inputs; step } : Control_flow.Scan.t) =
+  (match t.mode with
+   | `Linearize | `Reverse ->
+     invalid_arg "Fox.Control.scan: reverse mode is not available"
+   | `Forward -> ());
+  let carry_count = List.length init in
+  let output_count = Set_once.create () in
+  let step ~carry ~input =
+    let carry = unpack t ~count:carry_count carry in
+    let input = unpack t ~count:(List.length inputs) input in
+    let ~carry, ~output = handle t ~f:(fun () -> step ~carry ~input) in
+    Set_once.set_exn output_count ~here:[%here] (List.length output);
+    ~carry:(pack t carry), ~output:(pack t output)
+  in
+  let ~carry, ~outputs =
+    Control_flow.scan { steps; reverse; init = pack t init; inputs = pack t inputs; step }
+  in
+  ( ~carry:(unpack t ~count:carry_count carry)
+  , ~outputs:(unpack t ~count:(Set_once.get_exn output_count) outputs) )
 ;;

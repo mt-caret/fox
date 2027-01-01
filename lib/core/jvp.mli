@@ -21,7 +21,7 @@ end
     [Dual_number]s, propagating tangents alongside primals. *)
 type t
 
-val create : mode:[ `Forward | `Reverse ] -> t
+val create : mode:[ `Forward | `Reverse | `Linearize ] -> t
 val zero_tangent : Shape.t -> Value.t
 
 (** Build the zero from a scalar when running under an operation handler. *)

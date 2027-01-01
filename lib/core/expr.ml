@@ -87,7 +87,19 @@ type ('a, 'body) program =
   }
 [@@deriving sexp_of, compare, hash, fields ~getters]
 
-type 'a t = ('a, Nothing.t) program [@@deriving sexp_of, compare, hash]
+(* Child programs take their invariant captures as extra parameters after the arguments
+   consumed by the region. Every value in a cache key is now structural. *)
+type 'a body =
+  | Scan of
+      { steps : int
+      ; reverse : bool
+      ; carry : int
+      ; items : int
+      ; body : ('a, 'a body) program
+      }
+[@@deriving sexp_of, compare, hash]
+
+type 'a t = ('a, 'a body) program [@@deriving sexp_of, compare, hash]
 
 let without_regions_exn t : _ t =
   match t.regions with
@@ -113,12 +125,20 @@ let fold t ~direction ~init ~primitive ~region =
   loop start init equations regions
 ;;
 
-let map t ~f =
+let lift_captures t =
+  let parameters = t.parameters @ Map.keys t.consts in
+  { t with parameters; consts = Var.Map.empty }, Map.data t.consts
+;;
+
+let rec map t ~f =
+  let map_body = function
+    | Scan s -> Scan { s with body = map s.body ~f }
+  in
   { t with
     consts = Map.map t.consts ~f
   ; regions =
       List.map t.regions ~f:(fun r ->
-        { r with operands = List.map r.operands ~f:(Atom.map ~f) })
+        { r with body = map_body r.body; operands = List.map r.operands ~f:(Atom.map ~f) })
   ; equations = List.map t.equations ~f:(Eq.map ~f)
   ; return_vals = Nonempty_list.map t.return_vals ~f:(Atom.map ~f)
   }
@@ -275,10 +295,12 @@ let with_replay_blocks t groups =
     (* A common barrier needs every input in scope at the first equation. A gap can
        introduce new inputs, so a later run of the same group starts a fresh block. *)
     let _, _, replay_blocks =
-      List.fold
-        t.equations
+      fold
+        t
+        ~direction:`Forward
         ~init:(None, -1, Var.Map.empty)
-        ~f:(fun (previous, index, blocks) { var; op = _ } ->
+        ~region:(fun (_, index, blocks) _ -> None, index, blocks)
+        ~primitive:(fun (previous, index, blocks) { var; op = _ } ->
           match Map.find groups var with
           | None -> None, index, blocks
           | Some group ->

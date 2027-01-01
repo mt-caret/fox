@@ -22,13 +22,6 @@ let flatten_function
   , out_tree_def )
 ;;
 
-let eval ~f =
-  Fox_effect.handle ~f ~handle:(fun op ->
-    Op.map op ~f:Value.to_tensor_exn
-    |> Op.eval (module Tensor : Operators_intf.S with type t = Tensor.t)
-    |> Value.of_tensor)
-;;
-
 let jvp_with_mode
   ~mode
   (type in_ out)
@@ -114,18 +107,11 @@ let build_expr
     Staging.handle staging ~f:(fun () ->
       List.map parameters ~f:(Staging.value_of_var staging) |> f)
   in
-  let return_vals =
-    match Nonempty_list.of_list result with
-    | None -> invalid_arg "Fox: a staged result needs at least one tensor"
-    | Some values -> Nonempty_list.map values ~f:(Staging.intern_value staging)
-  in
-  Expr.create
+  Staging.finish
+    staging
     ~parameters
-    ~consts:(Staging.consts_map staging)
-    ~equations:(Staging.equations staging)
-    ~return_vals
+    ~outputs:result
     ~out_tree_def:(Set_once.get_exn out_tree_def)
-  |> fun expr -> Expr.with_replay_blocks expr (Staging.replay_blocks staging)
 ;;
 
 let build_expr' ~f ~in_dims =
@@ -151,7 +137,7 @@ let replayer ~blocks =
        | Some block -> replay ~block ~f)
 ;;
 
-let eval_expr_flat ?blocks (expr : Value.t Expr.t) (input : Value.t list) =
+let rec eval_expr_flat ?blocks (expr : Value.t Expr.t) (input : Value.t list) =
   let blocks = Option.value blocks ~default:expr.replay_blocks in
   let materialize = materializer ~blocks in
   let replay = replayer ~blocks in
@@ -171,14 +157,93 @@ let eval_expr_flat ?blocks (expr : Value.t Expr.t) (input : Value.t list) =
     |> Expr.Var.Map.of_alist_exn
     |> Map.merge_disjoint_exn expr.consts
   in
+  let region env { Expr.Region.after = _; operands; results; body } =
+    let operands = List.map operands ~f:(eval_atom ~env) in
+    let values =
+      match body with
+      | Expr.Scan { steps; reverse; carry; items; body } ->
+        Control_flow.call_scan
+          ~steps
+          ~reverse
+          ~carry
+          ~items
+          ~body:(eval_expr_flat body)
+          operands
+    in
+    List.fold2_exn
+      (Nonempty_list.to_list results)
+      values
+      ~init:env
+      ~f:(fun env var value -> Map.add_exn env ~key:var ~data:value)
+  in
   let env =
-    List.fold expr.equations ~init:env ~f:(fun env { var; op } ->
-      let result =
-        replay var ~f:(fun () -> Op.map op ~f:(eval_atom ~env) |> Op.eval (module Value))
-      in
-      Map.add_exn env ~key:var ~data:result)
+    Expr.fold
+      expr
+      ~direction:`Forward
+      ~init:env
+      ~region
+      ~primitive:(fun env { var; op } ->
+        let result =
+          replay var ~f:(fun () ->
+            Op.map op ~f:(eval_atom ~env) |> Op.eval (module Value))
+        in
+        Map.add_exn env ~key:var ~data:result)
   in
   Nonempty_list.map expr.return_vals ~f:(eval_atom ~env) |> Nonempty_list.to_list
+;;
+
+let eager_scan request =
+  let { Control_flow.Scan.steps; reverse; init; inputs; step = _ } = request in
+  let body = Staging.trace_scan request in
+  let carry_count = List.length init in
+  let output_shapes =
+    Nonempty_list.to_list body.return_vals
+    |> Fn.flip List.drop carry_count
+    |> List.map ~f:Expr.Atom.shape
+  in
+  let slice i x =
+    let dims = Value.dims x in
+    let dims = Iarray.sub dims ~pos:1 ~len:(Iarray.length dims - 1) in
+    Value.slice x ~dim:0 ~start:i ~stop:(i + 1) |> Value.reshape ~dims
+  in
+  let rec loop k carry outputs =
+    if k = steps
+    then ~carry, ~outputs
+    else (
+      let i = if reverse then steps - k - 1 else k in
+      let result = eval_expr_flat body (carry @ List.map inputs ~f:(slice i)) in
+      let #(next, items) = List.split_n result carry_count in
+      let outputs = List.map2_exn items outputs ~f:List.cons in
+      loop (k + 1) next outputs)
+  in
+  let ~carry, ~outputs = loop 0 init (List.map output_shapes ~f:(fun _ -> [])) in
+  let stack shape xs =
+    let xs = if reverse then xs else List.rev xs in
+    match Nonempty_list.of_list xs with
+    | None ->
+      Control_flow.Scan.prepend 0 shape |> Tensor.zeros_of_shape |> Value.of_tensor
+    | Some xs ->
+      let dims = (Control_flow.Scan.prepend 1 shape).dims in
+      Nonempty_list.map xs ~f:(Value.reshape ~dims) |> Value.concat ~dim:0
+  in
+  ~carry, ~outputs:(List.map2_exn output_shapes outputs ~f:stack)
+;;
+
+let eval_with ~f ~handle =
+  let rec run : type a. (unit -> a) -> a =
+    fun f ->
+    Control_flow.handle
+      ~scan:(fun request -> run (fun () -> eager_scan request))
+      ~f:(fun () -> Fox_effect.handle ~f ~handle)
+  in
+  run f
+;;
+
+let eval ~f =
+  eval_with ~f ~handle:(fun op ->
+    Op.map op ~f:Value.to_tensor_exn
+    |> Op.eval (module Tensor : Operators_intf.S with type t = Tensor.t)
+    |> Value.of_tensor)
 ;;
 
 let eval_expr
@@ -223,7 +288,8 @@ let linearize
     partially_apply_expr_flat inputs ~f:(fun inputs ->
       let #(primals, tangents) = List.split_n inputs primals_length in
       let ~value:out_primal, ~tangent:out_tangent =
-        jvp
+        jvp_with_mode
+          ~mode:`Linearize
           (module In)
           (module Out)
           ~f

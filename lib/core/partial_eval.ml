@@ -256,6 +256,25 @@ module Tracer = struct
   let equations t = List.rev t.equations
 end
 
+let current () = Effect.perform Tracer.Current
+
+let primal scope x =
+  match Tracer.lift scope x with
+  | Known value -> value
+  | Unknown _ -> invalid_arg "Fox: a region argument cannot depend on a tangent"
+;;
+
+let result scope value = Tracer.to_value scope (Known value)
+
+let with_primal_control ~f =
+  let t = current () in
+  let handle regions ~f =
+    Effect.Deep.try_with (fun () -> Tracer.handle t ~f) () regions
+  in
+  let regions = Control_flow.forwarding ~wrap:(result t) ~unwrap:(primal t) ~handle in
+  Effect.Deep.try_with f () regions
+;;
+
 let record_pullback = Tracer.record_pullback
 let remat = Tracer.remat
 let materializer = Checkpoint.materializer

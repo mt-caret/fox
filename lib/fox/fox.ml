@@ -382,6 +382,90 @@ let grad t =
     ~result:(fun _ dy -> dy)
 ;;
 
+module Control = struct
+  module Def = Value_tree.Def
+  module Flow = Fox_core.Private.Control_flow
+
+  let scan
+    (type a b c)
+    (step : ((carry:a * input:b) -> carry:a * output:c, _, _, _) Fn.descriptor)
+    ~init
+    inputs
+    =
+    let pair tree =
+      if Value_tree.num_children_exn tree <> 2
+      then invalid_arg "Fox.Control.scan: expected exactly two fields, fst and snd";
+      ~first:(Value_tree.get_exn tree "fst"), ~second:(Value_tree.get_exn tree "snd")
+    in
+    let ~first:initial, ~second:inputs =
+      Spec.tree_of_t (Fn.input step) (~carry:init, ~input:inputs) |> pair
+    in
+    let carry_def = Value_tree.to_def initial in
+    let steps =
+      match Value_tree.flatten inputs with
+      | [] -> invalid_arg "Fox.Control.scan: inputs need at least one tensor"
+      | x :: _ -> Flow.Scan.steps x
+    in
+    let item_def =
+      Def.map (Value_tree.to_def inputs) ~f:(fun shape ->
+        let dims = shape.dims in
+        if Iarray.is_empty dims || dims.:(0) <> steps
+        then invalid_arg "Fox.Control.scan: input lengths must agree";
+        { shape with dims = Iarray.sub dims ~pos:1 ~len:(Iarray.length dims - 1) })
+    in
+    let output_def = Set_once.create () in
+    let result = Fn.output step in
+    let step ~carry ~input =
+      let args =
+        Value_tree.pair
+          (Value_tree.unflatten carry ~def:carry_def)
+          (Value_tree.unflatten input ~def:item_def)
+      in
+      let ((~carry:_, ~output) as values) =
+        Fn.call step (Spec.t_of_tree (Fn.input step) args)
+      in
+      let ~first:next, ~second:stack = Spec.tree_of_t result values |> pair in
+      (* Hand-written specs can put the carry second even if both fields have the same
+         shapes. Round-trip fresh identities to distinguish it from an aliased output. *)
+      let probe =
+        Value_tree.map args ~f:(fun (Value.T { value; type_id; shape; id = _ }) ->
+          Value.create ~value ~type_id ~shape)
+      in
+      let ~carry, ~input:_ = Spec.t_of_tree (Fn.input step) probe in
+      let first x = Value_tree.get_exn x "fst" |> Value_tree.flatten in
+      if not
+           (List.equal
+              phys_equal
+              (first probe)
+              (first (Spec.tree_of_t result (~carry, ~output))))
+      then invalid_arg "Fox.Control.scan: both step specs must put the carry first";
+      if not ([%compare.equal: Def.t] carry_def (Value_tree.to_def next))
+      then invalid_arg "Fox.Control.scan: the carry must keep its tree, shapes and types";
+      Set_once.set_exn output_def ~here:[%here] (Value_tree.to_def stack);
+      ~carry:(Value_tree.flatten next), ~output:(Value_tree.flatten stack)
+    in
+    let ~carry, ~outputs =
+      Flow.scan
+        { steps
+        ; reverse = false
+        ; init = Value_tree.flatten initial
+        ; inputs = Value_tree.flatten inputs
+        ; step
+        }
+    in
+    let outputs_def =
+      Def.map (Set_once.get_exn output_def) ~f:(Flow.Scan.prepend steps)
+    in
+    let ~carry, ~output =
+      Value_tree.pair
+        (Value_tree.unflatten carry ~def:carry_def)
+        (Value_tree.unflatten outputs ~def:outputs_def)
+      |> Spec.t_of_tree result
+    in
+    ~carry, ~outputs:output
+  ;;
+end
+
 let cond
   (type a b c)
   ?client

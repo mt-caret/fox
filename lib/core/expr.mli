@@ -57,7 +57,19 @@ type ('a, 'body) program = private
   }
 [@@deriving sexp_of, compare, hash, fields ~getters]
 
-type 'a t = ('a, Nothing.t) program [@@deriving sexp_of, compare, hash]
+(* Child programs take their invariant captures as extra parameters after the arguments
+   consumed by the region. Every value in a cache key is now structural. *)
+type 'a body =
+  | Scan of
+      { steps : int
+      ; reverse : bool
+      ; carry : int
+      ; items : int
+      ; body : ('a, 'a body) program
+      }
+[@@deriving sexp_of, compare, hash]
+
+type 'a t = ('a, 'a body) program [@@deriving sexp_of, compare, hash]
 
 val create
   :  parameters:Var.t list
@@ -94,6 +106,9 @@ val with_replay_blocks : 'a t -> int Var.Map.t -> 'a t
 
 (** The variables that each block reads from outside. Blocks without any are omitted. *)
 val replay_inputs : 'a t -> Var.Set.t Int.Map.t
+
+(** Move captures to trailing parameters and return their arguments. *)
+val lift_captures : 'a t -> 'a t * 'a list
 
 val map : 'a t -> f:('a -> 'b) -> 'b t
 

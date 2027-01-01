@@ -78,7 +78,8 @@ module Private = struct
     | Some result -> result
   ;;
 
-  let handle_jvp
+  let handle_jvp_with
+    fallback
     ~f
     ~(handle : Value0.t Op.t -> Value0.t)
     ~(rule : Rule.t -> Value_tree.t -> Value_tree.t option)
@@ -95,10 +96,12 @@ module Private = struct
       | Op op -> Some (fun k -> run k handle op)
       | Rule (r, input) -> Some (fun k -> run k (rule r) input)
       | Custom_jvp (rule, value) -> Some (fun k -> run k (custom rule) value)
-      | _ -> None
+      | other -> fallback.effc other
     in
     Effect.Deep.try_with f () { effc }
   ;;
+
+  let handle_jvp ~f = handle_jvp_with { effc = (fun _ -> None) } ~f
 end
 
 let handle ~f ~handle =

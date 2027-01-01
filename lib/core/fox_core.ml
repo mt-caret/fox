@@ -16,6 +16,7 @@ include Handler
 
 (* Shared with the separately linked JIT and Torch backends. *)
 module Private = struct
+  module Control_flow = Control_flow
   module Derivatives = Derivatives
   module Splitmix64 = Splitmix64
 end

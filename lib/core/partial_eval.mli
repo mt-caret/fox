@@ -54,3 +54,7 @@ val remat : f:('a -> 'b) -> 'a -> 'b
 (** Resolve deferred residuals on demand. Create once per invocation of the linear
     function or its transpose so replays never escape their evaluation context. *)
 val materializer : unit -> Value.t -> Value.t
+
+(** A custom rule's primal can itself use regions. Lift only the known arguments through
+    the current partial evaluator, leaving the surrounding AD handlers active. *)
+val with_primal_control : f:(unit -> 'a) -> 'a

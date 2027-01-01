@@ -143,9 +143,30 @@ checks from all executed iterations into one scalar read. Pass
 indices still clamp to the nearest endpoint. Shape and type checks remain
 active.
 
-Use `scan` and `cond` as the outermost compilation step. You can compute a
-gradient inside a step or branch. Differentiating the compiled call and
-nesting it inside `jit` are unsupported.
+Use `Fox.scan` and `Fox.cond` as the outermost compilation step. You can
+compute a gradient inside a step or branch. Differentiating the compiled
+call and nesting it inside `jit` are unsupported.
+
+Inside a Fox function use `Fox.Control.scan`. It stages the step once and
+lowers to a loop inside the surrounding executable. The input and output
+can be trees of stacked tensors. Return `~output:()` to store no outputs.
+For example, use the same `prefix` step to differentiate a running total.
+
+```ocaml
+let%fox total (xs : (Value.t[@shape [n]])) : (Value.t[@shape []]) =
+  let ~carry, ~outputs:_ =
+    Fox.Control.scan prefix ~init:(Value.scalar_like xs 0.) xs
+  in
+  carry
+;;
+
+let push = Fox.jit (Fox.jvp total)
+```
+
+A step may capture tensors from the enclosing function. Fox passes these
+values to each iteration as loop invariants. Tangents follow floating-point
+leaves, including initially constant state that can acquire a tangent later.
+Boolean and integer leaves travel only in the primal.
 
 ## Examples
 
