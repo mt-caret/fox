@@ -103,6 +103,21 @@ val remat
   :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
   -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
 
+(** [custom_jvp fn ~tangent] preserves [fn]'s labels and shape contract. The [tangent]
+    descriptor receives [~input], [~primal] (the result of [fn]) and [~tangent] in that
+    order. Return a tangent with the same tree, shapes and floating-point types as
+    [~primal]. [vjp] and [grad] transpose this linear map.
+
+    Use sums, products with coefficients independent of [~tangent], linear shape
+    operations and selection on primal predicates. Fox conservatively rejects operations
+    without a known linear transpose on a tangent-dependent path. Use a literal zero or
+    its broadcast for a constant output's tangent. Pass all traced tensors explicitly.
+    Close over static configuration when constructing the descriptors. *)
+val custom_jvp
+  :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+  -> tangent:((input:'a * primal:'b * tangent:'a) -> 'b, _, _, _) Fn.descriptor
+  -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+
 (** Compile with the labels and currying of the declaration. By default each input tree,
     shape and element type is traced once. Contracts are checked during tracing.
 

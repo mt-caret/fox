@@ -37,9 +37,24 @@ module Private : sig
       evaluates the primal under its own handlers. *)
   val forward_jvp : Unary_rule.t -> Value0.t -> Value0.t option
 
+  module Rule : sig
+    type t =
+      { primal : Value_tree.t -> Value_tree.t
+      ; tangent :
+          input:Value_tree.t
+          -> primal:Value_tree.t
+          -> tangent:Value_tree.t
+          -> Value_tree.t
+      }
+  end
+
+  val forward_rule : Rule.t -> Value_tree.t -> Value_tree.t option
+  val apply_rule : Rule.t -> Value_tree.t -> Value_tree.t
+
   val handle_jvp
     :  f:(unit -> 'a)
     -> handle:(Value0.t Op.t -> Value0.t)
+    -> rule:(Rule.t -> Value_tree.t -> Value_tree.t option)
     -> custom:(Unary_rule.t -> Value0.t -> Value0.t option)
     -> 'a
 end

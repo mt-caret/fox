@@ -374,6 +374,38 @@ which is 3. A capture is fixed for the inner derivative. If the captured
 value is an input of an enclosing Fox function, differentiating that
 outer function can still propagate gradients through the capture.
 
+### Custom derivatives
+
+`Fox.custom_jvp` attaches a linear tangent rule to a descriptor. For example, the
+following straight-through estimator clamps negative inputs in the forward pass
+and propagates the entire incoming tangent through the clamp.
+
+```ocaml
+let%fox clamp (x : (Value.t[@shape [n]])) : (Value.t[@shape [n]]) =
+  Value.maximum x (Value.broadcast (Value.scalar_like x 0.) ~dims:(Value.dims x))
+;;
+
+let%fox straight_through
+  ~(input : (Value.t[@shape [n]]))
+  ~(primal : (Value.t[@shape [n]]))
+  ~(tangent : (Value.t[@shape [n]]))
+  : (Value.t[@shape [n]])
+  =
+  let _ = input, primal in
+  tangent
+;;
+
+let clamp_st = Fox.custom_jvp clamp ~tangent:straight_through
+```
+
+The rule receives the packed inputs, the result of the primal, and the input
+tangents. It must return the output's tree, shapes and floating-point types.
+`Fox.grad` and `Fox.vjp` transpose this map. Coefficients and selection
+predicates may depend on primal values. Fox checks linearity conservatively,
+rejecting products of two tangents and comparisons on tangents. Pass traced
+tensors explicitly to the descriptor. Static configuration can stay in a
+closure. The usual `Fox.jit` purity and retracing rules apply.
+
 ### Replica collectives
 
 [Data-parallel training](lib/jit/parallel.md) uses `Fox.pmap ~client step`

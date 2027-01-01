@@ -125,6 +125,31 @@ let division_tangent ~a ~b ~quotient da db =
   Value.O.((da - (numerator * (db / denominator))) / b)
 ;;
 
+let rule t ({ primal; tangent } : Fox_effect.Private.Rule.t) inputs =
+  let duals = List.map (Value_tree.flatten inputs) ~f:(lift_value t ~operand:true) in
+  let tree f = Value_tree.unflatten (List.map duals ~f) ~def:(Value_tree.to_def inputs) in
+  let input = tree Dual_number.primal in
+  let tangents =
+    tree (fun x ->
+      match Dual_number.tangent x with
+      | None -> invalid_arg "Fox.custom_jvp: only float inputs have tangents"
+      | Some dx -> dx)
+  in
+  let primal = primal input in
+  let tangent = tangent ~input ~primal ~tangent:tangents in
+  let def = Value_tree.to_def primal in
+  if not ([%compare.equal: Value_tree.Def.t] def (Value_tree.to_def tangent))
+  then invalid_arg "Fox.custom_jvp: tangent must match the output tree, shapes and types";
+  let outputs =
+    List.map2_exn
+      (Value_tree.flatten primal)
+      (Value_tree.flatten tangent)
+      ~f:(fun primal tangent ->
+        dual_number t ~primal ~tangent:(Some tangent) |> Dual_number.to_value)
+  in
+  Some (Value_tree.unflatten outputs ~def)
+;;
+
 let handle t ~f =
   let custom ({ primal; tangent } : Fox_effect.Private.Unary_rule.t) x =
     let x = lift_value t ~operand:true x in
@@ -132,7 +157,7 @@ let handle t ~f =
     let tangent = Option.map x.tangent ~f:(tangent ~input:x.primal ~primal) in
     Some (dual_number t ~primal ~tangent |> Dual_number.to_value)
   in
-  Fox_effect.Private.handle_jvp ~f ~custom ~handle:(fun op ->
+  Fox_effect.Private.handle_jvp ~f ~rule:(rule t) ~custom ~handle:(fun op ->
     let op = Op.map op ~f:(lift_value t ~operand:true) in
     (* Evaluate the primal first. If the caller catches an error, [linearize] must not
        record a tangent equation that replays the failed operation. *)

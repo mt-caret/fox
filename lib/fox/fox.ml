@@ -154,6 +154,30 @@ let remat (type a b) (Fn.Fn fn : (a -> b, _, _, _) Fn.descriptor) =
   Fn.Fn { fn with body = (fun ~check_shape -> Fox_core.remat ~f:(fn.body ~check_shape)) }
 ;;
 
+let custom_jvp
+  (type a b)
+  (Fn.Fn fn : (a -> b, _, _, _) Fn.descriptor)
+  ~(tangent : ((input:a * primal:b * tangent:a) -> b, _, _, _) Fn.descriptor)
+  =
+  let body ~check_shape input =
+    let primal x =
+      fn.body ~check_shape (Spec.t_of_tree fn.input x) |> Spec.tree_of_t fn.output
+    in
+    let tangent ~input ~primal ~tangent:dx =
+      Fn.call
+        tangent
+        ( ~input:(Spec.t_of_tree fn.input input)
+        , ~primal:(Spec.t_of_tree fn.output primal)
+        , ~tangent:(Spec.t_of_tree fn.input dx) )
+      |> Spec.tree_of_t fn.output
+    in
+    Spec.tree_of_t fn.input input
+    |> Fox_core.Private.Derivatives.custom_jvp ~primal ~tangent
+    |> Spec.t_of_tree fn.output
+  in
+  Fn.Fn { fn with body }
+;;
+
 let jit_uncurried
   (type a b)
   ?client

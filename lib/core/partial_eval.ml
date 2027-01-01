@@ -172,6 +172,22 @@ module Tracer = struct
         to_value t (Known result))
   ;;
 
+  let rule t rule inputs =
+    (* A nested JVP owns the outer duals. If there is no enclosing transformation,
+       returning [None] runs the primal here and records its individual checkpoint
+       recipes. Across an outer JVP retain the resulting primals, since an arbitrary
+       user-defined rule may contain collectives. *)
+    With_return.with_return (fun r ->
+      let input =
+        Value_tree.map inputs ~f:(fun x ->
+          match lift t x with
+          | Unknown _ -> r.return None
+          | Known value -> value)
+      in
+      Option.map (Fox_effect.Private.forward_rule rule input) ~f:(fun outputs ->
+        Value_tree.map outputs ~f:(fun x -> to_value t (Known x))))
+  ;;
+
   let handle (t : t) ~f =
     let effc : type a. a Effect.t -> ((a, _) Effect.Deep.continuation -> _) option
       = function
@@ -179,7 +195,7 @@ module Tracer = struct
       | _ -> None
     in
     let f () = Effect.Deep.try_with f () { effc } in
-    Fox_effect.Private.handle_jvp ~f ~custom:(custom t) ~handle:(fun op ->
+    Fox_effect.Private.handle_jvp ~f ~rule:(rule t) ~custom:(custom t) ~handle:(fun op ->
       let op = Op.map op ~f:(lift t) in
       let result : Partial_value.t =
         match known_operands op with
