@@ -38,3 +38,10 @@
 
 (cram
  (deps train.exe))
+
+(cram
+ (applies_to :whole_subtree)
+ ; The trainer loads the adapter at runtime. Changing its path can change
+ ; rounding even if the executable and the commands in the test are unchanged.
+ (deps
+  (env_var OPENXLA_LIBRARY)))
