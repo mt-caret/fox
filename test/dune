@@ -51,6 +51,7 @@
   fox
   fox_core
   fox_jit
+  fox_nn
   fox_torch
   openxla
   ox

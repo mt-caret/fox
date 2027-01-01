@@ -267,3 +267,5 @@ let%fox gelu_tanh (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =
 ;;
 
 let%fox silu (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) = Value.silu x
+
+module Block_fp8 = Block_fp8

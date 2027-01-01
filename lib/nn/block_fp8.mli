@@ -1,0 +1,43 @@
+(** Local block calibration for E4M3FN projections. This is a numerical reference. Values
+    and scales travel as Float32, including on accelerators. *)
+
+open! Core
+open! Fox_core
+
+type format =
+  | Blockwise
+  | Mxfp8
+[@@deriving sexp_of]
+
+type operand =
+  | Activation
+  | Weight
+[@@deriving sexp_of]
+
+(** The last axis is the contracting axis. [Blockwise] uses 1 × 128 activation tiles and
+    128 × 128 weight tiles. [Mxfp8] uses 1 × 32 groups for both operands. Return [values]
+    with the original dimensions and [scales] with one multiplier per tile, rounding the
+    grid dimensions up to include partial tiles.
+
+    Inputs can be Float32 or Bfloat16. Use the largest finite magnitude in each tile,
+    divided by 448. Round this ratio up to a power of two for [Mxfp8] so the scale is
+    exactly representable in E8M0. Floor nonzero scales at 2^-126 for portable Float32
+    arithmetic. Tiles with no finite nonzero input use a unit scale.
+
+    Round [x / scale] to nearest E4M3FN, ties to even. Preserve NaNs and saturate
+    infinities at ±448. A nonfinite input never changes a neighbour's scale. *)
+val%fox quantize
+  :  format:(format[@static])
+  -> operand:(operand[@static])
+  -> (Value.t[@shape [ rows; columns ]])
+  -> values:(Value.t[@shape [ rows; columns ]])
+     * scales:(Value.t[@fox.spec grid_spec ~format ~operand])
+
+(** Multiply Float32 values by their corresponding Float32 scales. The operand and
+    orientation must match [quantize]. *)
+val%fox dequantize
+  :  format:(format[@static])
+  -> operand:(operand[@static])
+  -> values:(Value.t[@shape [ rows; columns ]])
+  -> scales:(Value.t[@fox.spec grid_spec ~format ~operand])
+  -> (Value.t[@shape [ rows; columns ]])

@@ -900,3 +900,31 @@ let%expect_test "gather and scatter preserve empty row shapes on all three backe
   show ~f:Fox.Parallel.psum_scatter (Tensor.reshape x ~dims:[: 1; 0 :]);
   [%expect {| (Tensor ((dims (0))) (dims (0)) (type_ Float32)) |}]
 ;;
+
+let%expect_test "block-scale outlier isolation agrees on eager, Torch and XLA" =
+  let module B = Fox_nn.Block_fp8 in
+  let input =
+    Tensor.init Float32 ~dims:[: 2; 129 :] ~f:(fun i ->
+      match i.:(0), i.:(1) with
+      | 0, 0 -> 448000.s
+      | _, 128 -> 0.s
+      | _ -> 1.s)
+  in
+  let run format =
+    let f = B.quantize ~format ~operand:Weight in
+    show input ~f:(fun x ->
+      let ~values:_, ~scales = (f [@fox]) x in
+      scales)
+  in
+  run Blockwise;
+  [%expect {| (Tensor ((1000 1)) (dims (1 2)) (type_ Float32)) |}];
+  run Mxfp8;
+  [%expect
+    {|
+    (Tensor
+      ((1024       0.00390625 0.00390625 0.00390625 1)
+       (0.00390625 0.00390625 0.00390625 0.00390625 1))
+      (dims (2 5))
+      (type_ Float32))
+    |}]
+;;

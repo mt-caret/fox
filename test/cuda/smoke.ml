@@ -289,6 +289,7 @@ let () =
   Layer_norm.run client;
   Online_loss.run client;
   check_e4m3fn client;
+  Blockwise.run client;
   check_collectives client;
   check_highest client;
   check_bfloat16 client;

@@ -133,3 +133,6 @@ val%fox gelu
     especially for large negative inputs. *)
 val%fox gelu_tanh : (Value.t[@shape dims]) -> (Value.t[@shape dims])
 val%fox silu : (Value.t[@shape dims]) -> (Value.t[@shape dims])
+
+(** E4M3FN calibration by contracting block. *)
+module Block_fp8 = Block_fp8
