@@ -84,9 +84,11 @@ with `Op.all_reduce_sum`, concatenate with `Op.all_gather`, distribute a sum
 in slices with `Op.reduce_scatter_sum` and send values to selected peers with
 `Op.collective_permute`.
 
-For one OCaml process per GPU, [launch the workers](docs/distributed.md)
-with `openxla-run --devices 0,1 -- ./train.exe` and create the client with
-`Client.distributed_gpus_from_env ~devices:[: 0 :] ()`.
+[Launch workers](docs/distributed.md) with
+`openxla-run --devices 0,1 -- ./train.exe` for one OCaml process per GPU.
+Use `--devices 0,1,2,3 --devices-per-process 2` for two processes with two
+GPUs each. In either case, `Client.distributed_gpus_from_env ()` uses every
+GPU assigned to its worker.
 
 For matrix products, ``Op.matmul ~precision:`Highest x w`` requests XLA's
 highest operand precision. The default lets the backend choose and may

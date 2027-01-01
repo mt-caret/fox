@@ -134,15 +134,17 @@ module Client : sig @@ portable
 
   (** As [distributed_gpus], reading [OPENXLA_COORDINATOR_ADDRESS], [OPENXLA_PROCESS_ID]
       and [OPENXLA_NUM_PROCESSES] from the environment.
-      [openxla-run --devices 0,1 -- program] runs two processes. It sets
-      [CUDA_VISIBLE_DEVICES] to one GPU per worker, so use [~devices:[: 0 :]] in both
-      processes. With a custom launcher, [devices] can select several GPUs. *)
+      [openxla-run --devices 0,1,2,3 --devices-per-process 2 -- program] runs two workers.
+      It sets [CUDA_VISIBLE_DEVICES] and [OPENXLA_LOCAL_DEVICE_COUNT] for each worker.
+      Omit [devices] to use all assigned GPUs. An explicit selection must use the whole
+      group. With a custom launcher that omits the count, [devices] defaults to device
+      zero. *)
   val distributed_gpus_from_env
     :  ?plugin:string
     -> ?memory_fraction:float
     -> ?preallocate:bool
     -> ?timeout_seconds:int
-    -> devices:int iarray @ local
+    -> ?devices:int iarray @ local
     -> unit
     -> t
 

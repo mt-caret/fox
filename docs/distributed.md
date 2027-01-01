@@ -13,15 +13,28 @@ Use the installed launcher to run a program on two visible GPUs.
 tools/with-cuda "$cuda_work" openxla-run --devices 0,1 -- ./train.exe
 ```
 
-The launcher starts one process per selected device. Ordinals refer to
+By default, the launcher starts one process per selected device. Ordinals refer to
 the current `CUDA_VISIBLE_DEVICES`. For example, with
 `CUDA_VISIBLE_DEVICES=7,3`, `--devices 1,0` assigns GPU 3 to the first
 worker and GPU 7 to the second. The selected device IDs must be distinct.
 The launcher trims whitespace and normalizes decimal IDs. It passes GPU
 and MIG identifiers through to CUDA. Avoid mixing ordinals, UUIDs and
 abbreviations that could refer to the same physical device.
-Each worker sees a single GPU as device zero. Process zero hosts XLA's
-coordinator on a loopback port selected at startup. Use `--port 12345`
+To run two processes with two GPUs each, group the devices in pairs.
+
+```sh
+tools/with-cuda "$cuda_work" openxla-run --devices 0,1,2,3 \
+  --devices-per-process 2 --timeout-seconds 120 -- ./train.exe
+```
+
+In this example, process zero sees GPUs 0 and 1. Process one sees GPUs 2 and 3
+as local devices 0 and 1. Every group must have the same size. The launcher
+sets `CUDA_VISIBLE_DEVICES` and `OPENXLA_LOCAL_DEVICE_COUNT` on each worker.
+Omit `~devices` when creating the client to use the whole group. An explicit
+list must include each assigned device.
+
+Process zero hosts XLA's coordinator on a loopback port selected at startup.
+Use `--port 12345`
 to choose a specific port. The launcher checks that the port is free
 before starting any worker. It releases the port before process zero
 binds it, so simultaneous launches can still race. Give concurrent jobs
@@ -31,7 +44,7 @@ distinct ports, including jobs started with other launchers.
 open Openxla
 
 let run train =
-  let client = Client.distributed_gpus_from_env ~devices:[: 0 :] () in
+  let client = Client.distributed_gpus_from_env () in
   let rank = Client.process_index client in
   let result = train client ~rank in
   Client.shutdown client;
