@@ -103,3 +103,66 @@ let partition t ~replica x =
   in
   Tensor.pad part ~padding
 ;;
+
+module Tree = struct
+  type layout = t
+
+  type t =
+    | Leaf of layout
+    | Node of t String.Map.t
+
+  let leaf layout = Leaf layout
+  let node fields = Node (String.Map.of_alist_exn fields)
+  let pair ~fst ~snd = node [ "fst", fst; "snd", snd ]
+
+  let rec definition t ~shape =
+    match t with
+    | Leaf layout -> Value_tree.Def.leaf_of_shape (shape layout)
+    | Node fields ->
+      Value_tree.Def.node (Map.map fields ~f:(fun child -> definition child ~shape))
+  ;;
+
+  let global_def t = definition t ~shape:global
+  let local_def t = definition t ~shape:local_shape
+
+  let leaves t =
+    let rec prepend t ~reversed acc =
+      match t with
+      | Leaf layout -> (~path:(List.rev reversed), ~layout) :: acc
+      | Node fields ->
+        Map.fold_right fields ~init:acc ~f:(fun ~key ~data acc ->
+          prepend data ~reversed:(key :: reversed) acc)
+    in
+    prepend t ~reversed:[] []
+  ;;
+
+  let check_mesh t ~mesh =
+    List.iter (leaves t) ~f:(fun (~path, ~layout) ->
+      if not (Mesh.equal layout.mesh mesh)
+      then
+        raise_s
+          [%message "Sharding: leaf belongs to a different mesh" (path : string list)])
+  ;;
+
+  let check_def ~expected ~actual =
+    if Value_tree.Def.compare expected actual <> 0
+    then
+      raise_s
+        [%message
+          "Sharding: unexpected tensor tree"
+            (expected : Value_tree.Def.t)
+            (actual : Value_tree.Def.t)]
+  ;;
+
+  let check_local t actual = check_def ~expected:(local_def t) ~actual
+
+  let partition t ~replica values =
+    check_def ~expected:(global_def t) ~actual:(Value_tree.to_def values);
+    List.map2_exn
+      (leaves t)
+      (Value_tree.flatten values)
+      ~f:(fun (~path:_, ~layout) value ->
+        Value.to_tensor_exn value |> partition layout ~replica |> Value.of_tensor)
+    |> Value_tree.unflatten ~def:(local_def t)
+  ;;
+end

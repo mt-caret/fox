@@ -179,6 +179,30 @@ val pmap
   -> 'a iarray
   -> 'b iarray
 
+(** Run a local function on explicitly sharded inputs. [mesh] covers the whole client.
+    [input] and [output] describe each leaf's global shape and per-axis placement. The
+    [let%fox] contracts refer to local tensors, including any padding.
+
+    As with [pmap], pass one input per local device in client order. Fox checks the mesh,
+    tree structure, data types and local shapes before launching. The caller supplies the
+    local slices, writes all communication with [Parallel] and [Parallel.Group], and
+    ensures replicas of the same logical slice agree. No automatic data movement or
+    comparison of replicas is implied by the layout. *)
+val shard_map
+  :  client:Openxla.Client.t
+  -> mesh:Mesh.t
+  -> input:Sharding.Tree.t
+  -> output:Sharding.Tree.t
+  -> ?print_hlo:bool
+  -> ?check_indices:bool
+  -> ?dispatch:[ `Blocking | `Async ]
+  -> ?result:[ `Host | `Device ]
+  -> ?donate:('a -> Value.t list)
+  -> ?transfers:Fox_jit.Transfers.t
+  -> ('a -> 'b, _, _, _) Fn.descriptor
+  -> 'a iarray
+  -> 'b iarray
+
 (** The original arguments followed by [~tangents] with the input structure. Returns
     [(~value, ~tangent)], both with the output structure. The singular result label names
     the entire tangent tree and leaves the input [tangents] binding in scope. *)

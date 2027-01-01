@@ -139,11 +139,15 @@ val jit
     With one process, if the bounds can be proven on all replicas from input snapshots or
     uploads, Fox caches an executable without that check. The fallback executable waits
     for a device check even in async mode. Multi-process calls keep the collective check
-    for all runtime indices. *)
+    for all runtime indices.
+
+    [sharding] checks the mesh and local input, output and collective layouts before
+    compilation. See [Fox.shard_map] for the higher-level interface. *)
 val pmap
   :  (module Treeable.S with type t = 'a)
   -> (module Treeable.S with type t = 'b)
   -> client:Openxla.Client.t
+  -> ?sharding:(mesh:Mesh.t * input:Sharding.Tree.t * output:Sharding.Tree.t)
   -> ?print_hlo:bool
   -> ?check_indices:bool
   -> ?dispatch:[ `Blocking | `Async ]

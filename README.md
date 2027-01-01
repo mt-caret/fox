@@ -404,6 +404,8 @@ A shard's global shape and placement are separate from its local tensor
 shape. Uneven splits require explicit padding. Use `Fox.Parallel.Group`
 to [reduce or exchange](lib/jit/parallel.md#collectives-along-one-mesh-axis)
 values along one mesh axis while holding the other coordinates fixed.
+[`Fox.shard_map`](lib/jit/parallel.md#running-a-sharded-function) checks
+the mesh and the layout of every input and output leaf before launch.
 
 ### Activation checkpointing
 

@@ -43,7 +43,7 @@ type t =
   { devices : int iarray
   ; axes : Axis.t iarray
   }
-[@@deriving fields ~getters]
+[@@deriving fields ~getters, equal]
 
 let replicas t = Iarray.length t.devices
 

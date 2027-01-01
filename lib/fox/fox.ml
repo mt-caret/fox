@@ -184,9 +184,10 @@ let jit_uncurried
   |> Staged.unstage
 ;;
 
-let pmap
+let map_replicas
   (type a b)
   ~client
+  ~sharding
   ?print_hlo
   ?check_indices
   ?dispatch
@@ -199,6 +200,7 @@ let pmap
     (Spec.treeable fn.input)
     (Spec.treeable fn.output)
     ~client
+    ?sharding
     ?print_hlo
     ?check_indices
     ?dispatch
@@ -208,6 +210,12 @@ let pmap
     ~f:(Fn.call t)
     ()
   |> Staged.unstage
+;;
+
+let pmap ~client = map_replicas ~client ~sharding:None
+
+let shard_map ~client ~mesh ~input ~output =
+  map_replicas ~client ~sharding:(Some (~mesh, ~input, ~output))
 ;;
 
 let jit

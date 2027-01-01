@@ -3,7 +3,7 @@ open! Ox_kernel
 
 (** A rectangular array of global replica IDs. This layout is independent of the order in
     which a client accepts its local inputs. *)
-type t
+type t [@@deriving equal]
 
 module Axis : sig
   (** A named dimension of a particular mesh. Its identity includes the ordered partition,

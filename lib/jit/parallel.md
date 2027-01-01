@@ -172,6 +172,46 @@ block from every member and stacks the blocks side by side in sender
 rank order. For a group of two, `[4; 3]` becomes `[2; 6]`. Swapping the
 split and concatenation axes gives the inverse and the transpose.
 
+## Running a sharded function
+
+`Fox.shard_map` has the same local calling convention and donation rules
+as `Fox.pmap`. Give it the mesh and a `Sharding.Tree` for each side of
+the call to check local shapes, element types and group order before
+launch. For `average_and_collect` above, a gradient of length 4 is
+sharded along `model` and the gathered result is replicated.
+
+```ocaml
+let leaf ~dims ~axes =
+  Fox.Sharding.create mesh ~global:{ Shape.dims; type_ = T Float } ~axes
+  |> Fox.Sharding.Tree.leaf
+;;
+
+let input = leaf ~dims:[: 4 :] ~axes:[: Some "model" :]
+let output = leaf ~dims:[: 2; 2 :] ~axes:[: None; None :]
+
+let run =
+  Fox.shard_map ~client:mesh_client ~mesh ~input ~output ~result:`Host average_and_collect
+;;
+
+let rows =
+  run
+    [: vector [ 2.; 4. ]; vector [ 6.; 8. ]
+     ; vector [ 4.; 8. ]; vector [ 12.; 16. ]
+    :]
+;;
+```
+
+The function averages partial gradients from different data batches
+and returns `[[3; 6]; [9; 12]]` everywhere. Fox checks each local tensor
+but cannot tell whether it came from the right slice or check that copies
+agree without further communication. For replicated inputs, supply
+identical values along the unused mesh axes.
+
+Use `Sharding.Tree.pair ~fst ~snd` for two packed arguments and
+`Sharding.Tree.node` for records. The [two-axis training test](../../test/pmap/test_pmap.ml)
+uses `Sharding.Tree.partition` to slice a global pair of host tensors, then
+applies one update and donates only the weight shards.
+
 ## Placement and ownership
 
 Each call uses one executable for all replicas. The input trees, element

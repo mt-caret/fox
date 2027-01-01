@@ -38,3 +38,30 @@ val is_primary : t -> replica:int -> bool
 (** Slice a global host tensor and zero-pad to [local_shape]. The result may share the
     original storage. [replica] is a global replica ID. *)
 val partition : t -> replica:int -> Tensor.t -> Tensor.t
+
+(** A tree with one layout per tensor in a packed Fox input, output or model state. Node
+    names and the order of leaves agree with [Value_tree]. *)
+module Tree : sig
+  type layout = t
+  type t
+
+  val leaf : layout -> t
+  val node : (string * t) list -> t
+
+  (** Pair nodes are used for packed arguments and tuple fields, including labelled ones.
+      Larger tuples nest to the right. *)
+  val pair : fst:t -> snd:t -> t
+
+  (** Paths start at the root. Siblings are visited in name order. *)
+  val leaves : t -> (path:string list * layout:layout) list
+
+  val global_def : t -> Value_tree.Def.t
+  val local_def : t -> Value_tree.Def.t
+  val check_mesh : t -> mesh:Mesh.t -> unit
+  val check_local : t -> Value_tree.Def.t -> unit
+
+  (** Partition every host leaf according to its layout. Supply a global replica ID, for
+      example from [Fox_jit.device_put_sharded]. Accessing device values here downloads
+      them. A worker can instead build each local tensor directly using [slice]. *)
+  val partition : t -> replica:int -> Value_tree.t -> Value_tree.t
+end

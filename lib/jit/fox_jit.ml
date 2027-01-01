@@ -1203,6 +1203,7 @@ let pmap
   (module In : Treeable_intf.S with type t = in_)
   (module Out : Treeable_intf.S with type t = out)
   ~client
+  ?sharding
   ?print_hlo
   ?(check_indices = true)
   ?(dispatch = `Blocking)
@@ -1215,12 +1216,36 @@ let pmap
   =
   let local_devices = Openxla.Client.local_device_count client in
   let replicas = Openxla.Client.device_count client in
+  Option.iter sharding ~f:(fun (~mesh, ~input, ~output) ->
+    let expected = Mesh.replicas mesh in
+    if expected <> replicas
+    then
+      raise_s
+        [%message
+          "Fox.shard_map: mesh and client differ" (expected : int) (replicas : int)];
+    Sharding.Tree.check_mesh input ~mesh;
+    Sharding.Tree.check_mesh output ~mesh);
   let specialize in_tree_def =
+    Option.iter sharding ~f:(fun (~mesh:_, ~input, ~output:_) ->
+      Sharding.Tree.check_local input in_tree_def);
     let expr, bounds =
       Fox_effect.Private.with_axis_size ~replicas ~f:(fun () ->
         build_expr (module In) (module Out) ~f ~in_tree_def)
       |> prepare_checked ~replicas ~check_indices
     in
+    (* Validate the compiled layout once per trace, before any transfers or donation.
+       Matching shard dimensions alone cannot detect a differently ordered group. *)
+    Option.iter sharding ~f:(fun (~mesh, ~input:_, ~output) ->
+      Sharding.Tree.check_local output expr.out_tree_def;
+      List.iter expr.equations ~f:(fun { var = _; op } ->
+        match op with
+        | Group_index axis | Grouped { axis; value = _; operation = _ } ->
+          let name = Mesh.Axis.name axis in
+          if not (Mesh.Axis.equal axis (Mesh.axis mesh ~name))
+          then
+            raise_s
+              [%message "Fox.shard_map: collective uses another mesh" (name : string)]
+        | _ -> ()));
     (* A device capture names just one buffer. Keep placement explicit and only replicate
        host captures, once per typed trace. *)
     if Map.exists expr.consts ~f:is_device

@@ -997,3 +997,125 @@ let%expect_test "different group orders with the same name have distinct staged 
      (reversed (Tensor (7 3) (dims (2)) (type_ Float))))
     |}]
 ;;
+
+module Layout = Sharding.Tree
+
+let%expect_test "one sharded update on a permuted 2 by 2 mesh" =
+  let client = Openxla.Client.cpus ~count:4 in
+  let mesh = Mesh.create ~axes:[: "data", 2; "model", 2 :] ~devices:[: 2; 3; 0; 1 :] in
+  let data = Mesh.axis mesh ~name:"data"
+  and model = Mesh.axis mesh ~name:"model" in
+  let%fox step ~(weight : (Value.t[@shape [ n ]])) ~(target : (Value.t[@shape [ 1; n ]]))
+    : weight:(Value.t[@shape [ n ]]) * loss:(Value.t[@shape []])
+    =
+    let%fox loss (weight : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+      let error = Value.sub weight (Value.reshape target ~dims:(Value.dims weight)) in
+      Value.sum (Value.mul error error)
+    in
+    let ~value, ~gradient = (Fox.grad_and_value loss [@fox]) weight in
+    let gradient = Group.pmean ~axis:data gradient in
+    let half = Value.broadcast (Value.of_float 0.5) ~dims:(Value.dims weight) in
+    ( ~weight:(Value.sub weight (Value.mul half gradient))
+    , ~loss:(Group.psum ~axis:model value |> Group.pmean ~axis:data) )
+  in
+  let global =
+    ( ~weight:(vector [ 0.; 0. ])
+    , ~target:(Value.of_tensor
+                 (Tensor.of_list Float [ 2.; 4.; 6.; 8. ]
+                  |> Tensor.reshape ~dims:[: 2; 2 :])) )
+  in
+  let tensor ~dims ~axes =
+    Sharding.create mesh ~global:{ Shape.dims; type_ = T Float } ~axes |> Layout.leaf
+  in
+  let weight = tensor ~dims:[: 2 :] ~axes:[: Some "model" :] in
+  let target = tensor ~dims:[: 2; 2 :] ~axes:[: Some "data"; Some "model" :] in
+  let input = Layout.pair ~fst:weight ~snd:target
+  and output = Layout.pair ~fst:weight ~snd:(tensor ~dims:[::] ~axes:[::]) in
+  let spec = Fox.Fn.input step in
+  let inputs =
+    Fox_jit.device_put_sharded (Fox.Spec.treeable spec) ~client (fun ~replica ->
+      Fox.Spec.tree_of_t spec global
+      |> Layout.partition input ~replica
+      |> Fox.Spec.t_of_tree spec)
+  in
+  Iarray.iter inputs ~f:(fun (~weight, ~target) ->
+    print_s [%message (weight : Value.t) (target : Value.t)]);
+  [%expect
+    {|
+    ((weight (Tensor (0) (dims (1)) (type_ Float)))
+     (target (Tensor ((6)) (dims (1 1)) (type_ Float))))
+    ((weight (Tensor (0) (dims (1)) (type_ Float)))
+     (target (Tensor ((8)) (dims (1 1)) (type_ Float))))
+    ((weight (Tensor (0) (dims (1)) (type_ Float)))
+     (target (Tensor ((2)) (dims (1 1)) (type_ Float))))
+    ((weight (Tensor (0) (dims (1)) (type_ Float)))
+     (target (Tensor ((4)) (dims (1 1)) (type_ Float))))
+    |}];
+  let run =
+    Fox.shard_map
+      ~client
+      ~mesh
+      ~input
+      ~output
+      ~result:`Host
+      ~donate:(fun (~weight, ~target:_) -> [ weight ])
+      step
+  in
+  let result = run inputs in
+  Iarray.iter inputs ~f:(fun (~weight:_, ~target) -> Fox_jit.release target);
+  Iarray.iter result ~f:(fun (~weight, ~loss) ->
+    print_s [%message (weight : Value.t) (loss : Value.t)]);
+  [%expect
+    {|
+    ((weight (Tensor (4) (dims (1)) (type_ Float))) (loss (Tensor 60 Float)))
+    ((weight (Tensor (6) (dims (1)) (type_ Float))) (loss (Tensor 60 Float)))
+    ((weight (Tensor (4) (dims (1)) (type_ Float))) (loss (Tensor 60 Float)))
+    ((weight (Tensor (6) (dims (1)) (type_ Float))) (loss (Tensor 60 Float)))
+    |}];
+  let ~weight, ~target:_ = inputs.:(0) in
+  require_does_raise (fun () -> Fox_jit.block_until_ready weight);
+  [%expect {| (Invalid_argument "Fox: device value has been donated") |}]
+;;
+
+let%expect_test "validate the output layout before donation" =
+  let mesh = Mesh.create ~axes:[: "data", 2 :] ~devices:[: 0; 1 :] in
+  let layout mesh ~split =
+    Sharding.create
+      mesh
+      ~global:{ Shape.dims = [: 2 :]; type_ = T Float }
+      ~axes:[: split :]
+    |> Layout.leaf
+  in
+  let%fox double (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    Value.add x x
+  in
+  let input = layout mesh ~split:(Some "data") in
+  let inputs = Fox_jit.device_put_replicated (module Value) ~client (vector [ 5. ]) in
+  let run ~output =
+    Fox.shard_map ~client ~mesh ~input ~output ~donate:(fun x -> [ x ]) double inputs
+  in
+  require_does_raise (fun () -> run ~output:(layout mesh ~split:None));
+  [%expect
+    {|
+    ("Sharding: unexpected tensor tree"
+      (expected (Leaf ((dims (2)) (type_ Float))))
+      (actual (Leaf ((dims (1)) (type_ Float)))))
+    |}];
+  let other = Mesh.create ~axes:[: "data", 2 :] ~devices:[: 1; 0 :] in
+  require_does_raise (fun () -> run ~output:(layout other ~split:(Some "data")));
+  [%expect {| ("Sharding: leaf belongs to a different mesh" (path ())) |}];
+  let%fox ordered (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    Group.psum ~axis:(Mesh.axis other ~name:"data") x
+  in
+  require_does_raise (fun () ->
+    Fox.shard_map ~client ~mesh ~input ~output:input ordered inputs);
+  [%expect {| ("Fox.shard_map: collective uses another mesh" (name data)) |}];
+  let result = run ~output:input in
+  show result;
+  Iarray.iter result ~f:Fox_jit.release;
+  [%expect
+    {|
+    ((Tensor (10) (dims (1)) (type_ Float))
+     (Tensor (10) (dims (1)) (type_ Float)))
+    |}]
+;;
