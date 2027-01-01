@@ -79,14 +79,14 @@ let%expect_test "the launcher remaps visible GPUs and propagates worker failures
   launch ~visible:"7,7" {|--devices 0,1 -- true|};
   [%expect
     {|
-    openxla-run: Workers must use distinct GPUs
+    openxla-run: Duplicate devices in CUDA_VISIBLE_DEVICES
     openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
     (status 2)
     |}];
   launch ~visible:"0, 00 " {|--devices 0,1 -- true|};
   [%expect
     {|
-    openxla-run: Workers must use distinct GPUs
+    openxla-run: Duplicate devices in CUDA_VISIBLE_DEVICES
     openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
     (status 2)
     |}];
@@ -114,6 +114,52 @@ let%expect_test "the launcher remaps visible GPUs and propagates worker failures
     |}];
   launch {|--devices 0 -- sh -c 'kill -HUP "$PPID"; sleep 2; echo escaped'|};
   [%expect {| (status 1) |}]
+;;
+
+let%expect_test "a worker cannot skip an invalid part of the inherited GPU list" =
+  let select_last visible = launch ~visible {|--devices 2 -- echo launched|} in
+  select_last "0,-1,1";
+  [%expect
+    {|
+    openxla-run: Invalid CUDA_VISIBLE_DEVICES entry at ordinal 1
+    openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    (status 2)
+    |}];
+  select_last "0,,1";
+  [%expect
+    {|
+    openxla-run: Invalid CUDA_VISIBLE_DEVICES entry at ordinal 1
+    openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    (status 2)
+    |}];
+  select_last "0,00,1";
+  [%expect
+    {|
+    openxla-run: Duplicate devices in CUDA_VISIBLE_DEVICES
+    openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    (status 2)
+    |}];
+  select_last "0,GPU-invalid,1";
+  [%expect
+    {|
+    openxla-run: Invalid CUDA_VISIBLE_DEVICES entry at ordinal 1
+    openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
+    (status 2)
+    |}]
+;;
+
+let%expect_test "GPU prefixes and both MIG identifier formats pass through intact" =
+  launch
+    ~visible:
+      "GPU-abcdef01,MIG-aaaa0000-bbbb-cccc-dddd-eeeeeeeeeeee,MIG-GPU-12345678-90ab-cdef-0123-456789abcdef/2/0"
+    {|--devices 1,0,2 -- sh -c 'echo "$OPENXLA_PROCESS_ID $CUDA_VISIBLE_DEVICES"' | sort|};
+  [%expect
+    {|
+    0 MIG-aaaa0000-bbbb-cccc-dddd-eeeeeeeeeeee
+    1 GPU-abcdef01
+    2 MIG-GPU-12345678-90ab-cdef-0123-456789abcdef/2/0
+    (status 0)
+    |}]
 ;;
 
 let%expect_test "multi-GPU workers preserve the requested order and own equal groups" =
@@ -145,7 +191,7 @@ let%expect_test "multi-GPU workers preserve the requested order and own equal gr
     {|--devices 0,1,2,3 --devices-per-process 2 -- echo launched|};
   [%expect
     {|
-    openxla-run: Workers must use distinct GPUs
+    openxla-run: Duplicate devices in CUDA_VISIBLE_DEVICES
     openxla-run --devices 0,1 [--devices-per-process N] [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]
     (status 2)
     |}]
