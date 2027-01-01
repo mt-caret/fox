@@ -111,6 +111,7 @@ let private_projection (expr : Value.t Expr.t) ~get ~capped ~update logits =
     let capped = Hash_set.create (module Var) in
     require update;
     mark update;
+    List.iter expr.regions ~f:(fun call -> List.iter call.operands ~f:mark);
     Nonempty_list.iter expr.return_vals ~f:mark;
     List.iter (List.rev expr.equations) ~f:(fun { var; op } ->
       (* A stopped derivative can leave an unused cap slope. Only prune dead arithmetic,
@@ -850,6 +851,8 @@ let%expect_test "classifier columns used to construct the incoming cotangent" =
         let value =
           match usage with
           | `Private -> value
+          | `Scan_gradient -> identity_scan gradient
+          | `Scan_gate -> identity_scan gate
           | `Return -> raw
           | `View -> Value.reshape raw ~dims:[: 16 :]
           | `Column -> Value.reshape gate ~dims:[: 2 :]
@@ -868,6 +871,10 @@ let%expect_test "classifier columns used to construct the incoming cotangent" =
   in
   show `Private;
   [%expect {| (fused (reuse_logits true)) |}];
+  show `Scan_gradient;
+  [%expect {| (fused (reuse_logits true)) |}];
+  show `Scan_gate;
+  [%expect {| (fused (reuse_logits false)) |}];
   show `Return;
   [%expect {| (fused (reuse_logits false)) |}];
   show `View;
