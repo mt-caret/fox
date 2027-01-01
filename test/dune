@@ -89,3 +89,17 @@
     OPENXLA_GPU_PLUGIN
     ""
     (run %{exe:bindings.exe} --gpu)))))
+
+(library
+ (name replicas)
+ (modules replicas)
+ (inline_tests
+  (enabled_if
+   (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))
+  (deps
+   ../native/libopenxla.so
+   (env_var OPENXLA_GPU_PLUGIN)
+   (env_var OPENXLA_TEST_REPLICAS_GPU)))
+ (libraries core expect_test_helpers_core openxla ox)
+ (preprocess
+  (pps ppx_jane)))

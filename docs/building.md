@@ -87,12 +87,14 @@ tools/with-cuda "$cuda_work" dune build --profile cuda @runtest-gpu --force
 The CUDA profile installs the plugin next to `libopenxla.so`. To build just
 the plugin, use `dune build --profile cuda @cuda`. The
 [CUDA flags](../native/cuda-flags.json) select Clang, CUDA 12.9.1, cuDNN 9.29,
-and targets `sm_80,compute_89`. Execution uses one GPU without NCCL collectives.
+and targets `sm_80,compute_89`. Multi-GPU collectives use NCCL 2.30.7.
+If you prepared an older CUDA bundle with NCCL disabled, rerun CUDA
+preparation and rebuild the plugin.
 
 Use `tools/with-cuda "$cuda_work" COMMAND [ARGS...]` to run with the NVIDIA
-libraries, `ptxas` and libdevice from preparation. The host supplies the
-NVIDIA driver. You can omit the helper when a compatible toolkit is already
-on the runtime search paths.
+libraries (including NCCL), `ptxas` and libdevice from preparation. The
+host supplies the NVIDIA driver. You can omit the helper when a compatible
+toolkit is already on the runtime search paths.
 
 ```ocaml
 let client = Openxla.Client.gpu ~device:0 ~memory_fraction:0.1 ()
@@ -107,6 +109,25 @@ per backend and reuse it across compilations.
 To use an existing compatible CUDA PJRT plugin, pass its absolute path with
 `~plugin` or set `OPENXLA_GPU_PLUGIN`. In that case only the default CPU build
 is needed. Set the plugin path before the first GPU client is created.
+
+### Local replicas
+
+`Client.gpus ~devices:[: 0; 1 :] ()` opens two visible GPUs. Pass strictly
+increasing CUDA ordinals. Place each row of inputs on its corresponding
+local device with `Buffer.of_bigarray ~device`. The zero-based device index
+is the position in `devices`. Compile once with `Executable.compile_replicated`
+and submit all local rows together to `Executable.run_replicated` or its
+donating variants. Each replica must reach the same collectives in the
+same order.
+
+The [replica tests](../test/replicas.ml) normally use two virtual CPUs.
+To run them on two GPUs with the plugin built above, use
+
+```sh
+OPENXLA_TEST_REPLICAS_GPU=1 \
+OPENXLA_GPU_PLUGIN="$PWD/_build/default/native/pjrt_c_api_gpu_plugin.so" \
+  tools/with-cuda "$cuda_work" dune runtest --profile cuda --force
+```
 
 ### Fused causal attention
 

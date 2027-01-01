@@ -193,12 +193,44 @@ static void read_arguments(value array, value mixed, int count, ox_argument *out
     }
   }
 }
+static void read_replicas(value rows, value mixed, int devices, int inputs, ox_argument *out) {
+  if (Is_block(mixed)) {
+    for (int r = 0; r < devices; ++r) {
+      if (!Is_block(mixed)) caml_invalid_argument("Openxla: too few local replicas");
+      read_arguments(Atom(0), Field(mixed, 0), inputs, out ? out + r * inputs : NULL);
+      mixed = Field(mixed, 1);
+    }
+    if (Is_block(mixed)) caml_invalid_argument("Openxla: too many local replicas");
+  } else {
+    if (Wosize_val(rows) != (mlsize_t)devices)
+      caml_invalid_argument("Openxla: incorrect number of local replicas");
+    for (int r = 0; r < devices; ++r)
+      read_arguments(Field(rows, r), Val_emptylist, inputs, out ? out + r * inputs : NULL);
+  }
+}
 static void check(int status) { if (status) raise_error(api->error()); }
 /* Preserve errors before reacquiring the runtime, which can run signal handlers.
    Native results are attached to stable C-heap owners before that point too:
    an asynchronous OCaml exception must not orphan a newly created resource. */
 static void save_error(int status, char *error, size_t size) {
   if (status) snprintf(error, size, "%s", api->error());
+}
+/* The client may release the runtime lock while initializing CUDA. */
+static int64_t *gpu_ordinals(value array, int *count) {
+  mlsize_t n = Wosize_val(array);
+  if (!n || n > INT_MAX) caml_invalid_argument("Openxla: expected at least one GPU");
+  intnat previous = -1;
+  for (mlsize_t i = 0; i < n; ++i) {
+    intnat device = Long_val(Field(array, i));
+    if (device < 0 || device > INT_MAX) caml_invalid_argument("Openxla: invalid GPU ordinal");
+    if (device <= previous) caml_invalid_argument("Openxla: GPU ordinals must be increasing");
+    previous = device;
+  }
+  int64_t *devices = calloc(n, sizeof(int64_t));
+  if (!devices) caml_raise_out_of_memory();
+  for (mlsize_t i = 0; i < n; ++i) devices[i] = Long_val(Field(array, i));
+  *count = (int)n;
+  return devices;
 }
 static int dimensions(value array, int64_t *dims) {
   mlsize_t count = Wosize_val(array);

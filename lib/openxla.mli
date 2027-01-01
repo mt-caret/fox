@@ -83,6 +83,9 @@ module Client : sig @@ portable
 
   val cpu : unit -> t
 
+  (** Open [count] virtual CPU devices for local replicated execution. *)
+  val cpus : count:int -> t
+
   (** Open a single CUDA device (default ordinal 0, after CUDA_VISIBLE_DEVICES). The PJRT
       plugin path defaults to [OPENXLA_GPU_PLUGIN], then [pjrt_c_api_gpu_plugin.so]
       alongside [libopenxla.so]. Only one CUDA plugin can be loaded per process. Failure
@@ -96,23 +99,41 @@ module Client : sig @@ portable
     -> unit
     -> t
 
+  (** Open CUDA devices in strictly increasing ordinal order after CUDA_VISIBLE_DEVICES.
+      Buffers use the zero-based position in [devices], so [: 1; 3 :] maps local indices 0
+      and 1 to CUDA ordinals 1 and 3. Other options are as for [gpu]. *)
+  val gpus
+    :  ?plugin:string
+    -> ?memory_fraction:float
+    -> ?preallocate:bool
+    -> devices:int iarray @ local
+    -> unit
+    -> t
+
   val platform_name : t -> string
+
+  (** Device kind of the first local device. *)
   val device_kind : t -> string
 
-  (** Number of addressable devices. The current API uses the first device. *)
+  (** Number of addressable devices in this process. *)
+  val local_device_count : t -> int
+
+  (** Total number of devices across processes. *)
   val device_count : t -> int
 
-  (** Device allocator bytes currently in use, if the backend reports them. This includes
-      allocations outside the bindings and excludes idle pool space. *)
+  (** Allocator bytes currently in use on the first local device if the backend reports
+      them. This includes allocations outside the bindings and excludes idle pool space. *)
   val bytes_in_use : t -> int64 option
 end
 
 module Buffer : sig @@ portable
   type t : value mod contended portable
 
-  (** Copies host data; the host array can be mutated after this call returns. *)
+  (** Copy host data to local device [device] (default 0). The host array can be mutated
+      after this call returns. *)
   val of_bigarray
-    :  Client.t
+    :  ?device:int
+    -> Client.t
     -> ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t @ local
     -> t @ unique
 
@@ -123,7 +144,8 @@ module Buffer : sig @@ portable
     -> ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t
 
   val of_bf16_bits
-    :  Client.t
+    :  ?device:int
+    -> Client.t
     -> (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t @ local
     -> t @ unique
 
@@ -131,6 +153,9 @@ module Buffer : sig @@ portable
   val to_bf16_bits
     :  t @ local
     -> (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
+  (** Zero-based local device index. *)
+  val device : t @ local -> int
 
   val shape : t @ local -> Shape.t
 
@@ -171,13 +196,15 @@ module Buffer : sig @@ portable
   val with_scope_unique : (scope @ local -> 'a @ unique) @ local once -> 'a @ unique
 
   val of_bigarray_in
-    :  scope @ local
+    :  ?device:int
+    -> scope @ local
     -> Client.t
     -> ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t @ local
     -> t @ local
 
   val of_bf16_bits_in
-    :  scope @ local
+    :  ?device:int
+    -> scope @ local
     -> Client.t
     -> (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t @ local
     -> t @ local
@@ -344,6 +371,14 @@ module Op : sig
       same signed integer type. XLA clamps each start so the entire update fits. *)
   val dynamic_update_slice : t -> update:t -> starts:t iarray @ local -> t
 
+  (** Global zero-based replica index as an [S64] scalar. *)
+  val replica_id : Builder.t -> t
+
+  (** Sum a numeric operand elementwise over all replicas. Each replica gets the same
+      result. Replicas must execute collectives in the same order, including in branches
+      and loops. *)
+  val all_reduce_sum : t -> t
+
   (** Fill a numeric array with the zero-based coordinate along [axis], converted to the
       element type of the shape. Negative axes count from the end. *)
   val iota : Builder.t -> axis:int -> Shape.t -> t
@@ -491,7 +526,16 @@ end
 module Executable : sig @@ portable
   type t : value mod contended portable
 
+  (** Compile for the first local device. *)
   val compile : Client.t -> Computation.t -> t
+
+  (** Compile one replica per device. All replicas run the same computation with their own
+      parameters and share the same input/output alias specification. *)
+  val compile_replicated : Client.t -> Computation.t -> t
+
+  (** One row per local device, in local device order. Each argument must already be on
+      that device. The inner rows follow the parameter and output orders of [run]. *)
+  val run_replicated : t -> Buffer.t iarray iarray @ local -> Buffer.t array array
 
   (** Arguments are in parameter-index order and must belong to the compiling client.
       Results are in tuple order, or a singleton for [Computation.build]. Executables and
@@ -523,6 +567,21 @@ module Executable : sig @@ portable
       execution errors, including those from earlier steps in a chain. Releasing a buffer
       alone does not check for errors. *)
   val run_donating_async : t -> argument list @ local unique -> Buffer.t list @ unique
+
+  (** As [run_replicated], consuming donated inputs as in [run_donating]. PJRT permits
+      donation of a parameter only if every local replica can donate it. Every [Donate]
+      handle is consumed even if a replica fails validation. *)
+  val run_replicated_donating
+    :  t
+    -> argument list list @ local unique
+    -> Buffer.t list list @ unique
+
+  (** Submit all local replicas and return without waiting. Waiting for any output checks
+      the execution status of every local replica. *)
+  val run_replicated_donating_async
+    :  t
+    -> argument list list @ local unique
+    -> Buffer.t list list @ unique
 
   (** Register every output with the scope. Use [Buffer.retain] to keep selected results.
       Inputs are borrowed for the duration of execution. *)

@@ -145,9 +145,14 @@ end
 module Client = struct
   type t = Raw.client
 
-  let cpu = Raw.client
+  let cpu () = Raw.client 0
 
-  let gpu ?plugin ?(device = 0) ?(memory_fraction = 0.75) ?(preallocate = false) () =
+  let cpus ~count =
+    if count < 1 then invalid_arg "Openxla: expected at least one CPU device";
+    Raw.client count
+  ;;
+
+  let gpus ?plugin ?(memory_fraction = 0.75) ?(preallocate = false) ~(devices @ local) () =
     let path =
       match plugin with
       | Some "" -> invalid_arg "Openxla: empty GPU plugin path"
@@ -156,12 +161,17 @@ module Client = struct
     in
     if not Float.(memory_fraction > 0. && memory_fraction <= 1.)
     then invalid_arg "Openxla: GPU memory fraction must be in (0, 1]";
-    Raw.gpu path device memory_fraction preallocate
+    Raw.gpu path devices memory_fraction preallocate
+  ;;
+
+  let gpu ?plugin ?(device = 0) ?memory_fraction ?preallocate () =
+    gpus ?plugin ?memory_fraction ?preallocate ~devices:[: device :] ()
   ;;
 
   let platform_name client = fst (Raw.client_info client)
   let device_kind client = snd (Raw.client_info client)
-  let device_count = Raw.device_count
+  let device_count client = Raw.device_count client ~local_only:false
+  let local_device_count client = Raw.device_count client ~local_only:true
 
   let bytes_in_use client =
     let bytes = Raw.bytes_in_use client in
@@ -172,14 +182,15 @@ end
 module Buffer = struct
   type t = Raw.buffer
 
-  let of_bigarray client (array @ local) : t @ unique =
-    { Raw.handle = Raw.buffer client array false }
+  let of_bigarray ?(device = 0) client (array @ local) : t @ unique =
+    { Raw.handle = Raw.buffer client ~device array false }
   ;;
 
-  let of_bf16_bits client (array @ local) : t @ unique =
-    { Raw.handle = Raw.buffer client array true }
+  let of_bf16_bits ?(device = 0) client (array @ local) : t @ unique =
+    { Raw.handle = Raw.buffer client ~device array true }
   ;;
 
+  let device = Raw.buffer_device
   let await_ready = Raw.buffer_await_ready
   let shape (t @ local) = Shape.of_raw (Raw.buffer_shape t)
 
@@ -247,12 +258,12 @@ module Buffer = struct
     t
   ;;
 
-  let of_bigarray_in (scope @ local) client (array @ local) =
-    register scope (of_bigarray client array)
+  let of_bigarray_in ?device (scope @ local) client (array @ local) =
+    register scope (of_bigarray ?device client array)
   ;;
 
-  let of_bf16_bits_in (scope @ local) client (array @ local) =
-    register scope (of_bf16_bits client array)
+  let of_bf16_bits_in ?device (scope @ local) client (array @ local) =
+    register scope (of_bf16_bits ?device client array)
   ;;
 
   let retain_in (scope @ local) (t @ local) = register scope (retain t)
@@ -381,6 +392,8 @@ module Op = struct
   ;;
 
   let optimization_barrier = Raw.unary 15
+  let all_reduce_sum = Raw.unary 16
+  let replica_id = Raw.replica_id
   let optimization_barrier_many = Raw.optimization_barrier_many
 
   module Cudnn_attention = struct
@@ -815,7 +828,15 @@ end
 module Executable = struct
   type t = Raw.executable
 
-  let compile = Raw.compile
+  let compile client computation = Raw.compile ~replicated:false client computation
+
+  let compile_replicated client computation =
+    Raw.compile ~replicated:true client computation
+  ;;
+
+  let run_replicated executable (arguments @ local) =
+    Raw.execute_replicated ~asynchronous:false executable arguments []
+  ;;
 
   (* Keep each handle rooted even if the caller mutates its argument array while execution
      releases the runtime lock. *)
@@ -858,6 +879,25 @@ module Executable = struct
 
   let run_donating = submit ~asynchronous:false
   let run_donating_async = submit ~asynchronous:true
+
+  let submit_replicated ~asynchronous executable (arguments @ local unique)
+    : Buffer.t list list @ unique
+    =
+    let outputs =
+      Stdlib.Fun.protect
+        ~finally:(fun () ->
+          [%template List.iter [@mode local]] arguments ~f:release_donors [@nontail])
+        (fun () ->
+          Raw.execute_replicated ~asynchronous executable [::] arguments [@nontail])
+    in
+    let rec collect i (acc @ unique) : Buffer.t list list @ unique =
+      if i < 0 then acc else collect (i - 1) (owned_results outputs.(i) :: acc)
+    in
+    collect (Array.length outputs - 1) []
+  ;;
+
+  let run_replicated_donating = submit_replicated ~asynchronous:false
+  let run_replicated_donating_async = submit_replicated ~asynchronous:true
 
   let run_in (scope @ local) executable (arguments @ local) =
     let outputs = run_iarray executable arguments in

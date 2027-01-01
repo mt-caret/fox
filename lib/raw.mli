@@ -26,13 +26,14 @@ type shape = int * int iarray
 type ('a, 'b) host = ('a, 'b, Bigarray.c_layout) Bigarray.Genarray.t
 
 val load : string -> unit
-val client : unit -> client
-val gpu : string -> int -> float -> bool -> client
+val client : int -> client
+val gpu : string -> int iarray @ local -> float -> bool -> client
 val client_info : client -> string * string
-val device_count : client -> int
+val device_count : client -> local_only:bool -> int
 val element_type : ('a, 'b) Bigarray.kind -> int
 val bytes_in_use : client -> int64
-val buffer : client -> ('a, 'b) host @ local -> bool -> buffer_handle
+val buffer : client -> device:int -> ('a, 'b) host @ local -> bool -> buffer_handle
+val buffer_device : buffer @ local -> int
 val buffer_retain : buffer @ local -> buffer_handle
 val buffer_release : buffer @ local -> unit
 val buffer_reference_count : buffer @ local -> int
@@ -57,6 +58,7 @@ val optimization_barrier_many : op iarray @ local -> op iarray
 val select : op -> op -> op -> op
 val slice : op -> int iarray @ local -> int iarray @ local -> int iarray @ local -> op
 val dynamic_update_slice : op -> op -> op iarray @ local -> op
+val replica_id : builder -> op
 val iota : builder -> int -> int iarray @ local -> int -> op
 val argsort : op -> int -> bool -> op
 val gather : op -> int -> op -> op
@@ -85,7 +87,7 @@ val conditional
   -> op iarray
 
 val hlo_text : computation -> string
-val compile : client -> computation -> executable
+val compile : replicated:bool -> client -> computation -> executable
 
 val execute
   :  ?asynchronous:bool
@@ -93,3 +95,10 @@ val execute
   -> buffer iarray @ local
   -> argument list @ local
   -> buffer array
+
+val execute_replicated
+  :  asynchronous:bool
+  -> executable
+  -> buffer iarray iarray @ local
+  -> argument list list @ local
+  -> buffer array array

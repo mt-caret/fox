@@ -1,7 +1,7 @@
 # ocaml-openxla
 
 Build [OpenXLA](https://openxla.org/) computations in OCaml, compile them
-for a CPU or an NVIDIA GPU, and run them on Bigarray data. Dune builds XLA
+for CPUs or NVIDIA GPUs, and run them on Bigarray data. Dune builds XLA
 from the source pinned in [vendor/openxla](vendor/openxla).
 
 The [API](lib/openxla.mli) covers arithmetic, comparisons, masking, batched
@@ -20,8 +20,8 @@ for all device memory accesses.
 
 ## Build
 
-This early release targets Linux x86-64, static shapes, and one device per
-computation. Use a Git clone and the [locked OxCaml 5.4.0+ox setup](docs/building.md#ocaml-toolchain).
+This early release targets Linux x86-64 and static shapes.
+Use a Git clone and the [locked OxCaml 5.4.0+ox setup](docs/building.md#ocaml-toolchain).
 The native build needs Git, Python 3.9+, tar, curl, a C compiler, Bubblewrap with
 network namespace support, and substantial disk space.
 
@@ -74,6 +74,13 @@ other inputs available.
 `Executable.run_donating_async` returns pending buffers that can feed the
 next call directly. Use `Buffer.await_ready` or copy a result to the host
 to wait for completion and check for execution errors.
+
+To run the same computation on several devices, use
+`Client.cpus ~count:2` or `Client.gpus ~devices:[: 0; 1 :] ()` and
+`Executable.compile_replicated`. Upload each row of arguments to its local
+device with `Buffer.of_bigarray ~device`. [The replica examples](test/replicas.ml)
+show how `Op.replica_id` and `Op.all_reduce_sum` work with borrowed and
+donated inputs.
 
 For matrix products, ``Op.matmul ~precision:`Highest x w`` requests XLA's
 highest operand precision. The default lets the backend choose and may

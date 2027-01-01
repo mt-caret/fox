@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 13
+#define OX_ABI_VERSION 14
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -33,7 +33,7 @@ enum ox_binary {
 enum ox_unary {
   OX_NEG, OX_EXP, OX_LOG, OX_TANH, OX_SQRT, OX_ABS,
   OX_SIN, OX_COS, OX_NOT, OX_EXPM1, OX_LOG1P, OX_RSQRT, OX_ERF,
-  OX_ZEROS_LIKE, OX_ONES_LIKE, OX_OPTIMIZATION_BARRIER
+  OX_ZEROS_LIKE, OX_ONES_LIKE, OX_OPTIMIZATION_BARRIER, OX_ALL_REDUCE_SUM
 };
 
 typedef struct {
@@ -53,18 +53,19 @@ typedef struct {
   size_t size;
   const char *(*error)(void);
   void (*destroy)(int kind, void *handle);
-  int (*client_create)(void **out);
-  int (*gpu_create)(const char *plugin, int device, float fraction,
-                    int preallocate, void **out);
+  int (*client_create)(int count, void **out);
+  int (*gpu_create)(const char *plugin, const int64_t *devices, int count,
+                    float fraction, int preallocate, void **out);
   int (*client_info)(void *client, char *platform, char *device, size_t size);
-  int (*client_device_count)(void *client, int *out);
+  int (*client_device_count)(void *client, int local, int *out);
   int (*client_bytes_in_use)(void *client, int64_t *out);
-  int (*buffer_create)(void *client, const ox_shape *shape, const void *data,
-                       size_t bytes, void **out);
+  int (*buffer_create)(void *client, int device, const ox_shape *shape,
+                       const void *data, size_t bytes, void **out);
   int (*buffer_retain)(void *buffer, void **out);
   void (*buffer_release)(void *buffer);
   int64_t (*buffer_reference_count)(void *buffer);
   int (*buffer_donated_parameter)(void *buffer, int *parameter);
+  int (*buffer_device)(void *buffer, int *device);
   int (*buffer_shape)(void *buffer, ox_shape *out);
   int (*buffer_await_ready)(void *buffer);
   int (*buffer_copy)(void *buffer, void *data, size_t bytes);
@@ -80,6 +81,7 @@ typedef struct {
   int (*select)(void *mask, void *when_true, void *when_false, void **out);
   int (*slice)(void *operand, int rank, const int64_t *starts, const int64_t *limits,
                const int64_t *strides, void **out);
+  int (*replica_id)(void *builder, void **out);
   int (*iota)(void *builder, const ox_shape *shape, int axis, void **out);
   int (*argsort)(void *operand, int axis, int descending, void **out);
   int (*gather)(void *operand, int axis, void *indices, void **out);
@@ -95,11 +97,12 @@ typedef struct {
   int (*computation_build)(void *const *roots, int count, int tuple,
                            const ox_alias *aliases, int alias_count, void **out);
   int (*hlo_text)(void *computation, const char **out);
-  int (*compile)(void *client, void *computation, void **out);
-  int (*executable_counts)(void *executable, int *inputs, int *outputs);
+  int (*compile)(void *client, void *computation, int replicated, void **out);
+  int (*executable_counts)(void *executable, int *devices, int *inputs, int *outputs);
   int (*executable_output_shape)(void *executable, int index, ox_shape *out);
-  int (*execute)(void *executable, const ox_argument *arguments, int count,
-                 int asynchronous, void **outputs);
+  /* Arguments and outputs are flat, in local-device-major order. */
+  int (*execute)(void *executable, const ox_argument *arguments, int devices,
+                 int count, int asynchronous, void **outputs);
   int (*while_loop)(void *condition, const ox_branch *body, void **outputs);
   int (*tuple_size)(void *computation, int *out);
   int (*conditional)(void *predicate, const ox_branch *on_true, const ox_branch *on_false,
