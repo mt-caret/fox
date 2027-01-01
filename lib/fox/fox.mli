@@ -46,8 +46,9 @@ module Fn : sig
     ]
   [@@deriving sexp_of]
 
-  (** Check dimensions in declaration order, stopping at the first failure. For example
-      [heads > 0] can guard a subsequent [n mod heads = 0]. *)
+  (** Requirements run in declaration order after binding input axes and before evaluating
+      dimension arithmetic. For example, [heads > 0] guards both a later requirement
+      [n mod heads = 0] and a shape containing [n / heads]. *)
   type requirement =
     { lhs : Dim.t
     ; relation : relation

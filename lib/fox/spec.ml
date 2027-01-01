@@ -110,7 +110,7 @@ type bindings =
 
 let eval_dim dim ~bindings = Dim.eval dim ~bindings:bindings.dims
 
-let check t x ~bindings ~input =
+let check t x ~bindings ~input ~check_requirements =
   let pending = ref [] in
   let check_prefix path prefix actual =
     match Hashtbl.find bindings.prefixes prefix with
@@ -169,7 +169,9 @@ let check t x ~bindings ~input =
    | Any | Tensor None -> ()
    | schema ->
      visit ~prefix:"" (if input then "input" else "output") schema (tree_of_t t x));
-  (* A product may depend on a dimension bound by a later parameter. *)
+  (* Bind every axis before testing requirements. Requirements such as [width > 0] guard
+     arithmetic in an input or the cotangents of a VJP. *)
+  check_requirements bindings;
   List.rev !pending
   |> List.iter ~f:(fun (path, axis, dim, actual) ->
     let expected = eval_dim dim ~bindings in
@@ -185,10 +187,12 @@ let check t x ~bindings ~input =
             (actual : int)])
 ;;
 
-let check_input t x =
+let check_input ?(check_requirements = ignore) t x =
   let bindings = { dims = String.Table.create (); prefixes = String.Table.create () } in
-  check t x ~bindings ~input:true;
+  check t x ~bindings ~input:true ~check_requirements;
   bindings
 ;;
 
-let check_output t x ~bindings = check t x ~bindings ~input:false
+let check_output t x ~bindings =
+  check t x ~bindings ~input:false ~check_requirements:ignore
+;;
