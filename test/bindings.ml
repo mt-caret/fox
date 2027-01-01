@@ -621,6 +621,9 @@ let () =
     ignore (Client.cpu ());
     expect_error (fun () -> Backend.load "/different/backend.so");
     Stdlib.print_endline "Loader errors: passed"
+  | "--gpu-deterministic-attention" ->
+    Attention.run (Client.gpu ~memory_fraction:0.1 ());
+    Stdlib.print_endline "Deterministic cuDNN causal attention: passed"
   | "--bytecode-smoke" ->
     let client = Client.cpu () in
     vector_add client;
