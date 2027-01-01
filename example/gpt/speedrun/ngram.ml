@@ -494,33 +494,56 @@ module Lookup = struct
     Fox_jit.release embedding
   ;;
 
-  let create ~client ~store ~load source =
+  let create ~client ~store ~load ~reserve_upload ~slot source =
     let uploaded = ref [] in
-    let upload x =
-      let device = Fox_jit.device_put ~client x in
-      uploaded := device :: !uploaded;
-      device
+    let keep x =
+      uploaded := x :: !uploaded;
+      x
+    in
+    let upload x = keep (Fox_jit.device_put ~client x) in
+    let layout () =
+      Layout.tree_of_t source |> Value_tree.map ~f:upload |> Layout.t_of_tree
+    in
+    let stage t =
+      match reserve_upload with
+      | false ->
+        let device = layout () in
+        let table =
+          Host_table.read t ~rows:source.rows
+          |> Table.tree_of_t
+          |> Value_tree.map ~f:upload
+          |> Table.t_of_tree
+        in
+        ~device, ~table
+      | true ->
+        (* On a shared transfer stream, a fresh layout allocation can wait on the running
+           scan. Queue the largest copy before the state and layout. *)
+        let { Table.weights; state } = Host_table.read t ~rows:source.rows in
+        let weights =
+          match slot with
+          | Some pending
+            when Shape.equal (Fox_jit.Upload.shape pending) (Value.shape weights) ->
+            keep (Fox_jit.Upload.put pending (Value.to_tensor_exn weights))
+          | Some pending ->
+            Fox_jit.Upload.cancel pending;
+            upload weights
+          | None -> upload weights
+        in
+        let table = { Table.weights; state = upload state } in
+        ~device:(layout ()), ~table
     in
     match
-      let device =
-        Layout.tree_of_t source |> Value_tree.map ~f:upload |> Layout.t_of_tree
-      in
-      let ~snapshot, ~weights =
+      let ~device, ~snapshot, ~weights =
         match store with
-        | Device t -> ~snapshot:None, ~weights:t.weights
+        | Device t -> ~device:(layout ()), ~snapshot:None, ~weights:t.weights
         | Host t ->
-          let owned = !uploaded in
-          let batch =
-            Host_table.read t ~rows:source.rows
-            |> Table.tree_of_t
-            |> Value_tree.map ~f:upload
-            |> Table.t_of_tree
-          in
+          let ~device, ~table = stage t in
           (* From here [overlay] owns both inputs. Track its two outputs instead. *)
+          let owned = Layout.tree_of_t device |> Value_tree.flatten in
           uploaded := owned;
-          let batch = Host_table.overlay t ~rows:source.rows batch in
+          let batch = Host_table.overlay t ~rows:source.rows table in
           uploaded := List.rev_append (Table.leaves batch) owned;
-          ~snapshot:(Some batch), ~weights:batch.weights
+          ~device, ~snapshot:(Some batch), ~weights:batch.weights
         | Closed -> assert false
       in
       { source; device; snapshot; embedding = load ~weights device }
@@ -532,6 +555,15 @@ module Lookup = struct
   ;;
 end
 
+type pending =
+  | Queued of Lookup.t
+  | Reserved of Fox_jit.Upload.t
+
+let discard = function
+  | Queued batch -> Lookup.release batch
+  | Reserved upload -> Fox_jit.Upload.cancel upload
+;;
+
 type status =
   | Idle
   | Running
@@ -542,7 +574,8 @@ type t =
   ; dictionary : Dictionary.t
   ; mutable store : store
   ; mutable status : status
-  ; mutable pending : Lookup.t option
+  ; reserve_upload : bool
+  ; mutable pending : pending option
   ; mutable last_step : int
   ; signs : Value.t
   ; peak : float
@@ -550,7 +583,18 @@ type t =
   ; write : schedule:Schedule.t -> gradient:Value.t -> Layout.t -> Table.t -> Table.t
   }
 
-let create ~client ~host ~rows_per_channel ~normal ~model_width ~width ~seed ~peak =
+let create
+  ~client
+  ~host
+  ~reserve_upload
+  ~rows_per_channel
+  ~normal
+  ~model_width
+  ~width
+  ~seed
+  ~peak
+  =
+  if reserve_upload && not host then invalid_arg "Only host n-gram tables upload rows";
   if not Float.(is_finite peak && peak > 0.)
   then invalid_arg "Expected positive learning rate";
   let dictionary = Dictionary.create ~rows_per_channel ~normal in
@@ -604,6 +648,7 @@ let create ~client ~host ~rows_per_channel ~normal ~model_width ~width ~seed ~pe
   ; dictionary
   ; store
   ; status = Idle
+  ; reserve_upload
   ; pending = None
   ; last_step = 0
   ; signs
@@ -633,14 +678,28 @@ let take_pending t =
   pending
 ;;
 
-(* The layout belongs to its dictionary. Reuse a queued lookup only for this exact
-   prepared batch. Every update takes or discards the lookup before writing new rows. *)
+(* A queued lookup belongs to one particular batch. A reservation contains no data and can
+   serve any batch of the same shape. *)
 let lookup { owner; layout } =
+  let load slot =
+    Lookup.create
+      ~client:owner.client
+      ~store:owner.store
+      ~load:owner.load
+      ~reserve_upload:owner.reserve_upload
+      ~slot
+      layout
+  in
   match take_pending owner with
-  | Some pending when phys_equal pending.source layout -> pending
-  | previous ->
-    Option.iter previous ~f:Lookup.release;
-    Lookup.create ~client:owner.client ~store:owner.store ~load:owner.load layout
+  | None -> load None
+  | Some (Queued batch) when phys_equal batch.source layout -> batch
+  | Some (Queued previous) ->
+    Lookup.release previous;
+    load None
+  | Some (Reserved slot) ->
+    Exn.protect
+      ~finally:(fun () -> Fox_jit.Upload.cancel slot)
+      ~f:(fun () -> load (Some slot))
 ;;
 
 let with_table owner ~f =
@@ -651,7 +710,7 @@ let with_table owner ~f =
 
 let prefetch batch =
   let t = batch.owner in
-  with_table t ~f:(fun () -> t.pending <- Some (lookup batch))
+  with_table t ~f:(fun () -> t.pending <- Some (Queued (lookup batch)))
 ;;
 
 let with_rows batch ~f =
@@ -667,7 +726,25 @@ let with_embedding batch ~f =
   with_rows batch ~f:(fun ~layout:_ ~snapshot:_ ~embedding -> f embedding)
 ;;
 
-let update_table batch ~step ~rate ~f =
+let with_schedule t schedule ~f =
+  match t.reserve_upload with
+  | false -> f schedule
+  | true ->
+    (* Otherwise uploading the scalar arguments of [write] just after the decoder can
+       stall the later, much larger upload on the same stream. *)
+    let uploaded = ref [] in
+    let upload x =
+      let value = Fox_jit.device_put ~client:t.client x in
+      uploaded := value :: !uploaded;
+      value
+    in
+    Exn.protect
+      ~finally:(fun () -> List.iter !uploaded ~f:Fox_jit.release)
+      ~f:(fun () ->
+        Schedule.tree_of_t schedule |> Value_tree.map ~f:upload |> Schedule.t_of_tree |> f)
+;;
+
+let update_table ?(prefetch_next = false) batch ~step ~rate ~f =
   let t = batch.owner in
   if step <= t.last_step || step > 1 lsl 24
   then invalid_arg "Expected an increasing positive step representable in Float32";
@@ -675,21 +752,42 @@ let update_table batch ~step ~rate ~f =
   then invalid_arg "Expected a finite nonnegative n-gram learning rate";
   let schedule = Schedule.create ~step ~peak:t.peak ~rate in
   with_rows batch ~f:(fun ~layout ~snapshot ~embedding ->
-    let gradient = f embedding in
-    Exn.protect
-      ~finally:(fun () -> Fox_jit.release gradient)
-      ~f:(fun () ->
-        let apply table = t.write ~schedule ~gradient layout table in
-        (match t.store, snapshot with
-         | Device table, None -> t.store <- Device (apply table)
-         | Host table, Some current ->
-           Host_table.accept table ~rows:batch.layout.rows (apply current)
-         | _ -> assert false);
-        t.last_step <- step))
+    (* Reserve before the scalar and decoder-input copies that precede execution. The next
+       batch need not exist, or have this exact shape. *)
+    let next =
+      match t.reserve_upload, prefetch_next, snapshot with
+      | true, true, Some table ->
+        Some
+          (Reserved (Fox_jit.Upload.reserve ~client:t.client (Value.shape table.weights)))
+      | false, _, _ | _, false, _ | _, _, None -> None
+    in
+    match
+      with_schedule t schedule ~f:(fun schedule ->
+        let gradient = f embedding in
+        Exn.protect
+          ~finally:(fun () -> Fox_jit.release gradient)
+          ~f:(fun () ->
+            let apply table = t.write ~schedule ~gradient layout table in
+            (match t.store, snapshot with
+             | Device table, None -> t.store <- Device (apply table)
+             | Host table, Some current ->
+               Host_table.accept table ~rows:batch.layout.rows (apply current)
+             | _ -> assert false);
+            t.last_step <- step))
+    with
+    | () -> t.pending <- next
+    | exception exn ->
+      Option.iter next ~f:discard;
+      raise exn)
 ;;
 
 let wait t =
   with_table t ~f:(fun () ->
+    (match t.pending with
+     | Some (Reserved slot) ->
+       t.pending <- None;
+       Fox_jit.Upload.cancel slot
+     | None | Some (Queued _) -> ());
     match t.store with
     | Device table -> List.iter (Table.leaves table) ~f:Fox_jit.block_until_ready
     | Host table -> Host_table.drain table
@@ -699,7 +797,7 @@ let wait t =
 let release t =
   check_idle t;
   t.status <- Released;
-  Option.iter (take_pending t) ~f:Lookup.release;
+  Option.iter (take_pending t) ~f:discard;
   (match t.store with
    | Device table -> Table.release table
    | Host table -> Host_table.drop table
@@ -786,6 +884,7 @@ let%expect_test "a failed callback releases its embedding before another sparse 
     create
       ~client:(Openxla.Client.cpus ~count:1)
       ~host:false
+      ~reserve_upload:false
       ~rows_per_channel:19
       ~normal:None
       ~model_width:2
@@ -801,7 +900,11 @@ let%expect_test "a failed callback releases its embedding before another sparse 
     with_embedding batch ~f:(fun x -> print_s [%sexp (Value.to_tensor_exn x : Tensor.t)])
   in
   prefetch batch;
-  let previous = (Option.value_exn table.pending).embedding in
+  let previous =
+    match table.pending with
+    | Some (Queued batch) -> batch.embedding
+    | None | Some (Reserved _) -> assert false
+  in
   with_embedding batch ~f:(fun x ->
     print_s [%sexp { reused = (phys_equal previous x : bool) }]);
   [%expect {| ((reused true)) |}];
@@ -865,12 +968,59 @@ let%expect_test "forward the latest copy across differently sized batches, colli
   [%expect {| (3 3 2) |}]
 ;;
 
+let%expect_test "prefetch uses a matching reservation once and skips the wrong size" =
+  let client = Openxla.Client.cpus ~count:1 in
+  let table =
+    create
+      ~client
+      ~host:true
+      ~reserve_upload:true
+      ~rows_per_channel:3
+      ~normal:None
+      ~model_width:1
+      ~width:1
+      ~seed:0
+      ~peak:0.1
+  in
+  let show ~count =
+    let batch =
+      Tensor.Typed.create Int64 ~dims:[: count; 1; 2 :] 1L
+      |> Tensor.of_typed
+      |> prepare table
+    in
+    (* Count only this destination, excluding ordinary uploads of the layout, optimizer
+       state, and any fallback weights. *)
+    let transfers = Fox_jit.Transfers.create () in
+    let slot =
+      Fox_jit.Upload.reserve
+        ~client
+        ~transfers
+        { Shape.dims = [: 2; 1 :]; type_ = T Bfloat16 }
+    in
+    table.pending <- Some (Reserved slot);
+    prefetch batch;
+    prefetch batch;
+    with_embedding batch ~f:(fun embedding ->
+      print_s
+        [%message
+          ""
+            ~reserved_uploads:(Fox_jit.Transfers.uploads transfers : int)
+            ~embedding:(Value.to_tensor_exn embedding : Tensor.t)])
+  in
+  show ~count:1;
+  [%expect {| ((reserved_uploads 1) (embedding ((((0)))))) |}];
+  show ~count:2;
+  [%expect {| ((reserved_uploads 0) (embedding ((((0))) (((0)))))) |}];
+  release table
+;;
+
 let%expect_test "a zero-rate update forwards the moment to a larger batch after a gap" =
   let open Expect_test_helpers_core in
   let table =
     create
       ~client:(Openxla.Client.cpus ~count:1)
       ~host:true
+      ~reserve_upload:true
       ~rows_per_channel:3
       ~normal:None
       ~model_width:1
@@ -885,7 +1035,7 @@ let%expect_test "a zero-rate update forwards the moment to a larger batch after 
     |> prepare table
   in
   let apply input ~step ~rate =
-    update_table input ~step ~rate ~f:(fun embedding ->
+    update_table ~prefetch_next:true input ~step ~rate ~f:(fun embedding ->
       Tensor.Typed.create Bfloat16 ~dims:(Value.dims embedding) (Bfloat16.of_float 1.)
       |> Value.of_typed_tensor)
   in
@@ -907,11 +1057,24 @@ let%expect_test "a zero-rate update forwards the moment to a larger batch after 
           ~moment:(field 0 : float)
           ~last:(field 1 : float)]
   in
+  let show_reservation () =
+    let reserved =
+      match table.pending with
+      | Some (Reserved slot) -> Some (Fox_jit.Upload.shape slot)
+      | Some (Queued _) | None -> None
+    in
+    print_s [%message (reserved : Shape.t option)]
+  in
   let small = batch 1 in
   apply small ~step:1 ~rate:0.;
+  show_reservation ();
+  [%expect {| (reserved (((dims (2 1)) (type_ Bfloat16)))) |}];
   require_does_raise (fun () ->
-    update_table small ~step:5 ~rate:1. ~f:(fun _ -> failwith "No gradient"));
+    update_table ~prefetch_next:true small ~step:5 ~rate:1. ~f:(fun _ ->
+      failwith "No gradient"));
   [%expect {| (Failure "No gradient") |}];
+  show_reservation ();
+  [%expect {| (reserved ()) |}];
   let large = batch 2 in
   prefetch large;
   wait table;
@@ -922,7 +1085,12 @@ let%expect_test "a zero-rate update forwards the moment to a larger batch after 
      (last   1))
     |}];
   apply large ~step:5 ~rate:1.;
+  show_reservation ();
+  [%expect {| (reserved (((dims (4 1)) (type_ Bfloat16)))) |}];
+  (* No subsequent batch arrives before the scoring boundary. *)
   wait table;
+  show_reservation ();
+  [%expect {| (reserved ()) |}];
   committed ();
   [%expect
     {|
@@ -935,6 +1103,8 @@ let%expect_test "a zero-rate update forwards the moment to a larger batch after 
   apply small ~step:6 ~rate:1.;
   let pending = (Option.value_exn host.latest).values in
   release table;
+  show_reservation ();
+  [%expect {| (reserved ()) |}];
   require_does_raise (fun () -> Fox_jit.block_until_ready pending.weights);
   [%expect {| (Invalid_argument "Fox: device value has been released") |}];
   require_does_raise (fun () -> Fox_jit.block_until_ready pending.state);

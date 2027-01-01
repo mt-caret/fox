@@ -395,3 +395,13 @@ Train with prefetched lookups and flush the pending writes before validation.
   10 3.0105
   $ grep '^ngram_host=' training.log
   ngram_host=true
+
+Reserve the next host upload before dispatching the decoder. The last
+step before a log has no such upload. Its pending write must still land.
+
+  $ train 1 4 -ngram-rows 256 -ngram-width 7 -validation-f32 -prefetch -ngram-prefetch -ngram-host -ngram-reserve
+  0 3.4657
+  5 3.1609
+  10 3.0105
+  $ grep '^ngram_reserve=' training.log
+  ngram_reserve=true

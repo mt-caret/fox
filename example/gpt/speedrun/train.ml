@@ -103,6 +103,7 @@ let run
   ~ngram_rate
   ~ngram_prefetch
   ~ngram_host
+  ~ngram_reserve
   ~compact_mlps
   ~compact_factor
   ~width
@@ -310,6 +311,8 @@ let run
   then invalid_arg "-ngram-host requires -ngram-rows";
   if ngram_prefetch && ((not prefetch) || Option.is_none ngram_rows)
   then invalid_arg "-ngram-prefetch requires -ngram-rows and -prefetch";
+  if ngram_reserve && not (ngram_host && ngram_prefetch)
+  then invalid_arg "-ngram-reserve requires -ngram-host and -ngram-prefetch";
   (match ngram_rows with
    | None ->
      if Option.is_some ngram_normal || Option.is_some ngram_rate
@@ -396,8 +399,10 @@ let run
       Option.iter ngram_width ~f:(fun d -> printf "ngram_projection=%dx%d\n%!" d width);
       if ngram_prefetch then printf "ngram_prefetch=true\n%!";
       if ngram_host then printf "ngram_host=true\n%!";
+      if ngram_reserve then printf "ngram_reserve=true\n%!";
       Ngram.create
         ~host:ngram_host
+        ~reserve_upload:ngram_reserve
         ~client
         ~rows_per_channel
         ~normal:ngram_normal
@@ -654,7 +659,12 @@ let run
          | Some layout ->
            let progress = Float.of_int (step - 1) /. Float.of_int schedule_steps in
            let rate = Float.min 1. ((1. -. progress) /. 0.7) *. rate_scale in
-           Ngram.update_table layout ~step ~rate ~f:(fun embedding ->
+           (* The current row allocation is the wrong size across a change in accumulation
+              count. Batch preparation can still overlap the scan. *)
+           let prefetch_next =
+             ngram_reserve && (not log) && step < steps && plan.:(step).count = count
+           in
+           Ngram.update_table ~prefetch_next layout ~step ~rate ~f:(fun embedding ->
              Option.value_exn (advance (Some embedding))));
         (* The scan owns its uploaded inputs. Use the same host thread while it runs,
            staying within the current timing interval. Defer any preparation error until
@@ -723,6 +733,13 @@ let command =
          ~doc:"NAME default, dense11, seven or mixed"
      and ngram_host =
        flag "-ngram-host" no_arg ~doc:" Store the sparse table in host memory"
+     and ngram_reserve =
+       flag
+         "-ngram-reserve"
+         no_arg
+         ~doc:
+           " With -ngram-host and -ngram-prefetch, reserve the next upload before \
+            dispatch"
      and ngram_rows =
        flag "-ngram-rows" (optional int) ~doc:"N Sparse rows per n-gram order"
      and ngram_width =
@@ -900,6 +917,7 @@ let command =
          ~ngram_rate
          ~ngram_prefetch
          ~ngram_host
+         ~ngram_reserve
          ~compact_mlps
          ~compact_factor
          ~width

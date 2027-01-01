@@ -3,11 +3,12 @@ open! Ox
 open! Fox_core
 open Speed_model
 
-let exercise client ~host =
+let exercise client ~host ~reserve_upload =
   let table =
     Ngram.create
       ~client
       ~host
+      ~reserve_upload
       ~rows_per_channel:7
       ~normal:None
       ~model_width:4
@@ -25,7 +26,7 @@ let exercise client ~host =
         |> Ngram.prepare table
       in
       let update batch ~step =
-        Ngram.update_table batch ~step ~rate:1. ~f:(fun embedding ->
+        Ngram.update_table ~prefetch_next:true batch ~step ~rate:1. ~f:(fun embedding ->
           (* Small integers make the gradient sums exact in any scatter order. *)
           Tensor.Typed.create Bfloat16 ~dims:(Value.dims embedding) (Bfloat16.of_float 1.)
           |> Value.of_typed_tensor)
@@ -70,9 +71,12 @@ let () =
               (expected : Bfloat16.t)
               (actual : Bfloat16.t)])
   in
-  let ~forwarded, ~pending, ~committed = exercise client ~host:true in
-  let ~forwarded:first, ~pending:second, ~committed:last = exercise client ~host:false in
-  check ~host:forwarded ~device:first;
-  check ~host:pending ~device:second;
-  check ~host:committed ~device:last
+  let ~forwarded:first, ~pending:second, ~committed:last =
+    exercise client ~host:false ~reserve_upload:false
+  in
+  List.iter [ false; true ] ~f:(fun reserve_upload ->
+    let ~forwarded, ~pending, ~committed = exercise client ~host:true ~reserve_upload in
+    check ~host:forwarded ~device:first;
+    check ~host:pending ~device:second;
+    check ~host:committed ~device:last)
 ;;

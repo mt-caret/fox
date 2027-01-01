@@ -589,6 +589,18 @@ targets and width 256 that is 260 MiB each way. Allow room for a host
 staging buffer of this size and overlapping batches on the device.
 The transfers and random host accesses can make small tables slower.
 
+With `-ngram-host -prefetch -ngram-prefetch`, add `-ngram-reserve` to
+reserve space for the next weight upload before dispatching the decoder.
+The trainer also queues the optimizer scalars earlier, so a small
+allocation is less likely to hold up the weights. It skips a reservation
+before a change in accumulation count or a wait for logging. An unexpected
+shape falls back to an ordinary upload.
+
+This option requires PJRT support for asynchronous host transfers. At
+262,144 targets and width 256 it can keep an extra 256 MiB of weights
+live during the scan. Overlap and speedup depend on the backend and
+workload.
+
 ### Hash keys and restrictions
 
 The default hashes raw token IDs. Supply `-ngram-normal PATH` to normalize
