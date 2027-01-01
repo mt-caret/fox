@@ -20,6 +20,7 @@ let reusable (expr : _ Expr.t) =
     | Fused_attention { qkv = _; seed = _; rate = _; pass = `Backward _ } ->
       Hash_set.add gradients var
     | _ -> ());
+  List.iter expr.regions ~f:(fun region -> List.iter region.operands ~f:count);
   Nonempty_list.iter expr.return_vals ~f:count;
   List.fold expr.equations ~init:Expr.Var.Set.empty ~f:(fun outputs { var; op } ->
     match op with
@@ -146,7 +147,7 @@ let%expect_test "only the private attention gradient can be reused" =
         let packed =
           match use with
           | `Borrowed -> x
-          | `Private | `Returned | `Shared ->
+          | `Private | `Returned | `Shared | `Captured ->
             Value.For_backend.fused_attention
               x
               ~seed:(Value.of_i64 #0L)
@@ -170,6 +171,14 @@ let%expect_test "only the private attention gradient can be reused" =
           | `Borrowed | `Private -> x
           | `Returned -> packed
           | `Shared -> Value.neg packed
+          | `Captured ->
+            Private.Control_flow.cond
+              { predicate = Value.of_tensor (Tensor.of_lit Bool true)
+              ; inputs = []
+              ; on_true = (fun _ -> [ packed ])
+              ; on_false = (fun _ -> [ x ])
+              }
+            |> List.hd_exn
         in
         ~value, ~gradient)
     in
@@ -183,5 +192,7 @@ let%expect_test "only the private attention gradient can be reused" =
   show `Returned;
   [%expect {| (reused 0) |}];
   show `Shared;
+  [%expect {| (reused 0) |}];
+  show `Captured;
   [%expect {| (reused 0) |}]
 ;;
