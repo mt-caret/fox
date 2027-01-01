@@ -8,6 +8,17 @@ let usage =
   "openxla-run --devices 0,1 [--port PORT] [--timeout-seconds N] -- COMMAND [ARG ...]"
 ;;
 
+(* CUDA treats "0", "00" and " 0" as the same device. Leave GPU and MIG identifiers intact
+   so the driver can resolve them. *)
+let normalize_device id =
+  let id = String.strip id in
+  if String.is_empty id || not (String.for_all id ~f:Char.is_digit)
+  then id
+  else (
+    let digits = String.lstrip id ~drop:(Char.equal '0') in
+    if String.is_empty digits then "0" else digits)
+;;
+
 let parse () =
   let devices = ref None in
   let port = ref 0 in
@@ -36,7 +47,8 @@ let parse () =
         | _ -> invalid_arg "Expected nonnegative GPU ordinals")
   in
   let available =
-    Option.map (Sys.getenv "CUDA_VISIBLE_DEVICES") ~f:(String.split ~on:',')
+    Option.map (Sys.getenv "CUDA_VISIBLE_DEVICES") ~f:(fun ids ->
+      String.split ids ~on:',' |> List.map ~f:normalize_device)
   in
   let devices =
     List.map ordinals ~f:(fun ordinal ->
@@ -54,12 +66,15 @@ let parse () =
   ~devices, ~command, ~port:!port, ~timeout:!timeout
 ;;
 
-let free_port () =
+let coordinator_port requested =
   let socket = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
   Exn.protect
     ~finally:(fun () -> Unix.close socket)
     ~f:(fun () ->
-      Unix.bind socket (Unix.ADDR_INET (Unix.inet_addr_loopback, 0));
+      (* Check explicit ports before any worker can contact another job's coordinator. *)
+      (try Unix.bind socket (Unix.ADDR_INET (Unix.inet_addr_loopback, requested)) with
+       | Unix.Unix_error (EADDRINUSE, _, _) ->
+         invalid_arg "Coordinator port is already in use");
       match Unix.getsockname socket with
       | ADDR_INET (_, port) -> port
       | ADDR_UNIX _ -> assert false)
@@ -108,9 +123,7 @@ let kill pid =
 ;;
 
 let run (~devices, ~command, ~port, ~timeout) =
-  let coordinator =
-    "127.0.0.1:" ^ Int.to_string (if port = 0 then free_port () else port)
-  in
+  let coordinator = "127.0.0.1:" ^ Int.to_string (coordinator_port port) in
   let workers = Hashtbl.create (module Int) in
   let interrupted = Atomic.make 0 in
   let signals =

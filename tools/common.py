@@ -117,6 +117,9 @@ def overlay_cuda(source):
 
 
 def overlay_adapter(source):
+    # Both Dune's offline build and Fox's online build use this adapter.
+    run(["patch", "--batch", "--forward", "-p1", "--fuzz=0",
+         "-i", str(NATIVE / "coordinator.patch")], cwd=source)
     destination = source / "ocaml_openxla"
     destination.mkdir(exist_ok=True)
     for name in ("BUILD.bazel", "openxla.cc", "openxla.h"):

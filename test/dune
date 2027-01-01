@@ -131,6 +131,6 @@
    (env_var CUDA_VISIBLE_DEVICES)
    (env_var XLA_FLAGS)
    (env_var XLA_PJRT_GPU_VALIDATE_TOPOLOGY)))
- (libraries core ox unix)
+ (libraries core expect_test_helpers_core openxla ox unix)
  (preprocess
   (pps ppx_jane)))

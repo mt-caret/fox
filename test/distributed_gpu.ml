@@ -35,3 +35,40 @@ let%expect_test "both processes see their own replica ID and the same global sum
      (after_shutdown "FAILED_PRECONDITION: Distributed client has shut down"))
     |}]
 ;;
+
+(* Keep gRPC diagnostics outside the expectation. Check both a normal listener and one
+   willing to share its port with an unrelated server. *)
+let occupied_port ~reuse =
+  let socket = Process.socket PF_INET SOCK_STREAM 0 in
+  Exn.protect
+    ~finally:(fun () -> Process.close socket)
+    ~f:(fun () ->
+      Process.setsockopt socket SO_REUSEPORT reuse;
+      Process.bind socket (ADDR_INET (Process.inet_addr_loopback, 0));
+      Process.listen socket 1;
+      let port =
+        match Process.getsockname socket with
+        | ADDR_INET (_, port) -> port
+        | ADDR_UNIX _ -> assert false
+      in
+      Result.try_with (fun () ->
+        Openxla.Client.distributed_gpus
+          ~devices:[: 0 :]
+          ~coordinator_address:("127.0.0.1:" ^ Int.to_string port)
+          ~num_processes:1
+          ~process_id:0
+          ~timeout_seconds:1
+          ()))
+;;
+
+let () = Openxla.Backend.load "../native/libopenxla.so"
+let exclusive = occupied_port ~reuse:false
+let shared = occupied_port ~reuse:true
+
+let%expect_test "a coordinator cannot bind to an occupied port" =
+  let open Expect_test_helpers_core in
+  require_does_raise (fun () -> Result.ok_exn exclusive);
+  [%expect {| ("Openxla.Error(\"UNKNOWN: Failed to start RPC server\")") |}];
+  require_does_raise (fun () -> Result.ok_exn shared);
+  [%expect {| ("Openxla.Error(\"UNKNOWN: Failed to start RPC server\")") |}]
+;;
