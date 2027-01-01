@@ -56,3 +56,14 @@ let%fox apply
   let right = Value.add (Value.mul re sin) (Value.mul im cos) in
   Value.concat [ left; right ] ~dim:(-1) |> Value.reshape ~dims
 ;;
+
+let%fox apply_at
+  ~(layout : ([ `Interleaved | `Split_half ][@static]))
+  ({ cos; sin } : t)
+  ~(positions : (Value.t[@shape [ steps ]]))
+  (x : (Value.t[@shape prefix @ [ steps; 2 * pairs ]]))
+  : (Value.t[@shape prefix @ [ steps; 2 * pairs ]])
+  =
+  let select table = Value.gather table ~dim:0 ~indices:positions in
+  (apply ~layout [@fox]) { cos = select cos; sin = select sin } x
+;;

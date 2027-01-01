@@ -81,3 +81,56 @@ let%test_unit "rotary offsets match a full table and preserve the squared norm g
     let expected = eval ~f:(fun () -> Value.scale x 2.) in
     check ~expected ~actual:(Fox.jit ~result:`Host (Fox.grad loss) x))
 ;;
+
+let%expect_test "runtime rotary positions include the offset and share a compilation" =
+  let open Expect_test_helpers_core in
+  let table = Fox_nn.Rotary.create ~time:3 ~depth:2 ~offset:7 () in
+  let x = Value.of_tensor (Tensor.of_list2_exn Float32 [ [ 1.s; 0.s ] ]) in
+  let apply = Fox_nn.Rotary.apply_at ~layout:`Split_half in
+  let run = Fox.jit ~print_hlo:true ~result:`Host apply in
+  let show position =
+    let positions = Value.indices [: position :] in
+    let output = run table ~positions x |> Value.to_tensor_exn in
+    let compilations =
+      [%expect.output]
+      |> String.split_lines
+      |> List.count ~f:(String.is_prefix ~prefix:"HloModule ")
+    in
+    let expected =
+      let single = Fox_nn.Rotary.create ~time:1 ~depth:2 ~offset:(7 + position) () in
+      eval ~f:(fun () -> (Fox_nn.Rotary.apply ~layout:`Split_half [@fox]) single x)
+      |> Value.to_tensor_exn
+    in
+    require (Tensor.allclose expected output);
+    let rounded =
+      Tensor.to_typed_exn Float32 output
+      |> Tensor.Typed.map Float ~f:(fun x ->
+        Float.round_decimal ~decimal_digits:5 (Float32.to_float x))
+      |> Tensor.of_typed
+    in
+    print_s [%message (position : int) (compilations : int) (rounded : Tensor.t)]
+  in
+  show 0;
+  [%expect
+    {|
+    ((position     0)
+     (compilations 1)
+     (rounded ((0.7539 0.65699))))
+    |}];
+  show 2;
+  [%expect
+    {|
+    ((position     2)
+     (compilations 0)
+     (rounded ((-0.91113 0.41212))))
+    |}];
+  show 1;
+  [%expect
+    {|
+    ((position     1)
+     (compilations 0)
+     (rounded ((-0.1455 0.98936))))
+    |}];
+  require_does_raise (fun () -> run table ~positions:(Value.indices [: 3 :]) x);
+  [%expect {| (Invalid_argument "index 3 out of bounds for size 3") |}]
+;;

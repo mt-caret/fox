@@ -17,3 +17,14 @@ val%fox apply
   -> t
   -> (Value.t[@shape prefix @ [ time; 2 * pairs ]])
   -> (Value.t[@shape prefix @ [ time; 2 * pairs ]])
+
+(** Like [apply], with a runtime Int64 vector of row indices into the table. The same
+    positions apply to all leading axes. A position [p] in a table created with [offset]
+    rotates by the phase for [p + offset]. Use a length-one vector to advance a decoder
+    without specializing its JIT on the position. *)
+val%fox apply_at
+  :  layout:([ `Interleaved | `Split_half ][@static])
+  -> t
+  -> positions:(Value.t[@shape [ steps ]])
+  -> (Value.t[@shape prefix @ [ steps; 2 * pairs ]])
+  -> (Value.t[@shape prefix @ [ steps; 2 * pairs ]])
