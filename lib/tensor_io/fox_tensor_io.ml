@@ -11,7 +11,7 @@ type channel =
 let read_exact input buf ~len =
   match In_channel.really_input input ~buf ~pos:0 ~len with
   | Some () -> ()
-  | None -> raise_s [%message "Truncated checkpoint"]
+  | None -> raise_s [%message "Truncated tensor payload"]
 ;;
 
 (* Transfer large tensors in bounded chunks, with little-endian elements. *)

@@ -107,8 +107,21 @@ module Header = struct
           if depth = 3 then invalid_arg "SafeTensors header nested too deeply";
           scan (i + 1) ~depth:(depth + 1)
         | '}' | ']' -> scan (i + 1) ~depth:(depth - 1)
-        | ' ' | '\t' | '\r' | '\n' | ',' | ':' | '0' .. '9' -> scan (i + 1) ~depth
+        | ' ' | '\t' | '\r' | '\n' | ',' | ':' -> scan (i + 1) ~depth
+        | '0' .. '9' -> integer i ~depth ~acc:0
         | _ -> invalid_arg "Unexpected character in SafeTensors header")
+    (* Some versions of Yojson can wrap a large literal back into range. Check before each
+       multiply and add. Digits inside quoted strings are just text. *)
+    and integer i ~depth ~acc =
+      if i < String.length json
+      then (
+        match json.[i] with
+        | '0' .. '9' as c ->
+          let digit = Char.to_int c - Char.to_int '0' in
+          if acc > (Int.max_value - digit) / 10
+          then invalid_arg "SafeTensors integer exceeds the host range";
+          integer (i + 1) ~depth ~acc:((10 * acc) + digit)
+        | _ -> scan i ~depth)
     and quoted i ~depth =
       if i < String.length json
       then (
@@ -169,13 +182,14 @@ end
 
 let fold ?(max_bytes = Int.max_value) path ~init ~f =
   Or_error.try_with (fun () ->
+    if max_bytes < 0 then invalid_arg "SafeTensors byte limit must be nonnegative";
     In_channel.with_file path ~f:(fun input ->
       let length = In_channel.length input |> Int64.to_int_exn in
-      if length < 8 then invalid_arg "Missing SafeTensors header length";
       if length > max_bytes
       then
         raise_s
           [%message "SafeTensors file exceeds limit" (length : int) (max_bytes : int)];
+      if length < 8 then invalid_arg "Missing SafeTensors header length";
       let { metadata; tensors } = Header.read input ~length in
       let buf = Bytes.create 65536 in
       let tensors =

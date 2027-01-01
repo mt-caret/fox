@@ -64,7 +64,7 @@ let%expect_test "FOXCKPT1 header, named leaves, little-endian data and load erro
         Fox_checkpoint.load_exn (module Fixture) ~path ~like)
     in
     report (String.drop_suffix data 1);
-    [%expect {| ((Fox_checkpoint.load (path state.ckpt)) "Truncated checkpoint") |}];
+    [%expect {| ((Fox_checkpoint.load (path state.ckpt)) "Truncated tensor payload") |}];
     report "garbage";
     [%expect {| ((Fox_checkpoint.load (path state.ckpt)) "Not a Fox checkpoint") |}];
     report ("FOXCKPT2" ^ String.drop_prefix data 8);

@@ -124,6 +124,20 @@ let%expect_test "reject malformed or excessive headers before allocating tensor 
     ((Fox_safetensors (path fixture.safetensors))
      ("Invalid SafeTensors header length" (n 100000001)))
     |}];
+  reject ~max_bytes:(-1) (file "{}");
+  [%expect
+    {|
+    ((Fox_safetensors (path fixture.safetensors))
+     (Invalid_argument "SafeTensors byte limit must be nonnegative"))
+    |}];
+  reject ~max_bytes:4 "12345";
+  [%expect
+    {|
+    ((Fox_safetensors (path fixture.safetensors))
+     ("SafeTensors file exceeds limit"
+       (length    5)
+       (max_bytes 4)))
+    |}];
   reject ~max_bytes:9 (file "{}");
   [%expect
     {|
@@ -266,4 +280,28 @@ let%expect_test "a callback error stops the stream and is returned to the caller
     step
     ((Fox_safetensors (path fixture.safetensors)) (Failure "caller stopped"))
     |}]
+;;
+
+let%expect_test "shape and offset integers cannot wrap into the host range" =
+  let header dims offsets =
+    file
+      (sprintf {|{"x":{"dtype":"F32","shape":[%s],"data_offsets":[%s]}}|} dims offsets)
+      ~payload:"0000"
+  in
+  reject (header "46116860184273879041" "0,4");
+  [%expect
+    {|
+    ((Fox_safetensors (path fixture.safetensors))
+     (Invalid_argument "SafeTensors integer exceeds the host range"))
+    |}];
+  reject (header "1" "46116860184273879040,46116860184273879044");
+  [%expect
+    {|
+    ((Fox_safetensors (path fixture.safetensors))
+     (Invalid_argument "SafeTensors integer exceeds the host range"))
+    |}];
+  with_file (file {|{"__metadata__":{"step":"46116860184273879044"}}|}) ~f:(fun path ->
+    let { Fox_safetensors.metadata; tensors = _ } = Fox_safetensors.load_exn path in
+    print_s [%sexp (metadata : string String.Map.t)]);
+  [%expect {| ((step 46116860184273879044)) |}]
 ;;
