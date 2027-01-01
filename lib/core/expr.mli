@@ -102,13 +102,13 @@ val fold
 (** Group consecutive equations of a checkpoint's linear map or transpose, including the
     residuals they recompute. Each contiguous run with the same label gets a fresh block
     number in evaluation order. Structural equality includes these boundaries. *)
-val with_replay_blocks : 'a t -> int Var.Map.t -> 'a t
+val with_replay_blocks : ('a, 'b) program -> int Var.Map.t -> ('a, 'b) program
 
 (** The variables that each block reads from outside. Blocks without any are omitted. *)
 val replay_inputs : 'a t -> Var.Set.t Int.Map.t
 
 (** Move captures to trailing parameters and return their arguments. *)
-val lift_captures : 'a t -> 'a t * 'a list
+val lift_captures : ('a, 'b) program -> ('a, 'b) program * 'a list
 
 val map : 'a t -> f:('a -> 'b) -> 'b t
 
@@ -116,7 +116,7 @@ val map : 'a t -> f:('a -> 'b) -> 'b t
 val map_consts : 'a t -> f:('a -> 'a) -> 'a t
 
 (** Like [map_consts], with the variable bound to each capture. *)
-val mapi_consts : 'a t -> f:(key:Var.t -> data:'a -> 'a) -> 'a t
+val mapi_consts : ('a, 'b) program -> f:(key:Var.t -> data:'a -> 'a) -> ('a, 'b) program
 
 (** [Some value] replaces a hoisted constant with a literal of the same shape at every
     use, including direct returns. [None] keeps the constant as a parameter. *)

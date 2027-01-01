@@ -137,7 +137,9 @@ let%expect_test "integer and boolean leaves only occur in the primal" =
   [%expect {|
     24
     16
-    |}]
+    |}];
+  show (Fox.jit ~result:`Host (Fox.grad weighted) (scalar 3.));
+  [%expect {| 8 |}]
 ;;
 
 let%fox gather_total (ids : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =

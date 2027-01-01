@@ -91,3 +91,63 @@ let%expect_test "even a discarded scan result cannot capture a tangent" =
      "Fox.custom_jvp: control flow may only compute tangent-independent coefficients")
     |}]
 ;;
+
+let check f =
+  let x = scalar 3. in
+  let df = Fox.grad f in
+  let ~value:first, ~tangent:forward =
+    Fox.jit ~result:`Host (Fox.jvp df) x ~tangents:(scalar 1.)
+  in
+  let reverse = Fox.jit ~result:`Host (Fox.grad df) x in
+  let to_float = Value.to_float_exn in
+  print_s
+    [%message
+      ""
+        ~gradient:(to_float first : float)
+        ~forward_over_reverse:(to_float forward : float)
+        ~reverse_over_reverse:(to_float reverse : float)]
+;;
+
+let%expect_test "transposing the tangent of a scanned primal" =
+  let f = Fox.custom_jvp loop ~tangent:push in
+  show (Fox.jit ~result:`Host (Fox.grad f) (scalar 2.));
+  [%expect {| 64 |}];
+  show (Fox.jit ~result:`Host (Fox.grad (Fox.grad f)) (scalar 2.));
+  [%expect {| 65 |}]
+;;
+
+let%fox square (x : (Value.t[@shape []])) : (Value.t[@shape []]) = Value.mul x x
+let special = Fox.custom_jvp square ~tangent:push
+
+let%expect_test "an authored derivative in the pullback of a checkpointed step" =
+  let%fox forward (x : (Value.t[@shape []]))
+    : value:(Value.t[@shape []]) * residuals:(Value.t[@shape []])
+    =
+    ~value:(Value.mul x x), ~residuals:x
+  in
+  let%fox backward
+    ~(residuals : (Value.t[@shape []]))
+    ~(cotangents : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+    =
+    Value.mul ((special [@fox]) residuals) cotangents
+  in
+  let f = Fox.custom_vjp square ~residuals:Fox.Spec.scalar ~forward ~backward in
+  let%fox run (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+      : carry:(Value.t[@shape []]) * output:unit
+      =
+      ~carry:(Value.add ((f [@fox]) carry) input), ~output:()
+    in
+    let ~carry, ~outputs:() = Fox.Control.scan (Fox.remat step) ~init:x (vector [ 0. ]) in
+    carry
+  in
+  (* The first derivative is the primal x². Its authored derivative at x=3 is 3+9. *)
+  check run;
+  [%expect
+    {|
+   ((gradient             9)
+    (forward_over_reverse 12)
+    (reverse_over_reverse 12))
+   |}]
+;;

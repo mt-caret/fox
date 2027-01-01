@@ -89,12 +89,13 @@ module Checkpoint = struct
   ;;
 end
 
-(* A pullback lives only until its caller finishes transposing this linearization. The
-   executable trace sees the operations performed by [apply], never the closure. *)
-module Pullback = struct
+(* Only the transient linearization stores an OCaml callback. It runs on input tangents
+   during [linearize] and on output cotangents during [vjp]. Executable traces see the
+   operations performed by [apply], never the closure. *)
+module Linear_call = struct
   type t =
     { residuals : Value.t list
-    ; apply : residuals:Value.t list -> cotangents:Value.t list -> Value.t list
+    ; apply : residuals:Value.t list -> Value.t list -> Value.t list
     }
 end
 
@@ -103,17 +104,23 @@ end
 module Tracer = struct
   type t =
     { mutable primitive_count : int
-    ; mutable pullbacks : (Value.t, Pullback.t) Expr.Region.t list
+    ; mutable calls : (Value.t, Linear_call.t) Expr.Region.t list
     ; mutable equations : Value.t Expr.Eq.t list
     ; mutable name_counter : int
     ; type_id : Partial_value.t Type_equal.Id.t
+    ; parent : t option
+    ; mutable captures : Expr.Var.t Expr.Var.Map.t
+    ; mutable locals : Value.On_id.Set.t
     ; checkpoint : Checkpoint.t option ref
     ; mutable blocks : int Expr.Var.Map.t
     }
 
-  let create () =
-    { primitive_count = 0
-    ; pullbacks = []
+  let create ?parent () =
+    { parent
+    ; captures = Expr.Var.Map.empty
+    ; locals = Value.On_id.Set.empty
+    ; primitive_count = 0
+    ; calls = []
     ; equations = []
     ; name_counter = 0
     ; type_id = Type_equal.Id.create ~name:"Partial_value" [%sexp_of: Partial_value.t]
@@ -148,9 +155,35 @@ module Tracer = struct
     Value.create ~value ~type_id:t.type_id ~shape:(Partial_value.shape value)
   ;;
 
-  let lift t value =
-    Value.coerce value ~type_id:t.type_id
-    |> Option.value ~default:(Partial_value.Known value)
+  (* Remember the identities of local primals, including parameters and nested calls. Only
+     a local primal read by the derivative needs to leave a region as a residual. Captured
+     values are already available outside. *)
+  let local t value =
+    (match t.parent, value with
+     | Some _, Partial_value.Known x -> t.locals <- Set.add t.locals x
+     | _ -> ());
+    to_value t value
+  ;;
+
+  (* A region differentiates under its parent's JVP. Each closed-over tangent becomes one
+     extra parameter of the region, no matter how many times the body reads it. *)
+  let rec lift t value =
+    match Value.coerce value ~type_id:t.type_id, t.parent with
+    | Some v, _ -> v
+    | None, None -> Partial_value.Known value
+    | None, Some parent ->
+      (match lift parent value with
+       | Known _ as v -> v
+       | Unknown outer ->
+         let var =
+           match Map.find t.captures outer with
+           | Some var -> var
+           | None ->
+             let var = fresh_var t ~shape:(Expr.Var.shape outer) in
+             t.captures <- Map.add_exn t.captures ~key:outer ~data:var;
+             var
+         in
+         Unknown var)
   ;;
 
   let residual t value =
@@ -171,7 +204,7 @@ module Tracer = struct
     var
   ;;
 
-  let record_pullback ~tangents ~residuals ~output_shapes ~apply =
+  let record_call ~tangents ~residuals ~output_shapes ~apply =
     let t = Effect.perform Current in
     let operands = List.map tangents ~f:(fun x -> value_to_atom t (lift t x)) in
     (* Apply the same checkpoint policy to explicit and inferred residuals. A value
@@ -183,9 +216,9 @@ module Tracer = struct
         | Unknown _ -> invalid_arg "Fox: a residual cannot depend on a tangent")
     in
     let results = Nonempty_list.map output_shapes ~f:(fun shape -> bind t ~shape) in
-    t.pullbacks
+    t.calls
     <- { after = t.primitive_count; operands; results; body = { residuals; apply } }
-       :: t.pullbacks;
+       :: t.calls;
     Nonempty_list.to_list results |> List.map ~f:(fun var -> to_value t (Unknown var))
   ;;
 
@@ -207,7 +240,7 @@ module Tracer = struct
       Option.map (Fox_effect.Private.forward_jvp rule input) ~f:(fun result ->
         Option.iter !(t.checkpoint) ~f:(fun checkpoint ->
           Checkpoint.record_custom checkpoint rule ~input ~result);
-        to_value t (Known result))
+        local t (Known result))
   ;;
 
   let rule t rule inputs =
@@ -223,7 +256,7 @@ module Tracer = struct
           | Known value -> value)
       in
       Option.map (Fox_effect.Private.forward_rule rule input) ~f:(fun outputs ->
-        Value_tree.map outputs ~f:(fun x -> to_value t (Known x))))
+        Value_tree.map outputs ~f:(fun x -> local t (Known x))))
   ;;
 
   let handle (t : t) ~f =
@@ -250,11 +283,13 @@ module Tracer = struct
           <- { var = binder; op = Op.map op ~f:(value_to_atom t) } :: t.equations;
           Unknown binder
       in
-      to_value t result)
+      local t result)
   ;;
 
   let equations t = List.rev t.equations
 end
+
+type scope = Tracer.t
 
 let current () = Effect.perform Tracer.Current
 
@@ -264,7 +299,7 @@ let primal scope x =
   | Unknown _ -> invalid_arg "Fox: a region argument cannot depend on a tangent"
 ;;
 
-let result scope value = Tracer.to_value scope (Known value)
+let result scope value = Tracer.local scope (Known value)
 
 let with_primal_control ~f =
   let t = current () in
@@ -275,26 +310,21 @@ let with_primal_control ~f =
   Effect.Deep.try_with f () regions
 ;;
 
-let record_pullback = Tracer.record_pullback
+let record_call = Tracer.record_call
 let remat = Tracer.remat
 let materializer = Checkpoint.materializer
 
 module Linearization = struct
   type t =
     { primal_outputs : Value.t list
-    ; expr : (Value.t, Pullback.t) Expr.program
+    ; expr : (Value.t, Linear_call.t) Expr.program
     ; blocks : int Expr.Var.Map.t
     }
 end
 
-let partially_apply_expr_flat
-  (inputs : Partial_value.t list)
-  ~(f : Value.t list -> Value.t list * Value.t list * Value_tree.Def.t)
-  : Linearization.t
-  =
-  let partial = Tracer.create () in
+let trace partial (inputs : Partial_value.t list) ~f =
   let known_outputs, traced_outputs, out_tree_def =
-    Tracer.handle partial ~f:(fun () -> List.map inputs ~f:(Tracer.to_value partial) |> f)
+    Tracer.handle partial ~f:(fun () -> List.map inputs ~f:(Tracer.local partial) |> f)
   in
   let known_outputs =
     List.map known_outputs ~f:(fun output ->
@@ -313,23 +343,38 @@ let partially_apply_expr_flat
       | Known value -> Value value
       | Unknown var -> Var var)
   in
-  let expr =
-    match
-      Expr.create_program
-        ~regions:(List.rev partial.pullbacks)
-        ~parameters:
-          (List.filter_map inputs ~f:(function
-            | Partial_value.Known _ -> None
-            | Unknown var -> Some var))
-        ~consts:Expr.Var.Map.empty
-        ~equations:(Tracer.equations partial)
-        ~return_vals:(Nonempty_list.of_list_exn return_vals)
-        ~out_tree_def
-    with
-    | exception exn ->
-      raise_s
-        [%message "Failed to create expr" (exn : exn) (inputs : Partial_value.t list)]
-    | expr -> expr
+  let parameters =
+    List.filter_map inputs ~f:(function
+      | Partial_value.Known _ -> None
+      | Unknown var -> Some var)
+    @ Map.data partial.captures
   in
-  { primal_outputs = known_outputs; expr; blocks = partial.blocks }
+  let linear =
+    Option.map (Nonempty_list.of_list return_vals) ~f:(fun return_vals ->
+      let expr =
+        Expr.create_program
+          ~regions:(List.rev partial.calls)
+          ~parameters
+          ~consts:Expr.Var.Map.empty
+          ~equations:(Tracer.equations partial)
+          ~return_vals
+          ~out_tree_def
+      in
+      { Linearization.primal_outputs = known_outputs; expr; blocks = partial.blocks })
+  in
+  ~primals:known_outputs, ~linear
+;;
+
+let partially_apply_expr_flat inputs ~f =
+  let ~primals:_, ~linear = trace (Tracer.create ()) inputs ~f in
+  Option.value_exn linear
+;;
+
+let region parent inputs ~f =
+  let t = Tracer.create ~parent () in
+  let ~primals, ~linear = trace t inputs ~f in
+  let captures =
+    Map.keys t.captures |> List.map ~f:(fun var -> Tracer.to_value parent (Unknown var))
+  in
+  ~primals, ~linear, ~captures, ~locals:t.locals
 ;;

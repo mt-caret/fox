@@ -21,7 +21,9 @@ end
     [Dual_number]s, propagating tangents alongside primals. *)
 type t
 
-val create : mode:[ `Forward | `Reverse | `Linearize ] -> t
+type regions = { scan : t -> Control_flow.Scan.t -> Control_flow.Scan.result }
+
+val create : mode:[ `Forward | `Reverse of regions | `Linearize of regions ] -> t
 val zero_tangent : Shape.t -> Value.t
 
 (** Build the zero from a scalar when running under an operation handler. *)
@@ -33,4 +35,8 @@ val dual_number : t -> primal:Value.t -> tangent:Value.t option -> Dual_number.t
     keeps its tangent, anything else gets a zero (or absent, for non-float) tangent. *)
 val lift : t -> Value.t -> Dual_number.t
 
+(** A region passes all primal leaves followed by just the floating tangents. *)
+val pack : t -> Value.t list -> Value.t list
+
+val unpack : t -> count:int -> Value.t list -> Value.t list
 val handle : t -> f:(unit -> 'a) -> 'a

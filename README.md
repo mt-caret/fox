@@ -161,12 +161,22 @@ let%fox total (xs : (Value.t[@shape [n]])) : (Value.t[@shape []]) =
 ;;
 
 let push = Fox.jit (Fox.jvp total)
+let gradient = Fox.jit (Fox.grad total)
 ```
 
 A step may capture tensors from the enclosing function. Fox passes these
 values to each iteration as loop invariants. Tangents follow floating-point
 leaves, including initially constant state that can acquire a tangent later.
 Boolean and integer leaves travel only in the primal.
+
+Reverse mode runs a second loop backwards. It reads cotangents of the final
+carry and the stacked outputs, writes each input gradient at its original
+position, and sums contributions to shared weights. To trade computation
+for memory, use `Fox.Control.scan (Fox.remat step) ~init inputs`. Each step
+can then recompute its intermediate values from the pre-step carry and its
+slice of the original inputs. This includes custom VJP residuals computed
+from those values. Fox retains required collective results. Returned
+output stacks still take space.
 
 ## Examples
 

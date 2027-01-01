@@ -773,3 +773,41 @@ let%expect_test "each replica checks every step and reports a shared failure" =
      (Tensor 21 Float))
     |}]
 ;;
+
+let%expect_test "a checkpointed scan retains its collective without replay" =
+  let%fox energy (x : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+    let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+      : carry:(Value.t[@shape []]) * output:unit
+      =
+      let sum = Fox.Parallel.psum input in
+      ~carry:Value.O.(carry + (sum * sum)), ~output:()
+    in
+    let ~carry, ~outputs:() =
+      Fox.Control.scan (Fox.remat step) ~init:(Value.of_float 0.) x
+    in
+    carry
+  in
+  let grad = Fox.grad energy in
+  let run = Fox.pmap ~client ~result:`Host grad in
+  show (run [: vector [ 1.; 2. ]; vector [ 3.; 4. ] :]);
+  [%expect
+    {|
+    ((Tensor (16 24) (dims (2)) (type_ Float))
+     (Tensor (16 24) (dims (2)) (type_ Float)))
+    |}];
+  let expr =
+    Fox_effect.Private.with_axis_size ~replicas:2 ~f:(fun () ->
+      Fox.Fn.trace grad ~in_tree_def:(Value.tree_def ~dims:[: 2 :]))
+  in
+  List.iter expr.regions ~f:(fun r ->
+    let (Scan { reverse; body; steps = _; items = _; carry = _ }) = r.body in
+    let collectives = List.count body.equations ~f:(fun e -> Op.is_collective e.op) in
+    print_s [%message (reverse : bool) (collectives : int)]);
+  [%expect
+    {|
+    ((reverse     false)
+     (collectives 1))
+    ((reverse     true)
+     (collectives 1))
+    |}]
+;;

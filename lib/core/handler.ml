@@ -137,7 +137,12 @@ let replayer ~blocks =
        | Some block -> replay ~block ~f)
 ;;
 
-let rec eval_expr_flat ?blocks (expr : Value.t Expr.t) (input : Value.t list) =
+let eval_program_flat
+  (expr : (Value.t, _) Expr.program)
+  (input : Value.t list)
+  ~blocks
+  ~call
+  =
   let blocks = Option.value blocks ~default:expr.replay_blocks in
   let materialize = materializer ~blocks in
   let replay = replayer ~blocks in
@@ -159,17 +164,7 @@ let rec eval_expr_flat ?blocks (expr : Value.t Expr.t) (input : Value.t list) =
   in
   let region env { Expr.Region.after = _; operands; results; body } =
     let operands = List.map operands ~f:(eval_atom ~env) in
-    let values =
-      match body with
-      | Expr.Scan { steps; reverse; carry; items; body } ->
-        Control_flow.call_scan
-          ~steps
-          ~reverse
-          ~carry
-          ~items
-          ~body:(eval_expr_flat body)
-          operands
-    in
+    let values = call body operands in
     List.fold2_exn
       (Nonempty_list.to_list results)
       values
@@ -190,6 +185,28 @@ let rec eval_expr_flat ?blocks (expr : Value.t Expr.t) (input : Value.t list) =
         Map.add_exn env ~key:var ~data:result)
   in
   Nonempty_list.map expr.return_vals ~f:(eval_atom ~env) |> Nonempty_list.to_list
+;;
+
+let rec eval_expr_flat (expr : Value.t Expr.t) input =
+  eval_program_flat expr input ~blocks:None ~call:(fun body operands ->
+    match body with
+    | Expr.Scan { steps; reverse; carry; items; body } ->
+      Control_flow.call_scan
+        ~steps
+        ~reverse
+        ~carry
+        ~items
+        ~body:(eval_expr_flat body)
+        operands)
+;;
+
+let eval_linear expr ~blocks input =
+  eval_program_flat
+    expr
+    input
+    ~blocks:(Some blocks)
+    ~call:(fun (body : Partial_eval.Linear_call.t) values ->
+      body.apply ~residuals:body.residuals values)
 ;;
 
 let eager_scan request =
@@ -263,6 +280,22 @@ let eval_expr
 
 let eval_expr' = eval_expr (module Value) (module Value)
 
+let evaluate_body (body : Staging.Derivative.t) =
+  eval_program_flat body ~blocks:None ~call:(fun f -> f)
+;;
+
+let trace_body = Staging.Derivative.trace ~evaluate:evaluate_body ~primal:eval_expr_flat
+
+let pushforward_regions =
+  Region_ad.rules
+    ~direction:`Forward
+    ~evaluate:evaluate_body
+    ~differentiate:(fun { expr; blocks; primal_outputs = _ } ->
+      trace_body
+        ~shapes:(List.map expr.parameters ~f:Expr.Var.shape)
+        ~f:(eval_linear expr ~blocks))
+;;
+
 let linearize
   (type in_ out)
   (module In : Treeable_intf.S with type t = in_)
@@ -289,7 +322,7 @@ let linearize
       let #(primals, tangents) = List.split_n inputs primals_length in
       let ~value:out_primal, ~tangent:out_tangent =
         jvp_with_mode
-          ~mode:`Linearize
+          ~mode:(`Linearize pushforward_regions)
           (module In)
           (module Out)
           ~f
@@ -307,11 +340,10 @@ let linearize
   let output =
     Value_tree.unflatten primal_outputs ~def:expr.out_tree_def |> Out.t_of_tree
   in
-  let expr = Expr.without_regions_exn expr in
   let f_lin (tangents : in_) =
     In.tree_of_t tangents
     |> Value_tree.flatten
-    |> eval_expr_flat ~blocks expr
+    |> eval_linear expr ~blocks
     |> Value_tree.unflatten ~def:expr.out_tree_def
     |> Out.t_of_tree
   in
@@ -381,7 +413,7 @@ let transpose_matmul ~precision ~(out_type : Type.Packed.t option) ~side var v c
 ;;
 
 let eval_expr_transposed
-  (expr : (Value.t, Partial_eval.Pullback.t) Expr.program)
+  (expr : (Value.t, Partial_eval.Linear_call.t) Expr.program)
   args
   ~cotangents
   ~blocks
@@ -407,7 +439,8 @@ let eval_expr_transposed
   in
   let region
     ct_env
-    ({ after = _; operands; results; body } : (_, Partial_eval.Pullback.t) Expr.Region.t)
+    ({ after = _; operands; results; body } :
+      (_, Partial_eval.Linear_call.t) Expr.Region.t)
     =
     if not (Nonempty_list.exists results ~f:(Map.mem ct_env))
     then ct_env
@@ -422,7 +455,7 @@ let eval_expr_transposed
         in
         let ct_env = Nonempty_list.fold results ~init:ct_env ~f:Map.remove in
         let residuals = List.map body.residuals ~f:materialize in
-        let gradients = body.apply ~residuals ~cotangents in
+        let gradients = body.apply ~residuals cotangents in
         List.fold2_exn operands gradients ~init:ct_env ~f:(fun ct_env atom gradient ->
           match atom with
           | Expr.Atom.Value _ -> ct_env
@@ -669,6 +702,18 @@ let eval_expr_transposed
     |> Option.value_or_thunk ~default:(fun () -> Jvp.zero_tangent (Expr.Var.shape var)))
 ;;
 
+let pullback_regions =
+  Region_ad.rules
+    ~direction:`Reverse
+    ~evaluate:evaluate_body
+    ~differentiate:(fun { expr; blocks; primal_outputs = _ } ->
+      let shapes =
+        Nonempty_list.to_list expr.return_vals |> List.map ~f:Expr.Atom.shape
+      in
+      trace_body ~shapes ~f:(fun cotangents ->
+        eval_expr_transposed expr expr.parameters ~cotangents ~blocks))
+;;
+
 let vjp
   (type in_ out)
   (module In : Treeable_intf.S with type t = in_)
@@ -695,7 +740,7 @@ let vjp
       let #(primals, tangents) = List.split_n inputs primals_length in
       let ~value:out_primal, ~tangent:out_tangent =
         jvp_with_mode
-          ~mode:`Reverse
+          ~mode:(`Reverse pullback_regions)
           (module In)
           (module Out)
           ~f

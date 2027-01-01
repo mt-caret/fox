@@ -29,5 +29,17 @@ val finish
   -> out_tree_def:Value_tree.Def.t
   -> Value.t Expr.t
 
-val trace : shapes:Shape.t list -> f:(Value.t list -> Value.t list) -> Value.t Expr.t
+val flat_def : Value.t list -> Value_tree.Def.t
+
+module Derivative : sig
+  type t = (Value.t, Value.t list -> Value.t list) Expr.program
+
+  val trace
+    :  evaluate:(t -> Value.t list -> Value.t list)
+    -> primal:(Value.t Expr.t -> Value.t list -> Value.t list)
+    -> shapes:Shape.t list
+    -> f:(Value.t list -> Value.t list)
+    -> t
+end
+
 val trace_scan : Control_flow.Scan.t -> Value.t Expr.t

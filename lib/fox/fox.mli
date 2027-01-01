@@ -250,9 +250,14 @@ val grad
     to compile and run stand-alone computations. *)
 module Control : sig
   (** [scan step ~init inputs] runs [step ~carry ~input] over the leading axis shared by
-      all input leaves. A result of [unit] in [~output] stores no history. The carry keeps
-      its tree, shapes and types. Use the usual [let%fox] pair encoding with the carry
-      first in both the argument and result. Fox checks the order when tracing the step. *)
+      all input leaves. Use [~output:()] to omit the output stack. The carry keeps its
+      tree, shapes and types. Use the usual [let%fox] pair encoding with the carry first
+      in both the argument and result. Fox checks the order when tracing the step.
+
+      A reverse scan consumes both final-carry and per-step output cotangents. Gradients
+      of captured weights sum over iterations. With [scan (remat step)] each iteration can
+      replay intermediates from the saved carry and input slice, including custom VJP
+      residuals. Fox retains required collective results. *)
   val scan
     :  ((carry:'a * input:'b) -> carry:'a * output:'c, _, _, _) Fn.descriptor
     -> init:'a

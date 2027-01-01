@@ -14,8 +14,10 @@ end
 
 type t =
   { id : Id.t
-  ; mode : [ `Forward | `Reverse | `Linearize ]
+  ; mode : [ `Forward | `Reverse of regions | `Linearize of regions ]
   }
+
+and regions = { scan : t -> Control_flow.Scan.t -> Control_flow.Scan.result }
 
 let create ~mode = { id = Id.create (); mode }
 let zero_tangent shape = Tensor.zeros_of_shape shape |> Value.of_tensor
@@ -144,7 +146,7 @@ let pullback ~input ~tangents ~forward ~backward =
   let outputs = Value_tree.to_def value in
   let inputs = Value_tree.to_def input in
   let saved = Value_tree.to_def residuals in
-  let apply ~residuals ~cotangents =
+  let apply ~residuals cotangents =
     let result =
       backward
         ~residuals:(Value_tree.unflatten residuals ~def:saved)
@@ -165,7 +167,7 @@ let pullback ~input ~tangents ~forward ~backward =
     match shapes with
     | [] -> []
     | shape :: shapes ->
-      Partial_eval.record_pullback
+      Partial_eval.record_call
         ~tangents:(Value_tree.flatten tangents)
         ~residuals:(Value_tree.flatten residuals)
         ~output_shapes:(Nonempty_list.create shape shapes)
@@ -189,14 +191,14 @@ let apply_rule t ({ primal; derivative } : Fox_effect.Private.Rule.t) ~input ~ta
       ~value:primal, ~tangent
     | Vjp { forward; backward } ->
       (match t.mode with
-       | `Forward | `Linearize ->
+       | `Forward | `Linearize _ ->
          invalid_arg "Fox.custom_vjp: forward mode requires a custom JVP"
-       | `Reverse -> pullback ~input ~tangents ~forward ~backward)
+       | `Reverse _ -> pullback ~input ~tangents ~forward ~backward)
   in
   let ~value:primal, ~tangent =
     match t.mode with
     | `Forward -> apply ()
-    | `Linearize | `Reverse -> Partial_eval.with_primal_control ~f:apply
+    | `Linearize _ | `Reverse _ -> Partial_eval.with_primal_control ~f:apply
   in
   let outputs =
     List.map2_exn
@@ -390,16 +392,17 @@ let unpack t ~count values =
 
 let rec handle : type a. t -> f:(unit -> a) -> a =
   fun t ~f ->
+  let scan =
+    match t.mode with
+    | `Forward -> scan t
+    | `Linearize regions | `Reverse regions -> regions.scan t
+  in
   (* The primitive and region handlers must leave scope together while interpreting a
      custom rule. Otherwise a scan inside its primal is differentiated a second time. *)
-  let regions = Control_flow.handler ~scan:(scan t) in
+  let regions = Control_flow.handler ~scan in
   handle_ops t ~regions ~f
 
 and scan t ({ steps; reverse; init; inputs; step } : Control_flow.Scan.t) =
-  (match t.mode with
-   | `Linearize | `Reverse ->
-     invalid_arg "Fox.Control.scan: reverse mode is not available"
-   | `Forward -> ());
   let carry_count = List.length init in
   let output_count = Set_once.create () in
   let step ~carry ~input =

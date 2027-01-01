@@ -1,7 +1,7 @@
 open! Core
 
-type t =
-  { mutable regions : (Value.t, Value.t Expr.body) Expr.Region.t list
+type 'body scope =
+  { mutable regions : (Value.t, 'body) Expr.Region.t list
   ; mutable primitive_count : int
   ; mutable equations : Value.t Expr.Eq.t list
   ; mutable replay_blocks : int Expr.Var.Map.t
@@ -10,6 +10,21 @@ type t =
   ; mutable vars : Expr.Var.t Value.On_id.Map.t
   ; mutable consts : Value.t Expr.Var.Map.t
   }
+
+type t = Value.t Expr.body scope
+type active = Active : _ scope -> active
+type call = Value.t list -> Value.t list
+type deferred = (Value.t, call) Expr.program
+
+(* An AD transform stages a temporary derivative before it knows the residuals. Keep
+   higher-order rules in that program. The final trace can only emit structural bodies. *)
+type _ target =
+  | Final : Value.t Expr.body target
+  | Derivative :
+      { evaluate : deferred -> call
+      ; primal : Value.t Expr.t -> call
+      }
+      -> call target
 
 let create () =
   { regions = []
@@ -51,7 +66,7 @@ let intern_value t value : Value.t Expr.Atom.t =
     Var const
 ;;
 
-type _ Effect.t += Current : t Effect.t
+type _ Effect.t += Current : active Effect.t
 
 let current () =
   match Effect.perform Current with
@@ -83,7 +98,7 @@ let replayer () =
   fun ~block ~f ->
     match Lazy.force staging with
     | None -> f ()
-    | Some (t, blocks) -> replay t ~blocks ~block ~f
+    | Some (Active t, blocks) -> replay t ~blocks ~block ~f
 ;;
 
 let finish t ~parameters ~outputs ~out_tree_def =
@@ -109,42 +124,97 @@ let emit t ~body ~operands ~shapes =
   Nonempty_list.to_list results |> List.map ~f:(value_of_var t)
 ;;
 
-let rec handle : type a. t -> f:(unit -> a) -> a =
-  fun t ~f ->
+let flat_def outputs =
+  List.mapi outputs ~f:(fun i x ->
+    sprintf "%08x" i, Value_tree.Def.leaf_of_shape (Value.shape x))
+  |> String.Map.of_alist_exn
+  |> Value_tree.Def.node
+;;
+
+let defer (t : call scope) ~trace ~evaluate ~primal ~apply input =
+  (* Trace the primal once to get its result shapes. When the surrounding AD pass later
+     sees the call it receives the original rule with the already traced primal. *)
+  let inputs = Value_tree.to_def input in
+  let outputs = Set_once.create () in
+  let args = Value_tree.flatten input in
+  let body : Value.t Expr.t =
+    trace ~shapes:(List.map args ~f:Value.shape) ~f:(fun args ->
+      let output = primal (Value_tree.unflatten args ~def:inputs) in
+      Set_once.set_exn outputs ~here:[%here] (Value_tree.to_def output);
+      Value_tree.flatten output)
+  in
+  let outputs = Set_once.get_exn outputs in
+  let primal input =
+    evaluate body (Value_tree.flatten input) |> Value_tree.unflatten ~def:outputs
+  in
+  let call args =
+    apply ~primal (Value_tree.unflatten args ~def:inputs) |> Value_tree.flatten
+  in
+  emit
+    t
+    ~body:call
+    ~operands:args
+    ~shapes:(Nonempty_list.map body.return_vals ~f:Expr.Atom.shape)
+  |> Value_tree.unflatten ~def:outputs
+;;
+
+let rec run : type a b. b target -> b scope -> f:(unit -> a) -> a =
+  fun target t ~f ->
   let effc : type a. a Effect.t -> ((a, _) Effect.Deep.continuation -> _) option
     = function
-    | Current -> Some (fun k -> Effect.Deep.continue k t)
+    | Current -> Some (fun k -> Effect.Deep.continue k (Active t))
     | _ -> None
   in
   let f () = Effect.Deep.try_with f () { effc } in
-  let f () = Control_flow.handle ~f ~scan:(scan t) in
-  Fox_effect.handle ~f ~handle:(fun op ->
+  let f () = Control_flow.handle ~f ~scan:(scan target t) in
+  let handle op =
     let shape = Op.map op ~f:Value.shape |> Op.infer_shape_exn in
     let binder = fresh_var t ~shape in
     t.primitive_count <- t.primitive_count + 1;
     t.equations <- { var = binder; op = Op.map op ~f:(intern_value t) } :: t.equations;
-    value_of_var t binder)
+    value_of_var t binder
+  in
+  match target with
+  | Final -> Fox_effect.handle ~f ~handle
+  | Derivative { primal; evaluate = _ } ->
+    let defer = defer t ~trace:(program Final) ~evaluate:primal in
+    let custom (rule : Fox_effect.Private.Unary_rule.t) x =
+      let values = Value_tree.of_value in
+      let value = Value_tree.to_value_exn in
+      let apply ~primal input =
+        Fox_effect.Private.custom_jvp
+          ~primal:(fun x -> primal (values x) |> value)
+          ~tangent:rule.tangent
+          (value input)
+        |> values
+      in
+      let primal tree = rule.primal (value tree) |> values in
+      Some (defer ~primal ~apply (values x) |> value)
+    in
+    let rule (rule : Fox_effect.Private.Rule.t) input =
+      let apply ~primal = Fox_effect.Private.apply_rule { rule with primal } in
+      Some (defer ~primal:rule.primal ~apply input)
+    in
+    Fox_effect.Private.handle_jvp ~f ~custom ~rule ~handle
 
-and trace ~shapes ~f =
+and program
+  : type b. b target -> shapes:Shape.t list -> f:call -> (Value.t, b) Expr.program
+  =
+  fun target ~shapes ~f ->
   let t = create () in
   let parameters = List.map shapes ~f:(fun shape -> fresh_var t ~shape) in
-  let outputs = handle t ~f:(fun () -> f (List.map parameters ~f:(value_of_var t))) in
-  (* Internal traces have flat, ordered arguments. Keep names in lexical order. *)
-  let out_tree_def =
-    List.mapi outputs ~f:(fun i x ->
-      sprintf "%08x" i, Value_tree.Def.leaf_of_shape (Value.shape x))
-    |> String.Map.of_alist_exn
-    |> Value_tree.Def.node
-  in
-  finish t ~parameters ~outputs ~out_tree_def
+  let outputs = run target t ~f:(fun () -> f (List.map parameters ~f:(value_of_var t))) in
+  finish t ~parameters ~outputs ~out_tree_def:(flat_def outputs)
 
-and trace_scan request =
+and scan_body : type b. b target -> Control_flow.Scan.t -> (Value.t, b) Expr.program =
+  fun target request ->
   let module S = Control_flow.Scan in
-  trace ~shapes:(S.shapes request) ~f:(S.step request)
+  program target ~shapes:(S.shapes request) ~f:(S.step request)
 
-and scan t request =
+and scan : type b. b target -> b scope -> Control_flow.Scan.t -> Control_flow.Scan.result =
+  fun target t request ->
   let { Control_flow.Scan.steps; reverse; init; inputs; step = _ } = request in
-  let body, captures = trace_scan request |> Expr.lift_captures in
+  let body, captures = scan_body target request |> Expr.lift_captures in
   let carry = List.length init in
   let items = List.length inputs in
   let shapes =
@@ -152,13 +222,22 @@ and scan t request =
       let shape = Expr.Atom.shape atom in
       if i < carry then shape else Control_flow.Scan.prepend steps shape)
   in
-  let values =
-    emit
-      t
-      ~body:(Scan { steps; reverse; carry; items; body })
-      ~operands:(init @ inputs @ captures)
-      ~shapes
+  let body : b =
+    match target with
+    | Final -> Scan { steps; reverse; carry; items; body }
+    | Derivative { evaluate; primal = _ } ->
+      Control_flow.call_scan ~steps ~reverse ~carry ~items ~body:(evaluate body)
   in
+  let values = emit t ~body ~operands:(init @ inputs @ captures) ~shapes in
   let #(carry, outputs) = List.split_n values carry in
   ~carry, ~outputs
 ;;
+
+let handle t ~f = run Final t ~f
+let trace_scan = scan_body Final
+
+module Derivative = struct
+  type t = deferred
+
+  let trace ~evaluate ~primal = program (Derivative { evaluate; primal })
+end
