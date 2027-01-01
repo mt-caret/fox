@@ -7,14 +7,33 @@ open! Fox_core
 type t [@@deriving fox]
 
 val create : width:int -> depth:int -> seed:int -> t
-val check_groups : batch:int -> groups:int -> rows:int -> unit
+
+module Window : sig
+  type t =
+    | Row
+    | Pairs
+    | Tail of
+        { length : int
+        ; groups : int
+        }
+  [@@deriving sexp_of]
+
+  (** [sample_groups] is one when classifying the full vocabulary. A [Tail] keeps its
+      configured group boundaries during those steps and at validation. *)
+  val check : t -> batch:int -> time:int -> sample_groups:int -> unit
+
+  (** Check the validation shape and return the size of the first contiguous copy window.
+      This is a whole group for [Tail], since adjacent rows overlap. *)
+  val initial_rows : t -> batch:int -> time:int -> int
+end
 
 (** Score [observed] using attention over [inputs]. Position [t] includes the input at [t]
     and excludes anything before the last GPT-2 document boundary. The labels never enter
-    the attention weights. With [rows = 2], consecutive rows represent adjacent parts of
-    the same stream. Each pair has its own causal attention window. *)
+    the attention weights. [Pairs] joins adjacent rows in disjoint pairs. [Tail] also lets
+    each row after the first in each group attend to the last [length] inputs of the
+    previous row. In both cases consecutive rows must be adjacent in the stream. *)
 val%fox probability
-  :  rows:(int[@static])
+  :  window:(Window.t[@static])
   -> bf16:(bool[@static])
   -> inputs:(Value.t[@shape [ batch; time ]])
   -> observed:(Value.t[@shape [ batch; time ]])

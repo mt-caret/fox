@@ -23,28 +23,81 @@ let create ~width ~depth ~seed =
   }
 ;;
 
+module Window = struct
+  type t =
+    | Row
+    | Pairs
+    | Tail of
+        { length : int
+        ; groups : int
+        }
+  [@@deriving sexp_of]
+
+  let check t ~batch ~time ~sample_groups =
+    if batch <= 0 || sample_groups <= 0 || batch % sample_groups <> 0
+    then invalid_arg "Expected equally sized sampling groups";
+    match t with
+    | Row -> ()
+    | Pairs ->
+      if batch / sample_groups % 2 <> 0
+      then invalid_arg "Each local sampling group must contain complete copy windows"
+    | Tail { length; groups } ->
+      if length <= 0 || length > time
+      then invalid_arg "Copy tail must fit in the preceding row";
+      if groups <= 0 || batch % groups <> 0 || batch / groups < 2
+      then invalid_arg "A copy tail needs at least two rows per group";
+      if sample_groups <> 1 && sample_groups <> groups
+      then invalid_arg "Copy tails must reset at each sampling group"
+  ;;
+
+  let initial_rows t ~batch ~time =
+    check t ~batch ~time ~sample_groups:1;
+    match t with
+    | Row -> 1
+    | Pairs -> 2
+    | Tail { length = _; groups } -> batch / groups
+  ;;
+end
+
 let%fox mass
-  ~(inputs : (Value.t[@shape [ batch; time ]]))
+  ~(groups : (int[@static]))
+  ~(inputs : (Value.t[@shape [ batch; length ]]))
   ~(observed : (Value.t[@shape [ batch; time ]]))
-  (scores : (Value.t[@shape [ batch; time; time ]]))
+  (scores : (Value.t[@shape [ batch; time; length ]]))
   : (Value.t[@shape [ batch; time ]])
   =
   let dims = Value.dims scores in
   let batch = dims.:(0) in
   let time = dims.:(1) in
+  let length = dims.:(2) in
+  let tail = length - time in
+  let current x = if tail = 0 then x else Value.slice x ~dim:1 ~start:tail ~stop:length in
   let queries x = Value.reshape x ~dims:[: batch; time; 1 :] |> Value.broadcast ~dims in
-  let keys x = Value.reshape x ~dims:[: batch; 1; time :] |> Value.broadcast ~dims in
+  let keys x = Value.reshape x ~dims:[: batch; 1; length :] |> Value.broadcast ~dims in
   let positions =
-    Tensor.indices (Iarray.init time ~f:Fn.id)
-    |> Value.of_tensor
-    |> Value.broadcast ~dims:(Value.dims inputs)
+    let positions = Tensor.indices (Iarray.init length ~f:Fn.id) |> Value.of_tensor in
+    if tail = 0
+    then Value.broadcast positions ~dims:(Value.dims inputs)
+    else (
+      (* Put absent keys at the start of each group after the last real query. Mask them
+         before softmax even when a requested label is the padding value zero. *)
+      let first =
+        Tensor.indices (Iarray.init length ~f:(fun i -> if i < tail then length else i))
+        |> Value.of_tensor
+        |> Value.reshape ~dims:[: 1; length :]
+      in
+      let rows = batch / groups in
+      let others = Value.broadcast positions ~dims:[: rows - 1; length :] in
+      Value.concat [ first; others ] ~dim:0
+      |> Value.broadcast ~dims:[: groups; rows; length :]
+      |> Value.reshape ~dims:(Value.dims inputs))
   in
   let bos =
     Value.of_i64 (I64.of_int 50_256) |> Value.broadcast ~dims:(Value.dims inputs)
   in
   let documents = Value.cumsum (Value.cast (Value.eq inputs bos) Int64) ~dim:1 in
-  let same_document = Value.eq (queries documents) (keys documents) in
-  let future = Value.lt (queries positions) (keys positions) in
+  let same_document = Value.eq (queries (current documents)) (keys documents) in
+  let future = Value.lt (queries (current positions)) (keys positions) in
   let constant n = Value.broadcast (Value.scalar_like scores n) ~dims in
   let blocked = constant Float.neg_infinity in
   let scores = Value.select ~mask:same_document ~on_true:scores ~on_false:blocked in
@@ -57,14 +110,8 @@ let%fox mass
   |> Value.sum ~dims:(`Just [ 2 ])
 ;;
 
-let check_groups ~batch ~groups ~rows =
-  if rows <> 1 && rows <> 2 then invalid_arg "Expected one or two rows per copy window";
-  if batch <= 0 || groups <= 0 || batch % groups <> 0 || batch / groups % rows <> 0
-  then invalid_arg "Each local sampling group must contain complete copy windows"
-;;
-
 let%fox probability
-  ~(rows : (int[@static]))
+  ~(window : (Window.t[@static]))
   ~(bf16 : (bool[@static]))
   ~(inputs : (Value.t[@shape [ batch; time ]]))
   ~(observed : (Value.t[@shape [ batch; time ]]))
@@ -85,24 +132,51 @@ let%fox probability
   let original = Value.dims inputs in
   let batch = original.:(0) in
   let time = original.:(1) in
-  check_groups ~batch ~rows ~groups:1;
-  (* Pair the raw inputs and the projection results together. Each softmax includes only
-     current and earlier keys in this document and this pair. Targets are used to read
-     probabilities after the causal softmax. *)
+  Window.check window ~batch ~time ~sample_groups:1;
   let pair x =
-    if rows = 1
-    then x
-    else (
-      let dims = Iarray.set (Value.dims x) 0 (batch / rows) in
-      Value.reshape x ~dims:(Iarray.set dims 1 (time * rows)))
+    match window with
+    | Row | Tail _ -> x
+    | Pairs ->
+      let dims = Iarray.set (Value.dims x) 0 (batch / 2) in
+      Value.reshape x ~dims:(Iarray.set dims 1 (time * 2))
+  in
+  (* The raw IDs and projected keys move together. Only inputs participate in the overlap.
+     Each shared key receives gradients from both rows. *)
+  let history x =
+    match window with
+    | Row | Pairs -> pair x
+    | Tail { length; groups } ->
+      let dims = Value.dims x in
+      let rows = batch / groups in
+      let grouped = Iarray.append [: groups; rows :] (Iarray.subo dims ~pos:1) in
+      let padding =
+        Iarray.init (Iarray.length grouped) ~f:(fun dim ->
+          ~before:(if dim = 1 then 1 else 0), ~after:0)
+      in
+      let previous =
+        Value.reshape x ~dims:grouped
+        |> Value.slice ~dim:1 ~start:0 ~stop:(rows - 1)
+        |> Value.slice ~dim:2 ~start:(time - length) ~stop:time
+        |> Value.pad ~padding
+        |> Value.reshape ~dims:(Iarray.set dims 1 length)
+      in
+      Value.concat [ previous; x ] ~dim:1
+  in
+  let groups =
+    match window with
+    | Row | Pairs -> 1
+    | Tail { groups; length = _ } -> groups
   in
   let q = project ~weight:query ~gain |> pair in
-  let k = project ~weight:key ~gain:ones |> pair in
+  let k = project ~weight:key ~gain:ones |> history in
   Value.matmul ~precision:`Highest ~out_type:(T Float32) q (Value.transpose k)
   |> fun scores ->
   Value.scale scores (1. /. Float.sqrt (Float.of_int depth))
-  |> (mass [@fox]) ~inputs:(pair inputs) ~observed:(pair observed)
-  |> fun p -> if rows = 1 then p else Value.reshape p ~dims:original
+  |> (mass ~groups [@fox]) ~inputs:(history inputs) ~observed:(pair observed)
+  |> fun p ->
+  match window with
+  | Row | Tail _ -> p
+  | Pairs -> Value.reshape p ~dims:original
 ;;
 
 let%fox gap
@@ -219,7 +293,7 @@ let%fox joint_loss
 ;;
 
 let%expect_test "copy mass is causal and stays within the current document" =
-  let mass = Fox.jit ~result:`Host mass in
+  let mass = Fox.jit ~result:`Host (mass ~groups:1) in
   let sequence xs =
     Tensor.indices xs |> Tensor.reshape ~dims:[: 1; 6 :] |> Value.of_tensor
   in
@@ -276,7 +350,7 @@ let%expect_test "the pointer gradient moves mass to earlier occurrences of the l
     (logits : (Value.t[@shape [ 1; 2; 3 ]]))
     : (Value.t[@shape []])
     =
-    let probability = (mass [@fox]) ~inputs ~observed:targets scores in
+    let probability = (mass ~groups:1 [@fox]) ~inputs ~observed:targets scores in
     let credit = (bonus ~online:false [@fox]) ~targets ~probability logits in
     Value.sub ((Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits) credit
   in
@@ -308,7 +382,7 @@ let%expect_test "the pointer gradient moves mass to earlier occurrences of the l
     (logits : (Value.t[@shape [ 1; 2; 3 ]]))
     : (Value.t[@shape []])
     =
-    let probability = (mass [@fox]) ~inputs ~observed:targets scores in
+    let probability = (mass ~groups:1 [@fox]) ~inputs ~observed:targets scores in
     let labels = Value.reshape targets ~dims:[: 1; 2; 1 :] in
     let weights =
       Value.broadcast (Value.scalar_like logits 1.) ~dims:(Value.dims labels)
@@ -398,24 +472,24 @@ let%expect_test "copy windows respect document boundaries and local sample group
   let fill dims = Tensor.Typed.F32.create ~dims #0.s |> Value.of_typed_tensor in
   let head = { query = fill [: 2; 2 :]; key = fill [: 2; 2 :]; gain = fill [: 2 :] } in
   let hidden = fill [: 4; 2; 2 :] in
-  let%fox show ~(rows : (int[@static])) (windows : (Value.t[@shape [ 4; 3 ]]))
+  let%fox show ~(window : (Window.t[@static])) (windows : (Value.t[@shape [ 4; 3 ]]))
     : (Value.t[@shape [ 4; 2 ]])
     =
     let ~ids:inputs, ~targets:observed = (Gpt.Gpt_inputs.tokens [@fox]) windows in
-    (probability ~rows ~bf16:false [@fox]) ~inputs ~observed head hidden
+    (probability ~window ~bf16:false [@fox]) ~inputs ~observed head hidden
   in
-  let show rows =
-    print_s [%sexp (Fox.jit ~result:`Host (show ~rows) windows : Value.t)]
+  let show window =
+    print_s [%sexp (Fox.jit ~result:`Host (show ~window) windows : Value.t)]
   in
-  show 1;
+  show Row;
   [%expect {| (Tensor ((0 0) (0 0) (0 0) (0 0)) (dims (4 2)) (type_ Float32)) |}];
   (* Row 2 sees both earlier tokens. The first document boundary of row 4 excludes token 1
      in row 3. The last target cannot copy token 7 from another pair. *)
-  show 2;
+  show Pairs;
   [%expect
     {| (Tensor ((0 0) (0.333333343 0.25) (0 0) (0 0)) (dims (4 2)) (type_ Float32)) |}];
   Expect_test_helpers_core.require_does_raise (fun () ->
-    check_groups ~batch:6 ~groups:2 ~rows:2);
+    Window.check Pairs ~batch:6 ~sample_groups:2 ~time:2);
   [%expect
     {|
     (Invalid_argument
@@ -442,10 +516,10 @@ let%expect_test "a second-row query can differentiate earlier keys, never a futu
     =
     let p =
       if paired
-      then (probability ~rows:2 ~bf16:false [@fox]) ~inputs ~observed head hidden
+      then (probability ~window:Pairs ~bf16:false [@fox]) ~inputs ~observed head hidden
       else (
         let ids v = Value.reshape v ~dims:[: 1; 4 :] in
-        (probability ~rows:1 ~bf16:false [@fox])
+        (probability ~window:Row ~bf16:false [@fox])
           ~inputs:(ids inputs)
           ~observed:(ids observed)
           head
@@ -488,4 +562,172 @@ let%expect_test "a second-row query can differentiate earlier keys, never a futu
   [%expect {| ((value true) (gradient true)) |}];
   check (run ~paired:true ~inputs:(row [: 7; 9; 8; 2 :]) ~observed:(row [: 3; 1; 7; 6 :]));
   [%expect {| ((value true) (gradient true)) |}]
+;;
+
+let%expect_test "a copy tail passes each row boundary once and stops at document starts" =
+  let windows =
+    Tensor.of_list2_exn
+      Int64
+      [ [ 3L; 3L; 0L; 2L; 4L ]
+      ; [ 4L; 0L; 3L; 1L; 7L ]
+      ; [ 7L; 3L; 8L; 50_256L; 1L ]
+      ; [ 1L; 8L; 7L; 50_256L; 8L ]
+      ]
+    |> Value.of_tensor
+  in
+  let zeros dims = Tensor.Typed.F32.create ~dims #0.s |> Value.of_typed_tensor in
+  let head = { query = zeros [: 2; 2 :]; key = zeros [: 2; 2 :]; gain = zeros [: 2 :] } in
+  let hidden = zeros [: 4; 4; 2 :] in
+  let%fox score ~(window : (Window.t[@static])) (windows : (Value.t[@shape [ 4; 5 ]]))
+    : (Value.t[@shape [ 4; 4 ]])
+    =
+    let ~ids:inputs, ~targets:observed = (Gpt.Gpt_inputs.tokens [@fox]) windows in
+    (probability ~window ~bf16:false [@fox]) ~inputs ~observed head hidden
+  in
+  let show window =
+    print_s [%sexp (Fox.jit ~result:`Host (score ~window) windows : Value.t)]
+  in
+  (* Row zero has no history. Its padding must neither supply ID zero nor dilute ID 3. *)
+  show Row;
+  [%expect
+    {|
+    (Tensor ((1 0 0 0) (0 0 0 0) (0 0 0 0) (0 0 0 0)) (dims (4 4))
+     (type_ Float32))
+    |}];
+  (* Only the first queries across the first two joins can copy the previous suffix. The
+     marker in the third row cuts off ID 8 and is itself a key for the next row. *)
+  show (Tail { length = 2; groups = 1 });
+  [%expect
+    {|
+    (Tensor ((1 0 0 0) (0.333333343 0 0 0) (0.333333343 0 0 0) (0 0 0.25 0))
+     (dims (4 4)) (type_ Float32))
+    |}];
+  show (Tail { length = 4; groups = 1 });
+  [%expect
+    {|
+    (Tensor
+     ((1 0 0 0) (0.200000003 0.333333343 0 0) (0.200000003 0 0 0) (0 0 0.25 0))
+     (dims (4 4)) (type_ Float32))
+    |}];
+  (* Row two starts another group. No preceding key may contribute to its softmax. *)
+  show (Tail { length = 2; groups = 2 });
+  [%expect
+    {|
+    (Tensor ((1 0 0 0) (0.333333343 0 0 0) (0 0 0 0) (0 0 0.25 0)) (dims (4 4))
+     (type_ Float32))
+    |}];
+  let open Expect_test_helpers_core in
+  let check ~length ~groups =
+    Window.check (Tail { length; groups }) ~batch:4 ~sample_groups:2 ~time:4
+  in
+  require_does_raise (fun () -> check ~length:2 ~groups:1);
+  [%expect {| (Invalid_argument "Copy tails must reset at each sampling group") |}];
+  require_does_raise (fun () -> check ~length:2 ~groups:4);
+  [%expect {| (Invalid_argument "A copy tail needs at least two rows per group") |}];
+  require_does_raise (fun () -> check ~length:5 ~groups:2);
+  [%expect {| (Invalid_argument "Copy tail must fit in the preceding row") |}]
+;;
+
+let%expect_test "the last keys also receive the next row's gradients" =
+  let ids x = Tensor.indices x |> Tensor.reshape ~dims:[: 3; 4 :] |> Value.of_tensor in
+  let inputs = ids [: 8; 3; 1; 7; 5; 9; 7; 3; 7; 3; 5; 6 :] in
+  let observed = ids [: 3; 1; 7; 5; 9; 7; 3; 7; 3; 5; 6; 0 :] in
+  let hidden =
+    Tensor.init Float32 ~dims:[: 3; 4; 2 :] ~f:(fun i ->
+      Float32.of_float (Float.of_int (i.:(1) + if i.:(2) = 0 then 1 else i.:(0) + 2)))
+    |> Value.of_tensor
+  in
+  let head = create ~width:2 ~depth:2 ~seed:35 in
+  let%fox score
+    ~(literal : (bool[@static]))
+    ~(second_only : (bool[@static]))
+    (hidden : (Value.t[@shape [ 3; 4; 2 ]]))
+    : (Value.t[@shape []])
+    =
+    let at p ~index =
+      Value.reshape p ~dims:[: 12 :]
+      |> Value.slice ~dim:0 ~start:index ~stop:(index + 1)
+      |> Value.reshape ~dims:[::]
+    in
+    let ~ending, ~next =
+      match literal with
+      | false ->
+        let p =
+          (probability ~window:(Tail { length = 2; groups = 1 }) ~bf16:false [@fox])
+            ~inputs
+            ~observed
+            head
+            hidden
+        in
+        ~ending:(at p ~index:7), ~next:(at p ~index:8)
+      | true ->
+        (* Build the two six-key windows explicitly. The two live queries see windows
+           starting at flat indices 2 and 6. Their overlap contains the shared keys. *)
+        let gather x ~dims =
+          Value.reshape x ~dims
+          |> Value.gather
+               ~dim:1
+               ~indices:
+                 (Tensor.indices [: 2; 3; 4; 5; 6; 7; 6; 7; 8; 9; 10; 11 :]
+                  |> Value.of_tensor)
+        in
+        let seq x = gather x ~dims:[: 1; 12 :] |> Value.reshape ~dims:[: 2; 6 :] in
+        let hidden =
+          gather hidden ~dims:[: 1; 12; 2 :] |> Value.reshape ~dims:[: 2; 6; 2 :]
+        in
+        let p =
+          (probability ~window:Row ~bf16:false [@fox])
+            ~inputs:(seq inputs)
+            ~observed:(seq observed)
+            head
+            hidden
+        in
+        ~ending:(at p ~index:5), ~next:(at p ~index:8)
+    in
+    match second_only with
+    | true -> next
+    | false -> Value.add ending next
+  in
+  let run ~literal ~second_only =
+    let ~value, ~gradient =
+      Fox.jit ~result:`Host (Fox.grad_and_value (score ~literal ~second_only)) hidden
+    in
+    let round x = Float.round_decimal ~decimal_digits:5 x in
+    let values =
+      Value.to_typed_tensor_exn Float32 gradient |> Tensor.Typed.F32.to_iarray
+    in
+    let gradients =
+      List.init 12 ~f:(fun i ->
+        List.init 2 ~f:(fun j -> round (Float32.to_float (F32.box values.:((i * 2) + j)))))
+    in
+    print_s
+      [%message
+        "" ~score:(round (Value.to_float_exn value) : float) (gradients : float list list)]
+  in
+  run ~literal:false ~second_only:true;
+  [%expect
+    {|
+    ((score 0.34521)
+     (gradients
+      ((0 0) (0 0) (0 0) (0 0) (0 0) (0 0) (-0.0051 0.00306) (0.00806 -0.00537)
+       (-0.00986 0.00247) (0 0) (0 0) (0 0))))
+    |}];
+  run ~literal:false ~second_only:false;
+  [%expect
+    {|
+    ((score 0.68184)
+     (gradients
+      ((0 0) (0 0) (-0.00139 0.00104) (0.00213 -0.0017) (-0.00223 0.00074)
+       (-0.00157 0.00078) (-0.00274 0.00164) (0.00596 -0.00397)
+       (-0.00986 0.00247) (0 0) (0 0) (0 0))))
+    |}];
+  run ~literal:true ~second_only:false;
+  [%expect
+    {|
+    ((score 0.68184)
+     (gradients
+      ((0 0) (0 0) (-0.00139 0.00104) (0.00213 -0.0017) (-0.00223 0.00074)
+       (-0.00157 0.00078) (-0.00274 0.00164) (0.00596 -0.00397)
+       (-0.00986 0.00247) (0 0) (0 0) (0 0))))
+    |}]
 ;;

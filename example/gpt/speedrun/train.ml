@@ -108,6 +108,7 @@ let run
   ~bias
   ~copy_head
   ~copy_rows
+  ~copy_tail
   ~fp8_head
   ~fp8_qkv
   ~fp8_project
@@ -180,7 +181,15 @@ let run
         "Expected positive -width divisible by head depth"
           (width : int)
           (base.depth : int)];
-  let base = { base with width; copy_rows } in
+  let copy_window : Copy_head.Window.t =
+    match copy_rows, copy_tail with
+    | 1, None -> Row
+    | 2, None -> Pairs
+    | 1, Some length -> Tail { length; groups = sample_groups }
+    | 2, Some _ -> invalid_arg "Cannot combine -copy-tail with -copy-rows 2"
+    | _ -> invalid_arg "Expected -copy-rows 1 or 2"
+  in
+  let base = { base with width; copy_window } in
   let config =
     match architecture with
     | "default" -> base
@@ -234,7 +243,9 @@ let run
   if sample_groups < 1 || batch % sample_groups <> 0
   then invalid_arg "-sample-groups must be a positive divisor of -batch";
   if copy_rows <> 1 && not copy_head then invalid_arg "-copy-rows needs -copy-head";
-  Copy_head.check_groups ~batch ~groups:sample_groups ~rows:copy_rows;
+  if Option.is_some copy_tail && not copy_head
+  then invalid_arg "-copy-tail needs -copy-head";
+  Copy_head.Window.check copy_window ~batch ~time ~sample_groups;
   if not (tiny || cuda)
   then invalid_arg "Use -cuda for the full recipe, or -tiny for a smoke test";
   let product a b =
@@ -309,6 +320,12 @@ let run
   then invalid_arg "-score-overlap needs -validation-f32 and an even validation context";
   if validation_batch % copy_rows <> 0
   then invalid_arg "-validation-context leaves an incomplete copy window on each device";
+  let initial_rows =
+    Copy_head.Window.initial_rows
+      copy_window
+      ~batch:validation_batch
+      ~time:validation_time
+  in
   ignore (product validation_batch (validation_time + 1) : int);
   Iarray.iter plan ~f:(fun stage ->
     ignore (training ~count:stage.count : Model.Config.t);
@@ -343,8 +360,8 @@ let run
     | None, _ | _, false -> None
   in
   let input_vocabulary = config.vocabulary - Bool.to_int copy_head in
-  (* Sequential rows share exactly their boundary token. Since each local sampling group
-     contains whole pairs, adjacent rows in a pair are contiguous on this replica. *)
+  (* Sequential rows share exactly their boundary token. Rows in a local sampling group
+     are contiguous on this replica. *)
   let windows ~replica ~split ~index =
     (* Read fresh windows. At each seam the last target becomes the next row's first
        input. Reshaping the existing rows would duplicate or drop those tokens. *)
@@ -450,7 +467,11 @@ let run
     printf "validation_plan context=%d batch=%d\n%!" time validation_batch);
   if tie_steps > 0 then printf "tie_steps=%d\n%!" tie_steps;
   let state =
-    if copy_head then printf "copy_head=true depth=%d\n%!" config.depth;
+    (match copy_head, copy_window with
+     | false, _ -> ()
+     | true, (Row | Pairs) -> printf "copy_head=true depth=%d\n%!" config.depth
+     | true, Tail { length; groups = _ } ->
+       printf "copy_head=true depth=%d tail=%d\n%!" config.depth length);
     if copy_rows <> 1 then printf "copy_rows=%d\n%!" copy_rows;
     let params = Model.create ~config ~seed ~bias ~copy_head in
     let parameters =
@@ -526,7 +547,7 @@ let run
           in
           let shifted =
             Option.some_if_thunk score_overlap (fun () ->
-              let rows = Overlap.shift ~copy_rows ~previous:!previous windows in
+              let rows = Overlap.shift ~window:copy_window ~previous:!previous windows in
               previous := Some windows;
               Value.of_typed_tensor rows)
           in
@@ -567,7 +588,7 @@ let run
             in
             mean (fun i values ->
               Overlap.mean
-                ~initial_rows:(if index = 0 && i = 0 then copy_rows else 0)
+                ~initial_rows:(if index = 0 && i = 0 then initial_rows else 0)
                 ~ordinary:(scores values)
                 ~shifted:(scores shifted.:(i))))
         in
@@ -830,6 +851,12 @@ let command =
          "-copy-rows"
          (optional_with_default 1 int)
          ~doc:"N Let the copy head see one or two consecutive rows within each group"
+     and copy_tail =
+       flag
+         "-copy-tail"
+         (optional int)
+         ~doc:
+           "N Let the copy head read the last N inputs of the preceding row in each group"
      and copy_head =
        flag
          "-copy-head"
@@ -975,6 +1002,7 @@ let command =
          ~bias
          ~copy_head
          ~copy_rows
+         ~copy_tail
          ~fp8_head
          ~fp8_qkv
          ~fp8_project

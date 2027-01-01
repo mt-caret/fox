@@ -306,6 +306,16 @@ vocabulary with its own local numbering.
   3 3.3100
   6 3.2223
 
+A full-row tail in groups of two is equivalent to disjoint pairs.
+Giving each group its own sampled classifier preserves both that
+boundary and the full-vocabulary validation score.
+
+  $ score -context 24 -devices 2 -batch 4 -copy-tail 24 \
+  >   -sampled-stage 1,33 -sample-groups 2 -sampling corrected
+  0 3.4850
+  3 3.3100
+  6 3.2223
+
 Reserve the copy gate in the sampled classifier too. Switch back to full
 vocabulary while the model continues to predict multiple horizons.
 
@@ -362,6 +372,33 @@ are fine when validation uses eighteen. Only the pointer spans each pair.
   overlap 2 3.3848
   validation 2 3.3867
 
+Two groups per replica at training time become two groups of three rows
+when scoring. Moving the second group to another replica must preserve the
+first complete group, then shift even the first row of that next replica.
+The classifier switches to full vocabulary on update two.
+
+  $ score_context -context 18 -batch 8 -devices 1 -sample-groups 2 \
+  >   -validation-context 24 -copy-tail 12 -score-overlap \
+  >   -sampled-stage 1,33 -sampled-stage 2,full -sampling corrected
+  tokens_per_update 288 eval_tokens 288
+  validation_plan context=24 batch=6
+  overlap 0 3.4873
+  validation 0 3.4908
+  update 2 3.4443 tokens 576
+  overlap 2 3.3829
+  validation 2 3.3863
+
+  $ score_context -context 18 -batch 4 -devices 2 \
+  >   -validation-context 24 -copy-tail 12 -score-overlap \
+  >   -sampled-stage 1,33 -sampled-stage 2,full -sampling corrected
+  tokens_per_update 288 eval_tokens 288
+  validation_plan context=24 batch=3
+  overlap 0 3.4873
+  validation 0 3.4908
+  update 2 3.4443 tokens 576
+  overlap 2 3.3829
+  validation 2 3.3863
+
 An 80-token row cannot straddle two replicas. A paired copy window also
 needs two complete rows on each replica.
 
@@ -378,6 +415,12 @@ needs two complete rows on each replica.
   $ reject_context -batch 2 -copy-head -copy-rows 2
   (Invalid_argument
    "-validation-context leaves an incomplete copy window on each device")
+
+A tail can fit the training groups but leave only one row in each
+validation group.
+
+  $ reject_context -batch 4 -copy-head -copy-tail 20 -sample-groups 2
+  (Invalid_argument "A copy tail needs at least two rows per group")
 
 Train with every MLP compact. There are no ordinary projections or
 FP8 calibration slots to update.

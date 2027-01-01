@@ -462,6 +462,21 @@ horizons still reset every 1,024 tokens. The row count, training targets,
 sampled vocabulary and parameter shapes stay the same. Doubling the
 pointer window doubles the number of pairwise scores it computes.
 
+For a shorter overlap at **every** row boundary within a sampling
+group, use `-copy-head -copy-tail 512`. This gives each query in a
+2,048-token row 2,560 possible key positions before masking, 25%
+more than the default. The copy head reuses the preceding row's
+last 512 projected keys, so gradients through those keys flow back
+to the original row. It never copies targets or looks ahead. The
+first row of each group has no previous keys, including during
+full-vocabulary validation. Document boundaries still reset copying.
+
+The tail length must be positive and fit within both training and
+validation rows. Each local batch must divide evenly into the requested
+number of sampling groups with at least two rows each, even when
+`-validation-context` changes the batch size. Choose either `-copy-tail`
+or `-copy-rows 2`.
+
 For example, an identifier may appear several times before the model
 has to predict it again. The pointer adds the attention probabilities of
 all matching occurrences, including the current input. Call this sum
@@ -548,8 +563,10 @@ Elapsed time includes a second validation pass and its input preparation.
 With 1,024 inputs per row, the ordinary evaluation starts over at
 positions 1,024, 2,048 and so on. For the overlap score, keep the first
 row in full. When the copy head spans a pair of rows, keep that whole
-pair in full to avoid repeating the first half-row. For each subsequent
-row, slide forward by 512 tokens and score only the latter
+pair in full to avoid repeating the first half-row. A rolling tail links
+every row in a group, so `-copy-tail` keeps the entire first validation
+group in full. For each subsequent row, slide forward by 512 tokens
+and score only the latter
 half of each window. This gives the first predictions after each row
 boundary more history. Each target contributes exactly once, even across
 batches and replicas. For example, with four inputs the first three

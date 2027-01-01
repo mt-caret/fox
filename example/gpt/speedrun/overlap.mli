@@ -7,9 +7,9 @@ open! Fox_core
 (** Each row of [windows] contains an even number of inputs followed by one target.
     Prepend half a row of preceding inputs to its first half. [previous] holds the
     preceding batch, including across replica boundaries. When it is absent, keep the
-    first [copy_rows] rows unchanged so that every copy window stays contiguous. *)
+    first complete copy window unchanged, including the whole first group for a tail. *)
 val shift
-  :  copy_rows:int
+  :  window:Copy_head.Window.t
   -> previous:int64 Tensor.Typed.t option
   -> int64 Tensor.Typed.t
   -> int64 Tensor.Typed.t
