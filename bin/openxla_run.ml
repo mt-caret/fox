@@ -1,6 +1,5 @@
 module Posix = Unix
 open! Core
-open! Ox
 module Atomic = Stdlib.Atomic
 module Signal = Stdlib.Sys
 

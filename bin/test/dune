@@ -2,9 +2,8 @@
  (name launcher)
  (modules launcher)
  (inline_tests
-  (enabled_if
-   (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))
+  (enabled_if %{file-available:../openxla_run.exe})
   (deps ../openxla_run.exe))
- (libraries core ox unix)
+ (libraries core unix)
  (preprocess
   (pps ppx_jane)))

@@ -1,6 +1,5 @@
 module Process = Unix
 open! Core
-open! Ox
 
 let launch ?(visible = "7,3") args =
   (* A surviving descendant would keep the pipe open and print "escaped". *)

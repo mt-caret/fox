@@ -42,5 +42,4 @@
   core
   core_unix
   dune
-  ox
   ppx_jane))

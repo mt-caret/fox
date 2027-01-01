@@ -12,7 +12,6 @@ depends: [
   "core"
   "core_unix"
   "dune" {>= "3.17"}
-  "ox"
   "ppx_jane"
   "odoc" {with-doc}
 ]
