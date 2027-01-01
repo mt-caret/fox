@@ -51,8 +51,9 @@ val create
   -> Value.t t
 
 (** Group consecutive equations of a checkpoint's linear map or transpose, including the
-    residuals they recompute. Each contiguous run with the same label gets a fresh block
-    number in evaluation order. Structural equality includes these boundaries. *)
+    residuals they recompute. A forward block containing a replayable gather can also use
+    an input barrier. Each contiguous run with the same label gets a fresh block number in
+    evaluation order. Structural equality includes these boundaries. *)
 val with_replay_blocks : 'a t -> int Var.Map.t -> 'a t
 
 (** The variables that each block reads from outside. Blocks without any are omitted. *)

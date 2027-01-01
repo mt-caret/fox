@@ -19,6 +19,10 @@ val handle : t -> f:(unit -> 'a) -> 'a
     staging, [f]'s equations join [block] in the active trace. *)
 val replayer : unit -> block:int -> f:(unit -> 'a) -> 'a
 
+(** In a checkpointed forward pass, group a block's inputs if it contains a parameter
+    gather that opted into replay. Keep any existing nested derivative barriers intact. *)
+val with_gather_barrier : f:(unit -> 'a) -> 'a
+
 val replay_blocks : t -> int Expr.Var.Map.t
 
 (** The recorded equations, in evaluation order. *)

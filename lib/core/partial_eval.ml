@@ -51,14 +51,8 @@ module Checkpoint = struct
   let record t op result =
     (* Replaying a collective introduces an extra rendezvous. Only an explicitly requested
        parameter gather may run again. Its recipe contains the local shard. *)
-    let replay =
-      match op with
-      | Op.Grouped
-          { operation = All_gather { replay_in_remat = true }; axis = _; value = _ } ->
-        true
-      | _ -> not (Op.is_collective op)
-    in
-    if replay then save t result (Primitive (Op.map op ~f:(residual t)))
+    if Op.is_replayed_gather op || not (Op.is_collective op)
+    then save t result (Primitive (Op.map op ~f:(residual t)))
   ;;
 
   let record_custom t rule ~input ~result =
@@ -126,7 +120,10 @@ module Tracer = struct
       (match !(t.checkpoint) with
        | Some _ -> f x
        | None ->
-         Ref.set_temporarily t.checkpoint (Some (Checkpoint.create ())) ~f:(fun () -> f x))
+         Ref.set_temporarily
+           t.checkpoint
+           (Some (Checkpoint.create ()))
+           ~f:(fun () -> Staging.with_gather_barrier ~f:(fun () -> f x)))
   ;;
 
   let fresh_var t ~shape =

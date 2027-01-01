@@ -174,6 +174,7 @@ val to_list : 'a t -> 'a list
 (** Whether evaluating the operation requires communication between replicas. *)
 val is_collective : _ t -> bool
 
+val is_replayed_gather : _ t -> bool
 val eval : (module Operators_intf.S with type t = 'a) -> 'a t -> 'a
 val to_string : 'a t -> f:('a -> string) -> string
 val transpose_axes : rank:int -> int iarray

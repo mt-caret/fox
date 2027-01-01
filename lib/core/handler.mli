@@ -14,7 +14,8 @@ val eval : f:(unit -> 'a) -> 'a
     replayed block through one optimization barrier. This keeps the forward and replay
     computations distinct and makes the replay wait for the incoming cotangents. If every
     cotangent is constant or wrapped by another AD pass, the compiler can schedule replay
-    earlier. *)
+    earlier. A forward block containing an explicitly replayable parameter gather also
+    waits for its inputs. Nested derivative barriers take precedence. *)
 val remat : f:('a -> 'b) -> 'a -> 'b
 
 (** Forward-mode AD evaluates [f] at [primals] and its directional derivative along

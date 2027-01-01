@@ -49,6 +49,11 @@ let intern_value t value : Value.t Expr.Atom.t =
 
 type _ Effect.t += Current : t Effect.t
 
+let mark_block t ~block equations =
+  List.iter equations ~f:(fun (eq : Value.t Expr.Eq.t) ->
+    t.replay_blocks <- Map.set t.replay_blocks ~key:eq.var ~data:block)
+;;
+
 (* Record all equations emitted by [f], including those from intervening transformation
    handlers. Use the position of the first emitted equation as a trace-local label. *)
 let replay t ~blocks ~block ~f =
@@ -58,9 +63,7 @@ let replay t ~blocks ~block ~f =
   if emitted > 0
   then (
     let block = Hashtbl.find_or_add blocks block ~default:(fun () -> start) in
-    List.take t.equations emitted
-    |> List.iter ~f:(fun eq ->
-      t.replay_blocks <- Map.set t.replay_blocks ~key:eq.var ~data:block));
+    mark_block t ~block (List.take t.equations emitted));
   result
 ;;
 
@@ -77,6 +80,22 @@ let replayer () =
     match Lazy.force staging with
     | None -> f ()
     | Some (t, blocks) -> replay t ~blocks ~block ~f
+;;
+
+(* Wait for the block's other inputs before gathering its full parameters. Otherwise
+   independent gathers can all run at the start of the forward pass. *)
+let with_gather_barrier ~f =
+  match Effect.perform Current with
+  | exception Effect.Unhandled Current -> f ()
+  | t ->
+    let start = t.var_name_counter in
+    let result = f () in
+    let equations = List.take t.equations (t.var_name_counter - start) in
+    (* Preserve any existing boundaries imposed by a nested derivative. *)
+    if List.exists equations ~f:(fun eq -> Op.is_replayed_gather eq.op)
+       && not (List.exists equations ~f:(fun eq -> Map.mem t.replay_blocks eq.var))
+    then mark_block t ~block:start equations;
+    result
 ;;
 
 let replay_blocks t = t.replay_blocks

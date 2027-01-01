@@ -46,35 +46,33 @@ let%expect_test "replay gathers both dimensions in tensor order and retains othe
     List.iter expr.equations ~f:(fun { var; op } ->
       match op with
       | Grouped { operation; axis; value = _ } ->
-        let pass = if Map.mem expr.replay_blocks var then "backward" else "forward" in
+        let block = Map.find expr.replay_blocks var in
         let axis = Mesh.Axis.name axis in
-        print_s [%message (pass : string) (axis : string) (operation : Op.Collective.t)]
+        print_s
+          [%message (block : int option) (axis : string) (operation : Op.Collective.t)]
       | _ -> ())
   in
   trace false;
   [%expect
     {|
-    ((pass forward) (axis row) (operation (All_gather (replay_in_remat false))))
-    ((pass forward) (axis column)
-     (operation (All_gather (replay_in_remat false))))
-    ((pass forward) (axis row) (operation Sum))
-    ((pass backward) (axis row) (operation Sum))
-    ((pass backward) (axis column) (operation Sum_scatter))
-    ((pass backward) (axis row) (operation Sum_scatter))
+    ((block ()) (axis row) (operation (All_gather (replay_in_remat false))))
+    ((block ()) (axis column) (operation (All_gather (replay_in_remat false))))
+    ((block ()) (axis row) (operation Sum))
+    ((block (0)) (axis row) (operation Sum))
+    ((block (0)) (axis column) (operation Sum_scatter))
+    ((block (0)) (axis row) (operation Sum_scatter))
     |}];
   trace true;
   [%expect
     {|
-    ((pass forward) (axis row) (operation (All_gather (replay_in_remat true))))
-    ((pass forward) (axis column)
-     (operation (All_gather (replay_in_remat true))))
-    ((pass forward) (axis row) (operation Sum))
-    ((pass backward) (axis row) (operation (All_gather (replay_in_remat true))))
-    ((pass backward) (axis column)
-     (operation (All_gather (replay_in_remat true))))
-    ((pass backward) (axis row) (operation Sum))
-    ((pass backward) (axis column) (operation Sum_scatter))
-    ((pass backward) (axis row) (operation Sum_scatter))
+    ((block (0)) (axis row) (operation (All_gather (replay_in_remat true))))
+    ((block (0)) (axis column) (operation (All_gather (replay_in_remat true))))
+    ((block (0)) (axis row) (operation Sum))
+    ((block (1)) (axis row) (operation (All_gather (replay_in_remat true))))
+    ((block (1)) (axis column) (operation (All_gather (replay_in_remat true))))
+    ((block (1)) (axis row) (operation Sum))
+    ((block (1)) (axis column) (operation Sum_scatter))
+    ((block (1)) (axis row) (operation Sum_scatter))
     |}]
 ;;
 

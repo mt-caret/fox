@@ -305,6 +305,12 @@ let is_collective = function
   | _ -> false
 ;;
 
+let is_replayed_gather = function
+  | Grouped { operation = All_gather { replay_in_remat = true }; axis = _; value = _ } ->
+    true
+  | _ -> false
+;;
+
 let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
   let check_axis_size replicas =
     let actual = M.Parallel.axis_size () in
