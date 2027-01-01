@@ -105,6 +105,50 @@ val remat
   :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
   -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
 
+(** [custom_jvp fn ~tangent] preserves [fn]'s labels and shape contract. The [tangent]
+    descriptor receives [~input], [~primal] (the result of [fn]) and [~tangent] in that
+    order. Return a tangent with the same tree, shapes and floating-point types as
+    [~primal]. [vjp] and [grad] transpose this linear map.
+
+    Use sums, products with coefficients independent of [~tangent], linear shape
+    operations and selection on primal predicates. Fox conservatively rejects operations
+    without a known linear transpose on a tangent-dependent path. Use a literal zero or
+    its broadcast for a constant output's tangent. Structured control flow can compute
+    tangent-independent coefficients. For selection between two tangents use
+    [Value.select] on a primal predicate. Pass all traced tensors explicitly. A rule may
+    take [Int64] and [Bool] operands such as indices and masks alongside differentiated
+    floats. Read them from [~input]. Their slots in [~tangent] contain zeros of the
+    original type. Differentiate an enclosing function with respect to its floating-point
+    arguments. Close over static configuration when constructing the descriptors. *)
+val custom_jvp
+  :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+  -> tangent:((input:'a * primal:'b * tangent:'a) -> 'b, _, _, _) Fn.descriptor
+  -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+
+(** [custom_vjp fn ~residuals ~forward ~backward] calls [fn] for ordinary evaluation.
+    During reverse differentiation [forward] must produce the same floating-point result
+    and the saved values described by [~residuals]. Use [Spec.unit] when saving nothing.
+    [backward] takes [~residuals] and [~cotangents], in that order, and returns the input
+    cotangents with the original tree, shapes and element types.
+
+    Pass traced operands explicitly. When differentiating an enclosing function with
+    respect to its floating-point inputs, [Int64] and [Bool] arguments to the rule are
+    constants. Their slots in the result of [backward] are ignored. You can return the
+    indices or masks themselves.
+
+    Each live call runs [backward] once per pullback, with accumulated output cotangents
+    and zeros for unused results. [remat] can recompute explicit residuals under the same
+    rules as ordinary operations. Higher derivatives differentiate [forward] and
+    [backward] using their own operations, including the dependence of residuals on the
+    input. Direct [jvp] and [Fox_core.linearize] require a forward rule and raise on a
+    VJP-only rule. *)
+val custom_vjp
+  :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+  -> residuals:'r Spec.t
+  -> forward:('a -> value:'b * residuals:'r, _, _, _) Fn.descriptor
+  -> backward:((residuals:'r * cotangents:'b) -> 'a, _, _, _) Fn.descriptor
+  -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+
 (** Compile with the labels and currying of the declaration. By default each input tree,
     shape and element type is traced once. Contracts are checked during tracing.
 
@@ -227,6 +271,35 @@ val grad_and_value
 val grad
   :  ('a -> Value.t, _, 'grad, 'both) Fn.descriptor
   -> ('a -> 'a, 'grad, 'grad, 'both) Fn.descriptor
+
+(** Tensor control flow inside a Fox function. Use the outer [scan] and [cond] launchers
+    to compile and run stand-alone computations. *)
+module Control : sig
+  (** [cond ~on_true ~on_false ~predicate] keeps the labels and currying of the branches.
+      Both output trees must have matching shapes and types. The scalar Bool selects which
+      branch runs, including its checks and derivative. Inside [pmap], place collective
+      operations outside the branches so replicas cannot diverge. *)
+  val cond
+    :  on_true:('a -> 'b, ('a, 'b, 'calls, _, _) Fn.calls, _, _) Fn.descriptor
+    -> on_false:('a -> 'b, ('a, 'b, 'calls, _, _) Fn.calls, _, _) Fn.descriptor
+    -> predicate:Value.t
+    -> 'calls
+
+  (** [scan step ~init inputs] runs [step ~carry ~input] over the leading axis shared by
+      all input leaves. Use [~output:()] to omit the output stack. The carry keeps its
+      tree, shapes and types. Use the usual [let%fox] pair encoding with the carry first
+      in both the argument and result. Fox checks the order when tracing the step.
+
+      A reverse scan consumes both final-carry and per-step output cotangents. Gradients
+      of captured weights sum over iterations. With [scan (remat step)] each iteration can
+      replay intermediates from the saved carry and input slice, including custom VJP
+      residuals. Fox retains required collective results. *)
+  val scan
+    :  ((carry:'a * input:'b) -> carry:'a * output:'c, _, _, _) Fn.descriptor
+    -> init:'a
+    -> 'b
+    -> carry:'a * outputs:'c
+end
 
 (** Compile a data-dependent branch. Each branch receives the same arguments, with labels
     and currying preserved. The scalar Bool predicate is a runtime input. Both contracts

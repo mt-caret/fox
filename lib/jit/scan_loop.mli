@@ -10,9 +10,12 @@ val prepend : int -> Shape.t -> Shape.t
     followed by the output leaves, and an optional index check. The loop returns the final
     carry followed by the stacked outputs. It conjoins the checks from all iterations,
     leaving any cross-device check to the caller. An empty scan uses no captures and never
-    calls [step]. *)
+    calls [step]. Inside a larger program [arguments] supplies existing operands.
+    [reverse] visits the last item first and writes results in input order. *)
 val lower
-  :  Openxla.Builder.t
+  :  ?arguments:Openxla.Op.t list
+  -> ?reverse:bool
+  -> Openxla.Builder.t
   -> parameter:(Openxla.Builder.t -> index:int -> Shape.t -> Openxla.Op.t)
   -> steps:int
   -> carry:Shape.t list

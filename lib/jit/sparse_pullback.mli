@@ -8,13 +8,14 @@ module Env : sig
 end
 
 (** Fold over the graph in dependency order. On CUDA the fused kernel inserts an eligible
-    pair of outputs directly into the environment. The rewrite cannot cross a forward or
-    backward checkpoint barrier. All other equations, including every collective in its
-    original order, go through [f]. *)
+    pair of outputs directly into the environment. Checkpoint barriers and calls delimit
+    the range of each rewrite. Other equations, including every collective in its original
+    order, go through [f]. *)
 val fold
   :  cuda:bool
   -> Value.t Expr.t
   -> init:Env.t
   -> read:(Value.t Expr.Atom.t -> env:Env.t -> Openxla.Op.t * Shape.t)
+  -> region:(Env.t -> (Value.t, Value.t Expr.body) Expr.Region.t -> Env.t)
   -> f:(Env.t -> Value.t Expr.Eq.t -> Env.t)
   -> Env.t

@@ -18,6 +18,8 @@ include Handler
 
 (* Shared with the separately linked JIT and Torch backends. *)
 module Private = struct
+  module Control_flow = Control_flow
+  module Derivatives = Derivatives
   module Splitmix64 = Splitmix64
 end
 
@@ -29,6 +31,7 @@ module For_testing = struct
     let%tydi { primal_outputs; expr; blocks } =
       Partial_eval.partially_apply_expr_flat inputs ~f
     in
+    let expr = Expr.without_regions_exn expr in
     (* Unlike a linearization, the plain expression returned here must work with
        [eval_expr] without a checkpoint context. *)
     let expr =

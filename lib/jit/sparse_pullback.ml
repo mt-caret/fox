@@ -26,6 +26,7 @@ let private_projection (expr : Value.t Expr.t) ~get logits =
     | Value _ -> ()
   in
   List.iter expr.equations ~f:(fun eq -> List.iter (Op.to_list eq.op) ~f:count);
+  List.iter expr.regions ~f:(fun call -> List.iter call.operands ~f:count);
   Nonempty_list.iter expr.return_vals ~f:count;
   let rec projection (atom : Value.t Expr.Atom.t) =
     match atom with
@@ -47,8 +48,7 @@ let private_projection (expr : Value.t Expr.t) ~get logits =
    [dx = cast (s + exp log_p * broadcast (sum (-s)))]
 
    Only this exact pullback can substitute [-update] for the reduction. *)
-let find (expr : Value.t Expr.t) =
-  let equations = expr.equations in
+let find (expr : Value.t Expr.t) ~(equations : Value.t Eq.t list) =
   let open Option.Let_syntax in
   let%bind ~normalizer, ~logits =
     List.find_map equations ~f:(fun { var; op } ->
@@ -112,31 +112,17 @@ let find (expr : Value.t Expr.t) =
     | _ -> None)
 ;;
 
-let plan (expr : Value.t Expr.t) =
+let plan (expr : Value.t Expr.t) ~equations =
   let open Option.Let_syntax in
   let%bind ( ({ selected; gradient; logits; update; indices; reuse_logits = _ } as call)
            , internal )
     =
-    find expr
+    find expr ~equations
   in
   let replaced (eq : Value.t Expr.Eq.t) =
     Set.mem internal eq.var || Var.equal eq.var selected || Var.equal eq.var gradient
   in
-  (* Earlier gathered layers can have their own forward barriers. Leave them in place.
-     Starting at the first equation we would replace, stop at the next barrier. This keeps
-     the entire rewrite and every delayed consumer in one unprotected region. *)
-  let prefix, suffix =
-    if Map.is_empty expr.replay_blocks
-    then expr.equations, []
-    else (
-      let earlier, rest = List.split_while expr.equations ~f:(Fn.non replaced) in
-      let region, suffix =
-        List.split_while rest ~f:(fun eq -> not (Map.mem expr.replay_blocks eq.var))
-      in
-      earlier @ region, suffix)
-  in
-  let%bind () = Option.some_if (not (List.exists suffix ~f:replaced)) () in
-  let removed, other = List.partition_tf prefix ~f:replaced in
+  let removed, other = List.partition_tf equations ~f:replaced in
   (* The ordinary lowering infers each result shape. Check the equations we would bypass
      here too, including the broadcast and the dimensions of the update. *)
   let%bind () =
@@ -153,15 +139,18 @@ let plan (expr : Value.t Expr.t) =
     | Var var -> Set.mem internal var
     | Value _ -> false
   in
-  let needs_hidden (eq : Value.t Expr.Eq.t) = List.exists (Op.to_list eq.op) ~f:hidden in
+  let needs_hidden (eq : Value.t Expr.Eq.t) =
+    (not (replaced eq)) && List.exists (Op.to_list eq.op) ~f:hidden
+  in
   let arguments = [ logits; update; Expr.Atom.Var indices ] in
   let%bind () =
     Option.some_if
       (not
          (List.exists arguments ~f:hidden
           || Nonempty_list.exists expr.return_vals ~f:hidden
-          || List.exists other ~f:needs_hidden
-          || List.exists suffix ~f:needs_hidden))
+          || List.exists expr.equations ~f:needs_hidden
+          || List.exists expr.regions ~f:(fun call -> List.exists call.operands ~f:hidden)
+         ))
       ()
   in
   (* Delay all consumers of the two outputs until the incoming cotangent is available. For
@@ -189,7 +178,6 @@ let plan (expr : Value.t Expr.t) =
       wait)
   in
   let%map () = Option.some_if (not (List.exists arguments ~f:delayed)) () in
-  let after = if List.is_empty suffix then after else after @ suffix in
   ~before, ~call, ~after
 ;;
 
@@ -252,12 +240,41 @@ module Env = struct
   type t = (Openxla.Op.t * Fox_core.Shape.t) Expr.Var.Map.t
 end
 
-let fold ~cuda (expr : Value.t Expr.t) ~init ~read ~f =
-  match if cuda then plan expr else None with
-  | None -> List.fold expr.equations ~init ~f
-  | Some (~before, ~call, ~after) ->
-    let env = List.fold before ~init ~f |> lower call ~read in
-    List.fold after ~init:env ~f
+(* Only move equations within a straight-line run. A scan or checkpoint can still observe
+   an intermediate from another run, so [plan] checks uses in the whole expression before
+   eliding a value or granting an output alias. *)
+let fold_cuda (expr : Value.t Expr.t) ~init ~f ~region ~fused =
+  let run env equations =
+    match plan expr ~equations with
+    | None -> List.fold equations ~init:env ~f
+    | Some (~before, ~call, ~after) ->
+      let env = List.fold before ~init:env ~f in
+      List.fold after ~init:(fused env call) ~f
+  in
+  if List.is_empty expr.regions && Map.is_empty expr.replay_blocks
+  then run init expr.equations
+  else (
+    let flush (env, pending) =
+      match pending with
+      | [] -> env
+      | _ -> run env (List.rev pending)
+    in
+    Expr.fold
+      expr
+      ~direction:`Forward
+      ~init:(init, [])
+      ~primitive:(fun ((env, pending) as acc) eq ->
+        if Map.mem expr.replay_blocks eq.var
+        then f (flush acc) eq, []
+        else env, eq :: pending)
+      ~region:(fun acc call -> region (flush acc) call, [])
+    |> flush)
+;;
+
+let fold ~cuda (expr : Value.t Expr.t) ~init ~read ~region ~f =
+  if cuda
+  then fold_cuda expr ~init ~f ~region ~fused:(fun env call -> lower call ~read env)
+  else Expr.fold expr ~direction:`Forward ~init ~primitive:f ~region
 ;;
 
 let%expect_test "fusing a row pullback and reusing a private projection" =
@@ -304,9 +321,12 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
           in
           ~value, ~gradient)
     in
-    match plan expr with
+    let skip acc _ = acc in
+    match
+      fold_cuda expr ~init:None ~f:skip ~region:skip ~fused:(fun _ call -> Some call)
+    with
     | None -> print_endline "separate"
-    | Some (~before:_, ~call:{ selected; gradient; reuse_logits; _ }, ~after:_) ->
+    | Some { selected; gradient; reuse_logits; _ } ->
       print_s
         [%message
           "fused"
@@ -361,7 +381,61 @@ let%expect_test "fusing the loss preserves the order of replica collectives" =
       | Pmean _ -> Some "pmean"
       | _ -> None)
   in
-  let ~before, ~call:_, ~after = Option.value_exn (plan expr) in
+  let ~before, ~call:_, ~after = Option.value_exn (plan expr ~equations:expr.equations) in
   print_s [%sexp (collectives (before @ after) : string list)];
   [%expect {| (psum pmean) |}]
+;;
+
+let%expect_test "fuse between scans and account for logits captured by a later scan" =
+  let scan x =
+    let step ~carry ~input:_ = ~carry, ~output:[] in
+    let ~carry, ~outputs:_ =
+      Private.Control_flow.scan
+        { steps = 1
+        ; reverse = false
+        ; init = [ x ]
+        ; inputs = [ Value.indices [: 0 :] ]
+        ; step
+        }
+    in
+    List.hd_exn carry
+  in
+  let loss logits =
+    let indices = Value.indices [: 1; 2 :] |> Value.reshape ~dims:[: 2; 1 :] in
+    Value.For_backend.online_log_softmax logits
+    |> Value.take_along_axis ~indices ~dim:(-1)
+    |> Value.sum
+  in
+  let show ~shared =
+    let in_tree_def =
+      Value_tree.Def.leaf_of_shape { dims = [: 2; 8 :]; type_ = T Bfloat16 }
+    in
+    let expr =
+      build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun x ->
+        let ones = Value.broadcast (Value.scalar_like x 1.) ~dims:[: 2; 2 :] in
+        let logits = Value.matmul ones (scan x) in
+        let ~value, ~gradient = grad_and_value' ~x:logits ~f:loss in
+        let residual = scan (if shared then logits else gradient) in
+        ~value, ~gradient:(Value.add gradient residual))
+    in
+    fold_cuda
+      expr
+      ~init:()
+      ~f:(fun () _ -> ())
+      ~region:(fun () _ -> print_endline "scan")
+      ~fused:(fun () { reuse_logits; _ } ->
+        print_s [%message "sparse_loss" (reuse_logits : bool)])
+  in
+  show ~shared:false;
+  [%expect {|
+    scan
+    (sparse_loss (reuse_logits true))
+    scan
+    |}];
+  show ~shared:true;
+  [%expect {|
+    scan
+    (sparse_loss (reuse_logits false))
+    scan
+    |}]
 ;;
