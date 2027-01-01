@@ -154,6 +154,158 @@ let%expect_test "three replicas exchange non-leading slices and rotate IDs" =
     |}]
 ;;
 
+let pairs = Replica_groups.create [: [: 2; 0 :]; [: 3; 1 :] :]
+
+let%expect_test "group membership is a partition in the supplied order" =
+  let members = Replica_groups.members pairs in
+  let replicas = Replica_groups.replicas pairs in
+  let size = Replica_groups.group_size pairs in
+  let ranks =
+    Iarray.init replicas ~f:(fun replica -> Replica_groups.rank pairs ~replica)
+  in
+  print_s [%message (members : int iarray iarray) (size : int) (ranks : int iarray)];
+  [%expect
+    {|
+    ((members (
+       (2 0)
+       (3 1)))
+     (size 2)
+     (ranks (1 1 0 0)))
+    |}];
+  let reject members = require_does_raise (fun () -> Replica_groups.create members) in
+  reject [::];
+  [%expect {| (Invalid_argument "Openxla.Replica_groups: expected at least one group") |}];
+  reject [: [::] :];
+  [%expect {| (Invalid_argument "Openxla.Replica_groups: groups must be nonempty") |}];
+  reject [: [: 0 :]; [: 1; 2 :] :];
+  [%expect
+    {| (Invalid_argument "Openxla.Replica_groups: groups must have equal sizes") |}];
+  reject [: [: 0; 1 :]; [: 2; 1 :] :];
+  [%expect {| (Invalid_argument "Openxla.Replica_groups: duplicate replica") |}];
+  reject [: [: 1; 2 :] :];
+  [%expect {| (Invalid_argument "Openxla.Replica_groups: replica out of range") |}];
+  reject [: [: 0; -1 :] :];
+  [%expect {| (Invalid_argument "Openxla.Replica_groups: replica out of range") |}];
+  require_does_raise (fun () -> Replica_groups.rank pairs ~replica:4);
+  [%expect {| (Invalid_argument "Openxla.Replica_groups: replica out of range") |}]
+;;
+
+let%expect_test "slices and directed sends follow group ranks on four CPUs" =
+  let client = Client.cpus ~count:4 in
+  let builder = Builder.create "pairs" in
+  let id = Op.replica_id builder in
+  let rank = Op.replica_rank builder ~groups:pairs in
+  let sum = Op.all_reduce_sum ~groups:pairs id in
+  let row = Op.reshape_iarray id [: 1 :] in
+  let gather = Op.all_gather ~groups:pairs row ~axis:0 ~replicas:4 in
+  let shard = Op.reduce_scatter_sum ~groups:pairs gather ~axis:(-1) ~replicas:4 in
+  let send = Op.collective_permute ~groups:pairs id ~targets:[: Some 1; None :] in
+  let singles = Replica_groups.create [: [: 1 :]; [: 2 :]; [: 0 :]; [: 3 :] :] in
+  let own = Op.all_reduce_sum ~groups:singles id in
+  let e =
+    Computation.tuple_iarray [: rank; sum; gather; shard; send; own :]
+    |> Executable.compile_replicated client
+  in
+  let results = Executable.run_replicated e [: [::]; [::]; [::]; [::] :] in
+  Array.iteri results ~f:(fun replica row ->
+    let get buffer index = Genarray.get (Buffer.to_bigarray buffer ~kind:int64) index in
+    let rank = get row.(0) [||] in
+    let sum = get row.(1) [||] in
+    let gather = Array.init 2 ~f:(fun i -> get row.(2) [| i |]) in
+    let shard = get row.(3) [| 0 |] in
+    let sent = get row.(4) [||] in
+    let own = get row.(5) [||] in
+    print_s
+      [%message
+        (replica : int)
+          (rank : int64)
+          (sum : int64)
+          (gather : int64 array)
+          (shard : int64)
+          (sent : int64)
+          (own : int64)]);
+  [%expect
+    {|
+    ((replica 0)
+     (rank    1)
+     (sum     2)
+     (gather (2 0))
+     (shard 0)
+     (sent  2)
+     (own   0))
+    ((replica 1)
+     (rank    1)
+     (sum     4)
+     (gather (3 1))
+     (shard 2)
+     (sent  3)
+     (own   1))
+    ((replica 2)
+     (rank    0)
+     (sum     2)
+     (gather (2 0))
+     (shard 4)
+     (sent  0)
+     (own   2))
+    ((replica 3)
+     (rank    0)
+     (sum     4)
+     (gather (3 1))
+     (shard 6)
+     (sent  0)
+     (own   3))
+    |}]
+;;
+
+let%expect_test "group size controls divisibility, global count constrains compilation" =
+  let builder = Builder.create "group_mismatch" in
+  let x = Op.constant builder (host [| 1.; 2.; 3. |]) in
+  require_does_raise (fun () -> Op.all_gather ~groups:pairs x ~axis:0 ~replicas:2);
+  [%expect
+    {|
+    (Invalid_argument
+     "Openxla.Op: replica groups do not match the global replica count")
+    |}];
+  require_does_raise (fun () -> Op.reduce_scatter_sum ~groups:pairs x ~axis:0 ~replicas:4);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Reduce-scatter dimension must be divisible by the group size\")") |}];
+  require_does_raise (fun () -> Op.collective_permute ~groups:pairs x ~targets:[: None :]);
+  [%expect
+    {|
+    (Invalid_argument
+     "Openxla.Op.collective_permute: expected one target per group member")
+    |}];
+  require_does_raise (fun () ->
+    Op.collective_permute ~groups:pairs x ~targets:[: None; Some 2 :]);
+  [%expect
+    {| (Invalid_argument "Openxla.Op.collective_permute: group target out of range") |}];
+  require_does_raise (fun () ->
+    Op.collective_permute ~groups:pairs x ~targets:[: Some 0; Some 0 :]);
+  [%expect {| ("Openxla.Error(\"INVALID_ARGUMENT: Duplicate replica target\")") |}];
+  let program = Computation.build (Op.replica_rank builder ~groups:pairs) in
+  require_does_raise (fun () -> Executable.compile_replicated client program);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: The computation requires a different number of replicas\")") |}]
+;;
+
+let%expect_test "a grouped sum in a branch constrains the outer replica count" =
+  let builder = Builder.create "grouped_sum" in
+  let x = Op.parameter builder ~index:0 (Shape.create_iarray F32 [: 2 :]) in
+  let branch = Computation.tuple_iarray [: Op.all_reduce_sum ~groups:pairs x :] in
+  let outer = Builder.create "choose_groups" in
+  let x = Op.constant outer (host [| 1.; 2. |]) in
+  let roots =
+    Computation.conditional
+      ~predicate:(Op.scalar_pred outer true)
+      ~on_true:(branch, [: x :])
+      ~on_false:(branch, [: x :])
+  in
+  let program = Computation.tuple_iarray roots in
+  require_does_raise (fun () -> Executable.compile_replicated client program);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: The computation requires a different number of replicas\")") |}]
+;;
+
 let%expect_test "one replica gathers and scatters locally, missing sends return zeros" =
   let x = Op.constant (Builder.create "one") (host [| 2.; -3. |]) in
   let gathered = Op.all_gather x ~axis:0 ~replicas:1 in

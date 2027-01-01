@@ -31,11 +31,14 @@ let run client =
   let builder = Builder.create "distributed_sum" in
   let input = Op.parameter builder ~index:0 (Shape.create_iarray S64 [::]) in
   let id = Op.replica_id builder in
-  let sum = Op.all_reduce_sum input in
-  let incoming = Op.collective_permute input ~targets:[: Some 1; Some 0 :] in
-  let gathered = Op.all_gather (Op.reshape_iarray input [: 1 :]) ~axis:0 ~replicas:2 in
+  let groups = Replica_groups.create [: [: 1; 0 :] :] in
+  let sum = Op.all_reduce_sum ~groups input in
+  let incoming = Op.collective_permute ~groups input ~targets:[: Some 1; Some 0 :] in
+  let gathered =
+    Op.all_gather ~groups (Op.reshape_iarray input [: 1 :]) ~axis:0 ~replicas:2
+  in
   let shard =
-    Op.reshape_iarray (Op.reduce_scatter_sum gathered ~axis:0 ~replicas:2) [::]
+    Op.reshape_iarray (Op.reduce_scatter_sum ~groups gathered ~axis:0 ~replicas:2) [::]
   in
   let aliases = [: { Computation.parameter = 0; output = 1 } :] in
   let computation =

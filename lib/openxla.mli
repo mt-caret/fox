@@ -288,6 +288,23 @@ module Buffer : sig @@ portable
   val retain_in : scope @ local -> t @ local -> t @ local
 end
 
+(** An ordered partition of the global replica IDs. Member order determines slice order in
+    every collective, independently of the order of local devices. *)
+module Replica_groups : sig @@ portable
+  type t : value mod contended portable
+
+  (** Each ID from zero through [replicas - 1] must occur exactly once. At least one
+      nonempty group is required, and all groups must have the same size. *)
+  val create : int iarray iarray -> t
+
+  val members : t -> int iarray iarray
+  val group_size : t -> int
+  val replicas : t -> int
+
+  (** The zero-based position of a global replica in its own group. *)
+  val rank : t -> replica:int -> int
+end
+
 module Builder : sig
   type t
 
@@ -533,26 +550,33 @@ module Op : sig
   (** Global zero-based replica index as an [S64] scalar. *)
   val replica_id : Builder.t -> t
 
-  (** Sum a numeric operand elementwise over all replicas. Each replica gets the same
-      result. Replicas must execute collectives in the same order, including in branches
-      and loops. *)
-  val all_reduce_sum : t -> t
+  (** Position of this replica within its group, as an [S64] scalar. For example, in
+      [[: [: 2; 0 :]; [: 3; 1 :] :]] replica zero has rank one. *)
+  val replica_rank : Builder.t -> groups:Replica_groups.t -> t
 
-  (** Concatenate the operand from every replica in global replica order along [axis].
-      [replicas] is the global device count, needed to infer the result shape. Negative
-      axes count from the end. *)
-  val all_gather : t -> axis:int -> replicas:int -> t
+  (** Sum a numeric operand elementwise within each group. All collectives default to a
+      single group in global replica order. Replicas must execute collectives in the same
+      order, including in branches and loops. *)
+  val all_reduce_sum : ?groups:Replica_groups.t -> t -> t
 
-  (** Sum all numeric operands, split the sum into [replicas] equal slices along [axis]
-      and give replica [i] slice [i]. The axis length must be divisible by the global
-      replica count. This is the transpose of [all_gather] for the same axis. *)
-  val reduce_scatter_sum : t -> axis:int -> replicas:int -> t
+  (** Concatenate operands along [axis] in group order. [replicas] is the global count,
+      even when [groups] is supplied. Negative axes count from the end. *)
+  val all_gather : ?groups:Replica_groups.t -> t -> axis:int -> replicas:int -> t
 
-  (** [targets] has one entry per global replica. Source [i] sends its operand to
+  (** Sum numeric operands within each group, split the sum into equal slices along [axis]
+      and give rank [i] slice [i]. The axis length must be divisible by the group size.
+      This is the transpose of [all_gather] for the same groups and axis. *)
+  val reduce_scatter_sum : ?groups:Replica_groups.t -> t -> axis:int -> replicas:int -> t
+
+  (** [targets] has one entry per rank in a group. In every group, rank [i] sends to
       [targets.:(i)] when present. A replica with no incoming value receives zeros. Each
       destination may occur at most once. For example, [[: Some 1; Some 0 :]] exchanges
-      the operands of two replicas. *)
-  val collective_permute : t -> targets:int option iarray @ local -> t
+      the operands in each pair. *)
+  val collective_permute
+    :  ?groups:Replica_groups.t
+    -> t
+    -> targets:int option iarray @ local
+    -> t
 
   (** Fill a numeric array with the zero-based coordinate along [axis], converted to the
       element type of the shape. Negative axes count from the end. *)

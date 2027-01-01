@@ -392,6 +392,61 @@ module Buffer = struct
   let retain_in (scope @ local) (t @ local) = register scope (retain t)
 end
 
+module Replica_groups = struct
+  type t =
+    { members : int iarray iarray
+    ; ranks : int iarray
+    }
+
+  let members t = t.members
+  let group_size t = Iarray.length t.members.:(0)
+  let replicas t = Iarray.length t.ranks
+
+  let create members =
+    let count = Iarray.length members in
+    if count = 0 then invalid_arg "Openxla.Replica_groups: expected at least one group";
+    let size = Iarray.length members.:(0) in
+    if size = 0 then invalid_arg "Openxla.Replica_groups: groups must be nonempty";
+    if size > 0x7fff_ffff / count
+    then invalid_arg "Openxla.Replica_groups: too many replicas";
+    if Iarray.exists members ~f:(fun row -> Iarray.length row <> size)
+    then invalid_arg "Openxla.Replica_groups: groups must have equal sizes";
+    let replicas = size * count in
+    let ranks = Array.create ~len:replicas (-1) in
+    Iarray.iter members ~f:(fun row ->
+      Iarray.iteri row ~f:(fun rank replica ->
+        if replica < 0 || replica >= replicas
+        then invalid_arg "Openxla.Replica_groups: replica out of range";
+        if ranks.(replica) <> -1
+        then invalid_arg "Openxla.Replica_groups: duplicate replica";
+        ranks.(replica) <- rank));
+    { members; ranks = Iarray.of_array ranks }
+  ;;
+
+  let rank t ~replica =
+    if replica < 0 || replica >= replicas t
+    then invalid_arg "Openxla.Replica_groups: replica out of range";
+    t.ranks.:(replica)
+  ;;
+
+  let global_targets t ~(targets @ local) =
+    let size = group_size t in
+    if Iarray.length targets <> size
+    then invalid_arg "Openxla.Op.collective_permute: expected one target per group member";
+    let global = Array.create ~len:(replicas t) None in
+    Iarray.iter t.members ~f:(fun row ->
+      Iarray.iteri row ~f:(fun rank source ->
+        match targets.:(rank) with
+        | None -> ()
+        | Some target ->
+          if target < 0 || target >= size
+          then invalid_arg "Openxla.Op.collective_permute: group target out of range";
+          global.(source) <- Some row.:(target))
+      [@nontail]);
+    Iarray.of_array global
+  ;;
+end
+
 module Builder = struct
   type t = Raw.builder
 
@@ -455,10 +510,10 @@ module Op = struct
   let erf = Raw.unary 12
   let zeros_like = Raw.unary 13
   let ones_like = Raw.unary 14
-  let round_f4e2m1fn = Raw.unary 17
-  let round_f8e4m3fn = Raw.unary 18
-  let round_f8e5m2 = Raw.unary 19
-  let decode_f8e4m3fn = Raw.unary 20
+  let round_f4e2m1fn = Raw.unary 16
+  let round_f8e4m3fn = Raw.unary 17
+  let round_f8e5m2 = Raw.unary 18
+  let decode_f8e4m3fn = Raw.unary 19
   let nvfp4_dot = Raw.nvfp4_dot
   let packed_nvfp4_dot = Raw.packed_nvfp4_dot
 
@@ -527,8 +582,6 @@ module Op = struct
   ;;
 
   let optimization_barrier = Raw.unary 15
-  let all_reduce_sum = Raw.unary 16
-  let collective_permute = Raw.collective_permute
   let replica_id = Raw.replica_id
   let optimization_barrier_many = Raw.optimization_barrier_many
 
@@ -633,30 +686,68 @@ module Op = struct
     axis
   ;;
 
-  let check_replicas replicas =
+  let group_size groups ~replicas =
     if replicas < 1 || replicas > 0x7fff_ffff
-    then invalid_arg "Openxla.Op: expected a positive 32-bit replica count"
+    then invalid_arg "Openxla.Op: expected a positive 32-bit replica count";
+    match groups with
+    | None -> replicas
+    | Some groups ->
+      if replicas <> Replica_groups.replicas groups
+      then invalid_arg "Openxla.Op: replica groups do not match the global replica count";
+      Replica_groups.group_size groups
   ;;
 
-  let all_gather operand ~axis ~replicas =
-    check_replicas replicas;
+  let collective operation operand ~groups ~axis ~replicas =
+    let members =
+      match groups with
+      | None -> [::]
+      | Some groups -> Replica_groups.members groups
+    in
+    Raw.collective operation operand ~axis ~replicas ~members
+  ;;
+
+  let replica_rank builder ~groups =
+    collective
+      Raw.Replica_rank
+      (replica_id builder)
+      ~groups:(Some groups)
+      ~axis:0
+      ~replicas:(Replica_groups.replicas groups)
+  ;;
+
+  let all_reduce_sum ?groups operand =
+    let replicas = Option.value_map groups ~default:0 ~f:Replica_groups.replicas in
+    collective Raw.All_reduce_sum operand ~groups ~axis:0 ~replicas
+  ;;
+
+  let all_gather ?groups operand ~axis ~replicas =
+    let size = group_size groups ~replicas in
     let input = shape operand in
     let axis = normalize_axis input axis in
     let width = Shape.dim input axis in
-    if width > Int.max_value / replicas
+    if width > Int.max_value / size
     then invalid_arg "Openxla.Op.all_gather: output dimension overflows";
     let dims =
       Iarray.mapi (Shape.dims_iarray input) ~f:(fun i d ->
-        if i = axis then d * replicas else d)
+        if i = axis then d * size else d)
     in
     ignore (check_dims (Shape.element_type input) dims : int);
-    Raw.all_gather operand ~axis ~replicas
+    collective Raw.All_gather operand ~groups ~axis ~replicas
   ;;
 
-  let reduce_scatter_sum operand ~axis ~replicas =
-    check_replicas replicas;
+  let reduce_scatter_sum ?groups operand ~axis ~replicas =
+    ignore (group_size groups ~replicas : int);
     let axis = normalize_axis (shape operand) axis in
-    Raw.reduce_scatter_sum operand ~axis ~replicas
+    collective Raw.Reduce_scatter_sum operand ~groups ~axis ~replicas
+  ;;
+
+  let collective_permute ?groups operand ~(targets @ local) =
+    match groups with
+    | None -> Raw.collective_permute operand ~targets
+    | Some groups ->
+      Raw.collective_permute
+        operand
+        ~targets:(Replica_groups.global_targets groups ~targets)
   ;;
 
   let iota builder ~axis shape =
