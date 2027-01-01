@@ -1168,6 +1168,9 @@ let per_replica
     let flatten input =
       let tree = In.tree_of_t input in
       let values = Value_tree.flatten tree in
+      (* A nested call must fail before specialization can trace, upload captures or
+         populate the executable cache, even if only the last input is a tracer. *)
+      List.iter values ~f:Value.Private.check_concrete;
       ( ~def:(Value_tree.to_def tree)
       , ~donors:(donor_positions ~inputs:values ~selected:(donate input))
       , ~values )
@@ -1214,6 +1217,7 @@ let pmap
   ()
   : (in_ iarray -> out iarray) Staged.t
   =
+  let name = if Option.is_some sharding then "Fox.shard_map" else "Fox.pmap" in
   let local_devices = Openxla.Client.local_device_count client in
   let replicas = Openxla.Client.device_count client in
   Option.iter sharding ~f:(fun (~mesh, ~input, ~output) ->
@@ -1241,7 +1245,7 @@ let pmap
         match op with
         | Group_index axis | Grouped { axis; value = _; operation = _ } ->
           let name = Mesh.Axis.name axis in
-          if not (Mesh.Axis.equal axis (Mesh.axis mesh ~name))
+          if not (Iarray.mem (Mesh.axes mesh) axis ~equal:Mesh.Axis.equal)
           then
             raise_s
               [%message "Fox.shard_map: collective uses another mesh" (name : string)]
@@ -1249,7 +1253,9 @@ let pmap
     (* A device capture names just one buffer. Keep placement explicit and only replicate
        host captures, once per typed trace. *)
     if Map.exists expr.consts ~f:is_device
-    then invalid_arg "Fox.pmap: pass device values as inputs instead of capturing them";
+    then
+      invalid_arg
+        [%string "%{name}: pass device values as inputs instead of capturing them"];
     let consts = replicate ~client ~transfers (Map.data expr.consts) in
     let prepare =
       replica_checks ~all_local:(local_devices = replicas) expr ~bounds ~consts
@@ -1284,7 +1290,7 @@ let pmap
       let outputs = run ~transfers ~result ~inputs ~consts in
       unpack_replicas (module Out) ~def:expr.out_tree_def outputs
   in
-  per_replica (module In) ~name:"Fox.pmap" ~local_devices ~donate ~specialize
+  per_replica (module In) ~name ~local_devices ~donate ~specialize
 ;;
 
 let jit'

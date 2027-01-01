@@ -1119,3 +1119,84 @@ let%expect_test "validate the output layout before donation" =
      (Tensor (10) (dims (1)) (type_ Float)))
     |}]
 ;;
+
+let%expect_test "shard_map reports its name for local inputs, captures and foreign axes" =
+  let mesh = Mesh.create ~axes:[: "data", 2 :] ~devices:[: 0; 1 :] in
+  let layout =
+    Sharding.create
+      mesh
+      ~global:{ Shape.dims = [: 2 :]; type_ = T Float }
+      ~axes:[: Some "data" :]
+    |> Layout.leaf
+  in
+  let run = Fox.shard_map ~client ~mesh ~input:layout ~output:layout ~result:`Host in
+  let inputs = [: vector [ 1. ]; vector [ 2. ] :] in
+  require_does_raise (fun () -> run average [: inputs.:(0) :]);
+  [%expect {| (Invalid_argument "Fox.shard_map: expected 2 local inputs, got 1") |}];
+  let other = Mesh.create ~axes:[: "tensor", 2 :] ~devices:[: 0; 1 :] in
+  let%fox sum (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    Group.psum ~axis:(Mesh.axis other ~name:"tensor") x
+  in
+  require_does_raise (fun () -> run sum inputs);
+  [%expect {| ("Fox.shard_map: collective uses another mesh" (name tensor)) |}];
+  let captured = Fox_jit.device_put ~client inputs.:(0) in
+  let%fox add (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    Value.add x captured
+  in
+  require_does_raise (fun () -> run add inputs);
+  Fox_jit.release captured;
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.shard_map: pass device values as inputs instead of capturing them")
+    |}]
+;;
+
+let%expect_test "a traced local input rejects the whole call before tracing or uploading" =
+  let mesh = Mesh.create ~axes:[: "data", 2 :] ~devices:[: 0; 1 :] in
+  let layout =
+    Sharding.create mesh ~global:{ Shape.dims = [::]; type_ = T Float } ~axes:[::]
+    |> Layout.leaf
+  in
+  let traces = ref 0 in
+  let transfers = Transfers.create () in
+  let captured = vector (List.init 256 ~f:Float.of_int) in
+  let%fox add (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    Int.incr traces;
+    Value.add x (Value.sum captured)
+  in
+  let nested run =
+    let%fox outer (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+      (run [: Value.of_float 1.; x :]).:(0)
+    in
+    require_does_raise (fun () -> Fox.jit ~client ~result:`Host outer (Value.of_float 2.));
+    print_s
+      [%message "" ~traces:(!traces : int) ~uploads:(Transfers.uploads transfers : int)]
+  in
+  let shard =
+    Fox.shard_map ~client ~mesh ~input:layout ~output:layout ~transfers ~result:`Host add
+  in
+  nested shard;
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox: expected a concrete tensor. A traced value cannot be used outside its trace. Call compiled functions outside other transformations, as in jit (grad f).")
+    ((traces  0)
+     (uploads 0))
+    |}];
+  nested (Fox.pmap ~client ~transfers ~result:`Host add);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox: expected a concrete tensor. A traced value cannot be used outside its trace. Call compiled functions outside other transformations, as in jit (grad f).")
+    ((traces  0)
+     (uploads 0))
+    |}];
+  show (shard [: Value.of_float 1.; Value.of_float 2. :]);
+  print_s [%message "" ~traces:(!traces : int)];
+  [%expect {|
+    ((Tensor 32641 Float)
+     (Tensor 32642 Float))
+    (traces 1)
+    |}]
+;;
