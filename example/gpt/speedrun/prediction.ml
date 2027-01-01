@@ -2,6 +2,15 @@ open! Core
 open! Ox
 open! Fox_core
 
+let bos = 50_256
+
+let%fox document_starts (tokens : (Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape [ batch; time ]])
+  =
+  let first = Value.broadcast (Value.of_i64 (I64.of_int bos)) ~dims:(Value.dims tokens) in
+  Value.eq tokens first
+;;
+
 let schedule ~count ~step ~steps =
   if count <= 0 || step <= 0 || steps <= 0
   then invalid_arg "Prediction.schedule: expected positive counts and steps";
@@ -49,12 +58,11 @@ let%fox align
   let labels = pack ~first:targets ~second ~third:(next second) in
   (* A target may be BOS itself. Never continue past it. Use raw inputs for the boundary
      test even when targets are indices in a sampled vocabulary. *)
-  let bos = Value.broadcast (Value.of_i64 (I64.of_int 50_256)) ~dims in
   let zero = Value.of_float ~type_:Float32 0. in
   let ones = Value.broadcast (Value.of_float ~type_:Float32 1.) ~dims in
   let valid =
     Value.select
-      ~mask:(Value.eq inputs bos)
+      ~mask:((document_starts [@fox]) inputs)
       ~on_true:(Value.broadcast zero ~dims)
       ~on_false:ones
   in
@@ -63,4 +71,58 @@ let%fox align
   let mask = pack ~first:ones ~second ~third in
   let weights = Value.mul mask (Value.broadcast schedule ~dims:(Value.dims mask)) in
   ~labels, ~weights
+;;
+
+let%fox within_documents
+  ~(inputs : (Value.t[@shape [ batch; time ]]))
+  ~(targets : (Value.t[@shape [ batch; time ]]))
+  ~(schedule : (Value.t[@shape [ 3 ]]))
+  : labels:(Value.t[@shape [ batch; time; 3 ]])
+    * weights:(Value.t[@shape [ batch; time; 3 ]])
+  =
+  (* [align] excludes horizons that pass a boundary, but not ones ending at it. The extra
+     lookahead is a target only, never an attention or n-gram input. *)
+  let ~labels, ~weights = (align [@fox]) ~inputs ~targets ~schedule in
+  let dims = Value.dims labels in
+  let first = Value.broadcast (Value.of_i64 (I64.of_int bos)) ~dims in
+  let zero = Value.broadcast (Value.scalar_like weights 0.) ~dims in
+  let weights =
+    Value.select ~mask:(Value.eq labels first) ~on_true:zero ~on_false:weights
+  in
+  let fallback = Value.broadcast (Value.of_i64 (I64.of_int 0)) ~dims in
+  let labels =
+    Value.select ~mask:(Value.eq weights zero) ~on_true:fallback ~on_false:labels
+  in
+  ~labels, ~weights
+;;
+
+let%expect_test "packed horizons exclude the destination BOS as well as intervening ones" =
+  let show tokens =
+    let row =
+      Tensor.indices tokens
+      |> Tensor.reshape ~dims:[: 1; Iarray.length tokens :]
+      |> Value.of_tensor
+    in
+    let schedule = Tensor.of_list Float32 [ 1.s; 0.5s; 0.25s ] |> Value.of_tensor in
+    let ~labels, ~weights =
+      eval ~f:(fun () ->
+        let ~ids:inputs, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) row in
+        (within_documents [@fox]) ~inputs ~targets ~schedule)
+    in
+    print_s
+      [%message
+        ""
+          ~labels:(Value.to_tensor_exn labels : Tensor.t)
+          ~weights:(Value.to_tensor_exn weights : Tensor.t)]
+  in
+  show [: 1; 2; bos; bos; 3; 4; 5; bos :];
+  [%expect
+    {|
+    ((labels (((2 0 0) (0 0 0) (0 0 0) (3 4 5) (4 5 0) (5 0 0) (0 0 0))))
+     (weights (((1 0 0) (0 0 0) (0 0 0) (1 0.5 0.25) (1 0.5 0) (1 0 0) (0 0 0)))))
+    |}];
+  show [: bos; 7 :];
+  [%expect {| ((labels (((7 0 0)))) (weights (((1 0 0))))) |}];
+  show [: 7; bos :];
+  [%expect {| ((labels (((0 0 0)))) (weights (((0 0 0))))) |}]
 ;;

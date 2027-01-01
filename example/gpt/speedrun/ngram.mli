@@ -21,6 +21,11 @@ val create
     batch carries its owner and can safely precede updates to that table. *)
 val prepare : t -> Tensor.t -> prepared
 
+(** Like [prepare], but also restart at every raw FineWeb BOS token. The first token has
+    no bigram. The first two tokens have no trigram. Missing histories use reserved rows
+    and zero sign codes. *)
+val prepare_documents : t -> Tensor.t -> prepared
+
 (** The embedding remains valid until the callback returns. The table cannot be used
     recursively. *)
 val with_embedding : prepared -> f:(Value.t -> 'a) -> 'a

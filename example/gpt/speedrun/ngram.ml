@@ -48,7 +48,7 @@ module Dictionary = struct
     { rows_per_channel; normal }
   ;;
 
-  let prepare { rows_per_channel; normal } windows =
+  let prepare ?(packed = false) { rows_per_channel; normal } windows =
     let count, batch, time =
       match Tensor.dims windows with
       | [: count; batch; window :] when window > 1 -> count, batch, window - 1
@@ -87,8 +87,12 @@ module Dictionary = struct
       let first = row * time * 2 in
       let prev = ref 0 in
       let older = ref 0 in
+      let start = ref 0 in
       for t = 0 to time - 1 do
         let x = I64.to_int_trunc windows.:(source + t) in
+        (* Detect starts before normalization. The normalized ID may be shared with an
+           ordinary token. *)
+        if packed && x = Prediction.bos then start := t;
         let x = normal.:(x) in
         let store channel row hash =
           let slot = intern ((row * 2) + channel) in
@@ -96,14 +100,14 @@ module Dictionary = struct
           slots.(i) <- slot;
           codes.(i) <- hash land (sign_rows - 1)
         in
-        if t = 0
+        if t = !start
         then store 0 reserved 0
         else
           store
             0
             (reduce (x * 36_313 lxor (!prev * 27_191)))
             (x * 48_271 lxor (!prev * 30_011));
-        if t < 2
+        if t - !start < 2
         then store 1 reserved 0
         else
           store
@@ -375,6 +379,10 @@ type prepared =
 
 let prepare t windows = { owner = t; layout = Dictionary.prepare t.dictionary windows }
 
+let prepare_documents t windows =
+  { owner = t; layout = Dictionary.prepare ~packed:true t.dictionary windows }
+;;
+
 let check_idle t =
   match t.status with
   | Idle -> ()
@@ -551,4 +559,44 @@ let%expect_test "a failed callback releases its cache before another sparse upda
   release table;
   require_does_raise show;
   [%expect {| (Invalid_argument "This n-gram table has been released") |}]
+;;
+
+let%expect_test "packed n-grams restart on raw BOS even after a normalization collision" =
+  (* The marker and an ordinary token have the same normalized ID. *)
+  let dictionary : Dictionary.t =
+    { rows_per_channel = 19
+    ; normal = Iarray.init 50304 ~f:(fun i -> if i = Prediction.bos then 1 else i)
+    }
+  in
+  let show ~packed ids =
+    let windows =
+      Tensor.indices ids |> Tensor.reshape ~dims:[: 1; 1; Iarray.length ids :]
+    in
+    let { Layout.rows; slots; codes } = Dictionary.prepare ~packed dictionary windows in
+    let ids = eval ~f:(fun () -> Value.gather rows ~dim:0 ~indices:slots) in
+    print_s
+      [%message
+        ""
+          ~rows:(Value.to_tensor_exn ids : Tensor.t)
+          ~signs:(Value.to_tensor_exn codes : Tensor.t)]
+  in
+  let bos = Prediction.bos in
+  show ~packed:true [: 9; 2; bos; 1; 3; 4 :];
+  [%expect
+    {|
+    ((rows ((((36 37) (18 37) (36 37) (20 37) (24 27)))))
+     (signs ((((0 0) (1549 0) (0 0) (2484 0) (150 7219))))))
+    |}];
+  show ~packed:true [: bos; 1; 3; bos :];
+  [%expect
+    {|
+    ((rows ((((36 37) (20 37) (24 27)))))
+     (signs ((((0 0) (2484 0) (150 7219))))))
+    |}];
+  show ~packed:false [: 9; 2; bos; 1; 3; 4 :];
+  [%expect
+    {|
+    ((rows ((((36 37) (18 37) (34 29) (20 17) (24 27)))))
+     (signs ((((0 0) (1549 0) (5881 7604) (2484 3914) (150 7219))))))
+    |}]
 ;;

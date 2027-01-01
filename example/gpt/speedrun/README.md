@@ -551,6 +551,44 @@ Use one device and `-validation-f32`. The sparse table is trained using
 the current model weights and ordinary full-vocabulary validation.
 Averaging the last weights and suffix scoring are unsupported in this mode.
 
+## Training on packed documents
+
+Run the small CPU example without a corpus.
+
+```sh
+dune exec example/gpt/speedrun/train_documents.exe
+```
+
+This example uses dense document attention on four ordinary token IDs and
+the FineWeb start marker 50256. SGD trains the input embedding, classifier
+and copy head. The sparse optimizer updates the active n-gram rows. Both
+synthetic splits have one extra target at the end of each row. Each row
+starts a fresh history, even if it starts inside a document. The extra
+target never enters the block as an input.
+
+- `Prediction.document_starts` marks raw BOS tokens. The attention block
+  and copy head can see only the causal prefix of the current document.
+  There are no absolute position embeddings.
+- `Ngram.prepare_documents` detects the same boundaries before normalizing
+  token IDs. It resets both the row selection and the sign code. The
+  first token uses two reserved entries. The second can use a bigram.
+- `Prediction.within_documents` gives zero weight to each prediction that
+  reaches or crosses a start marker. It also replaces the ignored index
+  with zero. The first weight controls both the token and the copy gate.
+  This works for consecutive markers and for a final target that is BOS.
+
+The three training horizons share a full classifier. Both training and
+validation divide by the number of valid **next-token** labels in that
+batch. Validation uses only the first horizon. Empty documents are allowed,
+but a batch without any valid next-token labels is rejected. The example
+has no padding, sampled classifier, cross-row copy, or suffix scoring.
+Shared parameters and hash collisions remain part of training.
+
+The existing `train.exe` benchmarks retain their original behavior. They
+count BOS as a possible target, reset n-gram history at row boundaries,
+and let the transformer attend across documents. Their reported losses
+use a different set of targets.
+
 ## Score a document-local predictor
 
 With `-validation-f32 -score-suffix`, validation also prints `suffix` lines.

@@ -3,6 +3,7 @@
  (modules
   batch_schedule
   ngram
+  packed_decoder
   prediction
   copy_head
   suffix
@@ -44,5 +45,17 @@
  (preprocess
   (pps ppx_jane ppx_fox)))
 
+(executable
+ (name train_documents)
+ (modules train_documents)
+ (libraries core fox fox_core fox_jit fox_optim openxla ox speed_model)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
 (cram
+ (applies_to train)
  (deps train.exe))
+
+(cram
+ (applies_to train_documents)
+ (deps train_documents.exe))

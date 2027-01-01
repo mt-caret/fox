@@ -39,10 +39,8 @@ let%fox mass
     |> Value.of_tensor
     |> Value.broadcast ~dims:(Value.dims inputs)
   in
-  let bos =
-    Value.of_i64 (I64.of_int 50_256) |> Value.broadcast ~dims:(Value.dims inputs)
-  in
-  let documents = Value.cumsum (Value.cast (Value.eq inputs bos) Int64) ~dim:1 in
+  let starts = (Prediction.document_starts [@fox]) inputs in
+  let documents = Value.cumsum (Value.cast starts Int64) ~dim:1 in
   let same_document = Value.eq (queries documents) (keys documents) in
   let future = Value.lt (queries positions) (keys positions) in
   let constant n = Value.broadcast (Value.scalar_like scores n) ~dims in
