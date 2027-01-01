@@ -39,6 +39,11 @@ val with_buffer
   -> f:(Openxla.Buffer.t @ local -> record_download:(unit -> unit) -> 'a) @ local once
   -> 'a option
 
+(** Snapshot host storage and retain independent device handles for a background reader.
+    Call [release] back on the submitting thread after the reader has finished, including
+    on failure. *)
+val snapshot : Value_tree.t -> tree:Value_tree.t * release:(unit -> unit)
+
 val block_until_ready : Value.t -> unit
 val release : Value.t -> unit
 

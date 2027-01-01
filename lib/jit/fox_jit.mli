@@ -217,6 +217,11 @@ val scan
   -> (init:'a -> Value.t -> carry:'a * outputs:Value.t) Staged.t
 
 module Private : sig
+  (** Snapshot host storage and retain independent device handles for a background reader.
+      Call [release] back on the submitting thread after the reader has finished,
+      including on failure. *)
+  val snapshot : Value_tree.t -> tree:Value_tree.t * release:(unit -> unit)
+
   (** [with_buffer value ~f] lends a device buffer only for the synchronous call to [f].
       The caller must retain it before scheduling work. Call [record_download] on the
       submitting thread once for a successful host copy. Returns [None] for host values. *)

@@ -173,6 +173,49 @@ let with_buffer value ~(f @ local once) =
          f buffer ~record_download))
 ;;
 
+(* The worker owns a separate handle and separate mutable counters for every device leaf.
+   The scheduler folds the counts back once the worker has stopped reading. *)
+let snapshot tree =
+  let cleanups = ref [] in
+  let finish_all () =
+    let jobs = !cleanups in
+    cleanups := [];
+    List.iter jobs ~f:(fun finish -> finish ())
+  in
+  let capture value =
+    match Device.get value with
+    | None ->
+      Value.to_tensor_exn value
+      |> Tensor.Private.copy_if_small ~max_bytes:Int.max_value
+      |> Option.value_exn
+      |> Value.of_tensor
+    | Some original ->
+      let counts = Transfers.create () in
+      let copy =
+        Device.create
+          original.client
+          ~device:original.device
+          ~shape:original.shape
+          ~transfers:counts
+          (Device.retain original)
+      in
+      let totals = original.transfers in
+      let finish () =
+        release copy;
+        totals.downloads <- totals.downloads + counts.downloads;
+        totals.downloaded_elements
+        <- totals.downloaded_elements + counts.downloaded_elements
+      in
+      cleanups := finish :: !cleanups;
+      copy
+  in
+  match Value_tree.map tree ~f:capture with
+  | tree -> ~tree, ~release:finish_all
+  | exception exn ->
+    finish_all ();
+    raise exn
+;;
+
 let indices_in_bounds value ~size =
   Option.exists (Device.get value) ~f:(fun owner ->
     Option.exists owner.max_index ~f:(fun maximum -> maximum < size))
