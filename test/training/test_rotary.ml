@@ -134,3 +134,41 @@ let%expect_test "runtime rotary positions include the offset and share a compila
   require_does_raise (fun () -> run table ~positions:(Value.indices [: 3 :]) x);
   [%expect {| (Invalid_argument "index 3 out of bounds for size 3") |}]
 ;;
+
+let%expect_test "positions and gradients use the step axis for every head" =
+  let table = Fox_nn.Rotary.create ~time:2 ~depth:4 ~theta:100. () in
+  let positions = Value.indices [: 1; 0 :] in
+  let rotate = Fox_nn.Rotary.apply_at ~layout:`Interleaved in
+  let x =
+    Tensor.Typed.F32.init_flat ~dims:[: 1; 2; 2; 4 :] ~f:(fun i ->
+      if i % 2 = i / 8 then #1.s else #0.s)
+    |> Value.of_typed_tensor
+  in
+  let show x =
+    Value.to_typed_tensor_exn Float32 x
+    |> Tensor.Typed.map Float ~f:(fun x ->
+      Float.round_decimal ~decimal_digits:4 (Float32.to_float x))
+    |> Tensor.of_typed
+    |> [%sexp_of: Tensor.t]
+    |> print_s
+  in
+  let apply = Fox.jit ~result:`Host rotate in
+  show (apply table ~positions x);
+  [%expect
+    {|
+    ((((0.5403 0.8415 0.995 0.0998) (1 0 1 0))
+      ((-0.8415 0.5403 -0.0998 0.995) (0 1 0 1))))
+    |}];
+  let%fox loss (x : (Value.t[@shape [ batch; heads; 2; 4 ]])) : (Value.t[@shape []]) =
+    Value.sum ((rotate [@fox]) table ~positions x)
+  in
+  show (Fox.jit ~result:`Host (Fox.grad loss) x);
+  [%expect
+    {|
+    ((((1.3818 -0.3012 1.0948 0.8952) (1 1 1 1))
+      ((1.3818 -0.3012 1.0948 0.8952) (1 1 1 1))))
+    |}];
+  Expect_test_helpers_core.require_does_raise (fun () ->
+    apply table ~positions:(Value.indices [: 0; -1 :]) x);
+  [%expect {| (Invalid_argument "index -1 out of bounds for size 2") |}]
+;;

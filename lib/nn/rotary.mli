@@ -10,8 +10,10 @@ type t [@@deriving fox]
     [theta] defaults to 10,000 and [offset] defaults to zero. *)
 val create : ?theta:float -> ?offset:int -> time:int -> depth:int -> unit -> t
 
-(** Rotate Float32 rows on the final axis. With [`Interleaved], pair [i] uses features
-    [2*i] and [2*i + 1]. With [`Split_half], it uses [i] and [i + pairs]. *)
+(** Rotate Float32 rows on the final axis. The penultimate axis is time. For multi-head
+    inputs, use [[batch; heads; time; depth]] and transpose back before attention. With
+    [`Interleaved], pair [i] uses features [2*i] and [2*i + 1]. With [`Split_half], it
+    uses [i] and [i + pairs]. *)
 val%fox apply
   :  layout:([ `Interleaved | `Split_half ][@static])
   -> t
