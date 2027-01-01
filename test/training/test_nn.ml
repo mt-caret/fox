@@ -283,6 +283,29 @@ let%expect_test "exact and approximate GELU and SiLU" =
   [%expect {| 1.7615941560 |}]
 ;;
 
+let%expect_test "SwiGLU activates the gate and differentiates both projections" =
+  let gate = vector [ -2.; 0.; 2. ] in
+  let up = vector [ 3.; 4.; -5. ] in
+  let cotangents = vector [ 1.; 2.; -1. ] in
+  let run = Fox.jit ~result:`Host (Fox.vjp Fox_nn.swiglu) in
+  let ~value, ~cotangent:(~gate:dgate, ~up:dup) = run ~gate ~up ~cotangents in
+  check value (eval ~f:(fun () -> (Fox_nn.swiglu [@fox]) ~gate ~up));
+  let rounded x =
+    let t = Value.to_typed_tensor_exn Float x in
+    List.init (Tensor.Typed.length t) ~f:(fun i ->
+      Tensor.Typed.get t [: i :] |> Float.round_decimal ~decimal_digits:6)
+  in
+  print_s [%message "" ~output:(rounded value : float list)];
+  [%expect {| (output (-0.715218 0 -8.807971)) |}];
+  print_s
+    [%message "" ~dgate:(rounded dgate : float list) ~dup:(rounded dup : float list)];
+  [%expect
+    {|
+    ((dgate (-0.272353 4 5.453921))
+     (dup   (-0.238406 0 -1.761594)))
+    |}]
+;;
+
 let%expect_test "ReLU propagates NaNs in Float32 while the tangent stays zero" =
   let x = Value.of_float ~type_:Float32 Float.nan in
   let run = Fox.jit ~result:`Host Fox_nn.relu in
