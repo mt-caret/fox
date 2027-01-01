@@ -4,11 +4,11 @@
  (libraries
   core
   core_unix
-  core_unix.bigstring_unix
   core_unix.filename_unix
   core_unix.sys_unix
   expect_test_helpers_core
   fox_core
+  fox_data
   fox_datasets
   ox)
  (preprocess

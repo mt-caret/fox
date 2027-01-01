@@ -10,6 +10,9 @@ it sorts the 65 characters in the complete text, then splits after
 within a split. Each window has one extra token for the final label.
 Use a distinct step per microbatch, including during gradient accumulation.
 Sampling is reproducible in Fox. PyTorch draws different windows.
+The [shared token reader](../../../../lib/data/README.md) defines the
+global row order, replica slicing and restart cursor. For sequential
+batches only full global batches are available.
 
 ## OpenWebText
 

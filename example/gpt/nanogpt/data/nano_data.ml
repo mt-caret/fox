@@ -29,39 +29,11 @@ let load_shakespeare () = Fox_datasets.Datasets.shakespeare () |> of_text
 
 let load_tokens ~directory =
   let map file =
-    Core_unix.with_file (Filename.concat directory file) ~mode:[ O_RDONLY ] ~f:(fun fd ->
-      let bytes = (Core_unix.fstat fd).st_size |> Int64.to_int_exn in
-      if bytes = 0 || bytes % 2 <> 0
-      then
-        raise_s
-          [%message "Expected a nonempty uint16 token file" (file : string) (bytes : int)];
-      let data = Bigstring_unix.map_file ~shared:false fd bytes in
-      (* The benchmark makes a separate copy for llm.c. Its 1 KiB header would shift the
-         sampler by 512 tokens even when a draw never hits the header. *)
-      if bytes >= 1024
-         && Bigstring.get_int32_le data ~pos:0 = 20_240_520
-         && Bigstring.get_int32_le data ~pos:4 = 1
-         && Bigstring.get_int32_le data ~pos:8 = (bytes - 1024) / 2
-      then
-        raise_s
-          [%message
-            "Found an llm.c header. Use the original nanoGPT tokens" (file : string)];
-      data)
+    Fox_data.map_file_exn ~format:Uint16_le (Filename.concat directory file)
   in
   let train = map "train.bin" in
   let validation = map "val.bin" in
   { train = [: train :]; validation = [: validation :]; vocabulary = 50_304 }
-;;
-
-let payload ~index data =
-  let bytes = Bigstring.length data in
-  if bytes <= 1024
-     || bytes % 2 <> 0
-     || Bigstring.get_int32_le data ~pos:0 <> 20_240_520
-     || Bigstring.get_int32_le data ~pos:4 <> 1
-     || Bigstring.get_int32_le data ~pos:8 <> (bytes - 1024) / 2
-  then raise_s [%message "Invalid FineWeb shard header" (index : int) (bytes : int)];
-  Bigstring.sub_shared data ~pos:1024
 ;;
 
 let load_fineweb ~shards =
@@ -75,12 +47,15 @@ let load_fineweb ~shards =
           ~maximum:(D.fineweb_train_shards : int)];
   let map index =
     let path = D.fineweb_shard ~index in
-    Core_unix.with_file path ~mode:[ O_RDONLY ] ~f:(fun fd ->
-      let bytes = (Core_unix.fstat fd).st_size |> Int64.to_int_exn in
-      let shard = payload ~index (Bigstring_unix.map_file ~shared:false fd bytes) in
-      if index < D.fineweb_train_shards && Bigstring.length shard <> 200_000_000
-      then raise_s [%message "Unexpected FineWeb shard size" (index : int) (bytes : int)];
-      shard)
+    let shard = Fox_data.map_file_exn ~format:Fineweb path in
+    if index < D.fineweb_train_shards && Bigstring.length shard <> 200_000_000
+    then
+      raise_s
+        [%message
+          "Unexpected FineWeb shard size"
+            (index : int)
+            ~payload_bytes:(Bigstring.length shard : int)];
+    shard
   in
   { train = Iarray.init shards ~f:(fun i -> map (i + 1))
   ; validation = [: map 0 :]
@@ -111,110 +86,28 @@ let batch
   ~seed
   ~step
   =
-  let n = length t ~split in
-  if batch_size <= 0 || context <= 0 || context >= n
-  then
-    raise_s
-      [%message
-        "Invalid nanoGPT batch"
-          (batch_size : int)
-          (context : int)
-          (split : [ `Train | `Validation ])
-          ~available_tokens:(n : int)];
-  if replicas < 1 || replica < 0 || replica >= replicas || batch_size % replicas <> 0
-  then
-    raise_s
-      [%message
-        "Expected equal nonempty nanoGPT shards"
-          (batch_size : int)
-          (replicas : int)
-          (replica : int)];
-  let local_size = batch_size / replicas in
-  if count < 1 || count > Int.max_value / local_size / (context + 1)
-  then raise_s [%message "Invalid number of nanoGPT batches" (count : int)];
-  if step > Int.max_value - (count - 1)
-  then raise_s [%message "nanoGPT batch index overflow" (step : int) (count : int)];
-  let draw_batch index =
-    let rng = Splittable_random.of_int seed in
-    let rng =
-      match split with
-      | `Train -> rng
-      | `Validation -> Splittable_random.split rng
-    in
-    Splittable_random.perturb rng (step + index);
-    (* Consume exactly the same draws as the unsharded sampler. Only the local windows
-       need to touch the token file. *)
-    let draw () = Splittable_random.int rng ~lo:0 ~hi:(n - context - 1) in
-    for _ = 1 to replica * local_size do
-      ignore (draw () : int)
-    done;
-    draw
+  (* GPT-2 has 50,257 valid IDs even when the output table is padded. *)
+  let data =
+    Fox_data.create_exn
+      ~replicas
+      ~replica
+      ~vocabulary:(Int.min 50_257 t.vocabulary)
+      ~batch_size
+      ~context
+      ~order:(if sequential then Sequential else Random { seed })
+      ~split
+      (tokens t split)
   in
-  let draw =
-    if sequential
-    then (
-      (* No wraparound or partial final batches. Count predictions, leaving the final
-         source token available as a next-token target. *)
-      let available = (n - 1) / context / batch_size in
-      if step < 0 || step > available - count
-      then
-        raise_s
-          [%message
-            "Sequential nanoGPT batch outside the stream"
-              (split : [ `Train | `Validation ])
-              (step : int)
-              (count : int)
-              (available : int)];
-      fun ~row ->
-        let batch = step + (row / local_size) in
-        let within = (replica * local_size) + (row % local_size) in
-        ((batch * batch_size) + within) * context)
-    else if count = 1
-    then (
-      let draw = draw_batch 0 in
-      fun ~row:_ -> draw ())
-    else (
-      let draws = Iarray.init count ~f:draw_batch in
-      fun ~row -> draws.:(row / local_size) ())
-  in
-  let shards = tokens t split in
-  let stride = Bigstring.length shards.:(0) / 2 in
-  let width = context + 1 in
-  (* Fill contiguous rows directly so that decoding a token needs no division or
-     remainder. *)
-  Tensor.Typed.I64.init_rows ~rows:(count * local_size) ~columns:width ~f:(fun ~row ->
-    let start = draw ~row in
-    let index = start / stride in
-    let offset = start % stride in
-    let data = shards.:(index) in
-    fun ~column ->
-      let local = offset + column in
-      let id =
-        if local < stride
-        then Bigstring.get_uint16_le data ~pos:(2 * local)
-        else (
-          (* A row can span a shard boundary. Continue at the next payload, skipping its
-             header without dropping or duplicating a target. *)
-          let pos = start + column in
-          Bigstring.get_uint16_le shards.:(pos / stride) ~pos:(2 * (pos % stride)))
-      in
-      if id > 50_256
-      then (
-        let pos = start + column in
-        raise_s
-          [%message
-            "Invalid GPT-2 token"
-              (split : [ `Train | `Validation ])
-              (pos : int)
-              (id : int)]);
-      I64.of_int id)
-  |> Value.of_typed_tensor
+  (Fox_data.read_exn ~count data ~step).windows
 ;;
 
 module%test _ = struct
   open! Expect_test_helpers_core
 
   let%expect_test "one continuous stream across headers and a short final shard" =
+    let payload ~index data =
+      Fox_data.payload_exn ~format:Fineweb ~file:(sprintf "shard-%d" index) data
+    in
     let shard index ids =
       let n = List.length ids in
       let data = Bigstring.create (1024 + (2 * n)) in
@@ -246,7 +139,7 @@ module%test _ = struct
     [%expect
       {|
       ("Invalid FineWeb shard header"
-        (index 2)
+        (file  shard-2)
         (bytes 14))
       |}]
   ;;
@@ -288,11 +181,11 @@ module%test _ = struct
     require_does_raise (fun () -> sample ~count:2 ~step:2 ~replicas:2 ~replica:1);
     [%expect
       {|
-      ("Sequential nanoGPT batch outside the stream"
-       (split     Train)
-       (step      2)
-       (count     2)
-       (available 3))
+      ("Sequential batch outside the stream"
+        (split     Train)
+        (step      2)
+        (count     2)
+        (available 3))
       |}]
   ;;
 
@@ -317,7 +210,7 @@ module%test _ = struct
     require_does_raise (fun () -> sample ~replicas:3 ~replica:0);
     [%expect
       {|
-      ("Expected equal nonempty nanoGPT shards"
+      ("Expected equal nonempty replica slices"
         (batch_size 2)
         (replicas   3)
         (replica    0))
@@ -416,12 +309,12 @@ module%test _ = struct
       batch t ~split:`Validation ~batch_size:1 ~context:1 ~seed:0 ~step:0);
     [%expect
       {|
-        ("Invalid nanoGPT batch"
-          (batch_size       1)
-          (context          1)
-          (split            Validation)
-          (available_tokens 1))
-        |}]
+      ("Invalid token batch"
+        (batch_size       1)
+        (context          1)
+        (split            Validation)
+        (available_tokens 1))
+      |}]
   ;;
 
   let with_tokens ~train ~validation ~f =
@@ -502,10 +395,7 @@ module%test _ = struct
         ~train:"\x00\x00"
         ~validation:(Bytes.to_string validation)
         ~f:load_tokens);
-    [%expect
-      {|
-      ("Found an llm.c header. Use the original nanoGPT tokens" (file val.bin))
-      |}]
+    [%expect {| ("Unexpected FineWeb header" (file val.bin)) |}]
   ;;
 
   let%expect_test "reject incomplete tokens at load and padding IDs when sampled" =
@@ -522,10 +412,11 @@ module%test _ = struct
       batch t ~split:`Train ~batch_size:1 ~context:1 ~seed:0 ~step:0);
     [%expect
       {|
-      ("Invalid GPT-2 token"
-        (split Train)
-        (pos   1)
-        (id    50257))
+      ("Token outside vocabulary"
+        (split      Train)
+        (pos        1)
+        (id         50257)
+        (vocabulary 50257))
       |}]
   ;;
 end
