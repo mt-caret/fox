@@ -1,0 +1,83 @@
+open! Core
+open! Ox_kernel
+open! Fox_core
+module Binary = Stdlib.Bytes
+module Array1 = Unboxed_indexing.Bigarray.Array1
+
+type channel =
+  | Read of In_channel.t
+  | Write of Out_channel.t
+
+let read_exact input buf ~len =
+  match In_channel.really_input input ~buf ~pos:0 ~len with
+  | Some () -> ()
+  | None -> raise_s [%message "Truncated checkpoint"]
+;;
+
+(* Transfer large tensors in bounded chunks, with little-endian elements. *)
+let transfer channel buf (Tensor.T tensor) =
+  if Bytes.length buf < 8 then invalid_arg "Fox_tensor_io.transfer: short scratch buffer";
+  let length = Tensor.Typed.length tensor in
+  let flat a = Bigarray.reshape_1 a length in
+  let chunks width ~encode ~decode =
+    let capacity = Bytes.length buf / width in
+    let rec loop start =
+      if start < length
+      then (
+        let count = Int.min (length - start) capacity in
+        let len = count * width in
+        (match channel with
+         | Write out ->
+           for i = 0 to count - 1 do
+             encode (start + i) (i * width)
+           done;
+           Out_channel.output out ~buf ~pos:0 ~len
+         | Read input ->
+           read_exact input buf ~len;
+           for i = 0 to count - 1 do
+             decode (start + i) (i * width)
+           done);
+        loop (start + count))
+    in
+    loop 0
+  in
+  match Tensor.Typed.type_ tensor with
+  | Float ->
+    let a = flat (Tensor.Private.to_bigarray tensor) in
+    chunks
+      8
+      ~encode:(fun i p -> Binary.set_int64_le buf p (Int64.bits_of_float a.{i}))
+      ~decode:(fun i p -> a.{i} <- Int64.float_of_bits (Binary.get_int64_le buf p))
+  | Float32 ->
+    let a = flat (Tensor.Private.to_float32_bigarray tensor) in
+    chunks
+      4
+      ~encode:(fun i p ->
+        Binary.set_int32_le buf p (Float32.to_bits (F32.box (Array1.get_float32 a i))))
+      ~decode:(fun i p ->
+        Array1.set_float32 a i (F32.unbox (Float32.of_bits (Binary.get_int32_le buf p))))
+  | Bfloat16 ->
+    let a = flat (Tensor.Private.to_bfloat16_bigarray tensor) in
+    chunks
+      2
+      ~encode:(fun i p -> Binary.set_uint16_le buf p a.{i})
+      ~decode:(fun i p -> a.{i} <- Binary.get_uint16_le buf p)
+  | Int64 ->
+    let a = flat (Tensor.Private.to_int64_bigarray tensor) in
+    chunks
+      8
+      ~encode:(fun i p -> Binary.set_int64_le buf p a.{i})
+      ~decode:(fun i p -> a.{i} <- Binary.get_int64_le buf p)
+  | Bool ->
+    let a = flat (Tensor.Private.to_char_bigarray tensor) in
+    chunks
+      1
+      ~encode:(fun i p -> Bytes.set buf p a.{i})
+      ~decode:(fun i p ->
+        match Bytes.get buf p with
+        | ('\000' | '\001') as x -> a.{i} <- x
+        | byte ->
+          raise_s
+            [%message
+              "Invalid Boolean payload" ~index:(i : int) ~byte:(Char.to_int byte : int)])
+;;

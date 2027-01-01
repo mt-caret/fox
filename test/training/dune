@@ -8,6 +8,7 @@
   core_unix.filename_unix
   core_unix.sys_unix
   fox_checkpoint
+  fox_safetensors
   fox
   fox_core
   fox_jit

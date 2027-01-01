@@ -32,6 +32,7 @@
   unboxed
   unboxed_indexing
   unique
+  yojson
   (torch :with-test)
   (toplevel_expect_test :with-test)
   (ocamlformat :with-dev-setup)

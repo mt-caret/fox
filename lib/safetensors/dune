@@ -1,0 +1,6 @@
+(library
+ (name fox_safetensors)
+ (public_name fox.safetensors)
+ (libraries core fox_core fox_tensor_io yojson)
+ (preprocess
+  (pps ppx_jane)))
