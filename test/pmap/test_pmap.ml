@@ -858,6 +858,35 @@ let%expect_test "send from global 0 to 1, reverse for the cotangent, zero unmatc
     |}]
 ;;
 
+let%expect_test "a custom tangent can communicate on one named axis" =
+  let%fox sum (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    Group.psum ~axis:reversed x
+  in
+  let%fox tangent
+    ~(input : (Value.t[@shape []]))
+    ~(primal : (Value.t[@shape []]))
+    ~(tangent : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+    =
+    let _ = input, primal in
+    Group.psum ~axis:reversed tangent
+  in
+  let f = Fox.custom_jvp sum ~tangent in
+  let inputs =
+    [: Value.of_float 2., Value.of_float 5.; Value.of_float 3., Value.of_float 7. :]
+  in
+  Fox.pmap ~client ~result:`Host (Fox.vjp f) inputs
+  |> Iarray.iter ~f:(fun (~value, ~cotangent) ->
+    print_s [%message (value : Value.t) (cotangent : Value.t)]);
+  [%expect
+    {|
+    ((value     (Tensor 5  Float))
+     (cotangent (Tensor 12 Float)))
+    ((value     (Tensor 5  Float))
+     (cotangent (Tensor 12 Float)))
+    |}]
+;;
+
 let%expect_test "a block exchange swaps tensor axes in its pullback" =
   let%fox exchange (x : (Value.t[@shape [ 2; 2 ]])) : (Value.t[@shape [ 4; 1 ]]) =
     Group.all_to_all ~axis:reversed ~split_axis:(-1) ~concat_axis:0 x
@@ -1109,6 +1138,35 @@ let%expect_test "validate the output layout before donation" =
   in
   require_does_raise (fun () ->
     Fox.shard_map ~client ~mesh ~input ~output:input ordered inputs);
+  [%expect {| ("Fox.shard_map: collective uses another mesh" (name data)) |}];
+  let%fox scanned (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+      : carry:(Value.t[@shape []]) * output:(Value.t[@shape []])
+      =
+      ~carry, ~output:(Group.psum ~axis:(Mesh.axis other ~name:"data") input)
+    in
+    let ~carry:_, ~outputs = Fox.Control.scan step ~init:(Value.of_float 0.) x in
+    outputs
+  in
+  let check fn =
+    require_does_raise (fun () ->
+      Fox.shard_map ~client ~mesh ~input ~output:input ~donate:(fun x -> [ x ]) fn inputs)
+  in
+  check scanned;
+  [%expect {| ("Fox.shard_map: collective uses another mesh" (name data)) |}];
+  let%fox guarded (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    let%fox choose (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+      let index = Group.axis_index ~axis:(Mesh.axis other ~name:"data") () in
+      let on_true = Value.add x x in
+      let mask =
+        Value.eq index (Value.of_i64 #0L) |> Value.broadcast ~dims:(Value.dims x)
+      in
+      Value.select ~mask ~on_true ~on_false:x
+    in
+    let predicate = Value.eq (Fox.Parallel.axis_index ()) (Value.of_i64 #0L) in
+    Fox.Control.cond ~predicate ~on_true:double ~on_false:choose x
+  in
+  check guarded;
   [%expect {| ("Fox.shard_map: collective uses another mesh" (name data)) |}];
   let result = run ~output:input in
   show result;

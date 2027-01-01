@@ -55,6 +55,7 @@ module Dependency = struct
     | Slice { value = x; dim = _; start = _; stop = _ }
     | Sum { value = x; dims = _; keep_dims = _ }
     | Cast (x, T (Float | Float32 | Bfloat16))
+    | Grouped { operation = _; axis = _; value = x }
     | Psum x
     | Pmean x
     | All_gather { value = x; replicas = _ }

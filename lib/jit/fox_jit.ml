@@ -1328,6 +1328,26 @@ let per_replica
     run ~donors inputs)
 ;;
 
+(* Validate each scope before uploading captures or donating inputs. Equal local shapes
+   alone cannot detect another ordering of a mesh used inside a scan or branch. *)
+let rec check_collective_mesh ~mesh (expr : Value.t Expr.t) =
+  List.iter expr.equations ~f:(fun { var = _; op } ->
+    match op with
+    | Group_index axis | Grouped { axis; value = _; operation = _ } ->
+      let name = Mesh.Axis.name axis in
+      if not (Iarray.mem (Mesh.axes mesh) axis ~equal:Mesh.Axis.equal)
+      then
+        raise_s [%message "Fox.shard_map: collective uses another mesh" (name : string)]
+    | _ -> ());
+  List.iter expr.regions ~f:(fun region ->
+    match region.body with
+    | Scan { body; steps = _; reverse = _; carry = _; items = _ } ->
+      check_collective_mesh ~mesh body
+    | Cond { inputs = _; on_true; on_false } ->
+      check_collective_mesh ~mesh on_true;
+      check_collective_mesh ~mesh on_false)
+;;
+
 let pmap
   (type in_ out)
   (module In : Treeable_intf.S with type t = in_)
@@ -1364,19 +1384,9 @@ let pmap
         build_expr (module In) (module Out) ~f ~in_tree_def)
       |> prepare_checked ~replicas ~check_indices
     in
-    (* Validate the compiled layout once per trace, before any transfers or donation.
-       Matching shard dimensions alone cannot detect a differently ordered group. *)
     Option.iter sharding ~f:(fun (~mesh, ~input:_, ~output) ->
       Sharding.Tree.check_local output expr.out_tree_def;
-      List.iter expr.equations ~f:(fun { var = _; op } ->
-        match op with
-        | Group_index axis | Grouped { axis; value = _; operation = _ } ->
-          let name = Mesh.Axis.name axis in
-          if not (Iarray.mem (Mesh.axes mesh) axis ~equal:Mesh.Axis.equal)
-          then
-            raise_s
-              [%message "Fox.shard_map: collective uses another mesh" (name : string)]
-        | _ -> ()));
+      check_collective_mesh ~mesh expr);
     (* A device capture names just one buffer. Keep placement explicit and only replicate
        host captures, once per typed trace. *)
     if Map.exists expr.consts ~f:is_device
