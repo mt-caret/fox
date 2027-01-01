@@ -55,13 +55,16 @@
  (deps
   test_prepare.py
   test_cpu_ci.py
+  test_publish_cpu.py
+  ../tools/publish_cpu.py
   ../tools/prepare.py
   ../tools/cpu_ci.py
   ../tools/common.py)
  (action
   (progn
    (run python3 -B test_prepare.py)
-   (run python3 -B test_cpu_ci.py))))
+   (run python3 -B test_cpu_ci.py)
+   (run python3 -B test_publish_cpu.py))))
 
 ; Give the toplevel the public interface from this build.
 
