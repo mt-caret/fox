@@ -12,6 +12,7 @@ module Config = struct
   type compact =
     { positions : int iarray
     ; factor : int
+    ; experts : int
     }
   [@@deriving sexp_of]
 
@@ -151,9 +152,11 @@ module Config = struct
             || List.exists [ fp8_head; fp8_qkv; fp8_project; fp8_mlp ] ~f:enabled)
            && not bf16)
     then raise_s [%message "Invalid speedrun architecture" (t : t)];
-    Option.iter compact ~f:(fun { positions; factor } ->
-      if Iarray.is_empty positions || factor < 1 || factor >= 4
-      then raise_s [%message "Expected compact layers and a factor of 1, 2 or 3" (t : t)];
+    Option.iter compact ~f:(fun { positions; factor; experts } ->
+      if Iarray.is_empty positions || factor < 1 || factor >= 4 || experts < 1
+      then
+        raise_s
+          [%message "Expected compact layers, factor 1 to 3 and positive experts" (t : t)];
       Iarray.iteri positions ~f:(fun i layer ->
         if layer < 0 || layer >= layers || (i > 0 && layer <= positions.:(i - 1))
         then raise_s [%message "Invalid compact layer order" (t : t)]));
@@ -182,7 +185,7 @@ module Config = struct
        Iarray.iteri wide ~f:(fun slot i -> slots.(i) <- Some (`Wide slot));
        Iarray.iteri narrow ~f:(fun slot i -> slots.(i) <- Some (`Narrow slot)));
     let compact = Array.create ~len:t.layers None in
-    Option.iter t.compact ~f:(fun { positions; factor = _ } ->
+    Option.iter t.compact ~f:(fun { positions; factor = _; experts = _ } ->
       Iarray.iteri positions ~f:(fun slot i -> compact.(i) <- Some slot));
     let _, mlps =
       Array.fold_map compact ~init:0 ~f:(fun ordinary -> function
@@ -244,6 +247,10 @@ module Auxiliary = struct
     { embedding : Value.t [@shape [ vocabulary; width ]]
     ; head : Value.t [@shape [ vocabulary; width ]]
     ; gains : Value.t [@shape [ norms; width ]]
+    ; router :
+        (Value.t option
+        [@fox.spec
+          Fox.Spec.option (Fox.Spec.tensor [ Var "routed"; Var "experts"; Var "width" ])])
     ; pointer :
         (Copy_head.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Copy_head))])
     ; bias : (Bias.t option[@fox.spec Fox.Spec.option (Fox.Spec.tree (module Bias))])
@@ -265,7 +272,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
       ; depth = _
       ; vocabulary
       ; layers
-      ; compact
+      ; compact = compact_config
       ; attention_layers = _
       ; fused = _
       ; bf16 = _
@@ -312,20 +319,48 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
   let ordinary = Config.ordinary_count config in
   let expansion = sample ~std ~dims:[: layers; 4 * width; width :] 2 in
   let ~up, ~compact =
-    match compact with
+    match compact_config with
     | None -> ~up:expansion, ~compact:None
-    | Some { positions; factor } ->
+    | Some { positions; factor; experts } ->
       let other =
         Iarray.init layers ~f:Fn.id
         |> Iarray.filter ~f:(fun i -> not (Iarray.mem positions i ~equal:Int.equal))
       in
       let hidden = factor * width in
-      let zeros = fill [: Iarray.length positions; hidden; width :] 0.s in
+      let dims = [: Iarray.length positions * experts; hidden; width :] in
+      (* Same draws as the dense control for each layer's first expert. Independent extra
+         expansions keep their gradients distinct. *)
+      let extra =
+        if experts = 1
+        then None
+        else
+          Some
+            (sample
+               ~std
+               ~dims:[: Iarray.length positions; experts - 1; hidden; width :]
+               5)
+      in
+      let zeros = fill dims 0.s in
       eval ~f:(fun () ->
         let select rows = Value.gather expansion ~dim:0 ~indices:(Value.indices rows) in
         let short = Value.slice (select positions) ~dim:1 ~start:0 ~stop:hidden in
+        let short =
+          match extra with
+          | None -> short
+          | Some extra ->
+            let first =
+              Value.reshape short ~dims:[: Iarray.length positions; 1; hidden; width :]
+            in
+            Value.concat [ first; extra ] ~dim:1 |> Value.reshape ~dims
+        in
         let bank = Value.concat [ short; zeros ] ~dim:0 in
         ~up:(select other), ~compact:(Some bank))
+  in
+  let router =
+    Option.bind compact_config ~f:(fun { positions; factor = _; experts } ->
+      if experts = 1
+      then None
+      else Some (sample ~std:0.01 ~dims:[: Iarray.length positions; experts; width :] 6))
   in
   let down = fill [: ordinary; width; 4 * width :] 0.s in
   let embedding = sample ~std:1. ~dims:[: vocabulary; width :] 3 in
@@ -348,7 +383,7 @@ let create ~(config : Config.t) ~seed ~bias ~copy_head =
         }
   in
   { matrices = { attention; narrow; compact; up; down }
-  ; auxiliary = { embedding; head; gains; bias; pointer }
+  ; auxiliary = { embedding; head; gains; bias; pointer; router }
   }
 ;;
 
@@ -584,11 +619,13 @@ let%fox features_and_peaks
   ~(config : (Config.t[@static]))
   ?(post_steps : (Value.t[@shape [ layers ]]) option)
   ({ matrices = { attention = projections; narrow; compact; up; down }
-   ; auxiliary = { embedding; head = _; gains; bias; pointer = _ }
+   ; auxiliary = { embedding; head = _; gains; bias; pointer = _; router }
    } :
     t)
   (ids : (Value.t[@shape [ batch; time ]]))
-  : hidden:(Value.t[@shape [ batch; time; width ]]) * peaks:(Value.t[@shape [ layers ]])
+  : hidden:(Value.t[@shape [ batch; time; width ]])
+    * peaks:(Value.t[@shape [ layers ]])
+    * balance:(Value.t[@shape []])
   =
   Config.validate config;
   let { Config.width
@@ -690,36 +727,60 @@ let%fox features_and_peaks
       let peak = (post_peak [@fox]) squared |> Value.reshape ~dims:[: 1 :] in
       ~delta, ~peak:(Some peak)
   in
+  let zero = Value.of_float ~type_:Float32 0. in
   let compact_mlp i x =
     let bank = Option.value_exn compact in
     let dims = Value.dims bank in
-    let projection start = slice bank ~start ~dims:[: dims.:(1); width :] in
-    (compact_layer ~bf16 [@fox])
-      ~up:(projection i)
-      ~down:(projection (i + (dims.:(0) / 2)))
-      x
+    let hidden = dims.:(1) in
+    let half = dims.:(0) / 2 in
+    match router with
+    | None ->
+      let projection start = slice bank ~start ~dims:[: hidden; width :] in
+      let delta =
+        (compact_layer ~bf16 [@fox]) ~up:(projection i) ~down:(projection (i + half)) x
+      in
+      ~delta, ~balance:zero
+    | Some router ->
+      let experts = (Value.dims router).:(1) in
+      let router = slice router ~start:i ~dims:[: experts; width :] in
+      let projection offset =
+        slice
+          bank
+          ~start:((i * experts) + offset)
+          ~length:experts
+          ~dims:[: experts; hidden; width :]
+      in
+      (Top_one.apply ~ragged:config.fused [@fox])
+        ~router
+        ~up:(projection 0)
+        ~down:(projection half)
+        x
   in
   let initial = (Fox_nn.embedding [@fox]) ~weight:embedding ids |> norm 0 in
-  let x, peaks =
-    List.foldi schedule ~init:(initial, []) ~f:(fun i (x, peaks) stage ->
+  let ~x, ~peaks, ~balance =
+    let init = ~x:initial, ~peaks:[], ~balance:zero in
+    List.foldi schedule ~init ~f:(fun i (~x, ~peaks, ~balance) stage ->
       let normalized = norm (i + 1) x in
-      let delta, peaks =
+      let ~delta, ~peaks, ~balance =
         match stage with
-        | `Wide slot -> attend slot normalized, peaks
-        | `Narrow slot -> attend_narrow slot normalized, peaks
-        | `Compact slot -> compact_mlp slot normalized, peaks
+        | `Wide slot -> ~delta:(attend slot normalized), ~peaks, ~balance
+        | `Narrow slot -> ~delta:(attend_narrow slot normalized), ~peaks, ~balance
+        | `Compact slot ->
+          let ~delta, ~balance:load = compact_mlp slot normalized in
+          ~delta, ~peaks, ~balance:(Value.add balance load)
         | `Mlp layer ->
           let ~delta, ~peak = mlp layer normalized in
-          delta, Option.fold peak ~init:peaks ~f:(fun peaks peak -> peak :: peaks)
+          let peaks = Option.fold peak ~init:peaks ~f:(fun peaks peak -> peak :: peaks) in
+          ~delta, ~peaks, ~balance
       in
-      Value.add x delta, peaks)
+      ~x:(Value.add x delta), ~peaks, ~balance)
   in
   let peaks =
     match List.rev peaks with
     | [] -> fill [: Config.ordinary_count config :] 0.s
     | p :: ps -> Value.concat (p :: ps) ~dim:0
   in
-  ~hidden:(norm (List.length schedule + 1) x), ~peaks
+  ~hidden:(norm (List.length schedule + 1) x), ~peaks, ~balance
 ;;
 
 let%fox features
@@ -728,7 +789,7 @@ let%fox features
   (ids : (Value.t[@shape [ batch; time ]]))
   : (Value.t[@shape [ batch; time; width ]])
   =
-  let ~hidden, ~peaks:_ = (features_and_peaks ~config [@fox]) params ids in
+  let ~hidden, ~peaks:_, ~balance:_ = (features_and_peaks ~config [@fox]) params ids in
   hidden
 ;;
 
@@ -833,9 +894,13 @@ let%fox loss_and_peaks
   (params : t)
   ~(inputs : (Value.t[@shape [ batch; time ]]))
   ~(targets : (Value.t[@shape [ batch; time ]]))
-  : loss:(Value.t[@shape []]) * peaks:(Value.t[@shape [ layers ]])
+  : loss:(Value.t[@shape []])
+    * peaks:(Value.t[@shape [ layers ]])
+    * balance:(Value.t[@shape []])
   =
-  let ~hidden, ~peaks = (features_and_peaks ~config [@fox]) ?post_steps params inputs in
+  let ~hidden, ~peaks, ~balance =
+    (features_and_peaks ~config [@fox]) ?post_steps params inputs
+  in
   let raw =
     match classes with
     | None -> (raw_logits ~config [@fox]) params hidden
@@ -913,7 +978,7 @@ let%fox loss_and_peaks
          in
          Value.sub (standard ()) bonus)
   in
-  ~loss, ~peaks
+  ~loss, ~peaks, ~balance
 ;;
 
 let%fox loss
@@ -931,7 +996,7 @@ let%fox loss
     | Round_gradients _ -> true
     | Disabled | Straight_through -> false
   in
-  let ~loss, ~peaks:_ =
+  let ~loss, ~peaks:_, ~balance:_ =
     (loss_and_peaks ~config ~first_order [@fox])
       ?classes
       ?prediction

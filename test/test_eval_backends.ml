@@ -192,6 +192,13 @@ module Op = struct
         ; query_scale : float
         ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
         } [@quickcheck.do_not_generate]
+    | Ragged_dot of
+        { lhs : 'value
+        ; rhs : 'value
+        ; ids : 'value
+        ; groups : int
+        ; mode : [ `Matmul | `Matmul_transposed | `Outer_sum ]
+        } [@quickcheck.do_not_generate]
     | Fused_attention of
         { qkv : 'value
         ; seed : 'value
@@ -452,6 +459,7 @@ let op_generator ~values_by_shape =
     | Fused_qkv _
     | Fused_attention _
     | Fused_layer_norm _
+    | Ragged_dot _
     | Random_bits _ -> return None
     | Argsort { value = (); dim = _; descending } ->
       with_axis (fun ~shape ~value ~dim ~size:_ ->

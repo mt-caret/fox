@@ -467,7 +467,7 @@ dune exec --profile release example/gpt/speedrun/train.exe -- \
 
 MLP indices are zero-based and must be in increasing order. The compact
 factor is a multiple of the residual width, either 1 (default), 2 or 3.
-Every token uses the same two projections in a block. Both matrices share
+By default each token uses the same two projections in a block. Both matrices share
 one optimizer bank in `[hidden; width]` orientation. At the same seed, a
 compact expansion takes the first rows of its ordinary counterpart.
 Initialization of the other layers stays fixed.
@@ -479,6 +479,27 @@ The five positions follow the
 That model routes tokens to one of eight 1,024-unit experts at residual
 width 768. Here a single dense MLP tests the cost of reducing active width
 without introducing routing.
+
+For a routed comparison at width 512, use `-compact-factor 2 -experts 8` at
+the same five positions. This matches the expert count, hidden size, router
+and auxiliary strength in
+[the 512-wide speedrun](https://github.com/yigitkucuk/modded-nanogpt/blob/4b03203bb36c93986777b2e1c9b6d93cb4fca25b/track_1_short/model/moe.py).
+Each token chooses the first largest softmax probability. That probability
+scales its selected expert's output. Each microbatch adds the gradients of
+the five Switch load-balancing losses with weight 0.01. Loads are local
+to each replica. Reported training loss and validation scores exclude
+this penalty. The Adam learning rate for the routers peaks at 0.008.
+
+The dense control `-compact-factor 2` uses the first expert's initial
+weights at each position. The full model uses grouped Bfloat16 products
+on CUDA and the selected Fox matrix optimizer. The source uses specialized
+FP8 kernels and a different optimizer. The `-tiny` model gathers the
+selected matrices explicitly, which also lets it run on CPU.
+
+In [the one-GPU comparison](../../../benchmarks/nanogpt/experts/README.md),
+eight 1,024-unit experts improved held-out loss from 4.126 to 4.081 nats
+after 49.15 million targets and increased training time from 111 to 151
+seconds. With the same time budget, a single 512-unit MLP reached 3.998.
 
 ## Score a document-local predictor
 

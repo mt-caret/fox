@@ -99,6 +99,7 @@ let run
   ~architecture
   ~compact_mlps
   ~compact_factor
+  ~experts
   ~width
   ~tiny
   ~bias
@@ -181,13 +182,15 @@ let run
     | _ -> invalid_arg "Expected default, dense11, seven or mixed"
   in
   let config =
+    if List.is_empty compact_mlps && experts <> 1
+    then invalid_arg "Set -compact-mlp for a routed layer";
     match compact_mlps, compact_factor with
     | [], None -> config
     | [], Some _ -> invalid_arg "Select a -compact-mlp before setting -compact-factor"
     | _, _ ->
       let positions = Iarray.of_list compact_mlps in
       let factor = Option.value compact_factor ~default:1 in
-      { config with compact = Some { positions; factor } }
+      { config with compact = Some { positions; factor; experts } }
   in
   let batch = choose batch ~small:2 ~reference:64 in
   let count =
@@ -402,7 +405,9 @@ let run
       parameters
       width
       (width / config.depth);
-    Option.iter config.compact ~f:(fun { positions; factor } ->
+    Option.iter config.compact ~f:(fun { positions; factor; experts } ->
+      if experts > 1
+      then printf "experts=%d active=1 balance=0.01 router_lr=0.008\n%!" experts;
       printf
         "compact_mlps=%s hidden=%d\n%!"
         (Iarray.to_list positions |> List.map ~f:Int.to_string |> String.concat ~sep:",")
@@ -610,6 +615,11 @@ let command =
          ~doc:
            "I Use a smaller bias-free MLP at zero-based index I, repeat in increasing \
             order"
+     and experts =
+       flag
+         "-experts"
+         (optional_with_default 1 int)
+         ~doc:"N Active-width projections per compact layer, top-one gating for N > 1"
      and compact_factor =
        flag
          "-compact-factor"
@@ -747,6 +757,7 @@ let command =
          ~architecture
          ~compact_mlps
          ~compact_factor
+         ~experts
          ~width
          ~tiny
          ~bias

@@ -97,10 +97,13 @@ module Fn : sig
     -> Value.t Expr.t
 end
 
-(** Checkpoint the function body during reverse-mode differentiation. See [Fox_core.remat]
-    for recomputation and lifetime semantics. *)
+(** Checkpoint the function body during reverse-mode differentiation. The default
+    [`Recompute] replays all needed intermediates except collectives. [`Save_products]
+    also saves dense and grouped matrix products and fused attention results. See
+    [Fox_core.remat] for recomputation and lifetime semantics. *)
 val remat
-  :  ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
+  :  ?policy:[ `Recompute | `Save_products ]
+  -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
   -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
 
 (** Compile with the labels and currying of the declaration. By default each input tree,

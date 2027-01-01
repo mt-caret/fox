@@ -23,7 +23,7 @@ let%fox reference (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
 
 let%fox step
   ~(dropout : (float[@static]))
-  ~(checkpoint : (bool[@static]))
+  ~(checkpoint : ([ `Recompute | `Save_products ] option[@static]))
   ~(key : (Value.t[@shape []]))
   ~(qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
   ~(cotangents : (Value.t[@shape [ batch; time; heads; depth ]]))
@@ -36,8 +36,8 @@ let%fox step
     (Fox_nn.fused_causal_attention ~dropout [@fox]) ~key qkv
   in
   match checkpoint with
-  | true -> (Fox.vjp (Fox.remat apply) [@fox]) qkv ~cotangents
-  | false -> (Fox.vjp apply [@fox]) qkv ~cotangents
+  | Some policy -> (Fox.vjp (Fox.remat ~policy apply) [@fox]) qkv ~cotangents
+  | None -> (Fox.vjp apply [@fox]) qkv ~cotangents
 ;;
 
 let compare ~expected ~actual =
@@ -75,12 +75,12 @@ let run client =
     fun key -> f ~key:(Fox_random.device_key (Fox_random.key key)) ~qkv ~cotangents
   in
   let expected = Fox.jit ~client ~result:`Host (Fox.vjp reference) qkv ~cotangents in
-  compare ~expected ~actual:(run ~dropout:0. ~checkpoint:false 0);
+  compare ~expected ~actual:(run ~dropout:0. ~checkpoint:None 0);
   let dropout = 0.2 in
-  let ordinary = run ~dropout ~checkpoint:false in
-  let replay = run ~dropout ~checkpoint:true in
+  let ordinary = run ~dropout ~checkpoint:None in
   let expected = ordinary 1 in
-  compare ~expected ~actual:(replay 1);
+  List.iter [ `Recompute; `Save_products ] ~f:(fun policy ->
+    compare ~expected ~actual:(run ~dropout ~checkpoint:(Some policy) 1));
   let ~value:first, ~cotangent:_ = expected in
   let ~value:next, ~cotangent:_ = ordinary 2 in
   if Tensor.allclose (Value.to_tensor_exn first) (Value.to_tensor_exn next)
@@ -90,8 +90,8 @@ let run client =
     Fox.cond
       ~client
       ~result:`Host
-      ~on_true:(step ~dropout ~checkpoint:false)
-      ~on_false:(step ~dropout:0. ~checkpoint:false)
+      ~on_true:(step ~dropout ~checkpoint:None)
+      ~on_false:(step ~dropout:0. ~checkpoint:None)
       ()
   in
   let key = Fox_random.device_key (Fox_random.key 1) in
