@@ -475,13 +475,17 @@ let%fox chunk
   : (Value.t [@shape [n / size; size]])
   =
   Value.reshape x ~dims:[: -1; size :]
-[@@requires n mod size = 0]
+[@@requires size > 0 && n mod size = 0]
 ;;
 ```
 
 Dimension expressions support nonnegative integers, names, `+`, `-`, `*`,
-integer `/` and `mod`. Requirements are equalities joined with `&&`. Bind
-each variable on at least one bare input axis or supply it as a static
+integer `/` and `mod`. Requirements compare dimensions with `=`, `<>`, `<`,
+`<=`, `>` or `>=`. Join comparisons with `&&`. Fox checks them left to
+right, stopping at the first failure. In `chunk`, `size > 0` guards the
+modulo and division.
+
+Bind each variable on at least one bare input axis or supply it as a static
 integer. Fox evaluates expressions once the variables are known. It cannot
 infer `h` and `w` from a product `h * w` alone.
 
@@ -575,7 +579,7 @@ val%fox chunk
   :  size:(int [@static])
   -> (Value.t [@shape [n]])
   -> (Value.t [@shape [n / size; size]])
-[@@requires n mod size = 0]
+[@@requires size > 0 && n mod size = 0]
 ```
 
 Here `type t [@@deriving fox]` exposes `fox_spec` and the two tree conversions
@@ -602,6 +606,11 @@ diagnostics for this kind of mismatch.
   intermediate bindings and the body's result during evaluation or tracing.
 
 ### Without the PPX
+
+If you build Fox functions by hand, `Fox.Fn.create` and
+`Fox.Fn.signature` now use a record for each requirement.
+Replace each pair `(lhs, rhs)` with ``{ lhs; relation = `Equal; rhs }``.
+The PPX continues to accept existing equality expressions.
 
 ```ocaml
 let norm_squared =

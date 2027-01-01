@@ -388,6 +388,7 @@ let%expect_test "static parameters, arithmetic, and checks before and after the 
         Mod
         (Var   n)
         (Const 4)))
+      (relation Equal)
       (rhs (Const 0))
       (left  2)
       (right 0)))
@@ -616,6 +617,63 @@ let%expect_test "custom dictionaries, tuple results and inspectable signatures" 
     |}]
 ;;
 
+let%fox bounded_groups (width : (int[@static])) (x : (Value.t[@shape [ n ]]))
+  : (Value.t[@shape [ n ]])
+  =
+  x
+[@@requires width > 0 && n mod width = 0 && 1 <= n && n >= width && n <> 3 && n < 5]
+;;
+
+let%expect_test "check dimensions left to right, including before modulo" =
+  let x = vector [ 0.; 1.; 2.; 3. ] in
+  show (Fox.jit ~result:`Host (bounded_groups 2) x);
+  [%expect {| (Tensor (0 1 2 3) (dims (4)) (type_ Float)) |}];
+  require_does_raise (fun () -> Fox.jit (bounded_groups 0) x);
+  [%expect
+    {|
+    (src/exn.ml.Reraised
+     "Fox function bounded_groups"
+     ("Fox requirement failed"
+       (lhs (Const 0))
+       (relation Greater)
+       (rhs (Const 0))
+       (left  0)
+       (right 0)))
+    |}];
+  require_does_raise (fun () -> Fox.jit (bounded_groups (-1)) x);
+  [%expect
+    {|
+    (src/exn.ml.Reraised
+     "Fox function bounded_groups"
+     ("Invalid dimension arithmetic" (t (Const -1))))
+    |}];
+  require_does_raise (fun () -> Fox.jit (bounded_groups 1) (vector [ 0.; 1.; 2. ]));
+  [%expect
+    {|
+    (src/exn.ml.Reraised
+     "Fox function bounded_groups"
+     ("Fox requirement failed"
+       (lhs (Var n))
+       (relation Not_equal)
+       (rhs (Const 3))
+       (left  3)
+       (right 3)))
+    |}];
+  require_does_raise (fun () ->
+    Fox.jit (bounded_groups 1) (vector [ 0.; 1.; 2.; 3.; 4. ]));
+  [%expect
+    {|
+    (src/exn.ml.Reraised
+     "Fox function bounded_groups"
+     ("Fox requirement failed"
+       (lhs (Var n))
+       (relation Less)
+       (rhs (Const 5))
+       (left  5)
+       (right 5)))
+    |}]
+;;
+
 let%expect_test "input contracts fail before the body runs" =
   let called = ref false in
   let f =
@@ -623,7 +681,8 @@ let%expect_test "input contracts fail before the body runs" =
       ~name:"bad"
       ~input:(Fox.Spec.tensor [ Var "n" ])
       ~output:Fox.Spec.value
-      ~requires:[ Mul (Const Int.max_value, Var "n"), Const 0 ]
+      ~requires:
+        [ { lhs = Mul (Const Int.max_value, Var "n"); relation = `Equal; rhs = Const 0 } ]
       (fun x ->
         called := true;
         x)
@@ -1102,6 +1161,7 @@ let%expect_test "inline Fox functions use an explicit name or a source location"
          Mod
          (Var   n)
          (Const 2)))
+       (relation Equal)
        (rhs (Const 0))
        (left  1)
        (right 0)))
@@ -1194,6 +1254,7 @@ let%expect_test "val%fox preserves statics, dimension renaming, and labelled tup
         Mod
         (Var   length)
         (Const 2)))
+      (relation Equal)
       (rhs (Const 0))
       (left  1)
       (right 0)))
@@ -1473,7 +1534,8 @@ let%expect_test "optional statics specialize once and optional tensors vary per 
     (src/exn.ml.Reraised
      "Fox function weighted_sum"
      ("Fox requirement failed"
-       (lhs (Var   n))
+       (lhs (Var n))
+       (relation Equal)
        (rhs (Const 2))
        (left  1)
        (right 2)))

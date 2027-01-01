@@ -17,7 +17,7 @@ val%fox chunk
   :  size:(int[@static])
   -> (Value.t[@shape [ n ]])
   -> (Value.t[@shape [ n / size; size ]])
-[@@requires n mod size = 0]
+[@@requires size > 0 && n mod size = 0]
 
 val%fox scale
   :  (int[@static factor])

@@ -36,16 +36,35 @@ module Fn : sig
 
   type 'f t = ('f, 'f) with_call constraint 'f = 'a -> 'b
 
+  type relation =
+    [ `Equal
+    | `Not_equal
+    | `Less
+    | `Less_equal
+    | `Greater
+    | `Greater_equal
+    ]
+  [@@deriving sexp_of]
+
+  (** Check dimensions in declaration order, stopping at the first failure. For example
+      [heads > 0] can guard a subsequent [n mod heads = 0]. *)
+  type requirement =
+    { lhs : Dim.t
+    ; relation : relation
+    ; rhs : Dim.t
+    }
+  [@@deriving sexp_of]
+
   type signature =
     { name : string
     ; input : Spec.Schema.t
     ; output : Spec.Schema.t
-    ; requires : (Dim.t * Dim.t) list
+    ; requires : requirement list
     }
   [@@deriving sexp_of]
 
   val create
-    :  ?requires:(Dim.t * Dim.t) list
+    :  ?requires:requirement list
     -> name:string
     -> input:'a Spec.t
     -> output:'b Spec.t
@@ -57,7 +76,7 @@ module Fn : sig
   type check_shape = Value.t Spec.t -> Value.t -> Value.t
 
   val create_with_calls
-    :  ?requires:(Dim.t * Dim.t) list
+    :  ?requires:requirement list
     -> name:string
     -> input:'a Spec.t
     -> output:'b Spec.t
@@ -68,7 +87,7 @@ module Fn : sig
     -> ('a -> 'b, 'calls, 'grad, 'both) descriptor
 
   val create_with_call
-    :  ?requires:(Dim.t * Dim.t) list
+    :  ?requires:requirement list
     -> name:string
     -> input:'a Spec.t
     -> output:'b Spec.t
