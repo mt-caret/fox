@@ -286,9 +286,112 @@ let check_overwrite client type_ =
   run ~zero:false
 ;;
 
+(* A scalar reference checks grouping and gradient accumulation independently of the
+   packing and strides used by either cuDNN graph. Vary the batch, head and time and
+   activate opposite ends of the query/key and value depth axes. *)
+let check_separate client type_ ~kv_heads ~window =
+  let module A = Op.Cudnn_attention.Separate in
+  let batch = 2
+  and time = 13
+  and heads = 6
+  and depth = 64 in
+  let group = heads / kv_heads in
+  let builder = Builder.create "separate_attention" in
+  let data ~index ~heads ~coordinate ~f =
+    let dims = [: batch; time; heads; depth :] in
+    let op = Op.parameter builder ~index (Shape.create_iarray F32 dims) in
+    let host =
+      Genarray.init float32 c_layout (Iarray.to_array dims) (fun i ->
+        if i.(3) = coordinate then f ~batch:i.(0) ~head:i.(2) i.(1) else 0.)
+    in
+    ~op:(Op.convert op type_), ~host
+  in
+  let q ~batch ~head i = Float.of_int ((((3 * i) + head + (5 * batch)) % 13) - 6) /. 4. in
+  let k ~batch ~head i = Float.of_int ((((5 * i) + (2 * head) + batch) % 11) - 5) /. 2. in
+  let v ~batch ~head i = Float.of_int ((((4 * i) + (3 * head) + batch) % 9) - 4) /. 4. in
+  let dy ~batch ~head i =
+    Float.of_int ((((7 * i) + (5 * head) + batch) % 13) - 6) /. 4.
+  in
+  let ~op:query, ~host:hq = data ~index:0 ~heads ~coordinate:0 ~f:q in
+  let ~op:key, ~host:hk = data ~index:1 ~heads:kv_heads ~coordinate:0 ~f:k in
+  let ~op:value, ~host:hv = data ~index:2 ~heads:kv_heads ~coordinate:(depth - 1) ~f:v in
+  let ~op:cotangent, ~host:hdy = data ~index:3 ~heads ~coordinate:(depth - 1) ~f:dy in
+  let t = A.forward ?window ~query ~key ~value () in
+  let ~query:dq, ~key:dk, ~value:dv = A.backward t ~cotangent in
+  let executable =
+    Iarray.map [: A.output t; dq; dk; dv :] ~f:(fun op -> Op.convert op F32)
+    |> Computation.tuple_iarray
+    |> Executable.compile client
+  in
+  let results =
+    Executable.run_map
+      executable
+      ~inputs:(fun scope -> exclave_
+        let upload x = exclave_ Buffer.of_bigarray_in scope client x in
+        [: upload hq; upload hk; upload hv; upload hdy :])
+      ~f:(fun _ buffer -> Buffer.to_bigarray buffer ~kind:float32)
+  in
+  let window = Option.value window ~default:time in
+  let scale = 1. /. Float.sqrt (Float.of_int depth) in
+  for b = 0 to batch - 1 do
+    let check index ~coordinate ~head i expected =
+      let actual = Genarray.get results.:(index) [| b; i; head; coordinate |] in
+      if not Float.(abs (expected - actual) <= 0.008 + (0.012 * abs expected))
+      then
+        raise_s
+          [%message
+            "Incorrect separate attention result"
+              (kv_heads : int)
+              (window : int)
+              (index : int)
+              (b : int)
+              (head : int)
+              (i : int)
+              (expected : float)
+              (actual : float)]
+    in
+    for shared = 0 to kv_heads - 1 do
+      let k = k ~batch:b ~head:shared in
+      let v = v ~batch:b ~head:shared in
+      let dk = Array.create ~len:time 0. in
+      let dv = Array.create ~len:time 0. in
+      for head = shared * group to ((shared + 1) * group) - 1 do
+        let q = q ~batch:b ~head in
+        let dy = dy ~batch:b ~head in
+        for i = 0 to time - 1 do
+          let start = Int.max 0 (i - window + 1) in
+          let score j = Float.exp (q i *. k j *. scale) in
+          let sum f =
+            let acc = ref 0. in
+            for j = start to i do
+              acc := !acc +. f j
+            done;
+            !acc
+          in
+          let total = sum score in
+          let p j = score j /. total in
+          let output = sum (fun j -> p j *. v j) in
+          let ds j = dy i *. p j *. (v j -. output) *. scale in
+          check 0 ~coordinate:(depth - 1) ~head i output;
+          check 1 ~coordinate:0 ~head i (sum (fun j -> ds j *. k j));
+          for j = start to i do
+            dk.(j) <- dk.(j) +. (ds j *. q i);
+            dv.(j) <- dv.(j) +. (p j *. dy i)
+          done
+        done
+      done;
+      Array.iteri dk ~f:(check 2 ~coordinate:0 ~head:shared);
+      Array.iteri dv ~f:(check 3 ~coordinate:(depth - 1) ~head:shared)
+    done
+  done
+;;
+
 let run client ~dropout =
   List.iter [ Element_type.BF16; F16 ] ~f:(fun type_ ->
     check_dense client type_;
+    check_separate client type_ ~kv_heads:6 ~window:None;
+    check_separate client type_ ~kv_heads:2 ~window:(Some 5);
+    check_separate client type_ ~kv_heads:1 ~window:None;
     check_window_gradient client type_ ~window:1;
     check_window_gradient client type_ ~window:37;
     check_overwrite client type_;

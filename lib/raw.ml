@@ -599,6 +599,24 @@ let cudnn_attention ~window ~backward ~rate (operands @ local) =
      : op iarray value)]
 ;;
 
+let separate_attention ~window (operands @ local) =
+  [%c.alloc
+    ({|
+    CAMLlocal1(outputs);
+    mlsize_t n = Wosize_val(%{operands:op iarray local_value});
+    if (n != 3 && n != 6)
+      caml_invalid_argument("Openxla: invalid separate attention operands");
+    int count = n == 3 ? 2 : 3;
+    outputs = allocate_ops(count);
+    void **args = tuple_storage(%{operands}, Atom(0), count);
+    void **out = args + n;
+    int status = api->separate_attention(Long_val(%{window:int value}), args, n, out);
+    finish_tuple(status, args, out, outputs);
+    CAMLreturn(outputs);
+  |}
+     : op iarray value)]
+;;
+
 let unary operation operand =
   [%c.alloc
     ({|
