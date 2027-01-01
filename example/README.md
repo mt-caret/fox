@@ -63,3 +63,9 @@ The [fully connected classifier](mnist.ml) uses float64 and SGD. Run
 train for one epoch on the same cached MNIST files as ViT. Omit `-download`
 to use the four uncompressed IDX files in `mnist/`, or pass `-check` to compare
 three compiled updates against host updates on synthetic data.
+
+## Inference from a Hugging Face checkpoint
+
+The [Llama example](llama/README.md) loads named SafeTensors weights, fills
+a grouped-query KV cache with a prompt and generates more token IDs.
+Its optional CPU reference checks every logit through the full context.

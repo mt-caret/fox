@@ -10,6 +10,7 @@ for the checked shape declarations in the example below.
 | [fox.loss](loss/fox_loss.mli) | Dense and sparse classification, binary cross-entropy and squared error |
 | [fox.random](random/fox_random.mli) | Splittable keys, Gaussian and Xavier initialization, dropout |
 | [fox.optim](optim/fox_optim.mli) | SGD, Adam, AdamW, global gradient clipping and cosine decay |
+| [fox.safetensors](safetensors/fox_safetensors.mli) | Loading named model weights |
 | [fox.checkpoint](checkpoint/fox_checkpoint.mli) | Atomic snapshots of parameter and optimizer trees |
 
 ## Layers and losses as Fox functions
