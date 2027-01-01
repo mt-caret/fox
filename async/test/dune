@@ -1,5 +1,6 @@
 (library
  (name test_fox_async)
+ (optional)
  (inline_tests
   (enabled_if %{file-available:../fox_async.cmxa}))
  (libraries async core fox fox.async fox_core fox_jit ox)

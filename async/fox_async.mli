@@ -3,8 +3,9 @@
     or donated immediately. A pending read can prevent in-place reuse.
 
     Dropping a deferred does not cancel the operation. Bound outstanding submissions to
-    limit retained device memory. JIT compilation, dispatch and index validation remain
-    synchronous in [Fox_jit]. *)
+    limit retained device memory. [Fox_jit] calls compile and submit work on the calling
+    thread. With [~dispatch:`Async], device execution can continue after submission. Host
+    results and runtime checks still wait for completion. *)
 
 open! Core
 open! Ox

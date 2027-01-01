@@ -42,6 +42,8 @@
 
 (package
  (name fox_async)
+ ; The workspace has no fox_async library until both Async dependencies are present.
+ (allow_empty)
  (synopsis "Wait for and download Fox values from Async")
  (depends
   async
