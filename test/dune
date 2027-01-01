@@ -3,6 +3,7 @@
  (modules
   bindings
   batched
+  attention
   control_flow
   indexing
   reductions

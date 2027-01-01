@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <cstdio>
 #include <exception>
@@ -26,7 +27,9 @@
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/primitive_util.h"
+#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/shape_util.h"
+#include "tsl/platform/protobuf.h"
 
 namespace {
 thread_local char last_error[4096];
@@ -820,6 +823,79 @@ absl::Status Unpack(const BuilderRef& builder, xla::XlaOp tuple, int count, void
   return absl::OkStatus();
 }
 
+// The CUDA plugin reads the packed projection and writes its gradient
+// in [batch, time, 3, heads, depth] order. Attention drops the third axis.
+int CudnnAttention(double rate, int backward, void* const* operands, int count, void** out) {
+  return Guard([&]() -> absl::Status {
+    const bool dropout = rate != 0;
+    if (!(rate >= 0 && static_cast<float>(rate) < 1) ||
+        dropout != (static_cast<float>(rate) > 0))
+      return Invalid("Attention dropout rate must be in [0, 1) in float32");
+    if (count != (backward ? 4 : 1) + dropout)
+      return Invalid("Unexpected attention operand count");
+    const auto& b = static_cast<Op*>(operands[0])->builder;
+    CHECK_STATUS(Active(b));
+    std::vector<xla::XlaOp> inputs;
+    std::vector<xla::Shape> layouts;
+    for (int i = 0; i < count; ++i) {
+      const auto& op = *static_cast<Op*>(operands[i]);
+      if (op.builder != b) return Invalid("Attention operands belong to different builders");
+      TRY(shape, b->value.GetShape(op.value));
+      inputs.push_back(op.value);
+      layouts.push_back(xla::ShapeUtil::MakeShape(shape.element_type(), shape.dimensions()));
+    }
+    const auto qkv = layouts[0];
+    const auto type = qkv.element_type();
+    if ((type != xla::BF16 && type != xla::F16) || qkv.dimensions().size() != 5 ||
+        xla::ShapeUtil::IsZeroElementArray(qkv) || qkv.dimensions(2) != 3 ||
+        qkv.dimensions(4) % 8 != 0)
+      return Invalid("Attention expects nonempty BF16 or F16 [batch, time, 3, heads, depth] "
+                     "with depth divisible by 8");
+    const int64_t batch = qkv.dimensions(0), time = qkv.dimensions(1);
+    const int64_t heads = qkv.dimensions(3), depth = qkv.dimensions(4);
+    TRY(stats, xla::ShapeUtil::MakeValidatedShape(xla::F32, {batch, heads, time}));
+    if (backward) {
+      const auto output = xla::ShapeUtil::MakeShape(type, {batch, time, heads, depth});
+      if (!xla::ShapeUtil::Compatible(layouts[1], stats) ||
+          !xla::ShapeUtil::Compatible(layouts[2], output) ||
+          !xla::ShapeUtil::Compatible(layouts[3], output))
+        return Invalid("Incompatible attention operand shape or type");
+    }
+    if (dropout) {
+      if (!xla::ShapeUtil::IsScalarWithElementType(layouts.back(), xla::S64))
+        return Invalid("Attention expects a scalar S64 dropout seed");
+      // Each invocation receives an independent seed. Restart its stream
+      // at zero in both directions, including when replayed in a checkpoint.
+      inputs.push_back(xla::ConstantR0<int64_t>(&b->value, 0));
+      layouts.push_back(xla::ShapeUtil::MakeScalarShape(xla::S64));
+    }
+
+    xla::gpu::GpuBackendConfig backend;
+    auto* config = backend.mutable_cudnn_fmha_backend_config();
+    config->set_is_flash_attention(true);
+    config->set_fmha_scale(1.0 / std::sqrt(static_cast<double>(depth)));
+    config->set_mask_type(xla::gpu::CudnnfMHABackendConfig::CAUSAL);
+    config->set_max_seg_per_batch(1);
+    config->set_dropout_rate(rate);
+    std::string json;
+    CHECK_STATUS(tsl::protobuf::util::MessageToJsonString(backend, &json));
+    // The logical output is [B,H,T,D]. Its dense layout already stores
+    // tokens in [B,T,H,D] order, so transposing back is a bitcast.
+    const auto result = xla::ShapeUtil::MakeShapeWithDenseLayout(
+        type, {batch, heads, time, depth}, {3, 1, 2, 0});
+    const auto workspace = xla::ShapeUtil::MakeShape(xla::U8, {0});
+    auto shape = backward
+        ? xla::ShapeUtil::MakeTupleShape({qkv, workspace})
+        : xla::ShapeUtil::MakeTupleShape({result, stats, workspace});
+    auto name = backward ? "__cudnn$fmhaPackedSoftmaxBackward" : "__cudnn$fmhaPackedSoftmax";
+    auto call = xla::CustomCallWithLayout(&b->value, name, inputs, shape, layouts, json);
+    auto output = xla::GetTupleElement(call, 0);
+    if (backward) return SaveOp(b, output, out);
+    return Unpack(b, xla::Tuple(&b->value, {xla::Transpose(output, {0, 2, 1, 3}),
+                                           xla::GetTupleElement(call, 1)}), 2, out);
+  });
+}
+
 int OptimizationBarrierMany(void* const* operands, int count, void** out) {
   return Guard([&]() -> absl::Status {
     if (count < 1) return Invalid("An optimization barrier needs at least one operand");
@@ -1011,7 +1087,7 @@ const ox_api api = {
     IndexAdd, Concatenate, Reshape, Transpose,
     Broadcast, Reduce, Convert, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
-    WhileLoop, TupleSize, Conditional, DynamicUpdateSlice};
+    WhileLoop, TupleSize, Conditional, DynamicUpdateSlice, CudnnAttention};
 }  // namespace
 
 extern "C" const ox_api* ocaml_openxla_get_api(int version) {

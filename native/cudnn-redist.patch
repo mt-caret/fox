@@ -1,0 +1,12 @@
+--- a/gpu/cuda/cuda_redist_versions.bzl
++++ b/gpu/cuda/cuda_redist_versions.bzl
+@@ -383,5 +383,9 @@
+     "9.22.0": [
+         "https://developer.download.nvidia.com/compute/cudnn/redist/redistrib_9.22.0.json",
+         "3dbb9002d52112ef69aa09187f523ef1ff07f8baf3892ee01e540af639d8f55f",
+     ],
++    "9.29.0": [
++        "https://developer.download.nvidia.com/compute/cudnn/redist/redistrib_9.29.0.json",
++        "11c16f5f73211f1375cf062717d5f0831c68e2962d89d08b794c47510f6d8347",
++    ],
+ }

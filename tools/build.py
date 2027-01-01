@@ -8,7 +8,7 @@ import shutil
 import tempfile
 
 from common import (ROOT, NATIVE, bazel_command, copy_source, digest, environment, manifest,
-                    overlay_adapter, require_platform, run)
+                    overlay_adapter, overlay_cuda, require_platform, run)
 
 
 def main():
@@ -38,7 +38,11 @@ def main():
             raise SystemExit(f"Prepared configuration is stale. Run {prepare} again.")
         source = work / "xla"
         copy_source(source)
-        if not cuda:
+        if cuda:
+            overlay_cuda(source)
+            run(["patch", "--batch", "--forward", "-p1", "--fuzz=0",
+                 "-i", str(NATIVE / "packed-attention.patch")], cwd=source)
+        else:
             overlay_adapter(source)
         command = [*bazel_command(prepared / "bazel", work, "build", config),
                    "--repository_disable_download", config["target"]]

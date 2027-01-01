@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).absolute().parent.parent / "tools"))
-from common import copy_source, dependency_digest, digest
+from common import copy_source, dependency_digest, digest, overlay_cuda
 from prepare import prepare_bazel, relocate_vendor_links
 
 
@@ -25,6 +25,28 @@ class SourceTests(unittest.TestCase):
                 self.assertEqual(original, dependency_digest())
                 (llvm / "fix.patch").write_text("second")
                 self.assertNotEqual(original, dependency_digest())
+
+    def test_cuda_override_on_read_only_input(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            module = checkout / "MODULE.bazel"
+            text = 'archive_override(\n    module_name = "rules_ml_toolchain",\n)\n'
+            module.write_text(text)
+            module.chmod(0o444)
+            metadata = root / "cudnn-redist.patch"
+            metadata.write_text("metadata patch")
+            metadata.chmod(0o444)
+            source = root / "work"
+            with patch("common.OPENXLA", checkout), patch("common.NATIVE", root):
+                # Repeat preparation in the same work directory.
+                for _ in range(2):
+                    copy_source(source)
+                    overlay_cuda(source)
+            self.assertEqual(module.read_text(), text)
+            self.assertIn('"//:cudnn-redist.patch"', (source / "MODULE.bazel").read_text())
+            self.assertEqual((source / "cudnn-redist.patch").read_text(), "metadata patch")
 
     def test_reuse_verified_bazel(self):
         with tempfile.TemporaryDirectory() as temporary:

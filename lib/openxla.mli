@@ -216,6 +216,34 @@ module Op : sig
   val scalar_s64 : Builder.t -> i64 -> t
   val scalar_pred : Builder.t -> bool -> t
   val shape : t @ local -> Shape.t
+
+  (** Fused causal self-attention on the matching CUDA plugin. A single BF16 or F16
+      argument of shape [[batch; time; 3; heads; depth]] packs the queries, keys and
+      values along the third axis, in that order. The result has shape
+      [[batch; time; heads; depth]]. cuDNN uses scale [1 / sqrt depth] and Float32
+      accumulation. Each dimension must be positive and [depth] a multiple of eight.
+      Hardware and cuDNN can rule out additional shapes at compile time. *)
+  module Cudnn_attention : sig
+    type op = t
+    type dropout = rate:float * seed:op
+    type t
+
+    (** A dropout rate strictly between zero and one masks attention probabilities before
+        multiplication by the values. A scalar S64 [seed] supplies a new cuDNN random
+        stream. Reusing the seed reproduces the mask within the same executable. Dropout
+        requires the matching CUDA plugin. The cuDNN engine controls the probability
+        resolution and can share mask decisions across query rows. For example, a rate of
+        [0.2] gave about [51. /. 256.] on a B300 with cuDNN 9.29. *)
+    val forward : ?dropout:dropout -> op -> t
+
+    val output : t -> op
+
+    (** Differentiate the forward call, reusing its softmax statistics and dropout seed.
+        The cotangent must match the output. The result is the packed gradient with the
+        same shape and type as the argument to [forward]. *)
+    val backward : t -> cotangent:op -> op
+  end
+
   val add : t -> t -> t
   val sub : t -> t -> t
   val mul : t -> t -> t

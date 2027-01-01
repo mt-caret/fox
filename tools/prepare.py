@@ -8,7 +8,7 @@ import shutil
 import subprocess
 
 from common import (OPENXLA, ROOT, bazel_command, copy_source, digest,
-                    environment, manifest, overlay_adapter, require_platform, run)
+                    environment, manifest, overlay_adapter, overlay_cuda, require_platform, run)
 
 
 def relocate_vendor_links(work):
@@ -103,7 +103,9 @@ def main():
     bazel.chmod(0o755)
     source = work / "xla"
     copy_source(source)
-    if not args.cuda:
+    if args.cuda:
+        overlay_cuda(source)
+    else:
         overlay_adapter(source)
     run([*bazel_command(bazel, work, "vendor", config), config["target"]],
         cwd=source, env=environment(work))

@@ -1,0 +1,360 @@
+--- a/xla/service/gpu/cublas_cudnn.h
++++ b/xla/service/gpu/cublas_cudnn.h
+@@ -210,6 +210,12 @@
+ // 3. BMM1 - scale - Bias - Softmax - BMM2
+ // 4. BMM1 - scale - Bias - Softmax - Dropout - BMM2
+ // Forward calls
++// Packed causal self-attention on [B,T,3,H,D]. Optional dropout takes
++// the seed and offset as two trailing device operands, in both directions.
++inline constexpr absl::string_view kCudnnPackedAttention =
++    "__cudnn$fmhaPackedSoftmax";
++inline constexpr absl::string_view kCudnnPackedAttentionBackward =
++    "__cudnn$fmhaPackedSoftmaxBackward";
+ inline constexpr absl::string_view kCudnnfMHASoftmaxF8CallTarget =
+     "__cudnn$fmhaSoftmaxF8";
+ inline constexpr absl::string_view kCudnnfMHASoftmaxCallTarget =
+--- a/xla/service/gpu/cublas_cudnn.cc
++++ b/xla/service/gpu/cublas_cudnn.cc
+@@ -171,7 +171,12 @@
+ }
+
+ bool IsCustomCallTofMHA(const HloInstruction& hlo) {
+-  return (IsFwdCustomCallTofMHA(hlo) || IsBwdCustomCallTofMHA(hlo));
++  // Packed calls take any dropout seed and offset as device operands.
++  // Keep them out of MHACallHasDropout, which advances a host-side offset.
++  return IsFwdCustomCallTofMHA(hlo) || IsBwdCustomCallTofMHA(hlo) ||
++         (hlo.opcode() == HloOpcode::kCustomCall &&
++          (hlo.custom_call_target() == kCudnnPackedAttention ||
++           hlo.custom_call_target() == kCudnnPackedAttentionBackward));
+ }
+
+ bool IsCustomCallTofMHAF8(const HloInstruction& hlo) {
+--- a/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
++++ b/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
+@@ -511,10 +511,99 @@
+   return graph;
+ }
+
++absl::StatusOr<se::gpu::CudnnGraph> BuildPackedAttention(
++    se::dnn::DnnSupport* dnn_support,
++    const se::DeviceDescription& gpu_device_info,
++    HloCustomCallInstruction* call) {
++  const bool backward =
++      call->custom_call_target() == kCudnnPackedAttentionBackward;
++  ABSL_ASSIGN_OR_RETURN(auto gpu_config,
++                        call->backend_config<GpuBackendConfig>());
++  auto& config = *gpu_config.mutable_cudnn_fmha_backend_config();
++  TF_RET_CHECK(config.mask_type() == CudnnfMHABackendConfig::CAUSAL);
++  TF_RET_CHECK(config.max_seg_per_batch() == 1 && !config.is_paged_attention());
++  TF_RET_CHECK(config.sliding_window_length() == 0);
++  TF_RET_CHECK(call->called_computations().empty());
++  const double rate = config.dropout_rate();
++  const bool dropout = rate > 0;
++  TF_RET_CHECK(rate >= 0 && static_cast<float>(rate) < 1);
++  TF_RET_CHECK(!dropout || static_cast<float>(rate) > 0);
++  const int inputs = backward ? 4 : 1;
++  const int outputs = backward ? 2 : 3;
++  TF_RET_CHECK(call->operand_count() == inputs + (dropout ? 2 : 0));
++  TF_RET_CHECK(call->shape().IsTuple() &&
++               call->shape().tuple_shapes().size() == outputs);
++  for (int i = inputs; i < call->operand_count(); ++i) {
++    TF_RET_CHECK(ShapeUtil::IsScalarWithElementType(
++        call->operand(i)->shape(), S64));
++  }
++  const Shape& workspace = call->shape().tuple_shapes(outputs - 1);
++  TF_RET_CHECK(workspace.element_type() == U8 &&
++               workspace.dimensions().size() == 1);
++
++  const Shape& qkv = call->operand(0)->shape();
++  const auto type = qkv.element_type();
++  TF_RET_CHECK(type == BF16 || type == F16);
++  TF_RET_CHECK(qkv.dimensions().size() == 5 && qkv.dimensions(2) == 3);
++  TF_RET_CHECK(ShapeUtil::Equal(
++      qkv, ShapeUtil::MakeShape(type, qkv.dimensions())));
++  const auto b = qkv.dimensions(0), t = qkv.dimensions(1);
++  const auto h = qkv.dimensions(3), d = qkv.dimensions(4);
++  TF_RET_CHECK(b > 0 && t > 0 && h > 0 && d > 0 && d % 8 == 0);
++
++  // A dense [B,T,3,H,D] projection has the row and batch strides of
++  // [B,T,3*H,D]. Each cuDNN view sees H heads. The thunk supplies the
++  // three starting addresses. The backward call writes the same layout.
++  ABSL_ASSIGN_OR_RETURN(auto data_type, GetDNNDataTypeFromPrimitiveType(type));
++  const auto lhs = MatmulTensorDescriptor::For(
++      data_type, {b, t, 3 * h, d}, {3, 2, 1, 0}, {0, 2}, {3});
++  const auto rhs = MatmulTensorDescriptor::For(
++      data_type, {b, t, 3 * h, d}, {3, 2, 1, 0}, {0, 2}, {1});
++  const auto mask = se::dnn::FMHAMaskKind::CAUSAL;
++  const auto stats = ShapeUtil::MakeShape(F32, {b, h, t});
++  if (!backward) {
++    const auto output = ShapeUtil::MakeShapeWithDenseLayout(
++        type, {b, h, t, d}, {3, 1, 2, 0});
++    TF_RET_CHECK(ShapeUtil::Equal(call->shape().tuple_shapes(0), output));
++    TF_RET_CHECK(ShapeUtil::Equal(call->shape().tuple_shapes(1), stats));
++    ABSL_ASSIGN_OR_RETURN(auto o, TensorDescriptorFor(output));
++    ABSL_ASSIGN_OR_RETURN(auto activation, TensorDescriptorFor(stats));
++    return se::gpu::GetCudnnFlashAttentionOperationGraph(
++        dnn_support, gpu_device_info, lhs, lhs, rhs, o, std::nullopt,
++        activation, std::nullopt, std::nullopt, config.fmha_scale(), dropout,
++        rate, mask, 0, 1, nullptr, /*packed=*/true);
++  }
++
++  TF_RET_CHECK(ShapeUtil::Equal(call->shape().tuple_shapes(0), qkv));
++  TF_RET_CHECK(ShapeUtil::Equal(call->operand(1)->shape(), stats));
++  const auto output = ShapeUtil::MakeShape(type, {b, t, h, d});
++  TF_RET_CHECK(ShapeUtil::Equal(call->operand(2)->shape(), output));
++  TF_RET_CHECK(ShapeUtil::Equal(call->operand(3)->shape(), output));
++  const auto dy = MatmulTensorDescriptor::For(
++      data_type, {b, t, h, d}, {3, 2, 1, 0}, {0, 2}, {1});
++  const auto grad = TensorDescriptor::For(
++      data_type, {b, 3 * h, t, d}, {3, 1, 2, 0});
++  ABSL_ASSIGN_OR_RETURN(auto scores,
++                        ShapeUtil::MakeValidatedShape(type, {b, h, t, t}));
++  const auto p = MatmulTensorDescriptor::For(
++      data_type, scores.dimensions(), {3, 2, 1, 0}, {0, 1}, {2});
++  config.set_force_deterministic(RequireDeterminism(call->GetModule()->config()));
++  ABSL_RETURN_IF_ERROR(call->set_backend_config(gpu_config));
++  return se::gpu::GetCudnnFlashAttentionBackwardOperationGraph(
++      dnn_support, gpu_device_info, rhs, rhs, p, lhs, dy, grad, grad, grad,
++      std::nullopt, std::nullopt, rate, std::nullopt, config.fmha_scale(),
++      dropout, false, mask, config.force_deterministic(), 0, 1, nullptr,
++      /*packed=*/true);
++}
++
+ absl::StatusOr<se::gpu::CudnnGraph> HloCustomCallToCuDnnGraph(
+     se::dnn::DnnSupport* dnn_support,
+     const se::DeviceDescription& gpu_device_info,
+     HloCustomCallInstruction* custom_call) {
++  if (custom_call->custom_call_target() == kCudnnPackedAttention ||
++      custom_call->custom_call_target() == kCudnnPackedAttentionBackward) {
++    return BuildPackedAttention(dnn_support, gpu_device_info, custom_call);
++  }
+   if (IsFwdCustomCallTofMHA(*custom_call)) {
+     return BuildGraphForCustomCallToForwardFMHA(dnn_support, gpu_device_info,
+                                                 custom_call);
+--- a/xla/service/gpu/thunk_emitter.cc
++++ b/xla/service/gpu/thunk_emitter.cc
+@@ -337,6 +337,32 @@
+   return absl::c_linear_search(kInternalAotAllowlist, target_name);
+ }
+
++// The first slice covers the entire packed projection. Add views for K
++// and V, keeping the original slice responsible for any output zeroing.
++absl::Status AddPackedViews(int index, std::vector<ShapedSlice>& slices,
++                            std::vector<bool>& outputs) {
++  TF_RET_CHECK(index >= 0 && index < slices.size());
++  TF_RET_CHECK(slices.size() == outputs.size());
++  const auto packed = slices[index];
++  const auto& dims = packed.shape.dimensions();
++  TF_RET_CHECK(dims.size() == 5 && dims[2] == 3 && dims[3] > 0 && dims[4] > 0);
++  TF_RET_CHECK(packed.shape.element_type() == BF16 ||
++               packed.shape.element_type() == F16);
++  // Three views with two bytes per element must fit in the allocation.
++  TF_RET_CHECK(dims[3] <= packed.slice.size() / 6 / dims[4]);
++  const int64_t width = dims[3] * dims[4] * 2;
++  for (int i = 1; i <= 2; ++i) {
++    const auto offset = width * i;
++    const auto size = packed.slice.size() - offset;
++    BufferAllocation::Slice view(packed.slice.allocation(),
++                                 packed.slice.offset() + offset, size);
++    slices.insert(slices.begin() + index + i,
++                  ShapedSlice{view, ShapeUtil::MakeShape(U8, {size})});
++    outputs.insert(outputs.begin() + index + i, false);
++  }
++  return absl::OkStatus();
++}
++
+ }  // namespace
+
+ //===----------------------------------------------------------------------===//
+@@ -1238,12 +1264,22 @@
+                           instr->backend_config<xla::gpu::GpuBackendConfig>());
+     dropout_seed = gpu_config.cudnn_fmha_backend_config().seed();
+   }
++  auto slices = kernel_arguments.GetArgumentShapedSlices();
++  auto outputs = kernel_arguments.GetArgumentOutputFlags();
++  if (instr->custom_call_target() == kCudnnPackedAttention ||
++      instr->custom_call_target() == kCudnnPackedAttentionBackward) {
++    if (instr->custom_call_target() == kCudnnPackedAttentionBackward) {
++      // dQKV precedes the workspace.
++      TF_RET_CHECK(slices.size() >= 2);
++      ABSL_RETURN_IF_ERROR(AddPackedViews(slices.size() - 2, slices, outputs));
++    }
++    ABSL_RETURN_IF_ERROR(AddPackedViews(0, slices, outputs));
++  }
+   return ThunkSequence::Of<CuDnnThunk>(
+       fingerprint,
+       Thunk::ThunkInfo::WithProfileAnnotation(
+           instr, ir_emitter_context_->GetNextThunkId()),
+-      kernel_arguments.GetArgumentShapedSlices(),
+-      kernel_arguments.GetArgumentOutputFlags(),
++      std::move(slices), std::move(outputs),
+       /*should_memzero=*/IsCustomCallTofMHA(*instr), dropout_seed,
+       GetCudnnGraphTargetDevice(ir_emitter_context_->gpu_device_info()));
+ }
+--- a/xla/stream_executor/cuda/cuda_dnn.h
++++ b/xla/stream_executor/cuda/cuda_dnn.h
+@@ -712,7 +712,8 @@
+     std::optional<dnn::TensorDescriptor> page_table_v_descriptor, double scale,
+     bool use_dropout, std::optional<double> dropout_rate,
+     dnn::FMHAMaskKind mask_type, int sliding_window_length,
+-    int max_seg_per_batch, ScoreModFunc* score_mod);
++    int max_seg_per_batch, ScoreModFunc* score_mod,
++    bool packed = false);
+
+ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionF8OperationGraph(
+     dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+@@ -738,7 +739,8 @@
+     double scale, bool use_dropout, bool use_bias,
+     const dnn::FMHAMaskKind mask_type, bool force_deterministic,
+     const int sliding_window_length, const int max_seg_per_batch,
+-    ScoreModFunc* score_mod);
++    ScoreModFunc* score_mod,
++    bool packed = false);
+
+ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardF8OperationGraph(
+     dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+--- a/xla/stream_executor/cuda/cuda_dnn.cc
++++ b/xla/stream_executor/cuda/cuda_dnn.cc
+@@ -4055,7 +4055,7 @@
+     double scale, const bool use_dropout,
+     const std::optional<double> dropout_rate, const dnn::FMHAMaskKind mask_type,
+     const int sliding_window_length, const int max_seg_per_batch,
+-    ScoreModFunc* score_mod) {
++    ScoreModFunc* score_mod, bool packed) {
+   using cudnn_frontend::graph::Tensor_attributes;
+
+ #if CUDNN_VERSION >= 90000
+@@ -4094,6 +4094,12 @@
+   std::vector<int64_t> k_dims = k_descriptor.GetCudnnCompatibleDimensions(true);
+   std::vector<int64_t> v_dims =
+       v_descriptor.GetCudnnCompatibleDimensions(false);
++
++  if (packed) {
++    q_dims[1] /= 3;
++    k_dims[1] /= 3;
++    v_dims[1] /= 3;
++  }
+
+   if (max_seg_per_batch > 1) {
+     FixDimsForRaggedOffset(q_dims, max_seg_per_batch);
+@@ -4219,21 +4225,20 @@
+   std::shared_ptr<Tensor_attributes> seed_tensor;
+   std::shared_ptr<Tensor_attributes> offset_tensor;
+   if (use_dropout) {
+-    // Skip setting UIDs: pass by value tensors go at the end.
+     seed_tensor =
+         graph.tensor(Tensor_attributes()
+                          .set_name("seed")
+                          .set_dim({1, 1, 1, 1})
+                          .set_stride({1, 1, 1, 1})
+                          .set_data_type(cudnn_frontend::DataType_t::INT64)
+-                         .set_is_pass_by_value(true));
++                         .set_is_pass_by_value(!packed));
+     offset_tensor =
+         graph.tensor(Tensor_attributes()
+                          .set_name("offset")
+                          .set_dim({1, 1, 1, 1})
+                          .set_stride({1, 1, 1, 1})
+                          .set_data_type(cudnn_frontend::DataType_t::INT64)
+-                         .set_is_pass_by_value(true));
++                         .set_is_pass_by_value(!packed));
+     sdpa_options.set_dropout((float)dropout_rate.value(), seed_tensor,
+                              offset_tensor);
+   }
+@@ -4249,6 +4254,10 @@
+     });
+   }
+   // Add SDPA to the graph.
++  if (packed && seed_tensor != nullptr) {
++    seed_tensor->set_uid(next_uid());
++    offset_tensor->set_uid(next_uid());
++  }
+   auto [o_tensor, stats_tensor] =
+       graph.sdpa(q_tensor, k_tensor, v_tensor, sdpa_options);
+
+@@ -4278,10 +4287,10 @@
+         .set_stride(stat_strides)
+         .set_uid(next_uid());
+   }
+-  if (seed_tensor != nullptr) {
++  if (seed_tensor != nullptr && !packed) {
+     seed_tensor->set_uid(next_uid());
+   }
+-  if (offset_tensor != nullptr) {
++  if (offset_tensor != nullptr && !packed) {
+     offset_tensor->set_uid(next_uid());
+   }
+   CudnnGraph cudnnGraph(std::move(graph));
+@@ -4758,7 +4767,7 @@
+     std::optional<double> dropout_rate, std::optional<int64_t> seed,
+     double scale, bool use_dropout, bool use_bias, dnn::FMHAMaskKind mask_type,
+     bool force_deterministic, const int sliding_window_length,
+-    const int max_seg_per_batch, ScoreModFunc* score_mod) {
++    const int max_seg_per_batch, ScoreModFunc* score_mod, bool packed) {
+ #if CUDNN_VERSION >= 90000
+   VLOG(4) << "\n q: " << q_desc.ToString() << "\n k: " << k_desc.ToString()
+           << "\n p: " << p_desc.ToString() << "\n v: " << v_desc.ToString()
+@@ -4790,6 +4799,14 @@
+   std::vector<int64_t> dq_dims = dq_desc.dimensions();
+   std::vector<int64_t> dk_dims = dk_desc.dimensions();
+   std::vector<int64_t> dv_dims = dv_desc.dimensions();
++  if (packed) {
++    q_dims[1] /= 3;
++    k_dims[1] /= 3;
++    v_dims[1] /= 3;
++    dq_dims[1] /= 3;
++    dk_dims[1] /= 3;
++    dv_dims[1] /= 3;
++  }
+   std::vector<int64_t> stats_dims(p_dims.begin(), p_dims.end() - 1);
+   stats_dims.push_back(1);
+   // Divide every stride by the last dim value.
+@@ -4957,21 +4974,20 @@
+   std::shared_ptr<Tensor_attributes> offset_tensor;
+   if (use_dropout) {
+     DCHECK(dropout_rate.has_value());
+-    // Skip setting UIDs: pass by value tensors go at the end.
+     seed_tensor =
+         graph.tensor(Tensor_attributes()
+                          .set_name("seed")
+                          .set_dim({1, 1, 1, 1})
+                          .set_stride({1, 1, 1, 1})
+                          .set_data_type(cudnn_frontend::DataType_t::INT64)
+-                         .set_is_pass_by_value(true));
++                         .set_is_pass_by_value(!packed));
+     offset_tensor =
+         graph.tensor(Tensor_attributes()
+                          .set_name("offset")
+                          .set_dim({1, 1, 1, 1})
+                          .set_stride({1, 1, 1, 1})
+                          .set_data_type(cudnn_frontend::DataType_t::INT64)
+-                         .set_is_pass_by_value(true));
++                         .set_is_pass_by_value(!packed));
+     sdpa_backward_options.set_dropout((float)dropout_rate.value(), seed_tensor,
+                                       offset_tensor);
+   }
+@@ -4999,6 +5015,10 @@
+         [=](Graph graph, Tensor grad) -> Tensor {
+           return score_mod->Backward(graph, grad);
+         });
++  }
++  if (packed && seed_tensor != nullptr) {
++    seed_tensor->set_uid(next_uid());
++    offset_tensor->set_uid(next_uid());
+   }
+   auto [dQ, dK, dV] =
+       graph.sdpa_backward(q, k, v, o, dO, stats, sdpa_backward_options);
+@@ -5029,11 +5049,11 @@
+   if (d_bias_tensor != nullptr) {
+     d_bias_tensor->set_uid(next_uid());
+   }
+-  if (seed_tensor != nullptr) {
++  if (seed_tensor != nullptr && !packed) {
+     seed_tensor->set_uid(next_uid());
+   }
+-  if (offset_tensor != nullptr) {
++  if (offset_tensor != nullptr && !packed) {
+     offset_tensor->set_uid(next_uid());
+   }
+
+   CudnnGraph cudnnGraph(std::move(graph));
