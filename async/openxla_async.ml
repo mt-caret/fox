@@ -13,32 +13,37 @@ let queue ~max_concurrent_jobs =
 let transfers = queue ~max_concurrent_jobs:4
 let compilation = queue ~max_concurrent_jobs:1
 
-let submit queue f =
+let when_running (f @ local) =
   if Shutdown.is_shutting_down ()
   then Deferred.Or_error.error_string "Openxla_async: scheduler is shutting down"
-  else
-    Deferred.Or_error.try_with ~extract_exn:true (fun () ->
-      Throttle.enqueue (Lazy.force queue) (fun () -> In_thread.run f))
+  else f ()
+;;
+
+let submit queue f =
+  Deferred.Or_error.try_with ~extract_exn:true (fun () ->
+    Throttle.enqueue (Lazy.force queue) (fun () -> In_thread.run f))
 ;;
 
 type owned = Owned of Buffer.t @@ many [@@unboxed]
 
 let with_buffer (buffer @ local) ~(f : Buffer.t @ local -> 'a) =
-  match Buffer.retain buffer with
-  | exception exn -> Deferred.Or_error.of_exn exn
-  | handle ->
-    (* Only the owned handle crosses into the worker. A submission failure can leave it in
-       the cell, so consume any remaining handle on the way out. *)
-    let owner = Unique.Once.Atomic.make (Owned handle) in
-    let%map result =
-      submit transfers (fun () ->
-        let (Owned handle) = Unique.Once.Atomic.take_exn owner in
-        Buffer.with_release handle f)
-    in
-    (match Unique.Once.Atomic.take_or_null owner with
-     | Null -> ()
-     | This (Owned handle) -> Buffer.release handle);
-    result
+  when_running (fun () ->
+    match Buffer.retain buffer with
+    | exception exn -> Deferred.Or_error.of_exn exn
+    | handle ->
+      (* Only the owned handle crosses into the worker. A submission failure can leave it
+         in the cell, so consume any remaining handle on the way out. *)
+      let owner = Unique.Once.Atomic.make (Owned handle) in
+      let%map result =
+        submit transfers (fun () ->
+          let (Owned handle) = Unique.Once.Atomic.take_exn owner in
+          Buffer.with_release handle f)
+      in
+      (match Unique.Once.Atomic.take_or_null owner with
+       | Null -> ()
+       | This (Owned handle) -> Buffer.release handle);
+      result)
+  [@nontail]
 ;;
 
 let ready (buffer @ local) = with_buffer buffer ~f:Buffer.await_ready
@@ -56,7 +61,8 @@ let to_bf16_bits (buffer @ local) = with_buffer buffer ~f:Buffer.to_bf16_bits
 let to_bf16_bits_exn (buffer @ local) = to_bf16_bits buffer |> Deferred.Or_error.ok_exn
 
 let compile client computation =
-  submit compilation (fun () -> Executable.compile client computation)
+  when_running (fun () ->
+    submit compilation (fun () -> Executable.compile client computation))
 ;;
 
 let compile_exn client computation =

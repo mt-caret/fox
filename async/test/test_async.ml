@@ -99,6 +99,7 @@ let%expect_test "normal shutdown drains reads even when the consumer drops the r
   print_string report;
   [%expect
     {|
+    (owners 1)
     (Error "Openxla_async: scheduler is shutting down")
     ((queued 65) (remaining 1))
     |}];
