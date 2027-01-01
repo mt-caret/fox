@@ -110,9 +110,49 @@ let test_scan () =
     |> print_endline)
 ;;
 
+let test_mesh () =
+  let client = Client.distributed_gpus_from_env () in
+  let rank = Client.process_index client in
+  (* Global replica zero is rank one on [data]. [model] is local to each worker. *)
+  let mesh = Mesh.create ~axes:[: "model", 1; "data", 2 :] ~devices:[: 1; 0 :] in
+  let model = Mesh.axis mesh ~name:"model"
+  and data = Mesh.axis mesh ~name:"data" in
+  let module Group = Fox.Parallel.Group in
+  let%fox communicate (x : (Value.t[@shape [ 2; 1 ]]))
+    : coordinate:(Value.t[@shape []])
+      * local:(Value.t[@shape [ 2; 1 ]])
+      * message:(Value.t[@shape [ 2; 1 ]])
+      * exchanged:(Value.t[@shape [ 1; 2 ]])
+    =
+    let local = Group.psum ~axis:model x in
+    ( ~coordinate:(Group.axis_index ~axis:data ())
+    , ~local
+    , ~message:(Group.ppermute ~axis:data ~targets:[: None; Some 0 :] local)
+    , ~exchanged:(Group.all_to_all ~axis:data ~split_axis:0 ~concat_axis:1 local) )
+  in
+  let x = Float.of_int (10 * rank) in
+  let row =
+    Tensor.of_list Float [ x +. 1.; x +. 2. ]
+    |> Tensor.reshape ~dims:[: 2; 1 :]
+    |> Value.of_tensor
+  in
+  let results = Fox.pmap ~client ~result:`Host communicate [: row :] in
+  Client.shutdown client;
+  let ~coordinate, ~local, ~message, ~exchanged = results.:(0) in
+  [%message
+    (rank : int)
+      (coordinate : Value.t)
+      (local : Value.t)
+      (message : Value.t)
+      (exchanged : Value.t)]
+  |> Sexp.to_string
+  |> print_endline
+;;
+
 let () =
   match Sys.get_argv () with
   | [| _ |] -> test_pmap ()
   | [| _; "-scan" |] -> test_scan ()
-  | _ -> invalid_arg "Expected worker.exe [-scan]"
+  | [| _; "-mesh" |] -> test_mesh ()
+  | _ -> invalid_arg "Expected worker.exe [-scan|-mesh]"
 ;;

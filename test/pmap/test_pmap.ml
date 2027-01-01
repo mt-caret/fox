@@ -744,3 +744,256 @@ let%expect_test "step outputs can alias either argument without hiding a swapped
   [%expect
     {| (Invalid_argument "Fox.pmap_scan: expected exactly two fields, fst and snd") |}]
 ;;
+
+module Group = Fox.Parallel.Group
+
+let%expect_test "reductions and rank-ordered rows act on orthogonal mesh axes" =
+  let client = Openxla.Client.cpus ~count:4 in
+  let mesh = Mesh.create ~axes:[: "data", 2; "model", 2 :] ~devices:[: 2; 3; 0; 1 :] in
+  let data = Mesh.axis mesh ~name:"data"
+  and model = Mesh.axis mesh ~name:"model" in
+  let%fox reduce (x : (Value.t[@shape []]))
+    : rank:(Value.t[@shape []])
+      * sum:(Value.t[@shape []])
+      * mean:(Value.t[@shape []])
+      * rows:(Value.t[@shape [ 2 ]])
+    =
+    ( ~rank:(Group.axis_index ~axis:data ())
+    , ~sum:(Group.psum ~axis:data x)
+    , ~mean:(Group.pmean ~axis:model x)
+    , ~rows:(Group.all_gather ~axis:data x) )
+  in
+  let reduce = Fox.pmap ~client ~result:`Host reduce in
+  let xs = [: 1.; 2.; 3.; 4. :] in
+  let print (~rank, ~sum, ~mean, ~rows) =
+    print_s [%message (rank : Value.t) (sum : Value.t) (mean : Value.t) (rows : Value.t)]
+  in
+  reduce (Iarray.map xs ~f:Value.of_float) |> Iarray.iter ~f:print;
+  [%expect
+    {|
+    ((rank (Tensor 1   Int64))
+     (sum  (Tensor 4   Float))
+     (mean (Tensor 1.5 Float))
+     (rows (Tensor (3 1) (dims (2)) (type_ Float))))
+    ((rank (Tensor 1   Int64))
+     (sum  (Tensor 6   Float))
+     (mean (Tensor 1.5 Float))
+     (rows (Tensor (4 2) (dims (2)) (type_ Float))))
+    ((rank (Tensor 0   Int64))
+     (sum  (Tensor 4   Float))
+     (mean (Tensor 3.5 Float))
+     (rows (Tensor (3 1) (dims (2)) (type_ Float))))
+    ((rank (Tensor 0   Int64))
+     (sum  (Tensor 6   Float))
+     (mean (Tensor 3.5 Float))
+     (rows (Tensor (4 2) (dims (2)) (type_ Float))))
+    |}];
+  let bf16 x = Tensor.of_lit Bfloat16 (Bfloat16.of_float x) |> Value.of_tensor in
+  reduce (Iarray.map xs ~f:bf16) |> Iarray.iter ~f:print;
+  [%expect
+    {|
+    ((rank (Tensor 1   Int64))
+     (sum  (Tensor 4   Bfloat16))
+     (mean (Tensor 1.5 Bfloat16))
+     (rows (Tensor (3 1) (dims (2)) (type_ Bfloat16))))
+    ((rank (Tensor 1   Int64))
+     (sum  (Tensor 6   Bfloat16))
+     (mean (Tensor 1.5 Bfloat16))
+     (rows (Tensor (4 2) (dims (2)) (type_ Bfloat16))))
+    ((rank (Tensor 0   Int64))
+     (sum  (Tensor 4   Bfloat16))
+     (mean (Tensor 3.5 Bfloat16))
+     (rows (Tensor (3 1) (dims (2)) (type_ Bfloat16))))
+    ((rank (Tensor 0   Int64))
+     (sum  (Tensor 6   Bfloat16))
+     (mean (Tensor 3.5 Bfloat16))
+     (rows (Tensor (4 2) (dims (2)) (type_ Bfloat16))))
+    |}];
+  let%fox gather (x : (Value.t[@shape []])) : (Value.t[@shape [ 2 ]]) =
+    Group.all_gather ~axis:data x
+  in
+  let vjp = Fox.pmap ~client ~result:`Host (Fox.vjp (Fox.remat gather)) in
+  let input = Iarray.map xs ~f:(fun x -> Value.of_float x, vector [ x; 10. *. x ]) in
+  vjp input |> Iarray.map ~f:(fun (~value:_, ~cotangent) -> cotangent) |> show;
+  [%expect
+    {|
+    ((Tensor 40 Float)
+     (Tensor 60 Float)
+     (Tensor 4  Float)
+     (Tensor 6  Float))
+    |}]
+;;
+
+let reversed =
+  let mesh = Mesh.create ~axes:[: "pair", 2 :] ~devices:[: 1; 0 :] in
+  Mesh.axis mesh ~name:"pair"
+;;
+
+let%expect_test "send from global 0 to 1, reverse for the cotangent, zero unmatched rows" =
+  let%fox send (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    Group.ppermute ~axis:reversed ~targets:[: None; Some 0 :] x
+  in
+  let inputs =
+    [: Value.of_float 2., Value.of_float 5.; Value.of_float 3., Value.of_float 7. :]
+  in
+  Fox.pmap ~client ~result:`Host (Fox.jvp send) inputs
+  |> Iarray.iter ~f:(fun (~value, ~tangent) ->
+    print_s [%message (value : Value.t) (tangent : Value.t)]);
+  [%expect
+    {|
+    ((value   (Tensor 0 Float))
+     (tangent (Tensor 0 Float)))
+    ((value   (Tensor 2 Float))
+     (tangent (Tensor 5 Float)))
+    |}];
+  Fox.pmap ~client ~result:`Host (Fox.vjp send) inputs
+  |> Iarray.iter ~f:(fun (~value, ~cotangent) ->
+    print_s [%message (value : Value.t) (cotangent : Value.t)]);
+  [%expect
+    {|
+    ((value     (Tensor 0 Float))
+     (cotangent (Tensor 7 Float)))
+    ((value     (Tensor 2 Float))
+     (cotangent (Tensor 0 Float)))
+    |}]
+;;
+
+let%expect_test "a block exchange swaps tensor axes in its pullback" =
+  let%fox exchange (x : (Value.t[@shape [ 2; 2 ]])) : (Value.t[@shape [ 4; 1 ]]) =
+    Group.all_to_all ~axis:reversed ~split_axis:(-1) ~concat_axis:0 x
+  in
+  let inputs =
+    Iarray.init 2 ~f:(fun replica ->
+      let values offset ~dims =
+        Tensor.of_list
+          Float
+          (List.init 4 ~f:(fun i -> Float.of_int ((10 * (replica + offset)) + i)))
+        |> Tensor.reshape ~dims
+        |> Value.of_tensor
+      in
+      values 0 ~dims:[: 2; 2 :], values 1 ~dims:[: 4; 1 :])
+  in
+  Fox.pmap ~client ~result:`Host (Fox.vjp (Fox.remat exchange)) inputs
+  |> Iarray.iter ~f:(fun (~value, ~cotangent) ->
+    print_s [%message (value : Value.t) (cotangent : Value.t)]);
+  [%expect
+    {|
+    ((value (
+       Tensor
+       ((11)
+        (13)
+        (1)
+        (3))
+       (dims (4 1))
+       (type_ Float)))
+     (cotangent (
+       Tensor
+       ((22 12)
+        (23 13))
+       (dims (2 2))
+       (type_ Float))))
+    ((value (
+       Tensor
+       ((10)
+        (12)
+        (0)
+        (2))
+       (dims (4 1))
+       (type_ Float)))
+     (cotangent (
+       Tensor
+       ((20 10)
+        (21 11))
+       (dims (2 2))
+       (type_ Float))))
+    |}];
+  let%fox swap (x : (Value.t[@shape [ 2; 2 ]])) : (Value.t[@shape [ 2; 2 ]]) =
+    Group.all_to_all ~axis:reversed ~split_axis:1 ~concat_axis:(-1) x
+  in
+  Fox.pmap
+    ~client
+    ~result:`Host
+    (Fox.jvp swap)
+    (Iarray.map inputs ~f:(fun (x, _) -> x, x))
+  |> Iarray.iter ~f:(fun (~value, ~tangent) ->
+    print_s [%message (value : Value.t) (tangent : Value.t)]);
+  [%expect
+    {|
+    ((value (
+       Tensor
+       ((11 1)
+        (13 3))
+       (dims (2 2))
+       (type_ Float)))
+     (tangent (
+       Tensor
+       ((11 1)
+        (13 3))
+       (dims (2 2))
+       (type_ Float))))
+    ((value (
+       Tensor
+       ((10 0)
+        (12 2))
+       (dims (2 2))
+       (type_ Float)))
+     (tangent (
+       Tensor
+       ((10 0)
+        (12 2))
+       (dims (2 2))
+       (type_ Float))))
+    |}]
+;;
+
+let%expect_test "reject mismatched groups, ambiguous sends and incomplete exchange blocks"
+  =
+  require_does_raise (fun () -> Group.axis_index ~axis:reversed ());
+  [%expect
+    {|
+    ("Mesh does not match the global replica count"
+     (expected 2)
+     (actual   1))
+    |}];
+  let%fox send (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    Group.ppermute ~axis:reversed ~targets:[: Some 1; Some 1 :] x
+  in
+  require_does_raise (fun () ->
+    Fox.pmap ~client send [: Value.of_float 1.; Value.of_float 2. :]);
+  [%expect {| ("ppermute: duplicate target" (target 1)) |}];
+  let%fox exchange (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    Group.all_to_all ~axis:reversed ~split_axis:0 ~concat_axis:0 x
+  in
+  require_does_raise (fun () ->
+    Fox.pmap ~client exchange [: vector [ 1. ]; vector [ 2. ] :]);
+  [%expect
+    {|
+    ("all_to_all: uneven split"
+      (split_axis 0)
+      (width      1)
+      (size       2))
+    |}]
+;;
+
+let%expect_test "different group orders with the same name have distinct staged values" =
+  let forward =
+    Mesh.create ~axes:[: "pair", 2 :] ~devices:[: 0; 1 :] |> Mesh.axis ~name:"pair"
+  in
+  let%fox gather (x : (Value.t[@shape []]))
+    : forward:(Value.t[@shape [ 2 ]]) * reversed:(Value.t[@shape [ 2 ]])
+    =
+    ( ~forward:(Group.all_gather ~axis:forward x)
+    , ~reversed:(Group.all_gather ~axis:reversed x) )
+  in
+  let inputs = [: Value.of_float 3.; Value.of_float 7. :] in
+  Fox.pmap ~client ~result:`Host gather inputs
+  |> Iarray.iter ~f:(fun (~forward, ~reversed) ->
+    print_s [%message (forward : Value.t) (reversed : Value.t)]);
+  [%expect
+    {|
+    ((forward (Tensor (3 7) (dims (2)) (type_ Float)))
+     (reversed (Tensor (7 3) (dims (2)) (type_ Float))))
+    ((forward (Tensor (3 7) (dims (2)) (type_ Float)))
+     (reversed (Tensor (7 3) (dims (2)) (type_ Float))))
+    |}]
+;;

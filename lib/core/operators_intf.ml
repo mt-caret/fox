@@ -35,9 +35,9 @@ module type S = sig
       convert to true. Only casts between floats propagate derivatives. *)
   val cast : t -> 'a Type.t -> t
 
-  (** Operations on the single replica axis. Every replica must execute the same
-      collectives in the same order. Eager execution and ordinary [jit] have one replica,
-      so [psum] and [pmean] are identities and [axis_index ()] is zero. *)
+  (** Operations on the global replica axis and its named groups. Every replica must
+      execute the same collectives in the same order. Eager execution and ordinary [jit]
+      have one replica, so [psum] and [pmean] are identities and [axis_index ()] is zero. *)
   module Parallel : sig
     (** The global number of replicas, known while tracing. *)
     val axis_size : unit -> int
@@ -64,6 +64,38 @@ module type S = sig
         removing the leading dimension. Its length must equal [axis_size ()]. Bfloat16
         sums accumulate in Float32. Its transpose is [all_gather]. *)
     val psum_scatter : t -> t
+
+    (** Operations on a named mesh axis. Other coordinates stay fixed. The mesh must cover
+        every global replica, including those on other processes. Each group's rank order
+        follows [Mesh.Axis.groups]. *)
+    module Group : sig
+      (** The zero-based coordinate on this axis, as an Int64 scalar. *)
+      val axis_index : axis:Mesh.Axis.t -> unit -> t
+
+      (** Reduce within each group. As for the global reductions, Bfloat16 inputs
+          accumulate in Float32 before the result is rounded. *)
+      val psum : axis:Mesh.Axis.t -> t -> t
+
+      val pmean : axis:Mesh.Axis.t -> t -> t
+
+      (** Stack one row per member in rank order. Its transpose is [psum_scatter]. *)
+      val all_gather : axis:Mesh.Axis.t -> t -> t
+
+      (** Sum within each group and return the row indexed by [axis_index], dropping the
+          leading axis. Its length must equal [Mesh.Axis.size axis]. *)
+      val psum_scatter : axis:Mesh.Axis.t -> t -> t
+
+      (** [targets.:(i)] is the destination of rank [i], or [None] for no send. Each
+          destination may occur at most once. Unmatched receivers get zeros. The transpose
+          reverses the sends. *)
+      val ppermute : axis:Mesh.Axis.t -> targets:int option iarray -> t -> t
+
+      (** Split each operand evenly over group members along [split_axis]. Rank [i]
+          receives block [i] from every member, concatenated in rank order along
+          [concat_axis]. Tensor axes may coincide and count from the end when negative.
+          Swapping them gives both the transpose and the inverse. *)
+      val all_to_all : axis:Mesh.Axis.t -> split_axis:int -> concat_axis:int -> t -> t
+    end
   end
 
   (** Backend-specific primitives used by higher-level layers and transformations. *)

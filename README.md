@@ -401,7 +401,9 @@ replica, so the index is zero and the reductions are identities.
 [Named meshes and tensor shards](lib/jit/parallel.md#named-meshes-and-tensor-shards)
 let you assign named coordinates to replicas and partition host tensors.
 A shard's global shape and placement are separate from its local tensor
-shape. Uneven splits require explicit padding.
+shape. Uneven splits require explicit padding. Use `Fox.Parallel.Group`
+to [reduce or exchange](lib/jit/parallel.md#collectives-along-one-mesh-axis)
+values along one mesh axis while holding the other coordinates fixed.
 
 ### Activation checkpointing
 
@@ -665,7 +667,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/cc22ee2c03c3882b5b8b8ae51e6461fb2a37983c)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/4f3f61a97c09348225a2f41f2f1df0ed6b5734a2)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
 the pin, reinstall the locked bindings, rebuild the runtime and check that
@@ -740,7 +742,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/cc22ee2c03c3882b5b8b8ae51e6461fb2a37983c/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/4f3f61a97c09348225a2f41f2f1df0ed6b5734a2/docs/building.md#cuda)
 at the pinned revision. The CPU helper above builds only the adapter. To use
 the adapter and plugin from a CUDA Dune build, set both paths from the Fox
 root. Here `ox` points to the separate ocaml-openxla checkout and `cuda_work`

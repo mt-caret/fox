@@ -160,9 +160,9 @@ val jit_uncurried
     device in the same order.
 
     Use [Parallel] operations such as [psum], [pmean] and [all_gather] in the function to
-    communicate across all replicas. In a training step, compute a local gradient, average
-    it with [Parallel.pmean], then update the weights. All processes must run the same
-    computations in the same order.
+    communicate across all replicas. [Parallel.Group] scopes these operations and block
+    exchanges to one [Mesh.Axis.t]. All processes must run the same computations in the
+    same order.
 
     Device results can be passed directly to the next step. The donation selector is
     applied to each packed input and must choose the same positions. See [Fox_jit.pmap]

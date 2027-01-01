@@ -150,7 +150,10 @@ let handle t ~f =
               | Some tangent -> Value.cast tangent type_
               | None ->
                 Value.broadcast (Value.scalar_like primal 0.) ~dims:(Value.dims primal)))
-      | Axis_index -> None
+      | Axis_index | Group_index _ -> None
+      | Grouped { operation; axis; value } ->
+        Option.map value.tangent ~f:(fun value ->
+          Op.eval (module Value) (Grouped { operation; axis; value }))
       | Psum x -> Option.map x.tangent ~f:Value.Parallel.psum
       | Pmean x -> Option.map x.tangent ~f:Value.Parallel.pmean
       | All_gather { value; replicas = _ } ->

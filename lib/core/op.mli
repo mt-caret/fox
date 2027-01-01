@@ -28,6 +28,22 @@ module Binary : sig
   [@@deriving sexp, enumerate, compare, hash]
 end
 
+module Collective : sig
+  type t =
+    | Sum
+    | Mean
+    | All_gather
+    | Sum_scatter
+    | Permute of int option iarray
+    | All_to_all of
+        { split_axis : int
+        ; concat_axis : int
+        }
+  [@@deriving sexp_of, compare, hash]
+
+  val transpose : t -> t
+end
+
 (** On a nonempty axis, the gather and scatter primitives clamp negative indices to zero
     and indices at or above the axis size to its last position. Public indexing operations
     check bounds before applying these primitives. *)
@@ -36,6 +52,12 @@ type 'value t =
   | Binary of Binary.t * 'value * 'value
   | Cast of 'value * Type.Packed.t
   | Axis_index
+  | Group_index of Mesh.Axis.t
+  | Grouped of
+      { operation : Collective.t
+      ; axis : Mesh.Axis.t
+      ; value : 'value
+      }
   | Psum of 'value
   | Pmean of 'value
   | All_gather of

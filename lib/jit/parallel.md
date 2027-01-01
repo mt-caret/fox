@@ -58,8 +58,8 @@ GPUs, set `FOX_TEST_MULTI_GPU=1` in the CUDA environment and run
 This follows the [single-program model of JAX
 `pmap`](https://docs.jax.dev/en/latest/_autosummary/jax.pmap.html).
 Fox accepts explicit local inputs and returns explicit local outputs.
-There is one replica group. Fox leaves model partitioning, batch splitting
-and the choice of reduction to the caller.
+By default collectives use the entire replica group. Use a named mesh
+to reduce or exchange values within smaller groups.
 
 - For equal-sized batches with a mean loss, apply `Fox.Parallel.pmean` to
   each local gradient **before** clipping, momentum or AdamW. Averaging
@@ -135,6 +135,42 @@ logical offsets and valid lengths. Exclude padding when counting items
 or reducing over a sharded dimension. Unused mesh axes replicate the
 shard. `Fox.Sharding.is_primary` chooses the copy at coordinate zero
 along each of those axes.
+
+## Collectives along one mesh axis
+
+Use `Fox.Parallel.Group` with a static mesh axis in a `pmap` function.
+On the mesh above, each value of `model` identifies a different shard.
+Average over `data` to combine gradients of the same shard. Gather over
+`model` to recover both shards.
+
+```ocaml
+let data = Fox.Mesh.axis mesh ~name:"data"
+let model = Fox.Mesh.axis mesh ~name:"model"
+
+let%fox average_and_collect (gradient : (Value.t[@shape [ n ]]))
+  : (Value.t[@shape [ 2; n ]])
+  =
+  let open Fox.Parallel.Group in
+  pmean ~axis:data gradient |> all_gather ~axis:model
+;;
+```
+
+The mesh must cover the full client, including remote replicas. Keep the
+same mesh and collective order on every worker. `Group.axis_index ~axis ()`
+gives the rank within the group, even when the mesh uses a different
+order from the global replica IDs. Reductions and their transposes follow
+the same rules as the whole-world operations, within each group.
+
+Use `Group.ppermute ~axis ~targets x` for point-to-point messages. For a
+two-member group, `[: None; Some 0 :]` sends rank 1 to rank 0. Rank 1
+receives zeros. Destinations must be unique. The reverse pass reverses
+the sends.
+
+`Group.all_to_all ~axis ~split_axis:0 ~concat_axis:1 x` splits each
+replica's matrix evenly into blocks of rows. Each rank receives its own
+block from every member and stacks the blocks side by side in sender
+rank order. For a group of two, `[4; 3]` becomes `[2; 6]`. Swapping the
+split and concatenation axes gives the inverse and the transpose.
 
 ## Placement and ownership
 

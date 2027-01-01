@@ -122,6 +122,41 @@ module Dtype = struct
 end
 
 module Op = struct
+  module Axis = struct
+    type t = Mesh.Axis.t
+
+    let quickcheck_generator =
+      let mesh = Mesh.create ~axes:[: "single", 1 :] ~devices:[: 0 :] in
+      Generator.return (Mesh.axis mesh ~name:"single")
+    ;;
+
+    let quickcheck_observer = Observer.unmap [%quickcheck.observer: int] ~f:Mesh.Axis.hash
+    let quickcheck_shrinker = Shrinker.atomic
+  end
+
+  module Collective = struct
+    type t = Op.Collective.t
+
+    let quickcheck_generator =
+      let open Op.Collective in
+      Generator.of_list
+        [ Sum
+        ; Mean
+        ; All_gather
+        ; Sum_scatter
+        ; Permute [: Some 0 :]
+        ; Permute [: None :]
+        ; All_to_all { split_axis = 0; concat_axis = -1 }
+        ]
+    ;;
+
+    let quickcheck_observer =
+      Observer.unmap [%quickcheck.observer: int] ~f:Op.Collective.hash
+    ;;
+
+    let quickcheck_shrinker = Shrinker.atomic
+  end
+
   module Unary = struct
     type t = Op.Unary.t =
       | Neg
@@ -163,6 +198,12 @@ module Op = struct
     | Binary of Binary.t * 'value * 'value
     | Cast of 'value * Dtype.t
     | Axis_index
+    | Group_index of Axis.t
+    | Grouped of
+        { operation : Collective.t
+        ; axis : Axis.t
+        ; value : 'value
+        }
     | Psum of 'value
     | Pmean of 'value
     | All_gather of
@@ -330,15 +371,20 @@ let op_generator ~values_by_shape =
   Op.quickcheck_generator Generator.unit
   |> generator_filter_bind ~f:(function
     | Axis_index -> return (Some Op.Axis_index)
-    | (Unary _ | Psum () | Pmean ()) as unary ->
+    | Group_index axis -> return (Some (Op.Group_index axis))
+    | (Unary _ | Psum () | Pmean () | Grouped { operation = _; axis = _; value = () }) as
+      unary ->
       let make value = Fox_core.Op.map unary ~f:(fun () -> value) in
       let valid_shapes =
         Map.keys values_by_shape
         |> List.filter ~f:(fun shape ->
           Fox_core.Op.infer_shape (make shape) |> Or_error.is_ok)
       in
-      let%map value = choose valid_shapes >>| Map.find_exn values_by_shape >>= choose in
-      Some (make value)
+      (match valid_shapes with
+       | [] -> return None
+       | shapes ->
+         let%map value = choose shapes >>| Map.find_exn values_by_shape >>= choose in
+         Some (make value))
     | Binary (kind, (), ()) ->
       let valid_shapes =
         Map.keys values_by_shape
@@ -549,38 +595,38 @@ let%expect_test "expr_generator" =
   [%expect
     {|
     arg[5]: float ->
-    v_0[10]: float = concat arg arg dim=0;
-    v_1[10]: float = sqrt v_0;
+    v_0[2]: float = slice arg dim=0 start=0 stop=2;
+    v_1[5]: float = add arg arg;
     ( v_1 )
     |}];
   show 3;
   [%expect
     {|
-    arg[6]: float ->
-    v_0[4]: float = scatter_add arg dim=0 indices=((dims(6))(type_ Int64)) size=4;
-    v_1[1]: float = take_along_axis arg dim=-1 indices=((dims(1))(type_ Int64));
-    v_2[4]: float = maximum v_0 v_0;
+    arg[5]: float ->
+    v_0[5]: float = permute arg axes=[0];
+    v_1[5]: float = permute arg axes=[0];
+    v_2[2,2]: float = gather v_1 dim=0 indices=((dims(2 2))(type_ Int64));
     ( v_2 )
     |}];
   show 4;
   [%expect
     {|
-    arg[5]: float ->
-    v_0[5]: float = broadcast arg dims=[5];
-    v_1[2,4]: float = gather v_0 dim=0 indices=((dims(2 4))(type_ Int64));
-    v_2[2,4]: float = psum v_1;
-    v_3[1]: float = slice arg dim=-1 start=0 stop=1;
+    arg[3,2,1]: float ->
+    v_0[3,2,1]: float = psum arg;
+    v_1[1,2,3]: float = permute arg axes=[2, 1, 0];
+    v_2[6,2,1]: float = concat v_0 v_0 dim=-3;
+    v_3[6,2,1]: float = concat v_0 v_0 dim=0;
     ( v_3 )
     |}];
   show 5;
   [%expect
     {|
-    arg[4,1]: float ->
-    v_0[4,1]: bool = lt arg arg;
-    v_1[4,1]: bool = gather v_0 dim=0 indices=((dims(4))(type_ Int64));
-    v_2[8,1]: bool = concat v_0 v_0 dim=-2;
-    v_3[1]: int64 = argmax arg dim=0 keep_dims=false;
-    v_4[8,2]: bool = concat v_2 v_2 dim=1;
+    arg[5]: float ->
+    v_0[5]: float = pmean arg;
+    v_1[10]: float = concat v_0 arg dim=-1;
+    v_2[4]: float = scatter_add_along_axis v_1 dim=-1 indices=((dims(10))(type_ Int64)) size=4;
+    v_3[2]: float = scatter_add v_1 dim=0 indices=((dims(10))(type_ Int64)) size=2;
+    v_4[2]: float = scatter_add_along_axis v_1 dim=0 indices=((dims(10))(type_ Int64)) size=2;
     ( v_4 )
     |}]
 ;;

@@ -81,3 +81,18 @@ let%expect_test "a scan reports the middle-step error to all workers before the 
      (outputs (Tensor (3 8 16) (dims (3)) (type_ Float))))
   |}]
 ;;
+
+let%expect_test "groups respect orthogonal axes across workers and send from 0 to 1" =
+  run ~args:[| "-mesh" |] ~devices_per_process:1 ();
+  [%expect
+    {|
+    ((rank 0) (coordinate (Tensor 1 Int64))
+     (local (Tensor ((1) (2)) (dims (2 1)) (type_ Float)))
+     (message (Tensor ((0) (0)) (dims (2 1)) (type_ Float)))
+     (exchanged (Tensor ((12 2)) (dims (1 2)) (type_ Float))))
+    ((rank 1) (coordinate (Tensor 0 Int64))
+     (local (Tensor ((11) (12)) (dims (2 1)) (type_ Float)))
+     (message (Tensor ((1) (2)) (dims (2 1)) (type_ Float)))
+     (exchanged (Tensor ((11 1)) (dims (1 2)) (type_ Float))))
+    |}]
+;;

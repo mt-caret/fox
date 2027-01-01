@@ -75,6 +75,8 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
       |> Option.iter ~f:(offer var)
     | Argsort _
     | Axis_index
+    | Group_index _
+    | Grouped _
     | Psum _
     | Pmean _
     | All_gather _
@@ -129,6 +131,7 @@ let gather_index_bounds ~replicas (expr : Value.t Expr.t) =
     let record limit = Hashtbl.set limits ~key:var ~data:limit in
     (match op with
      | Axis_index -> record replicas
+     | Group_index axis -> record (Mesh.Axis.size axis)
      | Argsort { value; dim; descending = _ } | Argmax { value; dim; keep_dims = _ } ->
        let dims = Expr.Atom.dims value in
        let axis = Op.normalize_dim dims dim |> ok_exn in
@@ -427,6 +430,39 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
               | Value _ -> value, shape
               | Var input -> Option.value (Map.find protected input) ~default:value, shape))
   in
+  let check_replicas expected =
+    if expected <> replicas
+    then
+      raise_s
+        [%message "Unexpected replica count" (expected : int) ~actual:(replicas : int)]
+  in
+  let groups axis =
+    check_replicas (Mesh.Axis.replicas axis);
+    Openxla.Replica_groups.create (Mesh.Axis.groups axis)
+  in
+  let collective ?groups var (operation : Op.Collective.t) (x, shape) =
+    let size =
+      Option.value_map groups ~default:replicas ~f:Openxla.Replica_groups.group_size
+    in
+    match operation with
+    | (Sum | Mean) when size = 1 -> x
+    | Sum -> Openxla.Op.all_reduce_sum ?groups x
+    | Mean ->
+      (* A static divisor avoids a second rendezvous. Keep [Value.div]'s rounding. *)
+      let count = scalar var (F64.of_int size) |> Openxla.Op.optimization_barrier in
+      Openxla.Op.div (Openxla.Op.all_reduce_sum ?groups x) count
+    | All_gather ->
+      let row = Openxla.Op.reshape_iarray x (Iarray.append [: 1 :] (Shape.dims shape)) in
+      if size = 1 then row else Openxla.Op.all_gather ?groups row ~axis:0 ~replicas
+    | Sum_scatter ->
+      let row =
+        if size = 1 then x else Openxla.Op.reduce_scatter_sum ?groups x ~axis:0 ~replicas
+      in
+      Openxla.Op.reshape_iarray row (Expr.Var.dims var)
+    | Permute targets -> Openxla.Op.collective_permute ?groups x ~targets
+    | All_to_all { split_axis; concat_axis } ->
+      Openxla.Op.all_to_all ?groups x ~split_axis ~concat_axis ~replicas
+  in
   (* Constant folding also sees through broadcasts and other operations on literals. *)
   let constants = Hash_set.create (module Expr.Var) in
   let divisors = Hash_set.create (module Expr.Var) in
@@ -443,7 +479,7 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
     Sparse_pullback.fold ~cuda expr ~read:read_atom ~init:env ~f:(fun env { var; op } ->
       let constant =
         match op with
-        | Axis_index -> false
+        | Axis_index | Group_index _ -> false
         | _ -> (not (Op.is_collective op)) && List.for_all (Op.to_list op) ~f:is_constant
       in
       (* A barrier after a broadcast forces XLA to materialize the expanded tensor.
@@ -466,29 +502,17 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
           if replicas = 1
           then Openxla.Op.scalar_s64 builder #0L
           else Openxla.Op.replica_id builder
-        | (Psum (x, _) | Pmean (x, _)) when replicas = 1 -> x
-        | Psum (x, _) -> Openxla.Op.all_reduce_sum x
-        | Pmean (x, _) ->
-          (* The global replica count is known at compile time. Avoid a second rendezvous
-             to sum ones, and preserve division as for [Value.div]. *)
-          let count =
-            scalar var (F64.of_int replicas) |> Openxla.Op.optimization_barrier
-          in
-          Openxla.Op.div (Openxla.Op.all_reduce_sum x) count
-        | (All_gather { replicas = expected; _ } | Psum_scatter { replicas = expected; _ })
-          when expected <> replicas ->
-          raise_s
-            [%message
-              "Unexpected replica count" (expected : int) ~actual:(replicas : int)]
-        | All_gather { value = x, shape; replicas } ->
-          let dims = Iarray.append [: 1 :] (Shape.dims shape) in
-          let row = Openxla.Op.reshape_iarray x dims in
-          if replicas = 1 then row else Openxla.Op.all_gather row ~axis:0 ~replicas
-        | Psum_scatter { value = x, _; replicas } ->
-          let row =
-            if replicas = 1 then x else Openxla.Op.reduce_scatter_sum x ~axis:0 ~replicas
-          in
-          Openxla.Op.reshape_iarray row (Expr.Var.dims var)
+        | Group_index axis -> Openxla.Op.replica_rank builder ~groups:(groups axis)
+        | Grouped { operation; axis; value } ->
+          collective ~groups:(groups axis) var operation value
+        | Psum x -> collective var Sum x
+        | Pmean x -> collective var Mean x
+        | All_gather { value; replicas } ->
+          check_replicas replicas;
+          collective var All_gather value
+        | Psum_scatter { value; replicas } ->
+          check_replicas replicas;
+          collective var Sum_scatter value
         | Cast ((value, shape), T Int64) ->
           (match Shape.type_ shape with
            | T Bool | T Int64 -> Openxla.Op.convert value S64

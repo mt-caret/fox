@@ -32,11 +32,68 @@ module Binary = struct
   let to_string t = [%sexp_of: t] t |> Sexp.to_string |> String.lowercase
 end
 
+module Collective = struct
+  type t =
+    | Sum
+    | Mean
+    | All_gather
+    | Sum_scatter
+    | Permute of int option iarray
+    | All_to_all of
+        { split_axis : int
+        ; concat_axis : int
+        }
+  [@@deriving sexp_of, compare, hash]
+
+  let inverse_targets ~size targets =
+    let count = Iarray.length targets in
+    if count <> size
+    then
+      Or_error.error_s
+        [%message "ppermute: expected a target per rank" (size : int) (count : int)]
+    else (
+      let sources = Array.create ~len:size None in
+      let%map.Or_error () =
+        Iarray.foldi targets ~init:(Ok ()) ~f:(fun source status target ->
+          let%bind.Or_error () = status in
+          match target with
+          | None -> Ok ()
+          | Some target when target < 0 || target >= size ->
+            Or_error.error_s
+              [%message "ppermute: target out of range" (target : int) (size : int)]
+          | Some target ->
+            (match sources.(target) with
+             | Some _ ->
+               Or_error.error_s [%message "ppermute: duplicate target" (target : int)]
+             | None ->
+               sources.(target) <- Some source;
+               Ok ()))
+      in
+      Iarray.of_array sources)
+  ;;
+
+  let transpose = function
+    | (Sum | Mean) as operation -> operation
+    | All_gather -> Sum_scatter
+    | Sum_scatter -> All_gather
+    | Permute targets ->
+      Permute (inverse_targets ~size:(Iarray.length targets) targets |> Or_error.ok_exn)
+    | All_to_all { split_axis; concat_axis } ->
+      All_to_all { split_axis = concat_axis; concat_axis = split_axis }
+  ;;
+end
+
 type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
   | Cast of 'value * Type.Packed.t
   | Axis_index
+  | Group_index of Mesh.Axis.t
+  | Grouped of
+      { operation : Collective.t
+      ; axis : Mesh.Axis.t
+      ; value : 'value
+      }
   | Psum of 'value
   | Pmean of 'value
   | All_gather of
@@ -150,6 +207,8 @@ type 'value t =
 let map t ~f =
   match t with
   | Axis_index -> Axis_index
+  | Group_index axis -> Group_index axis
+  | Grouped { operation; axis; value } -> Grouped { operation; axis; value = f value }
   | Psum x -> Psum (f x)
   | Pmean x -> Pmean (f x)
   | All_gather { value; replicas } -> All_gather { value = f value; replicas }
@@ -199,7 +258,8 @@ let map t ~f =
 ;;
 
 let to_list = function
-  | Axis_index -> []
+  | Axis_index | Group_index _ -> []
+  | Grouped { operation = _; axis = _; value = a }
   | All_gather { value = a; replicas = _ }
   | Psum_scatter { value = a; replicas = _ }
   | Psum a
@@ -241,7 +301,7 @@ let to_list = function
 ;;
 
 let is_collective = function
-  | Psum _ | Pmean _ | All_gather _ | Psum_scatter _ -> true
+  | Grouped _ | Psum _ | Pmean _ | All_gather _ | Psum_scatter _ -> true
   | _ -> false
 ;;
 
@@ -255,6 +315,17 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
   in
   match t with
   | Axis_index -> M.Parallel.axis_index ()
+  | Group_index axis -> M.Parallel.Group.axis_index ~axis ()
+  | Grouped { operation; axis; value } ->
+    let module G = M.Parallel.Group in
+    (match operation with
+     | Sum -> G.psum ~axis value
+     | Mean -> G.pmean ~axis value
+     | All_gather -> G.all_gather ~axis value
+     | Sum_scatter -> G.psum_scatter ~axis value
+     | Permute targets -> G.ppermute ~axis ~targets value
+     | All_to_all { split_axis; concat_axis } ->
+       G.all_to_all ~axis ~split_axis ~concat_axis value)
   | Psum x -> M.Parallel.psum x
   | Pmean x -> M.Parallel.pmean x
   | All_gather { value; replicas } ->
@@ -349,6 +420,10 @@ let to_string t ~f =
     in
     [%string "fused_layer_norm %{f input} weight=%{f weight} eps=%{eps#Float}%{pass}"]
   | Axis_index -> "axis_index"
+  | Group_index axis -> [%string "axis_index %{Mesh.Axis.name axis}"]
+  | Grouped { operation; axis; value } ->
+    let operation = Sexp.to_string_hum [%sexp (operation : Collective.t)] in
+    [%string "%{operation} %{f value} axis=%{Mesh.Axis.name axis}"]
   | Psum x -> [%string "psum %{f x}"]
   | Pmean x -> [%string "pmean %{f x}"]
   | All_gather { value; replicas } ->
@@ -439,6 +514,8 @@ let index_bound t ~dims =
   | Scatter_add_along_axis { value = _; dim = _; indices; size }
   | Scatter_add { value = _; dim = _; indices; size } -> Some (indices, size)
   | Axis_index
+  | Group_index _
+  | Grouped _
   | Psum _
   | Pmean _
   | All_gather _
@@ -518,7 +595,7 @@ let inverse_permutation_exn axes =
     done)
 ;;
 
-let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
+let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   let require_float = function
     | Type.Packed.T Type.Float | T Float32 | T Bfloat16 -> Ok ()
     | (T Bool | T Int64) as type_ ->
@@ -533,7 +610,36 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     | other -> require_float other
   in
   match t with
-  | Axis_index -> Ok { Shape.dims = [::]; type_ = T Int64 }
+  | Axis_index | Group_index _ -> Ok { Shape.dims = [::]; type_ = T Int64 }
+  | Grouped { operation; axis; value } ->
+    let size = Mesh.Axis.size axis in
+    (match operation with
+     | Sum -> infer_shape (Psum value)
+     | Mean -> infer_shape (Pmean value)
+     | All_gather -> infer_shape (All_gather { value; replicas = size })
+     | Sum_scatter -> infer_shape (Psum_scatter { value; replicas = size })
+     | Permute targets ->
+       let%map.Or_error (_ : int option iarray) =
+         Collective.inverse_targets ~size targets
+       in
+       value
+     | All_to_all { split_axis; concat_axis } ->
+       let%bind.Or_error split_axis = normalize_dim value.dims split_axis in
+       let%bind.Or_error concat_axis = normalize_dim value.dims concat_axis in
+       let width = value.dims.:(split_axis) in
+       if width % size <> 0
+       then
+         Or_error.error_s
+           [%message
+             "all_to_all: uneven split" (split_axis : int) (width : int) (size : int)]
+       else if split_axis = concat_axis
+       then Ok value
+       else if value.dims.:(concat_axis) > Int.max_value / size
+       then Or_error.error_string "all_to_all: output dimension overflows"
+       else (
+         let dims = Iarray.set value.dims split_axis (width / size) in
+         let dims = Iarray.set dims concat_axis (dims.:(concat_axis) * size) in
+         Ok { value with dims }))
   | Psum x -> Or_error.map (require_numeric x.type_) ~f:(fun () -> x)
   | Pmean x -> Or_error.map (require_float x.type_) ~f:(fun () -> x)
   | (All_gather { replicas; _ } | Psum_scatter { replicas; _ }) when replicas < 1 ->
@@ -967,6 +1073,40 @@ module Make_operators (M : sig
       with_float32_intermediates x ~f:(fun value ->
         eval (Psum_scatter { value; replicas = axis_size () }))
     ;;
+
+    module Group = struct
+      let check_axis axis =
+        let expected = Mesh.Axis.replicas axis in
+        let actual = axis_size () in
+        if expected <> actual
+        then
+          raise_s
+            [%message
+              "Mesh does not match the global replica count"
+                (expected : int)
+                (actual : int)]
+      ;;
+
+      let axis_index ~axis () =
+        check_axis axis;
+        eval (Group_index axis)
+      ;;
+
+      let apply ~axis operation value =
+        check_axis axis;
+        eval (Grouped { axis; operation; value })
+      ;;
+
+      let psum ~axis x = with_float32_intermediates x ~f:(apply ~axis Sum)
+      let pmean ~axis x = with_float32_intermediates x ~f:(apply ~axis Mean)
+      let all_gather ~axis x = apply ~axis All_gather x
+      let psum_scatter ~axis x = with_float32_intermediates x ~f:(apply ~axis Sum_scatter)
+      let ppermute ~axis ~targets x = apply ~axis (Permute targets) x
+
+      let all_to_all ~axis ~split_axis ~concat_axis x =
+        apply ~axis (All_to_all { split_axis; concat_axis }) x
+      ;;
+    end
   end
 
   module For_backend = struct

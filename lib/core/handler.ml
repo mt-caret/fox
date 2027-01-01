@@ -418,6 +418,12 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
               ~ct_env
               var
               (transpose_matmul ~precision ~side:`Right var (materialize v) cotangent)
+          | Grouped { operation; axis; value = Var var } ->
+            let operation = Op.Collective.transpose operation in
+            let cotangent =
+              Op.eval (module Value) (Grouped { operation; axis; value = cotangent })
+            in
+            accum_gradient ~ct_env var cotangent
           (* Both replica reductions have symmetric matrices. Their adjoints communicate
              the incoming cotangents across the same replicas. *)
           | Psum (Var var) -> accum_gradient ~ct_env var (Value.Parallel.psum cotangent)
@@ -512,6 +518,8 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
           | Binary ((Add | Sub | Mul | Div | Maximum | Minimum | Eq | Gt | Lt), _, _)
           | Argsort _
           | Axis_index
+          | Group_index _
+          | Grouped _
           | Psum _
           | Pmean _
           | All_gather _

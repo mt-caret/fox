@@ -1010,9 +1010,13 @@ let eval_unchecked (op : t Op.t) =
          | `Min -> F.infinity, F.min)
   in
   match op with
-  | Axis_index -> of_lit Int64 0L
+  | Axis_index | Group_index _ -> of_lit Int64 0L
   | Psum x | Pmean x -> x
-  | All_gather { value; replicas = _ } | Psum_scatter { value; replicas = _ } ->
+  | Grouped { operation = Permute targets; axis = _; value }
+    when Option.is_none targets.:(0) -> zeros_of_shape (shape value)
+  | Grouped { operation = _; axis = _; value }
+  | All_gather { value; replicas = _ }
+  | Psum_scatter { value; replicas = _ } ->
     let (T t) = value in
     let out = Op.map op ~f:shape |> Op.infer_shape_exn in
     T (Typed.reshape t ~dims:out.dims)

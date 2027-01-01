@@ -123,9 +123,13 @@ module Eval = struct
       Tt.broadcast_to scalar ~size:(Iarray.to_list out.dims)
     in
     match op with
-    | Axis_index -> of_tensor (Tensor.of_lit Int64 0L)
+    | Axis_index | Group_index _ -> of_tensor (Tensor.of_lit Int64 0L)
     | Psum x | Pmean x -> x
-    | All_gather { value; replicas = _ } | Psum_scatter { value; replicas = _ } ->
+    | Grouped { operation = Permute targets; axis = _; value }
+      when Option.is_none targets.:(0) -> Tt.zeros_like value
+    | Grouped { operation = _; axis = _; value }
+    | All_gather { value; replicas = _ }
+    | Psum_scatter { value; replicas = _ } ->
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
       Tt.reshape value ~shape:(Iarray.to_list out.dims)
     | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
