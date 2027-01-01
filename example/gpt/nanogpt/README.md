@@ -44,7 +44,7 @@ outside XLA's allocator.
 
 With one microbatch per optimizer update, try `-updates-per-call 10`.
 This is useful when the host spends much of its time launching a small
-model. For example, on two GPUs run
+model. For the two-GPU example, install the launcher with `opam install openxla_run`, then run
 
 ```sh
 train=_build/default/example/gpt/nanogpt/run/train.exe

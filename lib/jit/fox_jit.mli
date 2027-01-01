@@ -217,6 +217,14 @@ val scan
   -> (init:'a -> Value.t -> carry:'a * outputs:Value.t) Staged.t
 
 module Private : sig
+  (** [with_buffer value ~f] lends a device buffer only for the synchronous call to [f].
+      The caller must retain it before scheduling work. Call [record_download] on the
+      submitting thread once for a successful host copy. Returns [None] for host values. *)
+  val with_buffer
+    :  Value.t
+    -> f:(Openxla.Buffer.t @ local -> record_download:(unit -> unit) -> 'a) @ local once
+    -> 'a option
+
   (** Accept host values or a buffer belonging to this client and local device. This only
       checks placement, without retaining or reading a buffer. *)
   val check_placement : client:Openxla.Client.t -> device:int -> Value.t -> unit

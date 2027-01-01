@@ -26,6 +26,7 @@ and `cuda_work` is its CUDA preparation directory.
 "$ox/tools/with-cuda" "$cuda_work" opam exec -- "$train" -cuda
 
 # Two processes each drive one device.
+opam install openxla_run
 "$ox/tools/with-cuda" "$cuda_work" opam exec -- \
   openxla-run --devices 0,1 --timeout-seconds 120 -- "$train" -distributed
 ```
@@ -95,7 +96,7 @@ stops the other workers if one fails.
 
 For a separate job supervisor, set `OPENXLA_COORDINATOR_ADDRESS`,
 `OPENXLA_NUM_PROCESSES` and `OPENXLA_PROCESS_ID` as described in the
-[OpenXLA guide](https://github.com/mt-caret/ocaml-openxla/blob/cc22ee2c03c3882b5b8b8ae51e6461fb2a37983c/docs/distributed.md).
+[OpenXLA guide](https://github.com/mt-caret/ocaml-openxla/blob/422cec538ceac10ef24d103e19d5098231898bb3/docs/distributed.md).
 Use a trusted, isolated network. The coordinator is unauthenticated and
 the traffic is unencrypted. The local launcher uses loopback.
 

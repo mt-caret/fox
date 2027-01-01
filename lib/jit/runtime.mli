@@ -31,6 +31,14 @@ val indices_in_bounds : Value.t -> size:int -> bool
 (** Return the exact value to upload and its maximum if all indices are nonnegative. *)
 val snapshot_indices : Value.t -> Value.t * int option
 
+(** [with_buffer value ~f] lends a device buffer only for the synchronous call to [f]. The
+    caller must retain it before scheduling work. Call [record_download] on the submitting
+    thread once for a successful host copy. Returns [None] for host values. *)
+val with_buffer
+  :  Value.t
+  -> f:(Openxla.Buffer.t @ local -> record_download:(unit -> unit) -> 'a) @ local once
+  -> 'a option
+
 val block_until_ready : Value.t -> unit
 val release : Value.t -> unit
 

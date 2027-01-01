@@ -1,0 +1,7 @@
+(library
+ (name test_fox_async)
+ (inline_tests
+  (enabled_if %{file-available:../fox_async.cmxa}))
+ (libraries async core fox fox.async fox_core fox_jit ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

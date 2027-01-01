@@ -32,9 +32,21 @@
   unboxed
   unboxed_indexing
   unique
+  (openxla_run :with-test)
   (torch :with-test)
   (toplevel_expect_test :with-test)
   (ocamlformat :with-dev-setup)
   (odoc
    (or :with-doc :with-dev-setup))
   (utop :with-dev-setup)))
+
+(package
+ (name fox_async)
+ (synopsis "Wait for and download Fox values from Async")
+ (depends
+  async
+  core
+  (fox (= :version))
+  openxla_async
+  ox
+  ppx_jane))

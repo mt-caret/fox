@@ -64,10 +64,14 @@ module Transfers = struct
     t.uploaded_elements <- t.uploaded_elements + elements shape
   ;;
 
+  let record_download (t @ local) shape =
+    t.downloads <- t.downloads + 1;
+    t.downloaded_elements <- t.downloaded_elements + elements shape
+  ;;
+
   let download (t @ local) ~shape (buffer @ local) =
     let tensor = tensor_of_buffer buffer ~shape in
-    t.downloads <- t.downloads + 1;
-    t.downloaded_elements <- t.downloaded_elements + elements shape;
+    record_download t shape;
     tensor
   ;;
 end
@@ -156,6 +160,18 @@ let client_or_default = function
 
 let release value = Option.iter (Device.get value) ~f:(Device.consume ~donate:false)
 let is_device value = Option.is_some (Device.get value)
+
+let with_buffer value ~(f @ local once) =
+  match Device.get value with
+  | None ->
+    Value.Private.check_concrete value;
+    None
+  | Some ({ transfers; shape; _ } as device) ->
+    let record_download () = Transfers.record_download transfers shape in
+    Some
+      (Openxla.Buffer.with_release (Device.retain device) (fun buffer ->
+         f buffer ~record_download))
+;;
 
 let indices_in_bounds value ~size =
   Option.exists (Device.get value) ~f:(fun owner ->

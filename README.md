@@ -635,14 +635,18 @@ Fox uses [OxCaml](https://oxcaml.org/) 5.4.0+ox on Linux x86-64. Its JIT uses
 ### Install Fox
 
 From the checkout, create the switch and install the libraries. This
-installs `fox`, `fox.core`, `fox.jit` and `fox.ppx` without requiring libtorch.
+installs `fox`, `fox.core`, `fox.jit` and `fox.ppx`. Async and libtorch are optional.
 
 ```bash
 opam switch create . 5.4.0+ox \
   --repos fox-overlay=$PWD/opam-overlay,ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default \
-  --deps-only --locked
-opam install . --locked
+  --no-install
+opam install ./fox.opam --locked
 ```
+
+For nonblocking device waits and downloads, install the [Async package](async/README.md)
+with `opam install ./fox.opam ./fox_async.opam --locked` and link `fox.async`.
+For the multi-process examples install the launcher with `opam install openxla_run`.
 
 In another Dune project using that switch, use the
 [function API](#first-class-fox-functions). Add `fox.jit` to the libraries
@@ -660,7 +664,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/cc22ee2c03c3882b5b8b8ae51e6461fb2a37983c)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/422cec538ceac10ef24d103e19d5098231898bb3)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
 the pin, reinstall the locked bindings, rebuild the runtime and check that
@@ -735,7 +739,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/cc22ee2c03c3882b5b8b8ae51e6461fb2a37983c/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/422cec538ceac10ef24d103e19d5098231898bb3/docs/building.md#cuda)
 at the pinned revision. The CPU helper above builds only the adapter. To use
 the adapter and plugin from a CUDA Dune build, set both paths from the Fox
 root. Here `ox` points to the separate ocaml-openxla checkout and `cuda_work`
@@ -758,7 +762,7 @@ Keep the OxCaml repository revision in sync with `.github/workflows/build.yml`.
 The lockfile pins `oxcaml {= "latest"}`, which changes with each compiler release.
 
 After changing dependencies (or bumping the pinned OxCaml repository commit and
-recreating the switch without `--locked`), refresh `fox.opam.locked`.
+recreating the switch without `--locked`), refresh `fox.opam.locked` and `fox_async.opam.locked`.
 `ocamlformat` is installed explicitly so it lands in the lockfile for CI's
 `@fmt` check; `--with-dev-setup` would also pull in `odoc` and `utop`, which the
 OxCaml repository does not yet provide for 5.4.0+ox:
