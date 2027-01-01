@@ -33,20 +33,33 @@ def source():
     return pin[1], digest[1]
 
 
-def download(url, path, expected=None):
+def positive(value):
+    return type(value) is int and value > 0
+
+
+def is_digest(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def request(url, path):
     subprocess.run(["curl", "-q", "--proto", "=https", "--fail", "--location",
                     "--retry", "3", "--silent", "--show-error", "-o", path, url], check=True)
-    if expected is not None:
-        with path.open("rb") as f:
-            sha = hashlib.sha256()
-            for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                sha.update(chunk)
-        if sha.hexdigest() != expected:
-            raise SystemExit(f"SHA-256 mismatch for {path.name}")
+
+
+def download(url, path, expected):
+    if not is_digest(expected):
+        raise SystemExit(f"Missing SHA-256 for {path.name}")
+    request(url, path)
+    with path.open("rb") as f:
+        sha = hashlib.sha256()
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            sha.update(chunk)
+    if sha.hexdigest() != expected:
+        raise SystemExit(f"SHA-256 mismatch for {path.name}")
 
 
 def version(text):
-    if not re.fullmatch(r"[0-9]+\.[0-9]+(\.[0-9]+)?", text):
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9]+\.[0-9]+(\.[0-9]+)?", text):
         raise SystemExit("Invalid glibc version")
     return (tuple(map(int, text.split("."))) + (0,))[:3]
 
@@ -76,13 +89,17 @@ def manifest(work, pin):
     path = work / "manifest.json"
     download(asset(pin, path.name), path, pin["manifest_sha256"])
     result = json.loads(path.read_bytes())
+    if not isinstance(result, dict):
+        raise SystemExit("Expected a CPU manifest object")
     for field, expected in (("revision", pin["revision"]), ("abi", pin["abi"]),
                             ("recipe", RECIPE), ("platform", "ubuntu-24.04")):
-        if result.get(field) != expected:
+        if type(result.get(field)) is not type(expected) or result[field] != expected:
             raise SystemExit(f"Unexpected CPU package {field}")
-    if not re.fullmatch("[0-9a-f]{64}", str(result.get("sha256"))):
+    if not positive(result.get("size")):
+        raise SystemExit("Invalid CPU library size")
+    if not is_digest(result.get("sha256")):
         raise SystemExit("Missing CPU library SHA-256")
-    version(result["glibc"])
+    version(result.get("glibc"))
     return result
 
 
@@ -102,7 +119,10 @@ def fetch():
         return False
     pin = json.loads(PIN.read_bytes())
     revision, digest = source()
-    if pin["revision"] != revision or pin["source_sha256"] != digest:
+    if (not isinstance(pin, dict) or not positive(pin.get("abi")) or pin["abi"] > 2**31 - 1
+            or not positive(pin.get("api_size")) or not is_digest(pin.get("manifest_sha256"))):
+        raise SystemExit(f"Invalid CPU pin in {PIN.name}")
+    if pin.get("revision") != revision or pin.get("source_sha256") != digest:
         raise SystemExit(f"Update or remove stale {PIN.name} after changing the source pin")
     glibc = supported()
     if not glibc:
@@ -139,24 +159,41 @@ def header_abi(work, revision, digest):
     return map(int, subprocess.check_output([probe]).split())
 
 
+def release_asset(release, name):
+    assets = release.get("assets")
+    if not isinstance(assets, list) or not all(isinstance(a, dict) for a in assets):
+        raise SystemExit("Missing CPU release assets")
+    matches = [a for a in assets if a.get("name") == name]
+    if len(matches) != 1:
+        raise SystemExit(f"Expected one CPU release asset named {name}")
+    asset = matches[0]
+    digest = asset.get("digest")
+    if (asset.get("state") != "uploaded" or not positive(asset.get("size"))
+            or not isinstance(digest, str) or not re.fullmatch("sha256:[0-9a-f]{64}", digest)):
+        raise SystemExit(f"Invalid CPU release asset {name}")
+    return digest.removeprefix("sha256:"), asset["size"]
+
+
 def pin_release(work):
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise SystemExit("Generate CPU pins on Linux x86-64")
     revision, digest = source()
     abi, size = header_abi(work, revision, digest)
     pin = dict(revision=revision, source_sha256=digest, abi=abi, api_size=size)
     path = work / "release.json"
-    download(f"https://api.github.com/repos/{REPO}/releases/tags/{tag(pin)}", path)
+    request(f"https://api.github.com/repos/{REPO}/releases/tags/{tag(pin)}", path)
     release = json.loads(path.read_bytes())
-    if (release.get("immutable") is not True or release["draft"]
-            or release["tag_name"] != tag(pin) or release["target_commitish"] != revision):
+    if (not isinstance(release, dict) or release.get("immutable") is not True
+            or release.get("draft") is not False or release.get("tag_name") != tag(pin)
+            or release.get("target_commitish") != revision):
         raise SystemExit("Expected an immutable CPU release for the pinned revision")
-    assets = {item["name"]: item["digest"] for item in release["assets"]}
-    receipt = assets.get("manifest.json") or ""
-    if not re.fullmatch("sha256:[0-9a-f]{64}", receipt):
-        raise SystemExit("Missing CPU manifest digest on GitHub")
-    pin["manifest_sha256"] = receipt.removeprefix("sha256:")
+    pin["manifest_sha256"], manifest_size = release_asset(release, "manifest.json")
+    library = release_asset(release, OUTPUT.name)
     info = manifest(work, pin)
-    if assets.get(OUTPUT.name) != "sha256:" + info["sha256"]:
-        raise SystemExit("CPU library digest does not match GitHub")
+    if (work / "manifest.json").stat().st_size != manifest_size:
+        raise SystemExit("CPU manifest size does not match GitHub")
+    if library != (info["sha256"], info["size"]):
+        raise SystemExit("CPU library digest or size does not match GitHub")
     PIN.write_text(json.dumps(pin, indent=2, sort_keys=True) + "\n")
     print(f"Pinned {tag(pin)} in {PIN}")
 
