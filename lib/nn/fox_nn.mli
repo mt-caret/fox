@@ -24,10 +24,16 @@ val%fox linear
     [axis]. To split the preceding projection by output columns, call [linear] with a
     local weight and bias and pass the result through a pointwise activation.
 
-    [out_type] and [precision] apply to each local product. Reduction uses the output
-    type, so rounding can differ from a single dense projection. The pullback sums output
-    cotangents over [axis]. With one loss per replica, differentiate before averaging the
-    local gradients with [Fox_optim.Make.average_sharded_gradients]. *)
+    [out_type] and [precision] apply to each local product. For Bfloat16 output, each
+    replica rounds its local product to Bfloat16. [Fox.Parallel.Group.psum] widens these
+    partials to Float32 for the sum and rounds back to Bfloat16. Use
+    [~out_type:(T Float32)] with Bfloat16 inputs to keep both the partials and the sum in
+    Float32. The bias must match the result type. Rounding can differ from a single dense
+    projection.
+
+    The pullback sums output cotangents over [axis]. With one loss per replica,
+    differentiate before averaging the local gradients with
+    [Fox_optim.Make.average_sharded_gradients]. *)
 val%fox row_parallel_linear
   :  ?out_type:(Type.Packed.t[@static])
   -> ?precision:(Matmul_precision.t[@static])

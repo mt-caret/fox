@@ -193,3 +193,60 @@ let%test_unit "two GPUs match the dense reference with either axis split" =
           in
           ignore (run ~client ~mesh : float iarray))))
 ;;
+
+let%expect_test "a bias-free Bfloat16 batch reduces in Float32" =
+  let mesh = Mesh.create ~axes:[: "model", 2 :] ~devices:[: 1; 0 :] in
+  let axis = Mesh.axis mesh ~name:"model" in
+  let values ~dims xs =
+    Tensor.of_list Bfloat16 (List.map xs ~f:Bfloat16.of_float)
+    |> Tensor.reshape ~dims
+    |> Value.of_tensor
+  in
+  let weight = values ~dims:[: 2; 1 :] [ 1.; 1. ] in
+  let rows = values ~dims:[: 1; 2; 2 :] in
+  (* Each local product is exactly representable. The last sum, 1 + 256, rounds to 256
+     only when the projection returns Bfloat16. *)
+  let inputs = [: rows [ 4.; 3.; 1.; 0. ]; rows [ -8.; 0.; 256.; 0. ] :] in
+  let client = Openxla.Client.cpus ~count:2 in
+  let show ?out_type () =
+    let%fox project (x : (Value.t[@shape [ batch; rows; 2 ]]))
+      : (Value.t[@shape [ batch; rows; 1 ]])
+      =
+      (Fox_nn.row_parallel_linear ~axis ?out_type () [@fox]) ~weight x
+    in
+    let expr =
+      Fox_effect.Private.with_axis_size ~replicas:2 ~f:(fun () ->
+        Fox.Fn.trace
+          project
+          ~in_tree_def:(Value_tree.Def.leaf_of_shape (Value.shape inputs.:(0))))
+    in
+    let types =
+      List.filter_map expr.equations ~f:(fun { var; op } ->
+        match op with
+        | Matmul { lhs = _; rhs = _; out_type = _; precision = _ } ->
+          Some ("product", (Expr.Var.shape var).type_)
+        | Grouped { axis = _; operation = Sum; value = _ } ->
+          Some ("sum", (Expr.Var.shape var).type_)
+        | _ -> None)
+    in
+    let outputs = Fox.pmap ~client ~result:`Host project inputs in
+    print_s [%message (types : (string * Type.Packed.t) list) (outputs : Value.t iarray)]
+  in
+  show ();
+  [%expect
+    {|
+    ((types ((product Bfloat16) (sum Float32)))
+     (outputs
+      ((Tensor (((-1) (256))) (dims (1 2 1)) (type_ Bfloat16))
+       (Tensor (((-1) (256))) (dims (1 2 1)) (type_ Bfloat16)))))
+    |}];
+  show ~out_type:(T Float32) ();
+  [%expect
+    {|
+    ((types ((product Float32) (sum Float32)))
+     (outputs
+      ((Tensor (((-1) (257))) (dims (1 2 1)) (type_ Float32))
+       (Tensor (((-1) (257))) (dims (1 2 1)) (type_ Float32)))))
+    |}];
+  Openxla.Client.shutdown client
+;;
