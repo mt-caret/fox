@@ -125,3 +125,10 @@ val%fox gelu
     especially for large negative inputs. *)
 val%fox gelu_tanh : (Value.t[@shape dims]) -> (Value.t[@shape dims])
 val%fox silu : (Value.t[@shape dims]) -> (Value.t[@shape dims])
+
+(** Elementwise [silu gate * up]. Supply the two projections with the same shape and
+    floating-point type. *)
+val%fox swiglu
+  :  gate:(Value.t[@shape dims])
+  -> up:(Value.t[@shape dims])
+  -> (Value.t[@shape dims])
