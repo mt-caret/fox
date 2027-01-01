@@ -46,9 +46,7 @@ let%expect_test "resume restores Adam, the schedule and the next sampled window"
           trainer.save ~path;
           train trainer ~updates:3)
       in
-      let ~step, ~seed, ~state =
-        Fox_checkpoint.load_exn (module Step.State) ~path ~like:initial
-      in
+      let ~step, ~seed, ~state = Step.load_exn ~recipe ~scan:false ~path in
       print_s [%message (step : int) (seed : int)];
       [%expect {| ((step 12) (seed 42)) |}];
       let resumed = run ~seed ~start:step (Step.Host state) ~f:(train ~updates:3) in
@@ -83,9 +81,7 @@ let%expect_test "two accumulated microbatches with sharded Adam agree with one l
           let state =
             with_checkpoint ~f:(fun path ->
               trainer.save ~path;
-              let ~step:_, ~seed:_, ~state =
-                Fox_checkpoint.load_exn (module Step.State) ~path ~like:state
-              in
+              let ~step:_, ~seed:_, ~state = Step.load_exn ~recipe ~scan:false ~path in
               state)
           in
           ~loss, ~state)
@@ -159,9 +155,7 @@ let%expect_test "stacked weights from either initializer resume with sharded Ada
             trainer.save ~path;
             train trainer ~updates:2)
         in
-        let ~step, ~seed, ~state =
-          Fox_checkpoint.load_exn (module Step.State) ~path ~like:initial
-        in
+        let ~step, ~seed, ~state = Step.load_exn ~recipe ~scan:true ~path in
         let resumed = run ~seed ~start:step (Host state) ~f:(train ~updates:2) in
         print_s [%message (step : int) (expected : float) (resumed : float)]
       in

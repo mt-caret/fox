@@ -84,8 +84,13 @@ Each replica creates its Float32 weights and zero moments locally. With
 `-shard-optimizer` it allocates only its part of each moment. This saves
 about 45 GiB of host tensors in the reference configuration. The device
 sampler uses a different Gaussian stream from the default host initializer.
-Keep this option fixed when comparing two training runs. A resumed checkpoint
-always supplies the saved weights and moments through the host path.
+Keep this option fixed when comparing two training runs.
+
+On resume, Fox traces the initializer to check the expected names, shapes and
+types. This avoids initializing another full model and two sets of moments
+just to describe the checkpoint. Each worker still reads the saved weights
+and both complete moments into host memory, about 45 GiB at reference size.
+With `-shard-optimizer`, the optimizer shards its moments again during upload.
 
 For the reference model size, start with a single Bfloat16 update on a machine
 with enough memory. When using host initialization, the weights and both Adam

@@ -7,6 +7,14 @@ module State : Treeable.S
 
 val initial : recipe:Recipe.t -> seed:int -> scan:bool -> State.t
 
+(** Check the stored layout against the traced initializer, then read the state into host
+    memory. Both optimizer layouts save full moments. *)
+val load_exn
+  :  recipe:Recipe.t
+  -> scan:bool
+  -> path:string
+  -> step:int * seed:int * state:State.t
+
 type t = private
   { train_step : unit -> float
   ; validation_loss : unit -> float

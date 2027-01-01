@@ -18,11 +18,11 @@ let initial ~(recipe : Recipe.t) ~seed ~scan =
 ;;
 
 (* Moments may be flat shards, while parameters and gradients share their full shapes. *)
-let state_spec =
-  Fox.Spec.tree
-    ~schema:(Node [ "params", Fox.Spec.schema Clover_model.fox_spec ])
-    (module State)
+let state_spec_of_params params =
+  Fox.Spec.tree ~schema:(Node [ "params", Fox.Spec.schema params ]) (module State)
 ;;
+
+let state_spec = state_spec_of_params Clover_model.fox_spec
 
 module Batch = struct
   type t =
@@ -197,6 +197,25 @@ type initialization =
 
 let fresh_spec = Fox.Spec.tree (module Accumulator)
 
+(* Only a scalar key is available to bind dimensions during initialization. *)
+let fresh_state_spec ~config ~scan =
+  let params = Fox.Fn.output (Clover_model.create_from_key ~config ~scan) in
+  state_spec_of_params params
+;;
+
+let%fox create_state
+  ~(scan : (bool[@static]))
+  ~(config : (Clover_model.Config.t[@static]))
+  ~(shard_optimizer : (bool[@static]))
+  (key : (Value.t[@shape []]))
+  : (State.t[@fox.spec fresh_state_spec ~config ~scan])
+  =
+  let params = (Clover_model.create_from_key ~config ~scan [@fox]) key in
+  match shard_optimizer with
+  | true -> (Adam.Sharded.init_on_device [@fox]) params
+  | false -> (Adam.init_on_device [@fox]) params
+;;
+
 let%fox create_accumulator
   ~(scan : (bool[@static]))
   ~(config : (Clover_model.Config.t[@static]))
@@ -204,13 +223,37 @@ let%fox create_accumulator
   (key : (Value.t[@shape []]))
   : (Accumulator.t[@fox.spec fresh_spec])
   =
-  let params = (Clover_model.create_from_key ~config ~scan [@fox]) key in
-  let state =
-    match shard_optimizer with
-    | true -> (Adam.Sharded.init_on_device [@fox]) params
-    | false -> (Adam.init_on_device [@fox]) params
-  in
+  let state = (create_state ~scan ~config ~shard_optimizer [@fox]) key in
   (Accumulator.reset [@fox]) state
+;;
+
+let checkpoint_def ~(recipe : Recipe.t) ~scan =
+  (* Checkpoints gather both moments, even when training with sharded Adam. *)
+  let init = create_state ~scan ~config:recipe.config ~shard_optimizer:false in
+  let in_tree_def = Value_tree.Def.leaf_of_shape { dims = [::]; type_ = T Int64 } in
+  (Fox.Fn.trace init ~in_tree_def).out_tree_def
+;;
+
+let load_exn ~recipe ~scan ~path =
+  let def = checkpoint_def ~recipe ~scan in
+  Fox_checkpoint.load_from_def (module State) ~path ~def |> Or_error.ok_exn
+;;
+
+let%expect_test "derive the full reference checkpoint layout without allocating weights" =
+  let recipe = Recipe.create Reference in
+  let show ~scan =
+    let def = checkpoint_def ~recipe ~scan in
+    let leaves = Value_tree.Def.length def in
+    let elements =
+      List.sum (module Int) (Value_tree.Def.flatten def) ~f:(fun shape ->
+        Iarray.fold shape.Shape.dims ~init:1 ~f:( * ))
+    in
+    print_s [%message (leaves : int) (elements : int)]
+  in
+  show ~scan:false;
+  [%expect {| ((leaves 789) (elements 12078659460)) |}];
+  show ~scan:true;
+  [%expect {| ((leaves 33) (elements 12078659460)) |}]
 ;;
 
 let with_trainer

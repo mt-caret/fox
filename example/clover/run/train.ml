@@ -124,10 +124,7 @@ let train
       in
       ~step:0, ~seed, ~initialization
     | Some path ->
-      let like = Step.initial ~recipe ~seed ~scan in
-      let ~step, ~seed, ~state =
-        Fox_checkpoint.load_exn (module Step.State) ~path ~like
-      in
+      let ~step, ~seed, ~state = Step.load_exn ~recipe ~scan ~path in
       ~step, ~seed, ~initialization:(Step.Host state)
   in
   if start > steps then invalid_arg "-steps precedes the saved update";
