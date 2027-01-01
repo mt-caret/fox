@@ -139,6 +139,52 @@ Saving gathered weights earlier does not reduce the space reserved by XLA.
 Inspect both the schedule and communication cost on the intended system
 before enabling replay.
 
+## Resume on a different mesh
+
+`Fox_checkpoint.Sharded` stores one canonical copy of each nonempty
+shard on a shared filesystem. Each worker only needs its own state.
+Use a fresh directory per training step and make sure the filesystem
+supports directory sync and atomic rename. The workers coordinate two
+barriers, one after preparation and one after all writes. They use global
+replica IDs, regardless of mesh ordering.
+
+```ocaml
+module Checkpoint = Fox_checkpoint.Sharded
+
+let save ~path ~layout ~step ~seed ~coordinator ~barrier ~first states =
+  let plan = Checkpoint.plan ~path ~layout ~step ~seed in
+  if coordinator then Checkpoint.prepare plan;
+  barrier ();
+  Iarray.iteri states ~f:(fun local state ->
+    Checkpoint.write plan (module State) ~replica:(first + local) state);
+  barrier ();
+  if coordinator then Checkpoint.publish plan
+;;
+
+let load ~path ~layout ~replica =
+  Checkpoint.load_exn (module State) ~path ~layout ~replica
+;;
+```
+
+Here `layout` describes the whole state tree, including AdamW's moments.
+Use one consistent layout while saving. Replicated copies must already
+agree. If a worker fails, abort the save on all workers and keep the
+previous snapshot. Readers only see a usable snapshot after publication.
+
+Pass the **new** layout to `load` to receive a host state for one replica,
+the step and the seed. The field names, global dimensions and types must
+match the original tree. The reader validates the source partition and
+seeks to the rows that intersect the requested shard. It can restore a
+large sharded parameter without allocating its full global tensor.
+
+The [checkpoint tests](../../test/training/test_sharded_checkpoint.ml)
+save from four virtual devices and restore two shards with new axis names,
+sizes and padding. The pending and published manifests are S-expressions.
+Each numeric data file is a single tensor in the existing checkpoint
+format. Treat the directory as trusted, immutable training state. It
+contains no checksums and loading one rank does not check other ranks'
+data files.
+
 ## Processes and replicas
 
 Following the [multi-controller JAX model](https://docs.jax.dev/en/latest/multi_process.html),

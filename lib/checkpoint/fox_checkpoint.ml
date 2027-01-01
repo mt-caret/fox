@@ -131,8 +131,7 @@ let save (type a) (module T : Treeable.S with type t = a) ~path ~step ~seed (sta
     Exn.raise_with_original_backtrace exn backtrace
 ;;
 
-let read (type a) (module T : Treeable.S with type t = a) ~path ~(like : a) =
-  let def = Value_tree.to_def (T.tree_of_t like) in
+let with_header ~path ~def ~f =
   In_channel.with_file path ~f:(fun input ->
     let next_char () =
       match In_channel.input_char input with
@@ -168,6 +167,12 @@ let read (type a) (module T : Treeable.S with type t = a) ~path ~(like : a) =
     expect
       (schema def)
       ~error:"Checkpoint field names, shapes or element types do not match the template";
+    f input buf ~step ~seed)
+;;
+
+let read (type a) (module T : Treeable.S with type t = a) ~path ~(like : a) =
+  let def = Value_tree.to_def (T.tree_of_t like) in
+  with_header ~path ~def ~f:(fun input buf ~step ~seed ->
     let values =
       List.map (Value_tree.Def.flatten def) ~f:(fun shape ->
         let tensor = Tensor.zeros_of_shape shape in
@@ -185,3 +190,179 @@ let load state ~path ~like =
 ;;
 
 let load_exn state ~path ~like = load state ~path ~like |> Or_error.ok_exn
+
+module Sharded = struct
+  module Manifest = Shard_manifest
+  module Layout = Sharding.Tree
+
+  type t =
+    { path : string
+    ; layout : Layout.t
+    ; manifest : Manifest.t
+    }
+
+  let plan ~path ~layout ~step ~seed =
+    check_step step;
+    { path; layout; manifest = Manifest.create layout ~step ~seed }
+  ;;
+
+  let pending t = Filename.concat t.path "pending.sexp"
+  let published path = Filename.concat path "manifest.sexp"
+  let directory path ~replica = Filename.concat path [%string "replica-%{replica#Int}"]
+  let data dir ~index = Filename.concat dir [%string "%{index#Int}.fox"]
+  let marker dir = Filename.concat dir "done"
+  let metadata t = Sexp.to_string_mach (Manifest.sexp_of_t t.manifest) ^ "\n"
+
+  let sync_directory path =
+    let fd = Core_unix.openfile path ~mode:[ O_RDONLY ] in
+    Exn.protect ~f:(fun () -> Core_unix.fsync fd) ~finally:(fun () -> Core_unix.close fd)
+  ;;
+
+  let prepare t =
+    Core_unix.mkdir t.path;
+    Out_channel.with_file (pending t) ~f:(fun out ->
+      Out_channel.output_string out (metadata t);
+      Out_channel.flush out;
+      Core_unix.fsync (Core_unix.descr_of_out_channel out));
+    sync_directory t.path;
+    sync_directory (Filename.dirname t.path)
+  ;;
+
+  let check_pending t =
+    if not (String.equal (In_channel.read_all (pending t)) (metadata t))
+    then raise_s [%message "Workers disagree on the sharded checkpoint plan"]
+  ;;
+
+  let write (type a) t (module T : Treeable.S with type t = a) ~replica (state : a) =
+    let tree = T.tree_of_t state in
+    Layout.check_local t.layout (Value_tree.to_def tree);
+    let manifest = t.manifest in
+    if replica < 0 || replica >= Iarray.length manifest.devices
+    then raise_s [%message "Invalid checkpoint replica" (replica : int)];
+    check_pending t;
+    let dir = directory t.path ~replica in
+    (match Core_unix.mkdir dir with
+     | () -> ()
+     | exception Core_unix.Unix_error (EEXIST, _, _) ->
+       raise_s [%message "Checkpoint replica has already started writing" (replica : int)]);
+    List.iteri
+      (List.zip_exn manifest.leaves (Value_tree.flatten tree))
+      ~f:(fun index (leaf, value) ->
+        match List.find leaf.pieces ~f:(fun piece -> piece.replica = replica) with
+        | None -> ()
+        | Some piece ->
+          let tensor = Value.to_tensor_exn value in
+          let valid =
+            Iarray.foldi piece.lengths ~init:tensor ~f:(fun dim tensor stop ->
+              if stop = (Tensor.dims tensor).:(dim)
+              then tensor
+              else Tensor.slice tensor ~dim ~start:0 ~stop)
+          in
+          save
+            (module Value)
+            ~path:(data dir ~index)
+            ~step:manifest.step
+            ~seed:manifest.seed
+            (Value.of_tensor valid));
+    sync_directory dir;
+    Core_unix.mkdir (marker dir);
+    sync_directory dir
+  ;;
+
+  let publish t =
+    check_pending t;
+    Iarray.iter t.manifest.devices ~f:(fun replica ->
+      match Core_unix.stat (marker (directory t.path ~replica)) with
+      | _ -> ()
+      | exception Core_unix.Unix_error (ENOENT, _, _) ->
+        raise_s [%message "Incomplete checkpoint replica" (replica : int)]);
+    Core_unix.rename ~src:(pending t) ~dst:(published t.path);
+    sync_directory t.path
+  ;;
+
+  let element_bytes (Type.Packed.T type_) =
+    match type_ with
+    | Float -> 8
+    | Float32 -> 4
+    | Bfloat16 -> 2
+    | Int64 -> 8
+    | Bool -> 1
+  ;;
+
+  let bytes ~width dims =
+    Iarray.fold dims ~init:width ~f:(fun bytes dim ->
+      if dim > 0 && bytes > Int.max_value / dim
+      then raise_s [%message "Checkpoint shard size overflows"];
+      bytes * dim)
+  ;;
+
+  let read_leaf
+    ~path
+    ~(manifest : Manifest.t)
+    ~index
+    ~replica
+    ~layout
+    (leaf : Manifest.leaf)
+    =
+    let ({ Shape.dims; type_ } as shape) = Sharding.local_shape layout in
+    let slice = Sharding.slice layout ~replica in
+    let width = element_bytes type_ in
+    ignore (bytes ~width dims : int);
+    let tensor = Tensor.zeros_of_shape shape in
+    let flat = Tensor.reshape tensor ~dims:[: Tensor.length tensor :] in
+    List.iter leaf.pieces ~f:(fun piece ->
+      match Manifest.runs piece ~slice ~dims with
+      | None -> ()
+      | Some runs ->
+        let path = data (directory path ~replica:piece.replica) ~index in
+        let def = Value_tree.Def.leaf_of_shape { shape with dims = piece.lengths } in
+        with_header ~path ~def ~f:(fun input buf ~step ~seed ->
+          if step <> manifest.step || seed <> manifest.seed
+          then
+            raise_s
+              [%message
+                "Checkpoint shard belongs to a different step or seed" (path : string)];
+          let start = In_channel.pos input in
+          let expected = bytes ~width piece.lengths in
+          if Int64.(In_channel.length input - start <> of_int expected)
+          then
+            raise_s
+              [%message
+                "Unexpected checkpoint shard size" (path : string) (expected : int)];
+          runs ~f:(fun ~source ~destination ~length ->
+            let offset = Int64.(start + of_int Int.(source * width)) in
+            if Int64.(In_channel.pos input <> offset) then In_channel.seek input offset;
+            transfer (Read input) buf (Tensor.sub_left flat ~pos:destination ~len:length))));
+    Value.of_tensor tensor
+  ;;
+
+  let read (type a) (module T : Treeable.S with type t = a) ~path ~layout ~replica =
+    let mesh = Manifest.mesh layout in
+    if replica < 0 || replica >= Mesh.replicas mesh
+    then raise_s [%message "Invalid checkpoint replica" (replica : int)];
+    let manifest =
+      In_channel.read_all (published path) |> Sexp.of_string |> Manifest.t_of_sexp
+    in
+    check_step manifest.step;
+    Manifest.validate manifest ~layout;
+    let values =
+      List.zip_exn (Layout.leaves layout) manifest.leaves
+      |> List.mapi ~f:(fun index ((~path:_, ~layout), leaf) ->
+        read_leaf ~path ~manifest ~index ~replica ~layout leaf)
+    in
+    let state =
+      T.t_of_tree (Value_tree.unflatten values ~def:(Layout.local_def layout))
+    in
+    ~step:manifest.step, ~seed:manifest.seed, ~state
+  ;;
+
+  let load state ~path ~layout ~replica =
+    Or_error.try_with (fun () -> read state ~path ~layout ~replica)
+    |> Or_error.tag_s
+         ~tag:[%message "Fox_checkpoint.Sharded.load" (path : string) (replica : int)]
+  ;;
+
+  let load_exn state ~path ~layout ~replica =
+    load state ~path ~layout ~replica |> Or_error.ok_exn
+  ;;
+end
