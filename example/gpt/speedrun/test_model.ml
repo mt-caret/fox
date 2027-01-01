@@ -26,6 +26,7 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
     in
     let { Model.matrices = { attention; up; down }
         ; auxiliary = { embedding; head; gains }
+        ; memory = _
         }
       =
       gradient
@@ -69,4 +70,25 @@ let%expect_test "the zero classifier starts uniform, then gradients reach all si
     ((loss 3.70143) (attention 0.8524) (up 1.1649) (down 1.0207)
      (embedding 1.5527) (head 1.2933) (gains 0.3433))
     |}]
+;;
+
+let%expect_test "zero-initialized memory leaves the decoder unchanged" =
+  let open Model in
+  let seed = 42 in
+  let config = Config.tiny in
+  let ngram = Ngram.Config.create ~rows_per_channel:16 ~channels:8 ~peak:0.2 ~seed in
+  let inputs = Value.of_tensor (Tensor.of_list2_exn Int64 [ [ 1L; 7L; 2L; 3L ] ]) in
+  let ~ids, ~targets:_ = eval ~f:(fun () -> (Gpt.Gpt_inputs.tokens [@fox]) inputs) in
+  let run ~(config : Config.t) =
+    let params = create ~config ~seed in
+    let hashes = (Ngram.Batch.create ~config:config.ngram inputs).hashes in
+    Fox.jit ~result:`Host (features ~config) ?hashes params ids
+  in
+  let baseline = run ~config in
+  let enabled = run ~config:{ config with ngram = Some ngram } in
+  let difference =
+    eval ~f:(fun () -> Value.sub baseline enabled |> fun x -> Value.mul x x |> Value.sum)
+  in
+  print_s [%message (difference : Value.t)];
+  [%expect {| (difference (Tensor 0 Float32)) |}]
 ;;

@@ -1,6 +1,6 @@
 (library
  (name speed_model)
- (modules model step test_model)
+ (modules model ngram step test_model)
  (libraries core fox fox_core fox_nn fox_optim fox_random fox_loss ox gpt)
  (inline_tests)
  (preprocess

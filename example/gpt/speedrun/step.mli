@@ -24,7 +24,7 @@ end
 val%fox evaluate
   :  config:(Model.Config.t[@static])
   -> Model.t
-  -> (Value.t[@shape [ batch; window ]])
+  -> Ngram.Batch.t
   -> (Value.t[@shape []])
 
 (** Add one of [count] equally sized microbatches. Each window has one more token than the
@@ -33,10 +33,14 @@ val%fox accumulate
   :  config:(Model.Config.t[@static])
   -> count:(int[@static])
   -> carry:State.t
-  -> input:(Value.t[@shape [ batch; window ]])
+  -> input:Ngram.Batch.t
   -> carry:State.t * output:unit
 
 (** Average gradients across replicas. Update the projection banks with Muon and the
-    embeddings, classifier and gains with AdamW. Clear the accumulators and return the
-    global mean loss. *)
-val%fox finish : State.t -> Schedule.t -> state:State.t * loss:(Value.t[@shape []])
+    embeddings, classifier and gains with AdamW. Update any signed n-gram rows using their
+    running RMS. Clear accumulators and return the global mean loss. *)
+val%fox finish
+  :  config:(Model.Config.t[@static])
+  -> State.t
+  -> Schedule.t
+  -> state:State.t * loss:(Value.t[@shape []])
