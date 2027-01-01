@@ -321,6 +321,65 @@ module Op = struct
   let erf = Raw.unary 12
   let zeros_like = Raw.unary 13
   let ones_like = Raw.unary 14
+
+  (* MLIR dictionary strings escape bytes with two hexadecimal digits. In particular,
+     OCaml's decimal escapes would corrupt multi-line TTIR. *)
+  let quote_mlir text =
+    let out = Stdlib.Buffer.create (String.length text) in
+    Stdlib.Buffer.add_char out '"';
+    String.iter text ~f:(function
+      | ' ' .. '~' as c when not (Char.equal c '"' || Char.equal c '\\') ->
+        Stdlib.Buffer.add_char out c
+      | c -> Stdlib.Buffer.add_string out (Printf.sprintf "\\%02X" (Char.to_int c)));
+    Stdlib.Buffer.add_char out '"';
+    Stdlib.Buffer.contents out
+  ;;
+
+  let unsafe_triton_call
+    ~name
+    ~ir
+    ~grid:(~x, ~y, ~z)
+    ~num_warps
+    ~num_stages
+    ~results
+    (operands @ local)
+    =
+    if String.is_empty name
+       || (not
+             (String.for_all name ~f:(function
+               | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true
+               | _ -> false)))
+       || Char.is_digit name.[0]
+    then invalid_arg "Openxla.Op.unsafe_triton_call: invalid kernel identifier";
+    if String.is_empty ir || String.contains ir '\000'
+    then invalid_arg "Openxla.Op.unsafe_triton_call: invalid kernel source";
+    if x < 1 || x > 0x7fff_ffff || y < 1 || y > 65535 || z < 1 || z > 65535
+    then invalid_arg "Openxla.Op.unsafe_triton_call: invalid CUDA grid";
+    (match num_warps with
+     | 1 | 2 | 4 | 8 | 16 | 32 -> ()
+     | _ -> invalid_arg "Openxla.Op.unsafe_triton_call: invalid warp count");
+    if num_stages < 1 || num_stages > 0x7fff_ffff
+    then invalid_arg "Openxla.Op.unsafe_triton_call: invalid pipeline stage count";
+    let config =
+      Printf.sprintf
+        "{debug = false, global_scratch_memory_size = 0 : i32, grid_x = %d : i32, grid_y \
+         = %d : i32, grid_z = %d : i32, ir = %s, is_tma_allowed = false, name = %s, \
+         num_stages = %d : i32, num_warps = %d : i32}"
+        x
+        y
+        z
+        (quote_mlir ir)
+        (quote_mlir name)
+        num_stages
+        num_warps
+    in
+    let outputs =
+      Iarray.map results ~f:(fun shape ->
+        Element_type.to_int (Shape.element_type shape), Shape.dims_iarray shape)
+    in
+    Raw.triton_call config operands outputs
+  ;;
+
   let optimization_barrier = Raw.unary 15
   let optimization_barrier_many = Raw.optimization_barrier_many
 

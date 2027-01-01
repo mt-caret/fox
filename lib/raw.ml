@@ -488,6 +488,33 @@ let unary operation operand =
      : op value)]
 ;;
 
+let triton_call config (operands @ local) (result_shapes @ local) =
+  [%c.alloc
+    ({|
+    CAMLlocal2(outputs, storage);
+    mlsize_t n = Wosize_val(%{operands:op iarray local_value});
+    mlsize_t k = Wosize_val(%{result_shapes:shape iarray local_value});
+    if (n == 0 || k == 0 || n > INT_MAX || k > INT_MAX)
+      caml_invalid_argument("Openxla: invalid Triton kernel arity");
+    /* Own temporary storage in the OCaml heap in case validation raises.
+       Take its address after the last allocation. */
+    outputs = allocate_ops(k);
+    storage = caml_alloc_string(k * sizeof(ox_shape));
+    ox_shape *shapes = (ox_shape *)Bytes_val(storage);
+    for (mlsize_t i = 0; i < k; ++i) {
+      value shape = Field(%{result_shapes}, i);
+      shapes[i].dtype = Int_val(Field(shape, 0));
+      shapes[i].rank = dimensions(Field(shape, 1), shapes[i].dims);
+    }
+    void **args = tuple_storage(%{operands}, Atom(0), k);
+    void **out = args + n;
+    int status = api->triton_call(String_val(%{config:string value}), args, (int)n, shapes, (int)k, out);
+    finish_tuple(status, args, out, outputs);
+    CAMLreturn(outputs);
+  |}
+     : op iarray value)]
+;;
+
 let optimization_barrier_many (operands @ local) =
   [%c.alloc
     ({|

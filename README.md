@@ -13,6 +13,11 @@ bfloat16 matrices or vectors and keeps the result in float32.
 It supports predicates, signed and unsigned 8- and 16-bit integers, signed
 32- and 64-bit integers, float16, bfloat16, float32, and float64.
 
+The experimental [`Op.unsafe_triton_call`](lib/openxla.mli) stages trusted
+Triton IR for XLA to compile on CUDA. See the [two-output example](test/bindings.ml)
+for the pointer order and launch configuration. The caller is responsible
+for all device memory accesses.
+
 ## Build
 
 This early release targets Linux x86-64, static shapes, and one device per
