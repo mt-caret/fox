@@ -108,12 +108,7 @@ let build_expr
   let f = Staged.unstage f in
   let result =
     Staging.handle staging ~f:(fun () ->
-      List.map parameters ~f:(fun parameter ->
-        Value.create
-          ~value:parameter
-          ~type_id:Expr.Var.type_id
-          ~shape:(Expr.Var.shape parameter))
-      |> f)
+      List.map parameters ~f:(Staging.value_of_var staging) |> f)
   in
   let return_vals =
     Nonempty_list.of_list_exn result

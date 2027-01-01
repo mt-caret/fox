@@ -7,9 +7,10 @@ type t
 
 val create : unit -> t
 val fresh_var : t -> shape:Shape.t -> Expr.Var.t
+val value_of_var : t -> Expr.Var.t -> Value.t
 
-(** Resolves a value to an atom, hoisting it into a fresh (or shared) const-var if it is a
-    constant rather than one of this tracer's variables. *)
+(** Resolve local bindings by identity. Hoist other values as captures, including values
+    from an enclosing transformation when interpreting the expression. *)
 val intern_value : t -> Value.t -> Value.t Expr.Atom.t
 
 val handle : t -> f:(unit -> 'a) -> 'a

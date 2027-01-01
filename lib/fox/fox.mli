@@ -92,7 +92,13 @@ module Fn : sig
 end
 
 (** Compile with the labels and currying of the declaration. By default each input tree,
-    shape and element type is traced once. Contracts are checked during tracing. Pass
+    shape and element type is traced once. Contracts are checked during tracing.
+
+    Traced values belong to the trace that created them. Passing them to another [jit] or
+    capturing them in it raises [Invalid_argument]. Inside [jit], call a helper with
+    [(helper [@fox])] to trace it as part of the surrounding function.
+
+    The trace retains captured constants across calls with compatible inputs. Pass
     [~retrace:true] to read changing captures on every call. As in [Fox_jit.jit], results
     stay on the device unless [~result:`Host] is requested. [donate] receives the packed
     input and consumes the selected device values, including aliases. *)

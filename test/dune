@@ -10,7 +10,15 @@
    test_integer_tensors
    test_runtime_indices))
  (inline_tests)
- (libraries core fox fox_core fox_jit openxla ox.kernel unboxed.float32)
+ (libraries
+  core
+  expect_test_helpers_core
+  fox
+  fox_core
+  fox_jit
+  openxla
+  ox.kernel
+  unboxed.float32)
  (preprocess
   (pps ppx_jane ppx_fox)))
 

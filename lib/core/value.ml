@@ -22,6 +22,16 @@ let of_typed_tensor (type a) (tensor : a Tensor.Typed.t) =
 let of_tensor (Tensor.T tensor) = of_typed_tensor tensor
 let indices values = of_tensor (Tensor.indices values)
 
+let host_tensor_exn t =
+  let (T type_) = type_ t in
+  match coerce t ~type_id:(Type.type_equal_id type_ |> Tensor.Typed.type_equal_id) with
+  | Some tensor -> Tensor.T tensor
+  | None ->
+    invalid_arg
+      "Fox: expected a concrete tensor. A traced value cannot be used outside its trace. \
+       Call compiled functions outside other transformations, as in jit (grad f)."
+;;
+
 module Private = struct
   module Backend = struct
     type 'a t =
@@ -55,6 +65,7 @@ module Private = struct
 
   let storage t = coerce t ~type_id:device
   let is_device t = Option.is_some (storage t)
+  let check_concrete t = if not (is_device t) then ignore (host_tensor_exn t : Tensor.t)
 
   let buffer (type a) (backend : a Backend.t) t : a option =
     match storage t with
@@ -77,10 +88,7 @@ let create ~value ~type_id ~shape =
 let to_tensor_exn t =
   match Private.storage t with
   | Some storage -> Private.download storage
-  | None ->
-    let (T type_) = type_ t in
-    Tensor.T
-      (coerce_exn t ~type_id:(Type.type_equal_id type_ |> Tensor.Typed.type_equal_id))
+  | None -> host_tensor_exn t
 ;;
 
 let to_typed_tensor_exn expected t =
