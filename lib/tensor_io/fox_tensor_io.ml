@@ -8,7 +8,7 @@ type channel =
   | Read of In_channel.t
   | Write of Out_channel.t
 
-let with_atomic_output ~path ~f =
+let replace ~in_dir ~path ~f =
   let existing_perm =
     match Core_unix.stat path with
     | { st_perm; _ } -> Some (st_perm land 0o777)
@@ -16,8 +16,8 @@ let with_atomic_output ~path ~f =
   in
   let tmp, out =
     Filename_unix.open_temp_file
-      ~in_dir:(Filename.dirname path)
-      ~perm:(Option.value existing_perm ~default:0o666)
+      ~in_dir
+      ~perm:(if Option.is_some existing_perm then 0o600 else 0o666)
       "fox"
       ".tmp"
   in
@@ -37,6 +37,18 @@ let with_atomic_output ~path ~f =
     (try Core_unix.unlink tmp with
      | _ -> ());
     Exn.raise_with_original_backtrace exn backtrace
+;;
+
+let with_atomic_output ~path ~f =
+  let in_dir = Filename.dirname path in
+  let directory = Core_unix.openfile in_dir ~mode:[ O_RDONLY ] in
+  Exn.protect
+    ~finally:(fun () -> Core_unix.close directory)
+    ~f:(fun () ->
+      replace ~in_dir ~path ~f;
+      (* Rename only makes the new name visible. Sync the containing directory to persist
+         the replacement. There is no temporary file to clean up here. *)
+      Core_unix.fsync directory)
 ;;
 
 let read_exact input buf ~len =

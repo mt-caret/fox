@@ -7,7 +7,8 @@ open! Fox_core
 
 (** Download device leaves on demand without consuming them. Sync the file before
     atomically replacing [path]. Replacements keep the previous file's access permissions.
-    New files use [0o666] subject to the process umask. *)
+    New files use [0o666] subject to the process umask. Sync the parent directory after
+    rename. If this last sync fails, the new checkpoint is already visible. *)
 val save
   :  (module Treeable.S with type t = 'a)
   -> path:string

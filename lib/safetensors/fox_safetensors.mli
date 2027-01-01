@@ -35,7 +35,8 @@ val load_exn : ?max_bytes:int -> string -> t
     tensor storage during the call. The writer buffers the header and streams the payload
     in bounded chunks, preserving all bits including BF16 NaNs. It syncs the temporary
     file before atomically replacing [path]. Replacements keep existing permissions. New
-    files use [0o666] subject to the process umask. *)
+    files use [0o666] subject to the process umask. The parent directory is synced after
+    rename. If this last sync fails, the new weights are already visible. *)
 val save : path:string -> t -> unit Or_error.t
 
 val save_exn : path:string -> t -> unit
