@@ -30,7 +30,8 @@ end
 
 (** On a nonempty axis, the gather and scatter primitives clamp negative indices to zero
     and indices at or above the axis size to its last position. Public indexing operations
-    check bounds before applying these primitives. *)
+    check bounds before applying these primitives. [Update_slice] clamps the starting
+    offset to the nearest position where the whole update fits. *)
 type 'value t =
   | Unary of Unary.t * 'value
   | Binary of Binary.t * 'value * 'value
@@ -128,6 +129,12 @@ type 'value t =
       ; dim : int
       ; start : int
       ; stop : int
+      }
+  | Update_slice of
+      { base : 'value
+      ; dim : int
+      ; start : 'value
+      ; update : 'value
       }
   | Concat of
       { values : 'value Nonempty_list.t

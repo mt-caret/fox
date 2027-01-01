@@ -68,6 +68,9 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     then offer var parameter);
   List.iter expr.equations ~f:(fun { var; op } ->
     match op with
+    | Update_slice { base = Var input; dim = _; start = _; update = _ } ->
+      Option.iter (Hashtbl.find donors input) ~f:(offer var)
+    | Update_slice { base = Value _; dim = _; start = _; update = _ } -> ()
     | Unary _ | Binary _ | Select _ ->
       List.find_map (Op.to_list op) ~f:(function
         | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
@@ -617,6 +620,16 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
         | Concat { values; dim } ->
           let operands = Iarray.Local.of_list_map (Nonempty_list.to_list values) ~f:fst in
           Openxla.Op.concatenate_iarray operands ~axis:dim
+        | Update_slice { base = base, shape; dim; start = start, _; update = update, _ }
+          ->
+          let dims = Shape.dims shape in
+          let dim = Op.normalize_dim dims dim |> ok_exn in
+          let zero = Openxla.Op.scalar_s64 builder #0L in
+          let starts =
+            Iarray.Local.init (Iarray.length dims) ~f:(fun i ->
+              if i = dim then start else zero)
+          in
+          Openxla.Op.dynamic_update_slice base ~update ~starts [@nontail]
         | Gather { value = value, _; dim; indices } ->
           let vector, _ = index_vector indices in
           let slices = Openxla.Op.index_select value ~axis:dim ~indices:vector in

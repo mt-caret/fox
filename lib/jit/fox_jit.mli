@@ -86,7 +86,8 @@ val release : Value.t -> unit
     checks the actual device indices and reads a single scalar. [~check_indices:false]
     skips index validation. Gather, scatter-add, [take_along_axis] and
     [scatter_add_along_axis] still clamp to the nearest endpoint of the indexed axis.
-    Shape and type checks always run.
+    [update_slice] clamps the start so the whole update fits. Shape and type checks always
+    run.
 
     Donation choices and device index checks can select a different executable for the
     same trace. Both host and device inputs are accepted. Device inputs and captured

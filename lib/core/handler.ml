@@ -1,4 +1,5 @@
 open! Core
+open! Ox_kernel
 module Partial_value = Partial_eval.Partial_value
 
 let partially_apply_expr_flat = Partial_eval.partially_apply_expr_flat
@@ -496,6 +497,35 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
               { value = Var var; dim; indices = Value indices; size = _ } ->
             Value.take_along_axis cotangent ~dim ~indices:(materialize indices)
             |> accum_gradient ~ct_env var
+          | Update_slice { base; dim; start = Value start; update } ->
+            let start = materialize start in
+            let dims = Expr.Atom.dims update in
+            let ct_env =
+              match base with
+              | Value _ -> ct_env
+              | Var var ->
+                let update = Value.broadcast (Value.scalar_like cotangent 0.) ~dims in
+                Value.update_slice cotangent ~dim ~start ~update
+                |> accum_gradient ~ct_env var
+            in
+            (match update with
+             | Value _ -> ct_env
+             | Var var ->
+               (* Clamp the start before adding offsets. Clamping individual indices would
+                  duplicate an endpoint when bounds checks are disabled. *)
+               let width = dims.:(dim) in
+               let last = (Value.dims cotangent).:(dim) - width in
+               let start =
+                 Value.maximum
+                   (Value.of_i64 #0L)
+                   (Value.minimum start (Value.of_i64 (I64.of_int last)))
+               in
+               let indices =
+                 Value.add
+                   (Value.broadcast start ~dims:[: width :])
+                   (Value.indices (Iarray.init width ~f:Fn.id))
+               in
+               Value.gather cotangent ~dim ~indices |> accum_gradient ~ct_env var)
           | Gather { value = Var var; dim; indices = Value indices } ->
             Value.scatter_add
               cotangent
@@ -534,6 +564,7 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
           | Broadcast _
           | Reshape _
           | Slice _
+          | Update_slice _
           | Gather _
           | Scatter_add _ ->
             raise_s

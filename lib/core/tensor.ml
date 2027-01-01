@@ -1150,6 +1150,15 @@ let eval_unchecked (op : t Op.t) =
         offset + (Typed.dims t).:(dim))
     in
     T result
+  | Update_slice { base = T base; dim; start; update } ->
+    let shape = Op.map op ~f:shape |> Op.infer_shape_exn in
+    let size = shape.dims.:(dim) - (dims update).:(dim) + 1 in
+    let offset = (clamped_indices start ~size).:(0) in
+    let type_ = Typed.type_ base in
+    let result = Typed.map type_ base ~f:Fn.id in
+    Typed.iteri (to_typed_exn type_ update) ~f:(fun index x ->
+      Typed.set result (Iarray.update index dim ~f:(( + ) offset)) x);
+    T result
   | Gather { value = T t; dim; indices } ->
     let out = Op.map op ~f:shape |> Op.infer_shape_exn in
     let index = clamped_indices indices ~size:(Typed.dims t).:(dim) in

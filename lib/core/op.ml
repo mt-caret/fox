@@ -130,6 +130,12 @@ type 'value t =
       ; start : int
       ; stop : int
       }
+  | Update_slice of
+      { base : 'value
+      ; dim : int
+      ; start : 'value
+      ; update : 'value
+      }
   | Concat of
       { values : 'value Nonempty_list.t
       ; dim : int
@@ -193,6 +199,8 @@ let map t ~f =
   | Reshape { value; dims } -> Reshape { value = f value; dims }
   | Slice { value; dim; start; stop } -> Slice { value = f value; dim; start; stop }
   | Concat { values; dim } -> Concat { values = Nonempty_list.map values ~f; dim }
+  | Update_slice { base; dim; start; update } ->
+    Update_slice { base = f base; dim; start = f start; update = f update }
   | Gather { value; dim; indices } -> Gather { value = f value; dim; indices = f indices }
   | Scatter_add { value; dim; indices; size } ->
     Scatter_add { value = f value; dim; indices = f indices; size }
@@ -235,6 +243,7 @@ let to_list = function
   | Broadcast { value; dims = _ } -> [ value ]
   | Reshape { value; dims = _ } -> [ value ]
   | Slice { value; dim = _; start = _; stop = _ } -> [ value ]
+  | Update_slice { base; dim = _; start; update } -> [ base; start; update ]
   | Gather { value; dim = _; indices } | Scatter_add { value; dim = _; indices; size = _ }
     -> [ value; indices ]
   | Concat { values; dim = _ } -> Nonempty_list.to_list values
@@ -313,6 +322,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
   | Broadcast { value; dims } -> M.broadcast value ~dims
   | Reshape { value; dims } -> M.reshape value ~dims
   | Slice { value; dim; start; stop } -> M.slice value ~dim ~start ~stop
+  | Update_slice { base; dim; start; update } -> M.update_slice base ~dim ~start ~update
   | Concat { values; dim } -> M.concat values ~dim
   | Gather { value; dim; indices } -> M.gather value ~dim ~indices
   | Scatter_add { value; dim; indices; size } -> M.scatter_add value ~dim ~indices ~size
@@ -412,6 +422,8 @@ let to_string t ~f =
   | Concat { values; dim } ->
     let values = Nonempty_list.to_list values |> List.map ~f |> String.concat ~sep:" " in
     [%string "concat %{values} dim=%{dim#Int}"]
+  | Update_slice { base; dim; start; update } ->
+    [%string "update_slice %{f base} dim=%{dim#Int} start=%{f start} update=%{f update}"]
   | Gather { value; dim; indices } ->
     [%string "gather %{f value} dim=%{dim#Int} indices=%{f indices}"]
   | Scatter_add { value; dim; indices; size } ->
@@ -430,8 +442,25 @@ let normalize_dim dims dim =
     Or_error.error_s [%message "dimension out of bounds" (dim : int) (dims : int iarray)]
 ;;
 
+(* The entire update must fit. All starting positions from zero through the last fitting
+   offset are valid, so the exclusive upper bound is one greater. *)
+let update_bound ~base ~dim ~update =
+  let%bind.Or_error dim = normalize_dim base dim in
+  if Iarray.length update <> Iarray.length base
+     || update.:(dim) <= 0
+     || update.:(dim) > base.:(dim)
+     || not (Iarray.for_alli update ~f:(fun i n -> i = dim || n = base.:(i)))
+  then
+    Or_error.error_s
+      [%message
+        "Invalid update slice" (base : int iarray) (dim : int) (update : int iarray)]
+  else Ok (base.:(dim) - update.:(dim) + 1)
+;;
+
 let index_bound t ~dims =
   match t with
+  | Update_slice { base; dim; start; update } ->
+    Some (start, update_bound ~base:(dims base) ~dim ~update:(dims update) |> ok_exn)
   | Take_along_axis { value; dim; indices } | Gather { value; dim; indices } ->
     let shape = dims value in
     let dim = normalize_dim shape dim |> ok_exn in
@@ -881,6 +910,16 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
         else Ok (size + other.:(dim)))
     in
     { Shape.dims = Iarray.set dims dim size; type_ }
+  | Update_slice { base; dim; start; update } ->
+    let%bind.Or_error _ = update_bound ~base:base.dims ~dim ~update:update.dims in
+    if Shape.equal start { dims = [::]; type_ = T Int64 }
+       && Type.Packed.equal base.type_ update.type_
+    then Ok base
+    else
+      Or_error.error_s
+        [%message
+          "infer_shape: Update_slice: expected scalar Int64 start and matching types"
+            ~op:(t : Shape.t t)]
   | Gather { value = { dims; type_ }; dim; indices } ->
     let%bind.Or_error dim = normalize_dim dims dim in
     let%map.Or_error () = check_indices ~indices ~size:dims.:(dim) in
@@ -1026,6 +1065,10 @@ module Make_operators (M : sig
 
   let slice value ~dim ~start ~stop =
     eval (Slice { value; dim = axis value dim; start; stop })
+  ;;
+
+  let update_slice base ~dim ~start ~update =
+    eval (Update_slice { base; dim = axis base dim; start; update })
   ;;
 
   let concat values ~dim =

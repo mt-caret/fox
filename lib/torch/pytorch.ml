@@ -242,6 +242,17 @@ module Eval = struct
     | Slice { value; dim; start; stop } ->
       Tt.narrow value ~dim ~start ~length:(stop - start)
     | Concat { values; dim } -> Tt.cat (Nonempty_list.to_list values) ~dim
+    | Update_slice { base; dim; start; update } ->
+      let out = Op.map op ~f:shape |> Op.infer_shape_exn in
+      let width = (dims update).:(dim) in
+      let start = clamped_indices start ~size:(out.dims.:(dim) - width + 1) in
+      let offsets =
+        Tt.arange ~end_:(Torch.Scalar.int width) ~options:(Kind.T Int64, Tt.device base)
+      in
+      (* A Boolean input is Uint8, while comparisons produce torch.bool. index_copy
+         requires identical physical dtypes, even for these two Boolean representations. *)
+      let source = Tt.to_type update ~type_:(Tt.kind base) in
+      Tt.index_copy base ~dim ~index:(Tt.add start offsets) ~source
     | Gather { value; dim; indices } ->
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
       let index = clamped_indices indices ~size:(dims value).:(dim) in
