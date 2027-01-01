@@ -1248,33 +1248,33 @@ let%expect_test "broadcast" =
   [%expect {| ((t (((1 2) (3 4)) ((1 2) (3 4)))) (dims (2 2 2))) |}]
 ;;
 
-(* Box-Muller transform *)
+(* Polar Box-Muller produces two independent draws. Keep the second in an unboxed slot and
+   fill Float and Float32 arrays linearly, without building a tensor index for every
+   parameter. *)
 let normal ?(type_ : Type.Precision.t = Float) ?(mean = 0.) ?(std = 1.) ~dims ~rng () =
-  let rec rejection_sample_unit_normal rng =
-    let x1 = Splittable_random.float rng ~lo:(-1.) ~hi:1. in
-    let x2 = Splittable_random.float rng ~lo:(-1.) ~hi:1. in
-    let r2 = (x1 *. x1) +. (x2 *. x2) in
-    match Float.O.(r2 >= 1. || r2 = 0.) with
-    | true -> rejection_sample_unit_normal rng
+  let spare = F64.Ref.create_zero () in
+  let has_spare = ref false in
+  let rec sample () =
+    match !has_spare with
+    | true ->
+      has_spare := false;
+      F64.Ref.get spare
     | false ->
-      let f = Float.sqrt (-2. *. Float.log r2 /. r2) *. std in
-      (f *. x1) +. mean, (f *. x2) +. mean
-  in
-  let next = ref None in
-  let sample () =
-    match !next with
-    | Some value ->
-      next := None;
-      value
-    | None ->
-      let value1, value2 = rejection_sample_unit_normal rng in
-      next := Some value2;
-      value1
+      let x1 = Splittable_random.float rng ~lo:(-1.) ~hi:1. in
+      let x2 = Splittable_random.float rng ~lo:(-1.) ~hi:1. in
+      let r2 = (x1 *. x1) +. (x2 *. x2) in
+      if Float.(r2 >= 1. || r2 = 0.)
+      then sample ()
+      else (
+        let f = Float.sqrt (-2. *. Float.log r2 /. r2) *. std in
+        F64.Ref.set spare (F64.unbox ((f *. x2) +. mean));
+        has_spare := true;
+        F64.unbox ((f *. x1) +. mean))
   in
   match type_ with
-  | Float -> init Float ~dims ~f:(fun _ -> sample ())
-  | Float32 -> init Float32 ~dims ~f:(fun _ -> Float32.of_float (sample ()))
-  | Bfloat16 -> init Bfloat16 ~dims ~f:(fun _ -> Bfloat16.of_float (sample ()))
+  | Float -> T (Typed.F64.init_flat ~dims ~f:(fun _ -> sample ()))
+  | Float32 -> T (Typed.F32.init_flat ~dims ~f:(fun _ -> F32.of_f64 (sample ())))
+  | Bfloat16 -> init Bfloat16 ~dims ~f:(fun _ -> Bfloat16.of_float (F64.box (sample ())))
 ;;
 
 let%expect_test "normal" =
@@ -1290,6 +1290,25 @@ let%expect_test "normal" =
   let std = std t |> item_exn Float in
   print_s [%message "" (mean : float) (std : float)];
   [%expect {| ((mean 0.0026463860836857694) (std 0.98795664491502377)) |}]
+;;
+
+let%expect_test "normal keeps the draw order and consumes whole pairs for odd sizes" =
+  let show type_ =
+    let rng = Splittable_random.of_int 42 in
+    let values = normal ~type_ ~dims:[: 1; 3 :] ~mean:1. ~std:0.02 ~rng () in
+    let after = Splittable_random.int rng ~lo:0 ~hi:65_535 in
+    print_s [%message (values : t) (after : int)]
+  in
+  show Float;
+  [%expect
+    {|
+    ((values ((0.99974318072790769 1.0038442523559437 1.0182836662444827)))
+     (after 617))
+    |}];
+  show Float32;
+  [%expect {| ((values ((0.999743164 1.00384426 1.01828372))) (after 617)) |}];
+  show Bfloat16;
+  [%expect {| ((values ((1 1 1.015625))) (after 617)) |}]
 ;;
 
 module With_shape = struct

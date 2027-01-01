@@ -171,7 +171,7 @@ let train
   then (
     let int = Int64.of_int in
     let flag b = int (Bool.to_int b) in
-    check_worker_settings
+    Training_launch.check_worker_settings
       ~client
       [: "version", 2L
        ; ( "preset"

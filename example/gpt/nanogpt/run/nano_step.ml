@@ -290,60 +290,6 @@ let map_replicas ~client states ~f =
   Iarray.mapi states ~f:(fun device state -> f state ~device ~replica:(first + device))
 ;;
 
-let check_replica_settings ~client settings =
-  let%fox collect ~(replicas : (int[@static])) (row : (Value.t[@shape [ fields ]]))
-    : (Value.t[@shape [ replicas; fields ]])
-    =
-    Fox.Parallel.all_gather row
-  in
-  let replicas = Openxla.Client.device_count client in
-  let inputs =
-    Iarray.map settings ~f:(fun values ->
-      Tensor.of_list Int64 (Iarray.to_list values |> List.map ~f:snd) |> Value.of_tensor)
-  in
-  let gathered = Fox.pmap ~client ~result:`Host (collect ~replicas) inputs in
-  let rows = Value.to_typed_tensor_exn Int64 gathered.:(0) in
-  for replica = 1 to replicas - 1 do
-    Iarray.iteri settings.:(0) ~f:(fun i (field, _) ->
-      let read r = Tensor.Typed.get rows [: r; i :] in
-      if not (Int64.equal (read 0) (read replica))
-      then
-        raise_s
-          [%message
-            "nanoGPT workers disagree with replica zero" (replica : int) (field : string)])
-  done
-;;
-
-let check_worker_settings ~client settings =
-  let local = Openxla.Client.local_device_count client in
-  if local < Openxla.Client.device_count client
-  then check_replica_settings ~client (Iarray.init local ~f:(fun _ -> settings))
-;;
-
-let%expect_test "replicas must agree on the exact seed and checkpoint step" =
-  let open Expect_test_helpers_core in
-  let client = Openxla.Client.cpus ~count:2 in
-  let settings ~seed ~step = [: "seed", seed; "start", step :] in
-  let first = settings ~seed:Int64.max_value ~step:12L in
-  let check second = check_replica_settings ~client [: first; second :] in
-  check first;
-  [%expect {| |}];
-  require_does_raise (fun () -> check (settings ~seed:Int64.(max_value - 1L) ~step:12L));
-  [%expect
-    {|
-    ("nanoGPT workers disagree with replica zero"
-     (replica 1)
-     (field   seed))
-    |}];
-  require_does_raise (fun () -> check (settings ~seed:Int64.max_value ~step:11L));
-  [%expect
-    {|
-    ("nanoGPT workers disagree with replica zero"
-     (replica 1)
-     (field   start))
-    |}]
-;;
-
 let one_loss losses =
   (* Every output is the same global mean. Keep just one device owner per process. *)
   Iarray.iteri losses ~f:(fun i loss -> if i > 0 then Fox_jit.release loss);

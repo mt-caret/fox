@@ -1,0 +1,14 @@
+(executable
+ (name parity)
+ (modules parity)
+ (libraries clover_model core fox fox_core fox_loss ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(library
+ (name clover_model_test)
+ (modules test_model)
+ (inline_tests)
+ (libraries clover_model core fox fox_core fox_loss fox_random ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

@@ -1,0 +1,40 @@
+(library
+ (name clover_training)
+ (modules climbmix recipe step test_step)
+ (inline_tests)
+ (libraries
+  clover_model
+  core
+  core_unix
+  core_unix.bigstring_unix
+  core_unix.filename_unix
+  core_unix.sys_unix
+  expect_test_helpers_core
+  fox
+  fox_checkpoint
+  fox_core
+  fox_jit
+  fox_loss
+  fox_optim
+  fox_random
+  gpt
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(executable
+ (name train)
+ (modules train)
+ (libraries
+  clover_model
+  clover_training
+  core
+  core_unix
+  core_unix.command_unix
+  fox_checkpoint
+  openxla
+  ox
+  training_launch)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

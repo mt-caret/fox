@@ -1,0 +1,298 @@
+open! Core
+open! Ox
+open! Fox_core
+
+module Adam =
+  Fox_optim.Make_with_betas
+    (Clover_model)
+    (struct
+      let beta1 = 0.9
+      let beta2 = 0.95
+    end)
+
+module State = Adam.State
+
+let initial ~(recipe : Recipe.t) ~seed =
+  Adam.init (Clover_model.create ~config:recipe.config ~seed)
+;;
+
+(* Moments may be flat shards, while parameters and gradients share their full shapes. *)
+let state_spec =
+  Fox.Spec.tree
+    ~schema:(Node [ "params", Fox.Spec.schema Clover_model.fox_spec ])
+    (module State)
+;;
+
+module Batch = struct
+  type t =
+    { windows : Value.t [@shape [ batch; window ]]
+    ; key : Value.t [@shape []]
+    }
+  [@@deriving fox]
+
+  let create ~seed ~replica ~step ~index windows =
+    let key = Fox_random.fold_in (Fox_random.key seed) step in
+    let key = Fox_random.fold_in key replica in
+    let key = Fox_random.fold_in key index |> Fox_random.device_key in
+    { windows; key }
+  ;;
+end
+
+module Schedule = struct
+  type t =
+    { learning_rate : Value.t [@shape []]
+    ; first_moment : Value.t [@shape []]
+    ; second_moment : Value.t [@shape []]
+    }
+  [@@deriving fox]
+
+  let create recipe ~step =
+    let learning_rate =
+      Value.of_float ~type_:Float32 (Recipe.learning_rate recipe ~step)
+    in
+    let ~first_moment, ~second_moment = Adam.corrections ~type_:Float32 ~step () in
+    { learning_rate; first_moment; second_moment }
+  ;;
+end
+
+module Accumulator = struct
+  type t =
+    { state : (State.t[@fox.spec state_spec])
+    ; gradients : Clover_model.t
+    ; loss : Value.t [@shape []]
+    }
+  [@@deriving fox]
+
+  let leaves t = tree_of_t t |> Value_tree.flatten
+
+  let%fox reset (state : (State.t[@fox.spec state_spec])) : t =
+    let zero = Value.of_float ~type_:Float32 0. in
+    let gradients =
+      Clover_model.tree_of_t (State.params state)
+      |> Value_tree.map ~f:(fun p -> Value.broadcast zero ~dims:(Value.dims p))
+      |> Clover_model.t_of_tree
+    in
+    { state; gradients; loss = zero }
+  ;;
+
+  let%fox add ~(carry : t) ~(loss : (Value.t[@shape []])) (gradient : Clover_model.t) : t =
+    let tree = Clover_model.tree_of_t gradient in
+    let gradients =
+      List.map2_exn
+        (Value_tree.flatten (Clover_model.tree_of_t carry.gradients))
+        (Value_tree.flatten tree)
+        ~f:Value.add
+      |> Value_tree.unflatten ~def:(Value_tree.to_def tree)
+      |> Clover_model.t_of_tree
+    in
+    { carry with gradients; loss = Value.add carry.loss loss }
+  ;;
+end
+
+let%fox objective
+  ~(config : (Clover_model.Config.t[@static]))
+  ~(execution : (Clover_model.Execution.t[@static]))
+  ~(online_loss : (bool[@static]))
+  (params : Clover_model.t)
+  ({ windows; key } : Batch.t)
+  : (Value.t[@shape []])
+  =
+  let ~ids, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
+  let logits = (Clover_model.forward ~config ~execution [@fox]) ~key params ids in
+  match online_loss with
+  | false -> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits
+  | true ->
+    (Fox_loss.Sparse.online_cross_entropy () [@fox]) ~targets (Value.cast logits Bfloat16)
+;;
+
+let%fox accumulate
+  ~(config : (Clover_model.Config.t[@static]))
+  ~(execution : (Clover_model.Execution.t[@static]))
+  ~(online_loss : (bool[@static]))
+  ~(microbatches : (int[@static]))
+  ~(carry : Accumulator.t)
+  ~(input : Batch.t)
+  : carry:Accumulator.t * output:unit
+  =
+  let%fox loss (params : Clover_model.t) : (Value.t[@shape []]) =
+    let loss = (objective ~config ~execution ~online_loss [@fox]) params input in
+    Value.scale loss (1. /. Float.of_int microbatches)
+  in
+  let params = State.params carry.state in
+  let ~value:loss, ~gradient = (Fox.grad_and_value loss [@fox]) params in
+  let carry = (Accumulator.add [@fox]) ~carry ~loss gradient in
+  ~carry, ~output:()
+;;
+
+let%fox apply
+  ~(shard_optimizer : (bool[@static]))
+  ({ state; gradients; loss } : Accumulator.t)
+  ({ learning_rate; first_moment; second_moment } : Schedule.t)
+  : next:Accumulator.t * loss:(Value.t[@shape []])
+  =
+  let loss = Fox.Parallel.pmean loss in
+  let corrections = ~first_moment, ~second_moment in
+  let update ~gradients fn = (fn [@fox]) ~learning_rate ~corrections ~gradients state in
+  let state =
+    match shard_optimizer with
+    | true ->
+      (* Sharded Adam averages the gradients in its reduce-scatter. *)
+      update ~gradients (Adam.Sharded.adamw ~eps:1e-6 ~weight_decay:0. ())
+    | false ->
+      let gradients =
+        Clover_model.tree_of_t gradients
+        |> Value_tree.map ~f:Fox.Parallel.pmean
+        |> Clover_model.t_of_tree
+      in
+      update ~gradients (Adam.adamw ~eps:1e-6 ~weight_decay:0. ())
+  in
+  ~next:((Accumulator.reset [@fox]) state), ~loss
+;;
+
+let%fox evaluate
+  ~(config : (Clover_model.Config.t[@static]))
+  ~(execution : (Clover_model.Execution.t[@static]))
+  ~(online_loss : (bool[@static]))
+  (params : Clover_model.t)
+  (batch : Batch.t)
+  : (Value.t[@shape []])
+  =
+  (objective ~config ~execution ~online_loss [@fox]) params batch |> Fox.Parallel.pmean
+;;
+
+type t =
+  { train_step : unit -> float
+  ; validation_loss : unit -> float
+  ; save : path:string -> unit
+  }
+
+let read_loss x =
+  let loss = Value.to_float_exn x in
+  if not (Float.is_finite loss)
+  then raise_s [%message "Non-finite CloverLM loss" (loss : float)];
+  loss
+;;
+
+let upload ~client ~shard_optimizer state =
+  let replicas = Openxla.Client.device_count client in
+  let leaves state = State.tree_of_t state |> Value_tree.flatten in
+  let reset = Fox.pmap ~client ~donate:leaves Accumulator.reset in
+  let uploaded =
+    match shard_optimizer with
+    | true ->
+      Fox_jit.device_put_sharded (module State) ~client (fun ~replica ->
+        Adam.Sharded.of_state state ~replica ~replicas)
+    | false -> Fox_jit.device_put_replicated (module State) ~client state
+  in
+  Exn.protect
+    ~f:(fun () -> reset uploaded)
+    ~finally:(fun () ->
+      Iarray.iter uploaded ~f:(fun state -> List.iter (leaves state) ~f:Fox_jit.release))
+;;
+
+let with_trainer
+  ~client
+  ~(recipe : Recipe.t)
+  ~execution
+  ~shard_optimizer
+  ~online_loss
+  ~data
+  ~seed
+  ~start
+  state
+  ~f
+  =
+  let config = recipe.config in
+  if Climbmix.vocabulary data <> config.vocabulary
+  then invalid_arg "CloverLM: data and model vocabularies differ";
+  if start < 0 || start > recipe.updates then invalid_arg "CloverLM: invalid resume step";
+  let replicas = Openxla.Client.device_count client in
+  let local = Openxla.Client.local_device_count client in
+  let microbatches = Recipe.accumulation recipe ~replicas in
+  let batch_size = recipe.micro_batch_size in
+  let replica device = (Openxla.Client.process_index client * local) + device in
+  let sampler ~split ~skip device =
+    Climbmix.sampler
+      data
+      ~split
+      ~context:config.context
+      ~replica:(replica device)
+      ~seed:654356
+      ~skip
+  in
+  let skip = start * (recipe.batch_size / replicas) in
+  let samples = Iarray.init local ~f:(sampler ~split:`Train ~skip) in
+  let fixed =
+    Iarray.init local ~f:(fun device ->
+      let windows = sampler ~split:`Validation ~skip:0 device ~batch_size in
+      Batch.create ~seed ~replica:(replica device) ~step:0 ~index:0 windows)
+  in
+  (* The sampler has checked every ID, including the final target of each window. *)
+  let scan =
+    Fox.pmap_scan
+      ~client
+      ~check_indices:false
+      ~donate:Accumulator.leaves
+      (accumulate ~config ~execution ~online_loss ~microbatches)
+  in
+  let finish =
+    Fox.pmap ~client ~donate:(fun (x, _) -> Accumulator.leaves x) (apply ~shard_optimizer)
+  in
+  let evaluate =
+    Fox.pmap
+      ~client
+      ~result:`Host
+      ~check_indices:false
+      (evaluate ~config ~execution ~online_loss)
+  in
+  let gather =
+    match shard_optimizer with
+    | true -> Adam.Sharded.gather ~client
+    | false ->
+      fun states ->
+        if Openxla.Client.process_index client = 0 then Some states.:(0) else None
+  in
+  let completed = ref start in
+  let states = ref (upload ~client ~shard_optimizer state) in
+  let train_step () =
+    let step = !completed + 1 in
+    let schedule = Schedule.create recipe ~step in
+    let inputs =
+      Iarray.mapi !states ~f:(fun device init ->
+        let inputs =
+          Iarray.init microbatches ~f:(fun index ->
+            let windows = samples.:(device) ~batch_size in
+            Batch.create ~seed ~replica:(replica device) ~step ~index windows)
+          |> Fox.stack_host (module Batch)
+        in
+        ~init, ~inputs)
+    in
+    states := scan inputs |> Iarray.map ~f:(fun (~carry, ~outputs:()) -> carry);
+    let outputs = finish (Iarray.map !states ~f:(fun x -> x, schedule)) in
+    states := Iarray.map outputs ~f:(fun (~next, ~loss:_) -> next);
+    completed := step;
+    Exn.protect
+      ~f:(fun () ->
+        let ~next:_, ~loss = outputs.:(0) in
+        read_loss loss)
+      ~finally:(fun () ->
+        Iarray.iter outputs ~f:(fun (~next:_, ~loss) -> Fox_jit.release loss))
+  in
+  let validation_loss () =
+    let inputs =
+      Iarray.map2_exn !states fixed ~f:(fun x batch -> State.params x.state, batch)
+    in
+    read_loss (evaluate inputs).:(0)
+  in
+  let save ~path =
+    let states = Iarray.map !states ~f:(fun x -> x.state) in
+    Option.iter
+      (gather states)
+      ~f:(Fox_checkpoint.save (module State) ~path ~step:!completed ~seed)
+  in
+  Exn.protect
+    ~f:(fun () -> f { train_step; validation_loss; save })
+    ~finally:(fun () ->
+      Iarray.iter !states ~f:(fun x ->
+        List.iter (Accumulator.leaves x) ~f:Fox_jit.release))
+;;

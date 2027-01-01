@@ -19,6 +19,10 @@ The [dataset library](datasets) uses `curl`, `sha256sum`, `gzip` and `tar`.
 It downloads only the selected data, verifies SHA-256 digests and reuses
 the files under `$XDG_CACHE_HOME/fox` (by default `~/.cache/fox`).
 
+The [CloverLM trainer](clover/README.md) supports an offline check, a
+ClimbMix text sample and the full 29-layer architecture. It can split
+each update across microbatches, GPUs and workers.
+
 ## What to expect
 
 The table shows one CPU run with the default settings. Loss is mean

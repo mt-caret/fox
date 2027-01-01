@@ -1,10 +1,10 @@
 (library
  (name training_launch)
  (modules training_launch)
- (libraries core expect_test_helpers_core ox)
+ (libraries core expect_test_helpers_core fox fox_core openxla ox)
  (inline_tests)
  (preprocess
-  (pps ppx_jane)))
+  (pps ppx_jane ppx_fox)))
 
 (executable
  (name train)

@@ -1,0 +1,105 @@
+open! Core
+open! Ox
+open! Fox_core
+
+let with_checkpoint ~f =
+  let path = Filename_unix.temp_file "clover" ".ckpt" in
+  Exn.protect ~f:(fun () -> f path) ~finally:(fun () -> Core_unix.unlink path)
+;;
+
+let with_cpus ~count ~f =
+  let client = Openxla.Client.cpus ~count in
+  Exn.protect ~f:(fun () -> f client) ~finally:(fun () -> Openxla.Client.shutdown client)
+;;
+
+let rounded x = Float.round_decimal x ~decimal_digits:4
+
+let train trainer ~updates =
+  for _ = 1 to updates do
+    ignore (trainer.Step.train_step () : float)
+  done;
+  rounded (trainer.validation_loss ())
+;;
+
+let%expect_test "resume restores Adam, the schedule and the next sampled window" =
+  with_cpus ~count:1 ~f:(fun client ->
+    with_checkpoint ~f:(fun path ->
+      let recipe = Recipe.create Tiny in
+      let data = Climbmix.synthetic ~vocabulary:recipe.config.vocabulary in
+      let run =
+        Step.with_trainer
+          ~client
+          ~recipe
+          ~execution:Clover_model.Execution.float32
+          ~shard_optimizer:false
+          ~online_loss:false
+          ~data
+      in
+      let seed = 42 in
+      let initial = Step.initial ~recipe ~seed in
+      let expected =
+        run ~seed ~start:0 initial ~f:(fun trainer ->
+          let before = rounded (trainer.validation_loss ()) in
+          let after = train trainer ~updates:12 in
+          print_s [%message (before : float) (after : float)];
+          [%expect {| ((before 4.1542) (after 3.4206)) |}];
+          trainer.save ~path;
+          train trainer ~updates:3)
+      in
+      let ~step, ~seed, ~state =
+        Fox_checkpoint.load_exn (module Step.State) ~path ~like:initial
+      in
+      print_s [%message (step : int) (seed : int)];
+      [%expect {| ((step 12) (seed 42)) |}];
+      let resumed = run ~seed ~start:step state ~f:(train ~updates:3) in
+      print_s [%message (expected : float) (resumed : float)];
+      [%expect {| ((expected 3.2183) (resumed 3.2183)) |}]))
+;;
+
+let%expect_test "two accumulated microbatches with sharded Adam agree with one larger \
+                 microbatch"
+  =
+  with_cpus ~count:2 ~f:(fun client ->
+    let run ~shard_optimizer ~micro_batch_size =
+      let recipe = Recipe.create ~micro_batch_size Tiny in
+      let seed = 42 in
+      let data = Climbmix.synthetic ~vocabulary:recipe.config.vocabulary in
+      let state = Step.initial ~recipe ~seed in
+      Step.with_trainer
+        ~client
+        ~recipe
+        ~execution:Clover_model.Execution.float32
+        ~shard_optimizer
+        ~online_loss:false
+        ~data
+        ~seed
+        ~start:0
+        state
+        ~f:(fun trainer ->
+          for _ = 1 to 7 do
+            ignore (trainer.train_step () : float)
+          done;
+          let loss = rounded (trainer.train_step ()) in
+          let state =
+            with_checkpoint ~f:(fun path ->
+              trainer.save ~path;
+              let ~step:_, ~seed:_, ~state =
+                Fox_checkpoint.load_exn (module Step.State) ~path ~like:state
+              in
+              state)
+          in
+          ~loss, ~state)
+    in
+    let ~loss:replicated, ~state:expected =
+      run ~shard_optimizer:false ~micro_batch_size:4
+    in
+    let ~loss:sharded, ~state:actual = run ~shard_optimizer:true ~micro_batch_size:2 in
+    let leaves state = Step.State.tree_of_t state |> Value_tree.flatten in
+    List.iteri
+      (List.zip_exn (leaves expected) (leaves actual))
+      ~f:(fun index (a, b) ->
+        if not (Tensor.allclose (Value.to_tensor_exn a) (Value.to_tensor_exn b))
+        then raise_s [%message "Mismatched optimizer state" (index : int)]);
+    print_s [%message (replicated : float) (sharded : float)];
+    [%expect {| ((replicated 3.7832) (sharded 3.7832)) |}])
+;;
