@@ -212,6 +212,25 @@ Use `Sharding.Tree.pair ~fst ~snd` for two packed arguments and
 uses `Sharding.Tree.partition` to slice a global pair of host tensors, then
 applies one update and donates only the weight shards.
 
+## Clipping mixed gradients
+
+After combining independent examples, copies of a gradient shard must
+agree along replicated axes. Pass the gradient layout to
+`Optim.clip_shards_by_global_norm ~layout ~max_norm`, where `Optim` is
+`Fox_optim.Make (Params)`. It computes one scaling factor for the whole
+tree, including leaves that are fully replicated.
+
+For example, split `[3; 0; 4]` into `[3; 0]` and `[4; padding]` along
+`model`, with a second copy on `data`, and store bias gradient 12 on every
+replica. The global norm is 13. A threshold of 6.5 halves every gradient.
+The [clipping tests](../../test/training/test_clip_shards.ml) also cover
+a fully empty shard and nonfinite values.
+
+All replicas first exchange one scalar scale, the largest absolute value
+after masking padding. Only a shard's primary contributes its normalized
+sum of squares to the global sum. The output retains every copy and zeros
+padded positions. No global gradient tensor is assembled.
+
 ## Placement and ownership
 
 Each call uses one executable for all replicas. The input trees, element

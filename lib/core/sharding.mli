@@ -31,6 +31,9 @@ type slice =
     padding. The padding of a fully empty shard starts at [global] extent. *)
 val slice : t -> replica:int -> slice
 
+(** Mesh axes unused by this layout, in mesh order. *)
+val replicated_axes : t -> Mesh.Axis.t iarray
+
 (** True on exactly one replica of each shard, chosen by taking coordinate zero on every
     unused mesh axis. Useful when saving only one copy. *)
 val is_primary : t -> replica:int -> bool

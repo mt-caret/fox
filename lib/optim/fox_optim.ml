@@ -1,4 +1,5 @@
 open! Core
+open! Ox_kernel
 open! Fox_core
 
 module type Betas = sig
@@ -39,6 +40,52 @@ let cosine_decay ~warmup_steps ~steps ~peak ~final ~step =
 ;;
 
 let expand ~like scalar = Value.broadcast scalar ~dims:(Value.dims like)
+
+(* Local and fully partitioned inputs are also the two existing clipping modes. A mesh may
+   additionally replicate individual leaves on unused axes. *)
+type distribution =
+  | Local
+  | Disjoint
+  | Mesh of Sharding.Tree.t
+
+let%fox mask_padding ~(layout : (Sharding.t[@static])) (x : (Value.t[@shape dims]))
+  : (Value.t[@shape dims])
+  =
+  let dims = Value.dims x in
+  let logical = (Sharding.global layout).dims in
+  let padded = (Sharding.padded layout).dims in
+  Iarray.foldi (Sharding.axes layout) ~init:x ~f:(fun dim x axis ->
+    match axis with
+    | None -> x
+    | Some _ when logical.:(dim) = padded.:(dim) -> x
+    | Some axis ->
+      let width = dims.:(dim) in
+      let rank = Fox.Parallel.Group.axis_index ~axis () in
+      let first = Value.mul rank (Value.of_i64 (I64.of_int width)) in
+      let remaining = Value.sub (Value.of_i64 (I64.of_int logical.:(dim))) first in
+      let columns = Value.indices (Iarray.init width ~f:Fn.id) in
+      let mask = Value.lt columns (expand ~like:columns remaining) in
+      let mask =
+        Value.reshape
+          mask
+          ~dims:(Iarray.mapi dims ~f:(fun i n -> if i = dim then n else 1))
+        |> Value.broadcast ~dims
+      in
+      Value.select ~mask ~on_true:x ~on_false:(expand ~like:x (Value.scalar_like x 0.)))
+;;
+
+(* The sum counts a replicated leaf only on the owner chosen by [Sharding.is_primary].
+   This avoids dividing by a replication factor, and every leaf shares one scalar psum. *)
+let%fox contribution ~(layout : (Sharding.t[@static])) (sum : (Value.t[@shape []]))
+  : (Value.t[@shape []])
+  =
+  Iarray.fold (Sharding.replicated_axes layout) ~init:sum ~f:(fun sum axis ->
+    let rank = Fox.Parallel.Group.axis_index ~axis () in
+    Value.select
+      ~mask:(Value.eq rank (Value.of_i64 #0L))
+      ~on_true:sum
+      ~on_false:(Value.scalar_like sum 0.))
+;;
 
 let%fox update_scale ~(scale : (Value.t[@shape []])) (g : (Value.t[@shape dims]))
   : (Value.t[@shape []])
@@ -299,12 +346,33 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
   ;;
 
   let%fox clip
-    ~(sharded : (bool[@static]))
+    ~(distribution : (distribution[@static]))
     ~(max_norm : (float[@static]))
     (gradients : (Params.t[@fox.spec params_spec]))
     : (Params.t[@fox.spec params_spec])
     =
     let def, type_, leaves = flatten gradients in
+    let layouts =
+      match distribution with
+      | Local | Disjoint -> None
+      | Mesh tree ->
+        Sharding.Tree.check_local tree def;
+        let layouts =
+          List.map (Sharding.Tree.leaves tree) ~f:(fun (~path:_, ~layout) -> layout)
+        in
+        let mesh = Sharding.mesh (List.hd_exn layouts) in
+        Sharding.Tree.check_mesh tree ~mesh;
+        if Mesh.replicas mesh <> Fox.Parallel.axis_size ()
+        then invalid_arg "Fox_optim: mesh and replica count differ";
+        Some layouts
+    in
+    let map_layouts values ~f =
+      match layouts with
+      | None -> values
+      | Some layouts -> List.map2_exn layouts values ~f
+    in
+    let mask values = map_layouts values ~f:(fun layout -> mask_padding ~layout [@fox]) in
+    let leaves = mask leaves in
     let max_norm = positive ~type_ ~name:"max_norm" max_norm in
     let zero = Value.of_float ~type_ 0. in
     let one = Value.of_float ~type_ 1. in
@@ -314,14 +382,20 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     let scale =
       List.fold leaves ~init:zero ~f:(fun scale -> (update_scale [@fox]) ~scale)
       |> (fun scale ->
-           if sharded then Value.max (Fox.Parallel.all_gather scale) else scale)
+           match distribution with
+           | Local -> scale
+           | Disjoint | Mesh _ -> Value.max (Fox.Parallel.all_gather scale))
       |> nonzero
     in
     let normalized = List.map leaves ~f:((normalize [@fox]) ~scale) in
     let norm =
       List.map normalized ~f:(squared_norm [@fox])
+      |> map_layouts ~f:(fun layout -> contribution ~layout [@fox])
       |> List.reduce_exn ~f:Value.add
-      |> (fun sum -> if sharded then Fox.Parallel.psum sum else sum)
+      |> (fun sum ->
+           match distribution with
+           | Local -> sum
+           | Disjoint | Mesh _ -> Fox.Parallel.psum sum)
       |> Value.sqrt
     in
     let limit = Value.div max_norm (nonzero norm) in
@@ -331,6 +405,7 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     let within_limit = Value.eq (Value.maximum scale limit) limit in
     List.map2_exn normalized leaves ~f:(fun normalized ->
       (clip_gradient [@fox]) ~within_limit ~limit ~normalized)
+    |> mask
     |> unflatten def
   ;;
 
@@ -339,7 +414,16 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
     (gradients : (Params.t[@fox.spec params_spec]))
     : (Params.t[@fox.spec params_spec])
     =
-    (clip ~sharded:false ~max_norm [@fox]) gradients
+    (clip ~distribution:Local ~max_norm [@fox]) gradients
+  ;;
+
+  let%fox clip_shards_by_global_norm
+    ~(layout : (Sharding.Tree.t[@static]))
+    ~(max_norm : (float[@static]))
+    (gradients : (Params.t[@fox.spec params_spec]))
+    : (Params.t[@fox.spec params_spec])
+    =
+    (clip ~distribution:(Mesh layout) ~max_norm [@fox]) gradients
   ;;
 
   let%fox sgd
@@ -395,7 +479,7 @@ module Make_with_betas (Params : Treeable.S) (B : Betas) = struct
         let local =
           match max_norm with
           | None -> local
-          | Some max_norm -> (clip ~sharded:true ~max_norm [@fox]) local
+          | Some max_norm -> (clip ~distribution:Disjoint ~max_norm [@fox]) local
         in
         let def, _, values = flatten local in
         def, values)

@@ -3,6 +3,7 @@
     corrections as scalar inputs to the JIT. *)
 
 open! Core
+open! Ox_kernel
 open! Fox_core
 
 module type Betas = sig
@@ -48,6 +49,17 @@ module Make_with_betas (Params : Treeable.S) (_ : Betas) : sig
       of the result is NaN. *)
   val%fox clip_by_global_norm
     :  max_norm:(float[@static])
+    -> (Params.t[@fox.spec params_spec])
+    -> (Params.t[@fox.spec params_spec])
+
+  (** Clip a tree of local gradient shards against the norm of the global tensors. First
+      average or sum the contributions of different examples, so copies of the same
+      logical shard agree. A replicated leaf counts once. Padding contributes nothing and
+      returns zero. Nonfinite logical gradients propagate as in [clip_by_global_norm]. All
+      replicas must use the same layout and threshold. *)
+  val%fox clip_shards_by_global_norm
+    :  layout:(Sharding.Tree.t[@static])
+    -> max_norm:(float[@static])
     -> (Params.t[@fox.spec params_spec])
     -> (Params.t[@fox.spec params_spec])
 

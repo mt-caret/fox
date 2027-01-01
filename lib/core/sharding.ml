@@ -74,11 +74,14 @@ let slice t ~replica =
   { offsets; lengths }
 ;;
 
+let replicated_axes t =
+  Iarray.filter (Mesh.axes t.mesh) ~f:(fun axis ->
+    not (Iarray.mem t.axes (Some axis) ~equal:(Option.equal Mesh.Axis.equal)))
+;;
+
 let is_primary t ~replica =
   check_replica t replica;
-  Iarray.for_all (Mesh.axes t.mesh) ~f:(fun axis ->
-    Mesh.Axis.rank axis ~replica = 0
-    || Iarray.mem t.axes (Some axis) ~equal:(Option.equal Mesh.Axis.equal))
+  Iarray.for_all (replicated_axes t) ~f:(fun axis -> Mesh.Axis.rank axis ~replica = 0)
 ;;
 
 let partition t ~replica x =
