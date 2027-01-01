@@ -176,20 +176,30 @@
  }  // namespace
 
  //===----------------------------------------------------------------------===//
-@@ -1238,12 +1264,22 @@
-                           instr->backend_config<xla::gpu::GpuBackendConfig>());
+@@ -1239,11 +1265,32 @@
      dropout_seed = gpu_config.cudnn_fmha_backend_config().seed();
    }
 +  auto slices = kernel_arguments.GetArgumentShapedSlices();
 +  auto outputs = kernel_arguments.GetArgumentOutputFlags();
-+  if (instr->custom_call_target() == kCudnnPackedAttention ||
-+      instr->custom_call_target() == kCudnnPackedAttentionBackward) {
-+    if (instr->custom_call_target() == kCudnnPackedAttentionBackward) {
++  bool clear_outputs = IsCustomCallTofMHA(*instr);
++  const bool packed_backward =
++      instr->custom_call_target() == kCudnnPackedAttentionBackward;
++  if (instr->custom_call_target() == kCudnnPackedAttention || packed_backward) {
++    if (packed_backward) {
 +      // dQKV precedes the workspace.
 +      TF_RET_CHECK(slices.size() >= 2);
 +      ABSL_RETURN_IF_ERROR(AddPackedViews(slices.size() - 2, slices, outputs));
 +    }
 +    ABSL_RETURN_IF_ERROR(AddPackedViews(0, slices, outputs));
++    // Dense causal self-attention writes every output and statistic. cuDNN
++    // initializes its own dQ accumulator inside the workspace (frontend
++    // SDPA backward, collect_tensors_in_workspace_node). Keep the default
++    // clearing for other graphs, versions, and the two extra dropout inputs.
++    const auto dnn = ir_emitter_context_->gpu_device_info().dnn_version();
++    if (dnn.major_version() == 9 && dnn.minor_version() >= 29 &&
++        instr->operand_count() == (packed_backward ? 4 : 1)) {
++      clear_outputs = false;
++    }
 +  }
    return ThunkSequence::Of<CuDnnThunk>(
        fingerprint,
@@ -197,8 +207,9 @@
            instr, ir_emitter_context_->GetNextThunkId()),
 -      kernel_arguments.GetArgumentShapedSlices(),
 -      kernel_arguments.GetArgumentOutputFlags(),
+-      /*should_memzero=*/IsCustomCallTofMHA(*instr), dropout_seed,
 +      std::move(slices), std::move(outputs),
-       /*should_memzero=*/IsCustomCallTofMHA(*instr), dropout_seed,
++      clear_outputs, dropout_seed,
        GetCudnnGraphTargetDevice(ir_emitter_context_->gpu_device_info()));
  }
 --- a/xla/stream_executor/cuda/cuda_dnn.h

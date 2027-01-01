@@ -96,4 +96,53 @@ let check client type_ =
   then raise_s [%message "Unexpected dropout frequency" (rate : float) (observed : float)]
 ;;
 
-let run client = List.iter [ Element_type.BF16; F16 ] ~f:(check client)
+(* Alternate dense inputs and zeros on the same executable. The entire output and packed
+   dQKV must be overwritten, including when cuDNN reuses its workspace. *)
+let check_overwrite client type_ =
+  let module A = Op.Cudnn_attention in
+  let dims = [: 1; 128; 3; 2; 64 :] in
+  let builder = Builder.create "overwrite_packed_attention" in
+  let input = Op.parameter builder ~index:0 (Shape.create_iarray BF16 dims) in
+  let t = A.forward (Op.convert input type_) in
+  let y = A.output t in
+  let dqkv = A.backward t ~cotangent:y in
+  let executable =
+    Computation.tuple_iarray [: Op.convert y BF16; Op.convert dqkv BF16 :]
+    |> Executable.compile client
+  in
+  let run ~zero =
+    let bits =
+      Genarray.init int16_unsigned c_layout (Iarray.to_array dims) (fun i ->
+        if zero then 0 else if (i.(1) + i.(2) + i.(4)) % 3 = 0 then 0x3f80 else 0xbf00)
+    in
+    Executable.run_map
+      executable
+      ~inputs:(fun scope -> exclave_ [: Buffer.of_bf16_bits_in scope client bits :])
+      ~f:(fun output b ->
+        let tensor = Buffer.to_bf16_bits b in
+        let flat =
+          reshape_1 tensor (Array.fold (Genarray.dims tensor) ~init:1 ~f:( * ))
+        in
+        let nonzero = ref false in
+        for i = 0 to Array1.dim flat - 1 do
+          let x = flat.{i} land 0x7fff in
+          if x >= 0x7f80
+          then raise_s [%message "Nonfinite packed attention" (output : int) (i : int)];
+          if x <> 0 then nonzero := true
+        done;
+        if Bool.equal !nonzero zero
+        then
+          raise_s
+            [%message "Unexpected packed attention output" (output : int) (zero : bool)])
+    |> ignore
+  in
+  run ~zero:false;
+  run ~zero:true;
+  run ~zero:false
+;;
+
+let run client =
+  List.iter [ Element_type.BF16; F16 ] ~f:(fun type_ ->
+    check client type_;
+    check_overwrite client type_)
+;;

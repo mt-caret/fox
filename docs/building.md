@@ -158,6 +158,14 @@ Older plugins can also report `No serialized cuDNN graph` when several
 layers share an attention shape under `--xla_gpu_deterministic_ops=true`.
 Rebuild the CUDA plugin to update its graph cache handling.
 
+For dense packed causal attention without dropout, the CUDA plugin skips
+XLA's preliminary output clears on cuDNN 9.29 and later 9.x releases. Every
+query has a key, and the graph writes all output rows. NVIDIA's
+[training example](https://github.com/NVIDIA/cudnn-frontend/blob/v1.26.0/benchmark/sdpa_benchmark_training/benchmark_single_sdpa.py#L1417-L1421)
+uses uninitialized output buffers. cuDNN still [initializes its own query
+gradient accumulator](https://github.com/NVIDIA/cudnn-frontend/blob/v1.26.0/include/cudnn_frontend/node/scaled_dot_product_flash_attention.h#L2128-L2136)
+when the selected algorithm needs one.
+
 For dropout, pass a scalar S64 seed per layer and training step. This lets
 the pullback and checkpoint replay recover the original mask. A different
 device or cuDNN kernel can change the samples and probability resolution.
