@@ -1,0 +1,10 @@
+(library
+ (name launcher)
+ (modules launcher)
+ (inline_tests
+  (enabled_if
+   (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))
+  (deps ../openxla_run.exe))
+ (libraries core ox unix)
+ (preprocess
+  (pps ppx_jane)))

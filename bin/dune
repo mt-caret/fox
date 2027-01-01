@@ -1,6 +1,7 @@
 (executable
  (name openxla_run)
  (public_name openxla-run)
- (libraries base ox unix)
+ (package openxla_run)
+ (libraries core core_unix core_unix.command_unix ox unix)
  (preprocess
   (pps ppx_jane)))

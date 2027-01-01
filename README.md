@@ -112,7 +112,8 @@ in slices with `Op.reduce_scatter_sum` and send values to selected peers with
 `openxla-run --devices 0,1 -- ./train.exe` for one OCaml process per GPU.
 Use `--devices 0,1,2,3 --devices-per-process 2` for two processes with two
 GPUs each. In either case, `Client.distributed_gpus_from_env ()` uses every
-GPU assigned to its worker.
+GPU assigned to its worker. Install the launcher separately with
+`opam install ./openxla_run.opam --locked`.
 
 For matrix products, ``Op.matmul ~precision:`Highest x w`` requests XLA's
 highest operand precision. The default lets the backend choose and may

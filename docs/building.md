@@ -3,7 +3,7 @@
 ## OCaml toolchain
 
 The tested switch uses OxCaml 5.4.0+ox and Dune 3.25.0. From the project
-root, create a local switch using the checked-in `openxla.opam.locked` and
+root, create a local switch using the checked-in opam locks and
 the same OxCaml repository snapshot as Fox.
 
 ```sh
@@ -15,7 +15,10 @@ eval "$(opam env)"
 The snapshot matters because the `oxcaml` metapackage uses the version name
 `latest`. In a compatible existing switch, run
 `opam install --deps-only --locked --with-test .`. To update the lock intentionally, run
-`dune build openxla.opam` followed by `opam lock ./openxla.opam`.
+`dune build openxla.opam openxla_run.opam` followed by
+`opam lock ./openxla.opam ./openxla_run.opam`.
+Use `opam install ./openxla.opam --locked` to install only the bindings, or
+[`openxla_run`](distributed.md) to install just the worker launcher.
 
 ## Native build
 
