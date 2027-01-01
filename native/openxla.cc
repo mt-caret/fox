@@ -673,8 +673,8 @@ absl::StatusOr<xla::XlaComputation> ScalarAdd(xla::PrimitiveType type) {
   auto right = xla::Parameter(&add, 1, scalar, "right");
   return add.Build(xla::Add(left, right));
 }
-int Collective(int operation, void* operand, int axis, const ox_replica_groups* groups,
-               void** out) {
+int Collective(int operation, void* operand, int axis, int concat_axis,
+               const ox_replica_groups* groups, void** out) {
   return Guard([&]() -> absl::Status {
     auto& a = *static_cast<Op*>(operand);
     CHECK_STATUS(Active(a.builder));
@@ -700,6 +700,21 @@ int Collective(int operation, void* operand, int axis, const ox_replica_groups* 
     }
     if (operation != OX_ALL_REDUCE_SUM && (axis < 0 || axis >= shape.dimensions_size()))
       return Invalid("Invalid collective axis");
+    if (operation == OX_ALL_TO_ALL) {
+      if (concat_axis < 0 || concat_axis >= shape.dimensions_size() ||
+          shape.dimensions(axis) % size != 0)
+        return Invalid("Invalid all-to-all dimensions");
+      CHECK_STATUS(RequireReplicas(a.builder, replicas));
+      if (size == 1) return SaveOp(a.builder, a.value, out);
+      if (xla::ShapeUtil::IsZeroElementArray(shape)) {
+        auto dims = shape.dimensions();
+        std::vector<int64_t> result(dims.begin(), dims.end());
+        result[axis] /= size;
+        result[concat_axis] *= size;
+        return SaveOp(a.builder, xla::Reshape(a.value, result), out);
+      }
+      return SaveOp(a.builder, xla::AllToAll(a.value, axis, concat_axis, size, layout), out);
+    }
     if (operation == OX_ALL_GATHER) {
       CHECK_STATUS(RequireReplicas(a.builder, replicas));
       // The verifier infers group size from the ratio of output and input widths.

@@ -306,6 +306,92 @@ let%expect_test "a grouped sum in a branch constrains the outer replica count" =
     {| ("Openxla.Error(\"INVALID_ARGUMENT: The computation requires a different number of replicas\")") |}]
 ;;
 
+let%expect_test "exchange columns for rows, then swap axes to recover the source" =
+  let client = Client.cpus ~count:4 in
+  let builder = Builder.create "exchange_blocks" in
+  let x = Op.parameter builder ~index:0 (Shape.create_iarray F32 [: 4 :]) in
+  let matrix = Op.reshape_iarray x [: 2; 2 :] in
+  let exchange = Op.all_to_all ~groups:pairs ~replicas:4 in
+  let columns = exchange matrix ~split_axis:(-1) ~concat_axis:0 in
+  let restored = exchange columns ~split_axis:0 ~concat_axis:1 in
+  let flat result = Op.reshape_iarray result [: 4 :] in
+  let rows = exchange x ~split_axis:0 ~concat_axis:0 in
+  let world = Op.all_to_all x ~split_axis:0 ~concat_axis:0 ~replicas:4 in
+  print_endline (Shape.to_string (Op.shape columns));
+  [%expect {| f32[4,1] |}];
+  let e =
+    Computation.tuple_iarray [: flat columns; flat restored; rows; world :]
+    |> Executable.compile_replicated client
+  in
+  Buffer.with_scope (fun scope ->
+    let input device = exclave_
+      let values = Array.init 4 ~f:(fun i -> Float.of_int ((device * 10) + i)) in
+      Buffer.of_bigarray_in ~device scope client (host values)
+    in
+    let inputs =
+      stack_ [: [: input 0 :]; [: input 1 :]; [: input 2 :]; [: input 3 :] :]
+    in
+    let outputs = Executable.run_replicated e inputs in
+    Array.iteri outputs ~f:(fun replica row ->
+      let columns = read row.(0) in
+      let restored = read row.(1) in
+      let rows = read row.(2) in
+      let world = read row.(3) in
+      print_s
+        [%message
+          (replica : int)
+            (columns : float array)
+            (restored : float array)
+            (rows : float array)
+            (world : float array)]));
+  [%expect
+    {|
+    ((replica 0)
+     (columns  (21 23 1  3))
+     (restored (0  1  2  3))
+     (rows     (22 23 2  3))
+     (world    (0  10 20 30)))
+    ((replica 1)
+     (columns  (31 33 11 13))
+     (restored (10 11 12 13))
+     (rows     (32 33 12 13))
+     (world    (1  11 21 31)))
+    ((replica 2)
+     (columns  (20 22 0  2))
+     (restored (20 21 22 23))
+     (rows     (20 21 0  1))
+     (world    (2  12 22 32)))
+    ((replica 3)
+     (columns  (30 32 10 12))
+     (restored (30 31 32 33))
+     (rows     (30 31 10 11))
+     (world    (3  13 23 33)))
+    |}]
+;;
+
+let%expect_test "all-to-all checks split and concat axes and binds empty exchanges" =
+  let builder = Builder.create "empty_exchange" in
+  let x = Op.parameter builder ~index:0 (Shape.create_iarray F32 [: 0; 3 :]) in
+  let exchange = Op.all_to_all ~groups:pairs x ~replicas:4 in
+  require_does_raise (fun () -> exchange ~split_axis:1 ~concat_axis:0);
+  [%expect
+    {|
+    (Invalid_argument
+     "Openxla.Op.all_to_all: split dimension must be divisible by the group size")
+    |}];
+  require_does_raise (fun () -> exchange ~split_axis:(-3) ~concat_axis:0);
+  [%expect {| (Invalid_argument "Openxla.Op: axis out of range") |}];
+  require_does_raise (fun () -> exchange ~split_axis:0 ~concat_axis:2);
+  [%expect {| (Invalid_argument "Openxla.Op: axis out of range") |}];
+  let y = exchange ~split_axis:0 ~concat_axis:1 in
+  print_endline (Shape.to_string (Op.shape y));
+  [%expect {| f32[0,6] |}];
+  let program = Computation.build y in
+  require_does_raise (fun () -> Executable.compile_replicated client program);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: The computation requires a different number of replicas\")") |}]
+;;
+
 let%expect_test "one replica gathers and scatters locally, missing sends return zeros" =
   let x = Op.constant (Builder.create "one") (host [| 2.; -3. |]) in
   let gathered = Op.all_gather x ~axis:0 ~replicas:1 in

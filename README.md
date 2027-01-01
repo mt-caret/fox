@@ -116,6 +116,11 @@ pairs. `Op.all_gather ~groups x ~axis:0 ~replicas:4` concatenates replica
 permutation targets, use the ranks within a group. The executable still
 needs four global replicas.
 
+Use `Op.all_to_all ~groups x ~split_axis:1 ~concat_axis:0 ~replicas:4`
+to exchange equal blocks. In each pair, rank 0 receives both left halves
+and rank 1 receives both right halves, stacked in group order. Swapping
+the two axes recovers the original tensors.
+
 [Launch workers](docs/distributed.md) with
 `openxla-run --devices 0,1 -- ./train.exe` for one OCaml process per GPU.
 Use `--devices 0,1,2,3 --devices-per-process 2` for two processes with two

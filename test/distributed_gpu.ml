@@ -28,12 +28,20 @@ let%expect_test "reversed replica groups, sums and peer values across two proces
   [%expect
     {|
     ((process_id 0) (local_devices 1) (global_devices 2)
-     (first ((replica 0) (total 21) (peer 11) (values (11 10)) (shard 20)))
-     (second ((replica 0) (total 41) (peer 21) (values (21 20)) (shard 40)))
+     (first
+      ((replica 0) (total 21) (peer 11) (values (11 10)) (shard 20)
+       (exchanged (1 0))))
+     (second
+      ((replica 0) (total 41) (peer 21) (values (21 20)) (shard 40)
+       (exchanged (1 0))))
      (after_shutdown "FAILED_PRECONDITION: Distributed client has shut down"))
     ((process_id 1) (local_devices 1) (global_devices 2)
-     (first ((replica 1) (total 21) (peer 10) (values (11 10)) (shard 22)))
-     (second ((replica 1) (total 41) (peer 20) (values (21 20)) (shard 42)))
+     (first
+      ((replica 1) (total 21) (peer 10) (values (11 10)) (shard 22)
+       (exchanged (11 10))))
+     (second
+      ((replica 1) (total 41) (peer 20) (values (21 20)) (shard 42)
+       (exchanged (21 20))))
      (after_shutdown "FAILED_PRECONDITION: Distributed client has shut down"))
     |}]
 ;;

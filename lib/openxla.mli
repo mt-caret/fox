@@ -568,6 +568,19 @@ module Op : sig
       This is the transpose of [all_gather] for the same groups and axis. *)
   val reduce_scatter_sum : ?groups:Replica_groups.t -> t -> axis:int -> replicas:int -> t
 
+  (** Split the operand along [split_axis] into one equal-sized block per group member.
+      Each rank [i] receives block [i] from every member and concatenates the blocks along
+      [concat_axis] in group order. The axes may coincide. Negative axes count from the
+      end. [replicas] is the global count. Swapping the axes in the same groups gives both
+      the inverse and the transpose. *)
+  val all_to_all
+    :  ?groups:Replica_groups.t
+    -> t
+    -> split_axis:int
+    -> concat_axis:int
+    -> replicas:int
+    -> t
+
   (** [targets] has one entry per rank in a group. In every group, rank [i] sends to
       [targets.:(i)] when present. A replica with no incoming value receives zeros. Each
       destination may occur at most once. For example, [[: Some 1; Some 0 :]] exchanges
