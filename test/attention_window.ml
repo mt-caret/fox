@@ -165,3 +165,90 @@ let%expect_test "the native builder checks projection types, layouts and cotange
   [%expect
     {| ("Openxla.Error(\"INVALID_ARGUMENT: cuDNN attention backward requires at least two time steps. Use unfused attention for a single time step.\")") |}]
 ;;
+
+let%expect_test "one executable handles changing boundaries, padding slots and overflow" =
+  let module S = A.Segments in
+  Backend.load "../native/libopenxla.so";
+  let client = Client.cpu () in
+  let builder = Builder.create "document_layout" in
+  let input = Op.parameter builder ~index:0 (Shape.create_iarray Pred [: 2; 5 :]) in
+  let t = S.create ~slots_per_row:2 input in
+  let exe =
+    Computation.tuple_iarray [: S.lengths t; S.offsets t; S.overflow t :]
+    |> Executable.compile client
+  in
+  let show ~first ~second =
+    let mask =
+      Bigarray.Genarray.init Bigarray.char Bigarray.c_layout [| 2; 5 |] (fun i ->
+        let starts = if i.(0) = 0 then first else second in
+        if List.mem starts i.(1) ~equal:Int.equal then '\001' else '\000')
+    in
+    let display index buffer =
+      match index with
+      | 2 ->
+        let flag = Buffer.to_bigarray buffer ~kind:Bigarray.char in
+        let overflow = Char.equal (Bigarray.Genarray.get flag [||]) '\001' in
+        print_s [%message (overflow : bool)]
+      | _ ->
+        let a =
+          Buffer.to_bigarray buffer ~kind:Bigarray.int32 |> Bigarray.array1_of_genarray
+        in
+        let xs = List.init (Bigarray.Array1.dim a) ~f:(Bigarray.Array1.get a) in
+        print_s [%sexp (xs : int32 list)]
+    in
+    ignore
+      (Executable.run_map
+         exe
+         ~inputs:(fun scope -> exclave_ [: Buffer.of_bigarray_in scope client mask :])
+         ~f:display
+       : unit iarray)
+  in
+  show ~first:[] ~second:[ 0 ];
+  [%expect {|
+    (5 5 0 0)
+    (0 5 10 10 10)
+    (overflow false)
+    |}];
+  show ~first:[ 0; 1; 4 ] ~second:[];
+  [%expect {|
+    (1 3 1 5)
+    (0 1 4 5 10)
+    (overflow false)
+    |}];
+  show ~first:[ 1; 4 ] ~second:[ 2 ];
+  [%expect {|
+    (1 3 1 5)
+    (0 1 4 5 10)
+    (overflow true)
+    |}]
+;;
+
+let%expect_test "segments check capacity, dtype, batch, time and offset width" =
+  let module S = A.Segments in
+  Backend.load "../native/libopenxla.so";
+  let builder = Builder.create "segment_checks" in
+  let input ~index kind dims =
+    Op.parameter builder ~index (Shape.create_iarray kind dims)
+  in
+  let starts = input ~index:0 Pred [: 2; 8 :] in
+  require_does_raise (fun () -> S.create ~slots_per_row:1 starts);
+  [%expect
+    {|
+    (Invalid_argument
+     "Openxla: segmented attention needs at least two slots per row")
+    |}];
+  require_does_raise (fun () -> S.create ~slots_per_row:9 starts);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Use between two and time slots per row and at most INT32_MAX/2 tokens\")") |}];
+  require_does_raise (fun () -> S.create ~slots_per_row:2 (input ~index:1 S32 [: 2; 8 :]));
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Segment starts must be a nonempty Pred [batch, time]\")") |}];
+  let segments = S.create ~slots_per_row:3 starts in
+  let forward x = A.Separate.forward ~segments ~query:x ~key:x ~value:x () in
+  require_does_raise (fun () -> forward (input ~index:2 BF16 [: 2; 7; 1; 8 :]));
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Segment starts and projections must agree on batch and time\")") |}];
+  require_does_raise (fun () -> forward (input ~index:3 BF16 [: 2; 8; 1048576; 128 :]));
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Segmented attention element offsets must fit in S32\")") |}]
+;;

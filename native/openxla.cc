@@ -1341,18 +1341,79 @@ int CudnnAttention(int64_t window, double rate, int backward, void* const* opera
   });
 }
 
+struct DocumentLayout {
+  int64_t batch, time, capacity;
+  xla::XlaOp lengths, boundaries, overflow;
+};
+
+// Derive offsets here. A start mask can never address outside a projection,
+// even if more documents arrive than the caller reserved space for.
+absl::StatusOr<DocumentLayout> Documents(const Op& mask, int64_t slots) {
+  const auto& b = mask.builder;
+  TRY(mask_shape, b->value.GetShape(mask.value));
+  if (mask_shape.element_type() != xla::PRED || mask_shape.dimensions().size() != 2 ||
+      xla::ShapeUtil::IsZeroElementArray(mask_shape))
+    return Invalid("Segment starts must be a nonempty Pred [batch, time]");
+  const int64_t batch = mask_shape.dimensions(0), time = mask_shape.dimensions(1);
+  if (slots < 2 || slots > time || batch > INT32_MAX / 2 / time)
+    return Invalid("Use between two and time slots per row and at most INT32_MAX/2 tokens");
+  const int64_t n = batch * time, capacity = batch * slots;
+
+  // Reserve one start per row, then take the earliest remaining starts.
+  // Restoring token order after truncation makes overflow prefix-stable.
+  auto* builder = &b->value;
+  auto scalar = [&](int64_t x) { return xla::ConstantR0<int32_t>(builder, x); };
+  auto slice = [](xla::XlaOp x, int64_t lo, int64_t hi) {
+    return xla::Slice(x, {lo}, {hi}, {1});
+  };
+  xla::XlaBuilder compare("ascending_segment_position");
+  const auto key_type = xla::ShapeUtil::MakeShape(xla::S32, {});
+  auto lhs = xla::Parameter(&compare, 0, key_type, "lhs");
+  auto rhs = xla::Parameter(&compare, 1, key_type, "rhs");
+  TRY(less, compare.Build(xla::Lt(lhs, rhs)));
+  auto sorted = [&](xla::XlaOp x) {
+    return xla::Sort({x}, less, 0, /*is_stable=*/false);
+  };
+  const auto i = xla::Iota(builder, xla::S32, n);
+  auto starts = xla::Select(xla::Reshape(mask.value, {n}), i, xla::Broadcast(scalar(n), {n}));
+  auto priority = xla::Select(xla::Eq(xla::Rem(i, scalar(time)), scalar(0)),
+                              xla::Sub(i, scalar(n)), starts);
+  auto ordered = sorted(priority);
+  auto prefix = slice(ordered, 0, capacity);
+  auto positions = sorted(xla::Select(xla::Lt(prefix, scalar(0)),
+                                       xla::Add(prefix, scalar(n)), prefix));
+  auto boundaries = xla::ConcatInDim(builder, {positions, xla::Broadcast(scalar(n), {1})}, 0);
+  auto lengths = xla::Sub(slice(boundaries, 1, capacity + 1), positions);
+  auto overflow = capacity == n
+      ? xla::ConstantR0<bool>(builder, false)
+      : xla::Lt(xla::Reshape(slice(ordered, capacity, capacity + 1), {}), scalar(n));
+  return DocumentLayout{batch, time, capacity, lengths, boundaries, overflow};
+}
+
 // Separate projections in [batch,time,heads,depth] order. cuDNN groups
 // consecutive query heads that share one key/value head.
-int SeparateAttention(int64_t window, void* const* operands, int count, void** out) {
+int SeparateAttention(int64_t window, int64_t slots, void* const* operands,
+                      int count, void** out) {
   return Guard([&]() -> absl::Status {
-    if (count != 3 && count != 6)
-      return Invalid("Expected query, key, value and optionally three backward operands");
-    const bool backward = count == 6;
+    const int projections = count - (slots != 0);
+    if (projections != 3 && projections != 6 && !(count == 1 && slots != 0))
+      return Invalid("Expected a segment mask or an attention input tuple");
+    const bool backward = projections == 6;
     const auto& b = static_cast<Op*>(operands[0])->builder;
     CHECK_STATUS(Active(b));
+    auto* builder = &b->value;
+    std::optional<DocumentLayout> documents;
+    if (slots != 0) {
+      const auto& mask = *static_cast<Op*>(operands[count - 1]);
+      if (mask.builder != b) return Invalid("Attention operands belong to different builders");
+      TRY(d, Documents(mask, slots));
+      if (count == 1)
+        return Unpack(b, xla::Tuple(builder, {d.lengths, d.boundaries, d.overflow}), 3, out);
+      documents = d;
+    }
     std::vector<xla::XlaOp> inputs;
     std::vector<xla::Shape> layouts;
-    for (int i = 0; i < count; ++i) {
+    for (int i = 0; i < projections; ++i) {
       const auto& op = *static_cast<Op*>(operands[i]);
       if (op.builder != b) return Invalid("Attention operands belong to different builders");
       TRY(shape, b->value.GetShape(op.value));
@@ -1378,7 +1439,10 @@ int SeparateAttention(int64_t window, void* const* operands, int count, void** o
       return Invalid("Attention depth must be a multiple of 8 up to 128");
     if (window >= time) window = 0;
     if (window < 0 || window > INT32_MAX) return Invalid("Invalid attention window");
-    TRY(stats, xla::ShapeUtil::MakeValidatedShape(xla::F32, {batch, heads, time}));
+    // Keep one padded set of softmax statistics per document. Some cuDNN
+    // backward graphs do not accept ragged statistics.
+    const int64_t rows = documents ? documents->capacity : batch;
+    TRY(stats, xla::ShapeUtil::MakeValidatedShape(xla::F32, {rows, heads, time}));
     if (backward) {
       if (time == 1)
         return Invalid("cuDNN attention backward requires at least two time steps. "
@@ -1388,12 +1452,27 @@ int SeparateAttention(int64_t window, void* const* operands, int count, void** o
           !xla::ShapeUtil::Compatible(layouts[5], q))
         return Invalid("Incompatible attention operand shape or type");
     }
+    if (documents) {
+      const auto& d = *documents;
+      if (batch != d.batch || time != d.time)
+        return Invalid("Segment starts and projections must agree on batch and time");
+      if (heads > INT32_MAX / (batch * time) / depth)
+        return Invalid("Segmented attention element offsets must fit in S32");
+      // cuDNN takes element offsets, so Q/O and K/V need different strides.
+      auto offset = [&](int64_t h) {
+        return xla::Mul(d.boundaries, xla::ConstantR0<int32_t>(builder, h * depth));
+      };
+      inputs.insert(inputs.end(), {d.lengths, d.lengths, offset(heads), offset(kv_heads)});
+      for (int i = 0; i < 4; ++i)
+        layouts.push_back(xla::ShapeUtil::MakeShape(xla::S32, {d.capacity + (i >= 2)}));
+    }
     xla::gpu::GpuBackendConfig backend;
     auto* config = backend.mutable_cudnn_fmha_backend_config();
     config->set_is_flash_attention(true);
     config->set_fmha_scale(1.0 / std::sqrt(static_cast<double>(depth)));
-    config->set_mask_type(xla::gpu::CudnnfMHABackendConfig::CAUSAL);
-    config->set_max_seg_per_batch(1);
+    using Mask = xla::gpu::CudnnfMHABackendConfig;
+    config->set_mask_type(documents ? Mask::PADDING_CAUSAL : Mask::CAUSAL);
+    config->set_max_seg_per_batch(documents ? slots : 1);
     config->set_sliding_window_length(window);
     TRY(scores, xla::ShapeUtil::MakeValidatedShape(type, {batch, heads, time, time}));
     *config->mutable_intermediate_tensor_shape() = scores.ToProto();
@@ -1428,10 +1507,11 @@ int SeparateAttention(int64_t window, void* const* operands, int count, void** o
                                           workspace})
         : xla::ShapeUtil::MakeTupleShape({result(heads), stats, workspace});
     auto name = backward ? "__cudnn$fmhaSoftmaxBackward" : "__cudnn$fmhaSoftmax";
-    auto* builder = &b->value;
     auto call = xla::CustomCallWithLayout(builder, name, inputs, shape, layouts, json);
     auto tensor = [&](int index) {
-      return xla::Transpose(xla::GetTupleElement(call, index), {0, 2, 1, 3});
+      auto y = xla::Transpose(xla::GetTupleElement(call, index), {0, 2, 1, 3});
+      // Don't expose activations or gradients spanning a truncated boundary.
+      return documents ? xla::Select(documents->overflow, xla::ZerosLike(y), y) : y;
     };
     if (backward)
       return Unpack(b, xla::Tuple(builder, {tensor(0), tensor(1), tensor(2)}), 3, out);

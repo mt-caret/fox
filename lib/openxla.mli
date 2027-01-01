@@ -370,6 +370,30 @@ module Op : sig
         deterministic backward requires cuDNN 9.18 or later and disallows dropout. *)
     val backward : t -> cotangent:op -> op
 
+    (** Runtime document boundaries for causal attention. *)
+    module Segments : sig
+      type t
+
+      (** [create ~slots_per_row starts] accepts a Pred matrix of shape [[batch; time]].
+          The first token of every row starts a document even when its bit is clear. Each
+          other true bit starts a new document. [slots_per_row] must be between two and
+          [time] inclusive. The capacity [batch * slots_per_row] is shared across rows. No
+          token is padding. *)
+      val create : slots_per_row:int -> op -> t
+
+      (** Scalar Pred. Check this flag before consuming the result. If capacity is
+          exceeded, the forward result and all three gradients are zero. The metadata
+          retains every row start and the earliest remaining starts that fit. *)
+      val overflow : t -> op
+
+      (** S32 vector of [capacity] lengths, with zeros for unused slots. *)
+      val lengths : t -> op
+
+      (** S32 vector of [capacity + 1] token offsets in row-major order. Includes the
+          final exclusive end, repeated for unused slots. *)
+      val offsets : t -> op
+    end
+
     (** Causal attention with separate query, key and value tensors. No dropout. Inputs
         have shape [batch, time, heads, depth] and the same BF16 or F16 type. The depth
         must be a multiple of eight up to 128. Query heads form equal consecutive groups
@@ -378,14 +402,26 @@ module Op : sig
     module Separate : sig
       type t
 
-      (** As with the packed projection, [window] includes the current position. *)
-      val forward : ?window:int -> query:op -> key:op -> value:op -> unit -> t
+      (** The positive [window] includes the current position. With [segments], each
+          document attends only within its own boundaries, even with a larger window. All
+          element offsets into each projection must fit in S32. Check [Segments.overflow]
+          at runtime. *)
+      val forward
+        :  ?segments:Segments.t
+        -> ?window:int
+        -> query:op
+        -> key:op
+        -> value:op
+        -> unit
+        -> t
 
       (** The result has the shape of the query. *)
       val output : t -> op
 
       (** Return one gradient per input. Each key and value head receives the sum of
-          contributions from its query group. Requires at least two time steps. *)
+          contributions from its query group. Requires at least two time steps. The pinned
+          cuDNN frontend rejects deterministic backward with [segments] on SM8x and SM12x
+          GPUs. Use unfused attention there if determinism is required. *)
       val backward : t -> cotangent:op -> query:op * key:op * value:op
     end
   end
