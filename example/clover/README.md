@@ -27,6 +27,14 @@ projection. Recomputing a checkpointed block reuses those keys. The published
 training run used Quartet II NVFP4. The built-in Float32 and Bfloat16 modes
 provide baselines for checking the model.
 
+With `-fused-attention`, cuDNN receives the original shared key and value
+heads. Custom configurations need a head depth divisible by eight and at
+most 128. Fox multiplies each normalized query by its learned scale and by
+`sqrt(depth)` before rounding to Bfloat16 to cancel cuDNN's fixed scaling.
+The portable path applies the learned scale in Float32 after the query-key
+product. The two paths can differ in rounding, including when summing
+gradients into shared heads.
+
 ## Train
 
 Run the tiny model on a periodic test stream or inspect the full recipe without

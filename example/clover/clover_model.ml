@@ -163,29 +163,27 @@ let%fox attention
   : (Value.t[@shape [ batch; time; heads; depth ]])
   =
   let dims = Value.dims query in
-  let batch = dims.:(0) in
-  let heads = dims.:(1) in
-  let time = dims.:(2) in
-  let depth = dims.:(3) in
-  let repeat = repeat_heads ~heads [@fox] in
   let query = (unit_norm [@fox]) query in
-  let key = (unit_norm [@fox]) key |> repeat in
-  let value = repeat value in
+  let key = (unit_norm [@fox]) key in
   match execution.fused_attention with
   | true ->
     (* cuDNN divides scores by sqrt(depth). CloverLM's learned scale replaces it. *)
+    let depth = dims.:(3) in
     let query =
       Value.mul query (Value.broadcast scale ~dims)
       |> fun q -> Value.scale q (Float.sqrt (Float.of_int depth))
     in
-    let pack x =
-      Value.cast x Bfloat16
-      |> Value.permute ~axes:[: 0; 2; 1; 3 :]
-      |> Value.reshape ~dims:[: batch; time; 1; heads; depth :]
-    in
-    Value.concat [ pack query; pack key; pack value ] ~dim:2
-    |> (Fox_nn.fused_causal_attention ~dropout:0. [@fox])
+    let prepare x = Value.cast x Bfloat16 |> Value.permute ~axes:[: 0; 2; 1; 3 :] in
+    (Fox_nn.fused_grouped_causal_attention () [@fox])
+      ~query:(prepare query)
+      ~key:(prepare key)
+      ~value:(prepare value)
   | false ->
+    (* Apply each learned scale to Float32 scores after the query-key product. *)
+    let time = dims.:(2) in
+    let repeat = repeat_heads ~heads:dims.:(1) [@fox] in
+    let key = repeat key in
+    let value = repeat value in
     let cast = Precision.cast ~precision:execution.precision [@fox] in
     let scores =
       Value.matmul ~precision:`Highest (cast query) (Value.transpose (cast key))

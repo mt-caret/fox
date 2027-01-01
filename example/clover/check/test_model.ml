@@ -91,6 +91,69 @@ let%expect_test "next-token loss and learned head scales agree with the PyTorch 
     {| ((loss 2.79641) (scale ((((-0.00036)) ((-0.00258)) ((1E-05)) ((0.00137)))))) |}]
 ;;
 
+let%expect_test "fused attention keeps KV heads grouped through backpropagation" =
+  let open! Expect_test_helpers_core in
+  let trace config =
+    let execution =
+      { Execution.precision = Bfloat16; fused_attention = true; checkpoint = false }
+    in
+    let%fox loss (weights : Clover_model.t) : (Value.t[@shape []]) =
+      (forward ~config ~execution [@fox]) ~key weights inputs
+      |> (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets
+    in
+    let in_tree_def = create ~config ~seed:7 |> tree_of_t |> Value_tree.to_def in
+    Fox.Fn.trace (Fox.grad loss) ~in_tree_def
+  in
+  let expr = trace { config with layers = 1; depth = 8 } in
+  List.iter expr.equations ~f:(fun { var; op } ->
+    match op with
+    | Fused_grouped_attention
+        { inputs = { query; key; value }
+        ; pass = Forward
+        ; documents = None
+        ; window = None
+        } ->
+      let dims = Expr.Atom.dims in
+      print_s
+        [%message
+          ""
+            ~query:(dims query : int iarray)
+            ~key:(dims key : int iarray)
+            ~value:(dims value : int iarray)]
+    | Fused_grouped_attention
+        { pass = Backward { wrt; cotangent = _ }
+        ; inputs = _
+        ; documents = None
+        ; window = None
+        } ->
+      print_s
+        [%message
+          (wrt : [ `Query | `Key | `Value ]) ~gradient:(Expr.Var.dims var : int iarray)]
+    | _ -> ());
+  [%expect
+    {|
+    ((query (2 5 4 8))
+     (key   (2 5 2 8))
+     (value (2 5 2 8)))
+    ((wrt Query) (gradient (2 5 4 8)))
+    ((wrt Key) (gradient (2 5 2 8)))
+    ((wrt Value) (gradient (2 5 2 8)))
+    |}];
+  require_does_raise (fun () ->
+    trace { config with layers = 1; heads = 1; kv_heads = 1; depth = 136 });
+  [%expect
+    {|
+    (src/exn.ml.Reraised
+     "Fox function fused_grouped_causal_attention"
+     ("Fox requirement failed"
+       (lhs (Var depth))
+       (relation Less_equal)
+       (rhs (Const 128))
+       (left  136)
+       (right 128)))
+    |}]
+;;
+
 module Bf16 : Projection = struct
   let%fox linear
     ~(key : (Value.t[@shape []]))

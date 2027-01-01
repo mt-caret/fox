@@ -70,8 +70,9 @@ val create : config:Config.t -> seed:int -> t
 val stack : t -> t
 
 (** Pass a fresh scalar Int64 [key] for each microbatch. The built-in precisions are
-    deterministic. Both return Float32 logits. Fused causal attention uses CUDA and
-    Bfloat16 and its pullback requires at least two time steps. *)
+    deterministic. Both return Float32 logits. Fused grouped attention uses CUDA and
+    Bfloat16 with a head depth divisible by eight up to 128. Its pullback requires at
+    least two time steps. *)
 val%fox forward
   :  config:(Config.t[@static])
   -> execution:(Execution.t[@static])
