@@ -9,7 +9,6 @@
   expect_test_helpers_core
   fox_core
   fox_data
-  fox_datasets
-  ox)
+  fox_datasets)
  (preprocess
   (pps ppx_jane)))

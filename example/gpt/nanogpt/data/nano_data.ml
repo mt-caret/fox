@@ -1,5 +1,4 @@
 open! Core
-open! Ox
 open! Fox_core
 
 type t =
@@ -69,9 +68,8 @@ let tokens t = function
 ;;
 
 let length t ~split =
-  let shards = tokens t split in
-  let last = Iarray.length shards - 1 in
-  ((last * Bigstring.length shards.:(0)) + Bigstring.length shards.:(last)) / 2
+  Iarray.fold (tokens t split) ~init:0 ~f:(fun n shard ->
+    n + (Bigstring.length shard / 2))
 ;;
 
 let batch
@@ -104,7 +102,7 @@ let batch
 module%test _ = struct
   open! Expect_test_helpers_core
 
-  let%expect_test "one continuous stream across headers and a short final shard" =
+  let%expect_test "one continuous stream across headers and unequal shards" =
     let payload ~index data =
       Fox_data.payload_exn ~format:Fineweb ~file:(sprintf "shard-%d" index) data
     in
@@ -118,10 +116,12 @@ module%test _ = struct
         Bigstring.set_uint16_le_exn data ~pos:(1024 + (2 * i)) id);
       payload ~index data
     in
-    let train = [: shard 1 [ 1; 2; 3; 4 ]; shard 2 [ 5; 6; 7; 8 ]; shard 3 [ 9; 10 ] :] in
+    let train = [: shard 1 [ 1; 2; 3 ]; shard 2 [ 4; 5; 6; 7; 8 ]; shard 3 [ 9; 10 ] :] in
     let t =
       { train; validation = [: shard 0 [ 11; 12; 13; 14 ] :]; vocabulary = 50_304 }
     in
+    print_s [%sexp (length t ~split:`Train : int)];
+    [%expect {| 10 |}];
     let show split ~batch_size =
       batch ~sequential:true t ~split ~batch_size ~context:3 ~seed:0 ~step:0
       |> Value.to_tensor_exn
