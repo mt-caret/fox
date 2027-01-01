@@ -125,11 +125,7 @@ struct Storage {
   std::shared_ptr<const xla::Future<>> completion;
   int donated_parameter = -1;
   Storage(Client c, std::unique_ptr<xla::PjRtBuffer> buffer)
-      : client(std::move(c)), value(std::move(buffer)) {
-    // PJRT's C API client initializes its shape cache lazily. Populate it
-    // before sharing the buffer with concurrent OCaml callers.
-    (void)value->on_device_shape();
-  }
+      : client(std::move(c)), value(std::move(buffer)) {}
 };
 // One reference per populated slot or in-flight use. New references can only
 // come from a live slot under its lock. Once the donor slots have been cleared,
@@ -461,7 +457,11 @@ int BufferDevice(void* handle, int* out) {
 int BufferShape(void* handle, ox_shape* out) {
   return Guard([&]() -> absl::Status {
     TRY(buffer, Borrow(handle));
-    return ExportShape(buffer->value->on_device_shape(), out);
+    // on_device_shape() lazily initializes a shared cache and serializes
+    // the layout through PJRT's C API. Only the logical shape crosses the ABI.
+    const auto& value = *buffer->value;
+    return ExportShape(xla::Shape(value.element_type(), value.dimensions(),
+                                  value.is_dynamic_dimension()), out);
   });
 }
 int BufferAwaitReady(void* handle) {
@@ -1318,7 +1318,9 @@ int Execute(void* executable, const ox_argument* arguments, int replicas,
       for (int p = 0; p < count; ++p) {
         TRY(buffer, Borrow(arguments[r * count + p].buffer));
         if (buffer->client != e->client) return Invalid("Buffer belongs to a different client");
-        if (!xla::ShapeUtil::Compatible(buffer->value->on_device_shape(), e->shape.parameters(p)))
+        const auto& expected = e->shape.parameters(p);
+        if (buffer->value->element_type() != expected.element_type() ||
+            buffer->value->dimensions() != expected.dimensions())
           return Invalid("Argument element type or dimensions do not match the computation");
         if (buffer->value->device() != devices[r])
           return Invalid("Buffer is on a different device from the executable");

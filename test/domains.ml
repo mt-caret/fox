@@ -26,6 +26,9 @@ let run client =
   let shared = input client 3. in
   let worker_handle = Buffer.retain (borrow_ shared) in
   let exercise side (handle @ local) =
+    (* Both domains can read the shape and request the first host copy of the same buffer
+       before either has used it in a computation. *)
+    check handle 3.;
     assert (String.length (Computation.to_hlo_text computation) > 0);
     for i = 0 to 15 do
       let x = Int.to_float (i + (32 * side)) in
