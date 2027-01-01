@@ -129,6 +129,10 @@ OPENXLA_GPU_PLUGIN="$PWD/_build/default/native/pjrt_c_api_gpu_plugin.so" \
   tools/with-cuda "$cuda_work" dune runtest --profile cuda --force
 ```
 
+For a worker per GPU or a cluster of workers, follow the
+[distributed CUDA guide](distributed.md). Preparing the CPU adapter again
+pulls in the XLA coordination service and gRPC dependencies.
+
 ### Fused causal attention
 
 `Op.Cudnn_attention.forward` reads BF16 or F16 queries, keys and values from

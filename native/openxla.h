@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 14
+#define OX_ABI_VERSION 15
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -47,6 +47,11 @@ typedef struct { void *buffer; int donate; } ox_argument;
 
 typedef struct { void *computation; void *const *operands; int count; } ox_branch;
 
+typedef struct {
+  const char *coordinator_address;
+  int process_id, num_processes, timeout_seconds;
+} ox_distributed;
+
 /* Fallible calls return 0 on success, otherwise error() describes the failure.
    Error strings belong to the calling thread and last until its next call. */
 typedef struct {
@@ -55,9 +60,12 @@ typedef struct {
   void (*destroy)(int kind, void *handle);
   int (*client_create)(int count, void **out);
   int (*gpu_create)(const char *plugin, const int64_t *devices, int count,
-                    float fraction, int preallocate, void **out);
+                    float fraction, int preallocate, const ox_distributed *distributed,
+                    void **out);
+  int (*client_shutdown)(void *client);
   int (*client_info)(void *client, char *platform, char *device, size_t size);
   int (*client_device_count)(void *client, int local, int *out);
+  int (*client_process_index)(void *client, int *out);
   int (*client_bytes_in_use)(void *client, int64_t *out);
   int (*buffer_create)(void *client, int device, const ox_shape *shape,
                        const void *data, size_t bytes, void **out);

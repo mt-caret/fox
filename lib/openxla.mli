@@ -110,6 +110,47 @@ module Client : sig @@ portable
     -> unit
     -> t
 
+  (** Connect [num_processes] CUDA workers, each with the same number of local
+      [devices] as for [gpus]. Process zero hosts XLA's coordinator at
+      [coordinator_address], for example ["127.0.0.1:12345"]. The connection is
+      unauthenticated and unencrypted. Use only on a trusted network.
+
+      Each worker supplies a distinct [process_id] in [[0, num_processes)].
+      Replica order is process order, then local device order. All workers must
+      run the same collective operations in the same order and call [shutdown]
+      before exiting. [timeout_seconds] defaults to 120 for registration,
+      heartbeats and shutdown. PJRT and CUDA operations have their own deadlines. *)
+  val distributed_gpus
+    :  ?plugin:string
+    -> ?memory_fraction:float
+    -> ?preallocate:bool
+    -> ?timeout_seconds:int
+    -> devices:int iarray @ local
+    -> coordinator_address:string
+    -> process_id:int
+    -> num_processes:int
+    -> unit
+    -> t
+
+  (** As [distributed_gpus], reading [OPENXLA_COORDINATOR_ADDRESS], [OPENXLA_PROCESS_ID]
+      and [OPENXLA_NUM_PROCESSES] from the environment.
+      [openxla-run --devices 0,1 -- program] runs two processes. It sets
+      [CUDA_VISIBLE_DEVICES] to one GPU per worker, so use [~devices:[: 0 :]] in both
+      processes. With a custom launcher, [devices] can select several GPUs. *)
+  val distributed_gpus_from_env
+    :  ?plugin:string
+    -> ?memory_fraction:float
+    -> ?preallocate:bool
+    -> ?timeout_seconds:int
+    -> devices:int iarray @ local
+    -> unit
+    -> t
+
+  (** Wait for submitted work and the other processes, then stop the distributed runtime.
+      Further uploads, compilations and executions raise [Error]. Repeated calls and calls
+      on local clients have no effect. *)
+  val shutdown : t -> unit
+
   val platform_name : t -> string
 
   (** Device kind of the first local device. *)
@@ -120,6 +161,9 @@ module Client : sig @@ portable
 
   (** Total number of devices across processes. *)
   val device_count : t -> int
+
+  (** This process's zero-based rank, or zero for a local client. *)
+  val process_index : t -> int
 
   (** Allocator bytes currently in use on the first local device if the backend reports
       them. This includes allocations outside the bindings and excludes idle pool space. *)

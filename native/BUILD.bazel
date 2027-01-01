@@ -15,9 +15,11 @@ cc_binary(
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_api",
         "//xla/pjrt/c_api_client:pjrt_c_api_client",
+        "//xla/pjrt/distributed:distributed",
         "//xla/pjrt:pjrt_executable",
         "//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/time",
     ],
 )

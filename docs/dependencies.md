@@ -31,7 +31,7 @@ The default uses the upstream toolchain so all builds use the same compiler.
 - Compiler and tensor libraries include StableHLO, Shardy, Eigen, oneDNN,
   XNNPACK, Slinky, DUCC and ml_dtypes.
 - CPU support includes cpuinfo, hwloc and Highway.
-- C++ utilities and serialization include Abseil, Protobuf, gRPC, RE2,
+- C++ utilities and serialization include Abseil, Protobuf, gRPC, BoringSSL, RE2,
   JSONcpp, Riegeli, FarmHash and HighwayHash.
 - Compression dependencies include zlib, Zstandard, Brotli, Snappy and XZ.
 - Tooling includes Bazel, the Linux sysroot, Python 3.11, GoogleTest, Bazel
@@ -39,7 +39,7 @@ The default uses the upstream toolchain so all builds use the same compiler.
 - CUDA adds the CUDA toolkit, CCCL, cuBLAS, cuDNN and its frontend, cuFFT,
   cuRAND, cuSOLVER, cuSPARSE, CUPTI, NVRTC, NVTX, nvJitLink, Triton, CUDA
   Tile, TensorIR, RAFT, RMM, RAPIDS Logger, fmt, spdlog, FlatBuffers,
-  BoringSSL and related support code. The plugin loads the pinned NCCL 2
+  and related support code. The plugin loads the pinned NCCL 2
   runtime for multi-GPU collectives through the CUDA launcher environment.
 
 Inspect the exact inputs for a particular configuration after preparation

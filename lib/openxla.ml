@@ -152,7 +152,14 @@ module Client = struct
     Raw.client count
   ;;
 
-  let gpus ?plugin ?(memory_fraction = 0.75) ?(preallocate = false) ~(devices @ local) () =
+  let create_gpus
+    ?plugin
+    ?(memory_fraction = 0.75)
+    ?(preallocate = false)
+    ~(devices @ local)
+    ~distributed
+    ()
+    =
     let path =
       match plugin with
       | Some "" -> invalid_arg "Openxla: empty GPU plugin path"
@@ -161,8 +168,86 @@ module Client = struct
     in
     if not Float.(memory_fraction > 0. && memory_fraction <= 1.)
     then invalid_arg "Openxla: GPU memory fraction must be in (0, 1]";
-    Raw.gpu path devices memory_fraction preallocate
+    Raw.gpu path devices memory_fraction preallocate ~distributed
   ;;
+
+  let gpus ?plugin ?memory_fraction ?preallocate ~(devices @ local) () =
+    create_gpus ?plugin ?memory_fraction ?preallocate ~devices ~distributed:None ()
+  ;;
+
+  let check_address address =
+    let invalid () =
+      invalid_arg "Openxla: expected a coordinator address of the form host:port"
+    in
+    match String.rsplit2 address ~on:':' with
+    | Some (host, port)
+      when (not (String.is_empty host))
+           && (not
+                 (String.exists host ~f:(fun c ->
+                    Char.is_whitespace c || Char.equal c '\000' || Char.equal c '/')))
+           && String.for_all port ~f:Char.is_digit ->
+      (match Int.of_string_opt port with
+       | Some n when n > 0 && n <= 65535 -> ()
+       | _ -> invalid ())
+    | _ -> invalid ()
+  ;;
+
+  let distributed_gpus
+    ?plugin
+    ?memory_fraction
+    ?preallocate
+    ?(timeout_seconds = 120)
+    ~(devices @ local)
+    ~coordinator_address
+    ~process_id
+    ~num_processes
+    ()
+    =
+    check_address coordinator_address;
+    let max_int32 = Int32.to_int_exn Int32.max_value in
+    if num_processes < 1 || num_processes > max_int32
+    then invalid_arg "Openxla: expected a positive 32-bit process count";
+    if process_id < 0 || process_id >= num_processes
+    then invalid_arg "Openxla: process_id must be in [0, num_processes)";
+    if timeout_seconds < 1 || timeout_seconds > max_int32
+    then invalid_arg "Openxla: expected a positive 32-bit timeout in seconds";
+    let distributed =
+      Some { Raw.coordinator_address; process_id; num_processes; timeout_seconds }
+    in
+    create_gpus ?plugin ?memory_fraction ?preallocate ~devices ~distributed ()
+  ;;
+
+  let distributed_gpus_from_env
+    ?plugin
+    ?memory_fraction
+    ?preallocate
+    ?timeout_seconds
+    ~(devices @ local)
+    ()
+    =
+    let read name =
+      match Sys.getenv name with
+      | Some value -> value
+      | None -> invalid_arg ("Openxla: missing " ^ name)
+    in
+    let read_int name =
+      match Int.of_string_opt (read name) with
+      | Some n -> n
+      | None -> invalid_arg ("Openxla: expected an integer in " ^ name)
+    in
+    distributed_gpus
+      ?plugin
+      ?memory_fraction
+      ?preallocate
+      ?timeout_seconds
+      ~devices
+      ~coordinator_address:(read "OPENXLA_COORDINATOR_ADDRESS")
+      ~process_id:(read_int "OPENXLA_PROCESS_ID")
+      ~num_processes:(read_int "OPENXLA_NUM_PROCESSES")
+      ()
+  ;;
+
+  let shutdown = Raw.shutdown
 
   let gpu ?plugin ?(device = 0) ?memory_fraction ?preallocate () =
     gpus ?plugin ?memory_fraction ?preallocate ~devices:[: device :] ()
@@ -172,6 +257,7 @@ module Client = struct
   let device_kind client = snd (Raw.client_info client)
   let device_count client = Raw.device_count client ~local_only:false
   let local_device_count client = Raw.device_count client ~local_only:true
+  let process_index = Raw.process_index
 
   let bytes_in_use client =
     let bytes = Raw.bytes_in_use client in

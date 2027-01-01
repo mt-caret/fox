@@ -4,6 +4,14 @@ open! Ox_kernel
 (* [%c.alloc] roots the interpolated OCaml arguments until CAMLreturn. Numeric scalar
    inputs have separate native and bytecode entry points below. *)
 type client : value mod contended portable
+
+type distributed =
+  { coordinator_address : string
+  ; process_id : int
+  ; num_processes : int
+  ; timeout_seconds : int
+  }
+
 type buffer_slot : value mod contended portable
 type buffer_memory : value non_float mod contended portable
 
@@ -75,7 +83,7 @@ let client count =
      : client value)]
 ;;
 
-let gpu path (devices @ local) fraction preallocate =
+let gpu path (devices @ local) fraction preallocate ~distributed =
   [%c.alloc
     ({|
     CAMLlocal1(result);
@@ -85,13 +93,29 @@ let gpu path (devices @ local) fraction preallocate =
     if (!(limit > 0 && limit <= 1)) caml_invalid_argument("Openxla: invalid GPU memory fraction");
     char plugin[PATH_MAX];
     resolve_plugin(%{path:string value}, plugin);
+    char address[PATH_MAX];
+    ox_distributed config;
+    const ox_distributed *cluster = NULL;
+    value optional = %{distributed:distributed option value};
+    if (Is_block(optional)) {
+      value options = Field(optional, 0);
+      value text = Field(options, 0);
+      if (caml_string_length(text) >= sizeof(address))
+        caml_invalid_argument("Openxla: coordinator address too long");
+      strcpy(address, String_val(text));
+      config.coordinator_address = address;
+      config.process_id = Int_val(Field(options, 1));
+      config.num_processes = Int_val(Field(options, 2));
+      config.timeout_seconds = Int_val(Field(options, 3));
+      cluster = &config;
+    }
     result = allocate_handle(OX_CLIENT, 1024 * 1024);
     struct handle *owner = Handle(result);
     int count;
     int64_t *ordinals = gpu_ordinals(%{devices:int iarray local_value}, &count);
     char error[4096];
     caml_enter_blocking_section();
-    int status = api->gpu_create(plugin, ordinals, count, limit, reserve, &owner->pointer);
+    int status = api->gpu_create(plugin, ordinals, count, limit, reserve, cluster, &owner->pointer);
     save_error(status, error, sizeof(error));
     free(ordinals);
     caml_leave_blocking_section();
@@ -99,6 +123,14 @@ let gpu path (devices @ local) fraction preallocate =
     CAMLreturn(result);
   |}
      : client value)]
+;;
+
+let shutdown client =
+  [%c.alloc
+    {|
+    void *c = get_handle(%{client:client value}, OX_CLIENT);
+    BLOCKING_CALL(api->client_shutdown(c));
+  |}]
 ;;
 
 let client_info client =
@@ -125,6 +157,16 @@ let device_count client ~local_only =
     check(api->client_device_count(get_handle(%{client:client value}, OX_CLIENT),
                                     Bool_val(%{local_only:bool value}), &count));
     CAMLreturn(Val_int(count));
+  |}
+     : int value)]
+;;
+
+let process_index client =
+  [%c.alloc
+    ({|
+    int index;
+    check(api->client_process_index(get_handle(%{client:client value}, OX_CLIENT), &index));
+    CAMLreturn(Val_int(index));
   |}
      : int value)]
 ;;
