@@ -206,6 +206,13 @@ module type S = sig
       operations, negative [dim] counts from the end. *)
   val slice : t -> dim:int -> start:int -> stop:int -> t
 
+  (** [update_slice base ~dim ~start ~update] overwrites a slice in a copy of [base].
+      [update] must match the type and shape of [base] except along [dim], where its
+      length [n] must be positive and at most the axis size. [start] is a scalar Int64
+      tensor, checked by default against [0 <= start <= size - n]. With index checks
+      disabled the start is clamped to that interval before copying all [n] slices. *)
+  val update_slice : t -> dim:int -> start:t -> update:t -> t
+
   (** Concatenate along [dim]. All types, ranks and other dimensions must match. *)
   val concat : t Nonempty_list.t -> dim:int -> t
 

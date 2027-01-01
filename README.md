@@ -45,6 +45,12 @@ embedding table with `[batch; time]` token IDs produces `[batch; time; width]`.
 Invalid indices raise by default. The underlying gather and scatter-add
 both clamp to the nearest endpoint, so the operations remain transposes.
 
+`Value.update_slice base ~dim ~start ~update` overwrites a contiguous
+interval in a copy of `base`. The start is a scalar Int64 tensor, so the
+same compiled program can write different positions. The whole interval
+must fit. With index checks disabled, Fox moves the start to the closest
+position where the full update fits.
+
 For Int64 uploads up to 1 MiB, Fox can record the maximum when every
 index is nonnegative. This works for direct JIT inputs and explicit
 `Fox_jit.device_put` calls. `Fox.jit` can use this bound even after

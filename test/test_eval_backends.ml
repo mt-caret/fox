@@ -265,6 +265,12 @@ module Op = struct
         ; start : int
         ; stop : int
         }
+    | Update_slice of
+        { base : 'value
+        ; dim : int
+        ; start : 'value
+        ; update : 'value
+        }
     | Concat of
         { values : 'value Nonempty_list.t
         ; dim : int
@@ -408,6 +414,16 @@ let op_generator ~values_by_shape =
         let%bind start = Generator.int_inclusive 0 (size - 1) in
         let%map stop = Generator.int_inclusive (start + 1) size in
         Some (Op.Slice { value; dim; start; stop }))
+    | Update_slice _ ->
+      with_axis (fun ~shape ~value:base ~dim ~size ->
+        let axis = Fox_core.Op.normalize_dim shape.dims dim |> ok_exn in
+        let%bind width = Generator.int_inclusive 1 size in
+        let%map start = index_tensor ~dims:[::] ~size:(size - width + 1) in
+        let dims = Iarray.set shape.dims axis width in
+        let update =
+          Expr.Atom.Value (Tensor.zeros_of_shape { shape with dims } |> Value.of_tensor)
+        in
+        Some (Op.Update_slice { base; dim; start; update }))
     | Concat _ ->
       with_axis (fun ~shape ~value ~dim ~size:_ ->
         let compatible =
@@ -542,45 +558,45 @@ let%expect_test "expr_generator" =
   [%expect
     {|
     arg[4]: float ->
-    v_0[1]: float = slice arg dim=0 start=3 stop=4;
+    v_0[4]: float = update_slice arg dim=-1 start=((dims())(type_ Int64)) update=((dims(3))(type_ Float));
     ( v_0 )
     |}];
   show 2;
   [%expect
     {|
-    arg[5]: float ->
-    v_0[10]: float = concat arg arg dim=0;
-    v_1[10]: float = sqrt v_0;
+    arg[4,1]: float ->
+    v_0[4,1]: float = psum arg;
+    v_1[]: int64 = axis_index;
     ( v_1 )
     |}];
   show 3;
   [%expect
     {|
-    arg[6]: float ->
-    v_0[4]: float = scatter_add arg dim=0 indices=((dims(6))(type_ Int64)) size=4;
-    v_1[1]: float = take_along_axis arg dim=-1 indices=((dims(1))(type_ Int64));
-    v_2[4]: float = maximum v_0 v_0;
+    arg[5,1]: float ->
+    v_0[5,1]: float = update_slice arg dim=0 start=((dims())(type_ Int64)) update=((dims(1 1))(type_ Float));
+    v_1[5,1]: float = update_slice arg dim=-2 start=((dims())(type_ Int64)) update=((dims(1 1))(type_ Float));
+    v_2[5,1]: float = update_slice v_1 dim=0 start=((dims())(type_ Int64)) update=((dims(5 1))(type_ Float));
     ( v_2 )
     |}];
   show 4;
   [%expect
     {|
     arg[5]: float ->
-    v_0[5]: float = broadcast arg dims=[5];
-    v_1[2,4]: float = gather v_0 dim=0 indices=((dims(2 4))(type_ Int64));
-    v_2[2,4]: float = psum v_1;
-    v_3[1]: float = slice arg dim=-1 start=0 stop=1;
+    v_0[5]: bool = lt arg arg;
+    v_1[10]: bool = concat v_0 v_0 dim=0;
+    v_2[]: int64 = axis_index;
+    v_3[8]: int64 = broadcast v_2 dims=[8];
     ( v_3 )
     |}];
   show 5;
   [%expect
     {|
-    arg[4,1]: float ->
-    v_0[4,1]: bool = lt arg arg;
-    v_1[4,1]: bool = gather v_0 dim=0 indices=((dims(4))(type_ Int64));
-    v_2[8,1]: bool = concat v_0 v_0 dim=-2;
-    v_3[1]: int64 = argmax arg dim=0 keep_dims=false;
-    v_4[8,2]: bool = concat v_2 v_2 dim=1;
+    arg[4]: float ->
+    v_0[8]: float = concat arg arg dim=-1;
+    v_1[1]: float = scatter_add_along_axis v_0 dim=0 indices=((dims(8))(type_ Int64)) size=1;
+    v_2[4]: int64 = argsort arg dim=0 descending=true;
+    v_3[1]: float = scatter_add_along_axis arg dim=-1 indices=((dims(4))(type_ Int64)) size=1;
+    v_4[]: int64 = argmax arg dim=0 keep_dims=false;
     ( v_4 )
     |}]
 ;;

@@ -245,6 +245,9 @@ let handle t ~f =
         Nonempty_list.map values ~f:Dual_number.tangent
         |> Nonempty_list.option_all
         |> Option.map ~f:(Value.concat ~dim)
+      | Update_slice { base; dim; start; update } ->
+        Option.map2 base.tangent update.tangent ~f:(fun base update ->
+          Value.update_slice base ~dim ~start:start.primal ~update)
       | Gather { value; dim; indices } ->
         Option.map value.tangent ~f:(Value.gather ~dim ~indices:indices.primal)
       | Scatter_add { value; dim; indices; size } ->
