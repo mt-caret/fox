@@ -33,6 +33,7 @@
   core_unix
   core_unix.command_unix
   fox_checkpoint
+  fox_quartet
   openxla
   ox
   training_launch)

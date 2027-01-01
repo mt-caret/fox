@@ -43,6 +43,12 @@ module Make_with_betas (Params : Treeable.S) (_ : Betas) : sig
       once outside the training step. *)
   val init : Params.t -> State.t
 
+  (** Construct the two zero moments inside [jit] or [pmap]. The only runtime input is the
+      parameter tree. *)
+  val%fox init_on_device
+    :  (Params.t[@fox.spec params_spec])
+    -> (State.t[@fox.spec state_spec])
+
   (** Clip all leaves by a common factor so the combined L2 norm is at most [max_norm].
       Returns the same tree structure. If any gradient is infinite or NaN, every element
       of the result is NaN. *)
@@ -86,6 +92,12 @@ module Make_with_betas (Params : Treeable.S) (_ : Betas) : sig
   (** Replicate the weights but distribute both Adam moments over the global replica axis.
       Use the same replica count until [gather] restores a full state. *)
   module Sharded : sig
+    (** Initialize inside [pmap] with replicated parameters. Each replica constructs just
+        its zero-filled, padded slice of each moment. *)
+    val%fox init_on_device
+      :  (Params.t[@fox.spec params_spec])
+      -> (State.t[@fox.spec state_spec])
+
     (** Split a full host state before upload. Each replica gets one contiguous piece of
         each moment, zero-padded for uneven lengths. *)
     val of_state : replica:int -> replicas:int -> State.t -> State.t

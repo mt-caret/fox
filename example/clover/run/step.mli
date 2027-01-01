@@ -13,9 +13,14 @@ type t = private
   ; save : path:string -> unit
   }
 
-(** Upload the state once and keep weights, moments and accumulated gradients on the
-    devices until [f] returns. [start] counts completed updates. Checkpoints include the
-    optimizer state, seed and step. Use the same data and replica layout when resuming. *)
+type initialization =
+  | Host of State.t
+  | On_device
+
+(** Initialize on each replica with the same key at step zero, or upload a host state
+    once. Keep weights, moments and accumulated gradients on the devices until [f]
+    returns. [start] counts completed updates. Checkpoints include the optimizer state,
+    seed and step. Use the same data and replica layout when resuming. *)
 val with_trainer
   :  client:Openxla.Client.t
   -> recipe:Recipe.t
@@ -25,6 +30,6 @@ val with_trainer
   -> data:Climbmix.t
   -> seed:int
   -> start:int
-  -> State.t
+  -> initialization
   -> f:(t -> 'a)
   -> 'a

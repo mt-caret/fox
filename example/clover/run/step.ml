@@ -191,6 +191,27 @@ let upload ~client ~shard_optimizer state =
       Iarray.iter uploaded ~f:(fun state -> List.iter (leaves state) ~f:Fox_jit.release))
 ;;
 
+type initialization =
+  | Host of State.t
+  | On_device
+
+let fresh_spec = Fox.Spec.tree (module Accumulator)
+
+let%fox create_accumulator
+  ~(config : (Clover_model.Config.t[@static]))
+  ~(shard_optimizer : (bool[@static]))
+  (key : (Value.t[@shape []]))
+  : (Accumulator.t[@fox.spec fresh_spec])
+  =
+  let params = (Clover_model.create_from_key ~config [@fox]) key in
+  let state =
+    match shard_optimizer with
+    | true -> (Adam.Sharded.init_on_device [@fox]) params
+    | false -> (Adam.init_on_device [@fox]) params
+  in
+  (Accumulator.reset [@fox]) state
+;;
+
 let with_trainer
   ~client
   ~(recipe : Recipe.t)
@@ -200,7 +221,7 @@ let with_trainer
   ~data
   ~seed
   ~start
-  state
+  initialization
   ~f
   =
   let config = recipe.config in
@@ -254,7 +275,18 @@ let with_trainer
         if Openxla.Client.process_index client = 0 then Some states.:(0) else None
   in
   let completed = ref start in
-  let states = ref (upload ~client ~shard_optimizer state) in
+  let states =
+    match initialization with
+    | Host state -> upload ~client ~shard_optimizer state
+    | On_device ->
+      if start <> 0 then invalid_arg "Fresh CloverLM weights require step zero";
+      (* Training draws are keyed by the one-based step. Replicas must start with
+         identical weights even though their data and quantization keys differ. *)
+      let key = Fox_random.fold_in (Fox_random.key seed) 0 |> Fox_random.device_key in
+      let initialize = Fox.pmap ~client (create_accumulator ~config ~shard_optimizer) in
+      initialize (Iarray.init local ~f:(fun _ -> key))
+  in
+  let states = ref states in
   let train_step () =
     let step = !completed + 1 in
     let schedule = Schedule.create recipe ~step in

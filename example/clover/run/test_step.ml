@@ -38,7 +38,7 @@ let%expect_test "resume restores Adam, the schedule and the next sampled window"
       let seed = 42 in
       let initial = Step.initial ~recipe ~seed ~scan:false in
       let expected =
-        run ~seed ~start:0 initial ~f:(fun trainer ->
+        run ~seed ~start:0 (Step.Host initial) ~f:(fun trainer ->
           let before = rounded (trainer.validation_loss ()) in
           let after = train trainer ~updates:12 in
           print_s [%message (before : float) (after : float)];
@@ -51,7 +51,7 @@ let%expect_test "resume restores Adam, the schedule and the next sampled window"
       in
       print_s [%message (step : int) (seed : int)];
       [%expect {| ((step 12) (seed 42)) |}];
-      let resumed = run ~seed ~start:step state ~f:(train ~updates:3) in
+      let resumed = run ~seed ~start:step (Step.Host state) ~f:(train ~updates:3) in
       print_s [%message (expected : float) (resumed : float)];
       [%expect {| ((expected 3.2183) (resumed 3.2183)) |}]))
 ;;
@@ -74,7 +74,7 @@ let%expect_test "two accumulated microbatches with sharded Adam agree with one l
         ~data
         ~seed
         ~start:0
-        state
+        (Step.Host state)
         ~f:(fun trainer ->
           for _ = 1 to 7 do
             ignore (trainer.train_step () : float)
@@ -104,6 +104,32 @@ let%expect_test "two accumulated microbatches with sharded Adam agree with one l
     [%expect {| ((replicated 3.7832) (sharded 3.7832)) |}])
 ;;
 
+let%expect_test "both moment layouts start with the same replicated weights" =
+  with_cpus ~count:2 ~f:(fun client ->
+    let recipe = Recipe.create Tiny in
+    let data = Climbmix.synthetic ~vocabulary:recipe.config.vocabulary in
+    let run ~shard_optimizer =
+      Step.with_trainer
+        ~client
+        ~recipe
+        ~execution:Clover_model.Execution.float32
+        ~shard_optimizer
+        ~online_loss:false
+        ~data
+        ~seed:42
+        ~start:0
+        Step.On_device
+        ~f:(fun trainer ->
+          let before = rounded (trainer.validation_loss ()) in
+          let after = train ~updates:4 trainer in
+          print_s [%message (before : float) (after : float)])
+    in
+    run ~shard_optimizer:false;
+    [%expect {| ((before 4.1366) (after 3.9588)) |}];
+    run ~shard_optimizer:true;
+    [%expect {| ((before 4.1366) (after 3.9588)) |}])
+;;
+
 let%expect_test "stacked layers train and resume with sharded Adam" =
   with_cpus ~count:2 ~f:(fun client ->
     with_checkpoint ~f:(fun path ->
@@ -121,7 +147,7 @@ let%expect_test "stacked layers train and resume with sharded Adam" =
           ~data
       in
       let expected =
-        run ~seed ~start:0 initial ~f:(fun trainer ->
+        run ~seed ~start:0 (Host initial) ~f:(fun trainer ->
           let before = rounded (trainer.validation_loss ()) in
           let after = train trainer ~updates:8 in
           print_s [%message (before : float) (after : float)];
@@ -132,7 +158,7 @@ let%expect_test "stacked layers train and resume with sharded Adam" =
       let ~step, ~seed, ~state =
         Fox_checkpoint.load_exn (module Step.State) ~path ~like:initial
       in
-      let resumed = run ~seed ~start:step state ~f:(train ~updates:2) in
+      let resumed = run ~seed ~start:step (Host state) ~f:(train ~updates:2) in
       print_s [%message (step : int) (expected : float) (resumed : float)];
       [%expect {| ((step 8) (expected 3.572) (resumed 3.572)) |}]))
 ;;

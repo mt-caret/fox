@@ -232,10 +232,9 @@ module Block = struct
     }
   [@@deriving fox]
 
-  let create config rng =
+  let create config ~weight =
     let width = Config.width config in
     let kv_width = Config.kv_width config in
-    let weight i = matrix (Fox_random.fold_in rng i) in
     let scale =
       Tensor.Typed.create
         Float32
@@ -343,16 +342,53 @@ type t =
   }
 [@@deriving fox]
 
-let create ~config ~seed =
+let create_with ~config ~embedding ~block =
   Config.validate config;
   let width = Config.width config in
-  let key = Fox_random.key seed in
-  let key i = Fox_random.fold_in key i in
-  { embedding = matrix (key 0) ~input:width ~output:config.vocabulary
+  { embedding = embedding ~input:width ~output:config.vocabulary
   ; blocks =
-      Unrolled (Iarray.init config.layers ~f:(fun i -> Block.create config (key (i + 1))))
+      Unrolled
+        (Iarray.init config.layers ~f:(fun i -> Block.create config ~weight:(block i)))
   ; final_gain = gain width
   }
+;;
+
+let create ~config ~seed =
+  let key = Fox_random.key seed in
+  let key i = Fox_random.fold_in key i in
+  let block i =
+    let rng = key (i + 1) in
+    fun j -> matrix (Fox_random.fold_in rng j)
+  in
+  create_with ~config ~embedding:(matrix (key 0)) ~block
+;;
+
+let initial_spec config =
+  let width = Fox.Dim.const (Config.width config) in
+  let vocabulary = Fox.Dim.const config.vocabulary in
+  Fox.Spec.tree
+    (Fox.Spec.treeable fox_spec)
+    ~schema:
+      (Node
+         [ "embedding", Tensor (Some [ vocabulary; width ])
+         ; "final_gain", Tensor (Some [ width ])
+         ])
+;;
+
+let%fox create_from_key ~(config : (Config.t[@static])) (key : (Value.t[@shape []]))
+  : (t[@fox.spec initial_spec config])
+  =
+  Config.validate config;
+  let per_block = 6 in
+  let keys = Value.random_bits ~dims:[: 1 + (per_block * config.layers) :] key in
+  let weight index ~input ~output =
+    let key =
+      Value.slice keys ~dim:0 ~start:index ~stop:(index + 1) |> Value.reshape ~dims:[::]
+    in
+    (Fox_random.normal_from_key ~std:0.02 ~dims:[: output; input :] [@fox]) key
+  in
+  let block i j = weight (1 + (per_block * i) + j) in
+  create_with ~config ~embedding:(weight 0) ~block
 ;;
 
 let stack model =

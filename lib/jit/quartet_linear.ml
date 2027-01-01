@@ -1,0 +1,177 @@
+open! Core
+open! Ox_kernel
+open! Fox_core
+module X = Openxla.Op
+
+(* See IST-DASLab/CloverLM at 806f175, quartet2/python/quartet2/linear.py. Keep these
+   three components separate so the CUDA backend can pass the two packed matrices and
+   their block scales to a native scaled dot. *)
+module Quantized = struct
+  type t =
+    { values : X.t
+    ; scales : X.t
+    ; scale : X.t
+    }
+end
+
+let dims x = Openxla.Shape.dims_iarray (X.shape x)
+let transpose x = X.transpose_iarray x [: 1; 0 :]
+let scalar b x = X.scalar_f32 b (F32.unbox (Float32.of_float x))
+let word b x = X.scalar_s32 b (I32.unbox (Int32.of_int_exn x))
+
+let nonzero x =
+  X.select ~mask:(X.eq x (X.zeros_like x)) ~on_true:(X.ones_like x) ~on_false:x
+;;
+
+let blocks x =
+  let shape = dims x in
+  X.reshape_iarray x [: shape.:(0); shape.:(1) / 16; 16 :]
+;;
+
+let spread ~like x = X.broadcast_in_dim_iarray x ~dims:(dims like) ~axes:[: 0; 1 :]
+let maximum x = X.reduce_max_iarray (X.abs x) ~axes:[: 2 :]
+let inner ~lhs ~rhs = X.reduce_sum_iarray (X.mul lhs rhs) ~axes:[: 2 :]
+
+let four_over_six b input : Quantized.t =
+  let x = blocks (X.convert input F32) in
+  let peak = maximum x in
+  let global_peak = X.reduce_max_iarray peak ~axes:[: 0; 1 :] in
+  let scale = nonzero (X.mul global_peak (scalar b (1. /. (6. *. 256.)))) in
+  let candidate limit =
+    let scales = X.div (X.mul peak (scalar b (1. /. limit))) scale |> X.round_f8e4m3fn in
+    let divisor = X.mul (nonzero scales) scale in
+    let values = X.div x (spread ~like:x divisor) |> X.round_f4e2m1fn in
+    let diff = X.sub x (X.mul values (spread ~like:x (X.mul scales scale))) in
+    ~values, ~scales, ~error:(inner ~lhs:diff ~rhs:diff)
+  in
+  let six = candidate 6. in
+  let four = candidate 4. in
+  let ~values:v6, ~scales:s6, ~error:e6 = six in
+  let ~values:v4, ~scales:s4, ~error:e4 = four in
+  let use_four = X.lt e4 e6 in
+  let selected = X.select ~mask:(spread ~like:x use_four) ~on_true:v4 ~on_false:v6 in
+  { values = X.reshape_iarray selected (dims input)
+  ; scales = X.select ~mask:use_four ~on_true:s4 ~on_false:s6
+  ; scale
+  }
+;;
+
+let unscaled (q : Quantized.t) =
+  let x = blocks q.values in
+  X.mul x (spread ~like:x q.scales) |> fun x -> X.reshape_iarray x (dims q.values)
+;;
+
+let dequantize (q : Quantized.t) = X.convert (X.mul (unscaled q) q.scale) BF16
+
+let dot ~cuda ~(lhs : Quantized.t) ~(rhs : Quantized.t) =
+  let scale = X.mul lhs.scale rhs.scale in
+  let result =
+    if cuda
+    then
+      X.nvfp4_dot
+        ~lhs:lhs.values
+        ~rhs:rhs.values
+        ~lhs_scales:lhs.scales
+        ~rhs_scales:rhs.scales
+        ~scale
+    else
+      X.mul (X.matmul ~precision:`Highest (unscaled lhs) (transpose (unscaled rhs))) scale
+  in
+  X.convert result BF16
+;;
+
+(* H_128 is symmetric. Both sides of one dot use the same random signs on the contracting
+   axis. The rotation is refreshed for each projection key. *)
+let hadamard =
+  let open Stdlib.Bigarray in
+  let h = Array2.create float32 c_layout 128 128 in
+  let c = 1. /. Float.sqrt 128. in
+  for i = 0 to 127 do
+    for j = 0 to 127 do
+      h.{i, j} <- (if Int.popcount (i land j) % 2 = 0 then c else -.c)
+    done
+  done;
+  genarray_of_array2 h
+;;
+
+let rotation b ~bits =
+  let h = X.constant b hadamard in
+  let negative = X.lt (bits ~stream:0 ~dims:[: 128 :]) (X.scalar_s64 b #0L) in
+  let signs = X.broadcast_in_dim_iarray negative ~dims:(dims h) ~axes:[: 0 :] in
+  X.convert (X.select ~mask:signs ~on_true:(X.neg h) ~on_false:h) BF16
+;;
+
+let rotate ~matrix x =
+  let shape = dims x in
+  let rows = shape.:(0) * (shape.:(1) / 128) in
+  let grouped = X.reshape_iarray x [: rows; 128 :] in
+  X.reshape_iarray (X.matmul_f32 grouped matrix) shape
+;;
+
+(* For normal E4M3 values, the next 20 bits of the Float32 significand give the
+   probability of rounding up. The reference uses 16 bits of noise. Subnormals use
+   round-to-nearest. *)
+let stochastic_scale b ~noise x =
+  let bits = X.bitcast x S32 in
+  let tail = X.bit_and bits (word b 0xfffff) in
+  let threshold = X.bit_and (X.convert noise S32) (word b 0xffff0) in
+  let rounded =
+    X.select
+      ~mask:(X.gt tail threshold)
+      ~on_true:(X.bit_or bits (word b 0xfffff))
+      ~on_false:(X.bit_and bits (word b (lnot 0xfffff)))
+  in
+  X.select ~mask:(X.lt x (scalar b 0.015625)) ~on_true:x ~on_false:(X.bitcast rounded F32)
+  |> X.round_f8e4m3fn
+;;
+
+let eden b ~matrix ~noise input : Quantized.t =
+  let x = blocks (rotate ~matrix input) in
+  let base = X.mul (maximum x) (scalar b (17. /. 16. *. 0.93 /. 6.)) in
+  (* Truncate to four fraction bits before rounding the values. The EDEN correction then
+     preserves the inner product with the unrounded block. *)
+  let base = X.bitcast (X.bit_and (X.bitcast base S32) (word b (lnot 0x7ffff))) F32 in
+  let norm = X.div x (spread ~like:x (nonzero base)) in
+  let values = X.round_f4e2m1fn norm in
+  let xx = inner ~lhs:norm ~rhs:norm in
+  let xy = inner ~lhs:norm ~rhs:values in
+  let corrected =
+    X.select
+      ~mask:(X.eq xy (X.zeros_like xy))
+      ~on_true:base
+      ~on_false:(X.mul base (X.div xx (nonzero xy)))
+  in
+  let corrected = X.convert (X.convert corrected BF16) F32 in
+  let scale =
+    X.mul (X.reduce_max_iarray corrected ~axes:[: 0; 1 :]) (scalar b (1. /. 256.))
+  in
+  let scales =
+    stochastic_scale
+      b
+      ~noise:(noise ~dims:(dims corrected))
+      (X.div corrected (nonzero scale))
+  in
+  { values = X.reshape_iarray values (dims input); scales; scale }
+;;
+
+let lower b ~cuda ~random_bits ~key ~weight ~pass input =
+  match (pass : X.t Operators_intf.Quartet.pass) with
+  | Forward -> dot ~cuda ~lhs:(four_over_six b input) ~rhs:(four_over_six b weight)
+  | Tangent _ ->
+    invalid_arg "Fox.quartet_linear: use vjp or grad for the stochastic pullback"
+  | Backward { cotangent; wrt } ->
+    let seeds = random_bits ~key ~dims:[: 5 :] in
+    let bits ~stream ~dims =
+      let seed = X.slice_iarray seeds ~starts:[: stream :] ~limits:[: stream + 1 :] in
+      random_bits ~key:(X.reshape_iarray seed [::]) ~dims
+    in
+    let matrix = rotation b ~bits in
+    let quantize stream x = eden b ~matrix ~noise:(bits ~stream) x in
+    let requantize stream x =
+      four_over_six b x |> dequantize |> transpose |> quantize stream
+    in
+    (match wrt with
+     | `Input -> dot ~cuda ~lhs:(quantize 1 cotangent) ~rhs:(requantize 2 weight)
+     | `Weight ->
+       dot ~cuda ~lhs:(quantize 3 (transpose cotangent)) ~rhs:(requantize 4 input))
+;;

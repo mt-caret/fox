@@ -283,6 +283,17 @@ let handle_ops t ~regions ~f =
             |> Value.broadcast ~dims:(Value.dims primal)
           in
           Value.sub dx mean)
+      | Quartet_linear { input; weight; key; pass = Forward } ->
+        (* Preserve the two directions until the reverse pass can request the stochastic
+           pullback. The estimator is not a forward derivative. *)
+        Option.map2 input.tangent weight.tangent ~f:(fun dx dw ->
+          Value.For_backend.quartet_linear
+            ~key:key.primal
+            ~weight:weight.primal
+            ~pass:(Tangent { input = dx; weight = dw })
+            input.primal)
+      | Quartet_linear _ ->
+        invalid_arg "Fox.quartet_linear: higher derivatives are unavailable"
       | Fused_attention { qkv; seed; rate; pass = `Forward } ->
         (* The CUDA primitive only supplies a pullback. Preserve the linear map as an
            equation and let reverse mode transpose it before lowering. *)

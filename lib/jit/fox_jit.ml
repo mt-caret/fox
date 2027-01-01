@@ -83,6 +83,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     | Online_log_softmax _
     | Fused_attention _
     | Fused_layer_norm _
+    | Quartet_linear _
     | Random_bits _
     | Cast _
     | Argmax _
@@ -628,6 +629,15 @@ let rec lower
             ~weight
             ~eps
             ~pass:(Operators_intf.Layer_norm.map pass ~f:fst)
+        | Quartet_linear { input = input, _; weight = weight, _; key = key, _; pass } ->
+          Quartet_linear.lower
+            builder
+            ~cuda
+            ~random_bits:(random_bits builder)
+            ~key
+            ~weight
+            ~pass:(Operators_intf.Quartet.map pass ~f:fst)
+            input
         | Random_bits { key = key, _; dims } -> random_bits builder ~key ~dims
         | Argsort { value = value, _; dim; descending } ->
           Openxla.Op.argsort value ~axis:dim ~descending

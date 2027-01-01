@@ -65,6 +65,13 @@ type t [@@deriving fox]
     one and each learned attention scale starts at the square root of the head depth. *)
 val create : config:Config.t -> seed:int -> t
 
+(** Initialize from a runtime Int64 key inside [jit] or [pmap]. Every matrix gets a
+    separate random stream. The distributions match [create], but the draws differ. *)
+val%fox create_from_key
+  :  config:(Config.t[@static])
+  -> (Value.t[@shape []])
+  -> (t[@fox.spec initial_spec config])
+
 (** Stack each field of the host block parameters once. The resulting model runs the same
     layers with [Fox.Control.scan] and keeps this layout in the optimizer. *)
 val stack : t -> t

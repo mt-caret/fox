@@ -152,6 +152,45 @@ let%expect_test "checkpointed projection injection preserves mixed-precision gra
   [%expect {| ((loss 2.79674) (replayed 2.79674)) |}]
 ;;
 
+let%expect_test "one compiled initializer draws a separate stream for each matrix" =
+  let initialize = Fox.jit ~result:`Host (create_from_key ~config) in
+  let show seed =
+    initialize (Fox_random.device_key (Fox_random.key seed))
+    |> tree_of_t
+    |> Value_tree.flatten
+    |> List.filter_map ~f:(fun value ->
+      if Iarray.length (Value.dims value) <> 2
+      then None
+      else
+        Value.to_tensor_exn value
+        |> fun t ->
+        Tensor.get_exn Float32 t [: 0; 0 :]
+        |> Float32.to_float
+        |> Float.round_decimal ~decimal_digits:5
+        |> Option.some)
+    |> [%sexp_of: float list]
+    |> print_s
+  in
+  show 23;
+  [%expect
+    {|
+    (0.00383 -0.00735 0.0051 -0.00919 0.01288 0.0191 0.02243 -0.00325 -0.04376
+     0.00545 -0.0329 -0.00439 0.02327)
+    |}];
+  show 24;
+  [%expect
+    {|
+    (-0.00911 0.00738 -0.00338 0.01227 -0.02614 0.00802 0.0315 -0.02417 0.01257
+     0.01439 0.01704 0.04314 -0.00691)
+    |}];
+  show 23;
+  [%expect
+    {|
+    (0.00383 -0.00735 0.0051 -0.00919 0.01288 0.0191 0.02243 -0.00325 -0.04376
+     0.00545 -0.0329 -0.00439 0.02327)
+    |}]
+;;
+
 (* Distinguish the per-projection keys in the numerical result itself. Reading an OCaml
    counter would only count traces of the step. *)
 module Signed = struct
