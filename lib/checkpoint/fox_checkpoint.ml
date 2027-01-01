@@ -214,7 +214,7 @@ module Sharded = struct
   let metadata t = Sexp.to_string_mach (Manifest.sexp_of_t t.manifest) ^ "\n"
 
   let sync_directory path =
-    let fd = Core_unix.openfile path ~mode:[ O_RDONLY ] in
+    let fd = Core_unix.openfile path ~mode:[ O_RDONLY; O_CLOEXEC ] in
     Exn.protect ~f:(fun () -> Core_unix.fsync fd) ~finally:(fun () -> Core_unix.close fd)
   ;;
 
