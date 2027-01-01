@@ -1115,3 +1115,93 @@ let%expect_test "async submission never defers a device bounds error past the ca
   [%expect {| (downloads 1) |}];
   Fox_jit.release indices
 ;;
+
+let%expect_test "cancel and fill each close a single upload reservation" =
+  let module Upload = Fox_jit.Upload in
+  let transfers = Transfers.create () in
+  let source = Tensor.of_list Float [ 2.; 8. ] in
+  let reserve () = Upload.reserve ~transfers (Tensor.shape source) in
+  let canceled = reserve () in
+  Upload.cancel canceled;
+  Upload.cancel canceled;
+  require_does_raise (fun () -> Upload.put canceled source);
+  [%expect {| (Invalid_argument "Fox: upload reservation has already been consumed") |}];
+  let wrong_shape = reserve () in
+  require_does_raise (fun () -> Upload.put wrong_shape (Tensor.of_list Float [ 1. ]));
+  [%expect
+    {|
+    ("Fox: upload tensor does not match reservation"
+     (expected ((dims (2)) (type_ Float)))
+     (actual ((dims (1)) (type_ Float))))
+    |}];
+  let bad = reserve () in
+  require_does_raise (fun () -> Upload.put bad (Tensor.of_list Bool [ true; false ]));
+  [%expect
+    {|
+    ("Fox: upload tensor does not match reservation"
+     (expected ((dims (2)) (type_ Float)))
+     (actual ((dims (2)) (type_ Bool))))
+    |}];
+  require_does_raise (fun () -> Upload.put bad source);
+  [%expect {| (Invalid_argument "Fox: upload reservation has already been consumed") |}];
+  let good = reserve () in
+  let output = Upload.put good source in
+  Upload.cancel good;
+  print_s [%message "" ~uploads:(Transfers.uploads transfers : int)];
+  print_s [%message "" ~elements:(Transfers.uploaded_elements transfers : int)];
+  show output;
+  [%expect {|
+    (uploads 1)
+    (elements 2)
+    (2 8)
+    |}];
+  Fox_jit.release output;
+  require_does_raise (fun () -> Upload.put good source);
+  [%expect {| (Invalid_argument "Fox: upload reservation has already been consumed") |}]
+;;
+
+let%expect_test "a reserved index upload keeps its private proof and target device" =
+  let transfers = Transfers.create () in
+  let ids = Tensor.Typed.of_list Int64 [ 1L; 0L ] in
+  let source = Tensor.of_typed ids in
+  let client = Openxla.Client.cpus ~count:2 in
+  let slot = Fox_jit.Upload.reserve ~client ~device:1 ~transfers (Tensor.shape source) in
+  let uploaded = Fox_jit.Upload.put slot source in
+  Tensor.Typed.fill ids (-1L);
+  require_does_raise (fun () -> Fox_jit.device_put ~client ~device:0 uploaded);
+  [%expect {| (Invalid_argument "Fox: expected local device 0, got 1") |}];
+  show uploaded;
+  [%expect {| (1 0) |}];
+  Fox_jit.release uploaded;
+  Tensor.Typed.fill ids 1L;
+  let slot = Fox_jit.Upload.reserve ~transfers (Tensor.shape source) in
+  let indices = Fox_jit.Upload.put slot source in
+  Tensor.Typed.fill ids (-1L);
+  let%fox lookup (table : (Value.t[@shape [ rows ]])) : (Value.t[@shape [ 2 ]]) =
+    Value.gather table ~dim:0 ~indices
+  in
+  let output = Fox.jit ~transfers lookup (vector [ 4.; 5. ]) in
+  print_s [%message "" ~downloads:(Transfers.downloads transfers : int)];
+  show output;
+  [%expect {|
+    (downloads 1)
+    (5 5)
+    |}];
+  List.iter [ indices; output ] ~f:Fox_jit.release
+;;
+
+let%expect_test "reservation preserves predicates and narrow floats" =
+  let round_trip source =
+    let pending = Fox_jit.Upload.reserve (Tensor.shape source) in
+    let output = Fox_jit.Upload.put pending source in
+    show output;
+    Fox_jit.release output
+  in
+  round_trip (Tensor.of_list Bool [ true; false ]);
+  [%expect {| (true false) |}];
+  round_trip (Tensor.of_list Float32 [ 3.5s ]);
+  [%expect {| (3.5) |}];
+  round_trip
+    (Tensor.of_list Bfloat16 [ Bfloat16.of_float 0.5; Bfloat16.of_float (-2.25) ]);
+  [%expect {| (0.5 -2.25) |}]
+;;

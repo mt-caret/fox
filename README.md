@@ -668,7 +668,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/96e1f958a08a6014158b87811c2cbfa0e18ec71f)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/a2ee1d3850c6684d2932608d54fda0ca76f9baf1)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
 the pin, reinstall the locked bindings, rebuild the runtime and check that
@@ -713,6 +713,14 @@ on the host even when the JIT targets CUDA. Use ``~result:`Host`` to request hos
 results directly. To track copies, create a counter with `Fox_jit.Transfers.create ()`
 and pass it as `~transfers`.
 
+When the shape of a future input is known, `Fox_jit.Upload.reserve ~client shape`
+can allocate space before an independent asynchronous dispatch. Supply the
+matching host tensor with `Fox_jit.Upload.put pending tensor`, or call
+`Fox_jit.Upload.cancel pending` to release an unused reservation. The upload
+consumes the reservation even on failure and waits until the source is safe to
+reuse. Reserving early may increase peak device memory. Transfer overlap
+depends on the backend and the order of the other inputs.
+
 For repeated reads, allocate a host tensor once with
 `let dst = Tensor.zeros_of_shape (Value.shape result)`. Each call to
 `Fox_jit.blit_to_tensor result ~dst` waits for the result and fills that storage.
@@ -749,7 +757,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/96e1f958a08a6014158b87811c2cbfa0e18ec71f/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/a2ee1d3850c6684d2932608d54fda0ca76f9baf1/docs/building.md#cuda)
 at the pinned revision. The CPU helper above builds only the adapter. To use
 the adapter and plugin from a CUDA Dune build, set both paths from the Fox
 root. Here `ox` points to the separate ocaml-openxla checkout and `cuda_work`

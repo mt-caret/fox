@@ -262,6 +262,96 @@ let device_put ?client ?(device = 0) ?(transfers = Transfers.create ()) value =
   Device.create ?max_index client ~device ~shape:(Value.shape value) ~transfers buffer
 ;;
 
+let element_type type_ : Openxla.Element_type.t =
+  match (type_ : Type.Packed.t) with
+  | T Float -> F64
+  | T Float32 -> F32
+  | T Bfloat16 -> BF16
+  | T Bool -> Pred
+  | T Int64 -> S64
+;;
+
+module Upload = struct
+  module Buffer = Openxla.Buffer
+
+  type state =
+    | Empty
+    | Reserved of Buffer.upload @@ many
+
+  type t =
+    { client : Openxla.Client.t
+    ; device : int
+    ; transfers : Transfers.t
+    ; shape : Shape.t
+    ; state : state Unique.Atomic.t
+    }
+
+  let shape t = t.shape
+
+  let reserve ?client ?(device = 0) ?(transfers = Transfers.create ()) shape =
+    let client = client_or_default client in
+    let dtype = element_type (Shape.type_ shape) in
+    let target = Openxla.Shape.create_iarray dtype (Shape.dims shape) in
+    let pending =
+      retry_allocation (fun () -> Buffer.reserve_upload ~device client target)
+    in
+    let state = Unique.Atomic.make (Reserved pending) in
+    { client; device; transfers; shape; state }
+  ;;
+
+  let cancel t =
+    match Unique.Atomic.exchange t.state Empty with
+    | Empty -> ()
+    | Reserved pending -> Buffer.cancel_upload pending
+  ;;
+
+  let fill (pending @ unique) (Tensor.T tensor) : Buffer.t @ unique =
+    let module T = Tensor.Private in
+    match Tensor.Typed.type_ tensor with
+    | Float -> Buffer.upload pending (T.to_bigarray tensor)
+    | Bfloat16 -> Buffer.upload_bf16_bits pending (T.to_bfloat16_bigarray tensor)
+    | Float32 -> Buffer.upload pending (T.to_float32_bigarray tensor)
+    | Bool -> Buffer.upload pending (T.to_char_bigarray tensor)
+    | Int64 -> Buffer.upload pending (T.to_int64_bigarray tensor)
+  ;;
+
+  let source t tensor =
+    let actual = Tensor.shape tensor in
+    if not (Shape.equal t.shape actual)
+    then
+      raise_s
+        [%message
+          "Fox: upload tensor does not match reservation"
+            ~expected:(t.shape : Shape.t)
+            (actual : Shape.t)];
+    let value, max_index = snapshot_indices (Value.of_tensor tensor) in
+    Value.to_tensor_exn value, max_index
+  ;;
+
+  let put t tensor =
+    match Unique.Atomic.exchange t.state Empty with
+    | Empty -> invalid_arg "Fox: upload reservation has already been consumed"
+    | Reserved pending ->
+      (* Claim once even if the source is invalid. After [fill] starts the bindings
+         consume the reservation on either outcome, so only retry the allocation in
+         [reserve], never the transfer here. *)
+      (match source t tensor with
+       | exception exn ->
+         Buffer.cancel_upload pending;
+         raise exn
+       | tensor, max_index ->
+         let buffer = fill pending tensor in
+         Transfers.upload t.transfers t.shape;
+         Device.create
+           ?max_index
+           t.client
+           ~device:t.device
+           ~shape:t.shape
+           ~transfers:t.transfers
+           buffer)
+  ;;
+end
+
 let upload_time () = Or_error.ok_exn Core_unix.Clock.gettime Monotonic
 
 (* Prepare every argument before relinquishing any owner. Retaining an input keeps

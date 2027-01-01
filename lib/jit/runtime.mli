@@ -15,6 +15,23 @@ module Transfers : sig
   val donations : t -> int
 end
 
+val element_type : Type.Packed.t -> Openxla.Element_type.t
+
+module Upload : sig
+  type t
+
+  val reserve
+    :  ?client:Openxla.Client.t
+    -> ?device:int
+    -> ?transfers:Transfers.t
+    -> Shape.t
+    -> t
+
+  val shape : t -> Shape.t
+  val put : t -> Tensor.t -> Value.t
+  val cancel : t -> unit
+end
+
 val device_put
   :  ?client:Openxla.Client.t
   -> ?device:int

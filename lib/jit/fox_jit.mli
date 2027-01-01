@@ -27,6 +27,36 @@ module Transfers : sig
   val donations : t -> int
 end
 
+module Upload : sig
+  (** A single-use destination. No partially initialized device value is exposed. *)
+  type t
+
+  (** [reserve shape] allocates space for a future upload to the same local device as
+      [device_put] (default 0). Reserve before dispatching independent work to give PJRT
+      the opportunity to overlap the later transfer with that execution. This requires
+      support for PJRT's asynchronous host transfers. It can increase peak device memory,
+      and overlap is not guaranteed. *)
+  val reserve
+    :  ?client:Openxla.Client.t
+    -> ?device:int
+    -> ?transfers:Transfers.t
+    -> Shape.t
+    -> t
+
+  val shape : t -> Shape.t
+
+  (** Upload a matching host tensor once. This consumes the reservation even on error.
+      Keep the source and all its aliases unchanged during the call. On return the
+      destination is ready and the source can be reused immediately. The returned value
+      supports the same operations and index checks as [device_put]. *)
+  val put : t -> Tensor.t -> Value.t
+
+  (** Release an unused destination immediately. This has no effect once [put] or another
+      [cancel] has claimed the reservation. A dropped reservation retains its destination
+      until collection. *)
+  val cancel : t -> unit
+end
+
 (** Upload a tensor or acquire another owner on the same client and device. [device] is a
     zero-based index into the client's local devices and defaults to zero. Each owner can
     be released independently. Retaining a second owner prevents storage reuse.

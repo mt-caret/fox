@@ -2,6 +2,7 @@ open! Core
 open! Ox_kernel
 open! Fox_core
 module Transfers = Runtime.Transfers
+module Upload = Runtime.Upload
 
 let device_put = Runtime.device_put
 let is_device = Runtime.is_device
@@ -19,14 +20,7 @@ let constant builder (Tensor.T tensor) =
   | Int64 -> Openxla.Op.constant builder (Tensor.Private.to_int64_bigarray tensor)
 ;;
 
-let element_type type_ : Openxla.Element_type.t =
-  match (type_ : Type.Packed.t) with
-  | T Float -> F64
-  | T Float32 -> F32
-  | T Bfloat16 -> BF16
-  | T Bool -> Pred
-  | T Int64 -> S64
-;;
+let element_type = Runtime.element_type
 
 let parameter builder ~index ~name shape =
   let xla_shape =
