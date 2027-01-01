@@ -216,6 +216,7 @@ let%expect_test "patchify rejects partial patches on either axis" =
         Mod
         (Var   height)
         (Const 2)))
+      (relation Equal)
       (rhs (Const 0))
       (left  1)
       (right 0)))
@@ -229,6 +230,7 @@ let%expect_test "patchify rejects partial patches on either axis" =
         Mod
         (Var   width)
         (Const 2)))
+      (relation Equal)
       (rhs (Const 0))
       (left  1)
       (right 0)))

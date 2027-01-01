@@ -128,6 +128,7 @@ let%expect_test "attention validates head depth and shared batch before projecti
          Mod
          (Var   width)
          (Const 3)))
+       (relation Equal)
        (rhs (Const 0))
        (left  2)
        (right 0)))
