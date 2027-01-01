@@ -420,6 +420,39 @@ let make_updates
     ~state, ~loss
 ;;
 
+let make_update
+  ?(shard_optimizer = false)
+  ?transfers
+  ?check_indices
+  ~preset
+  ~client
+  ~config
+  ~bf16
+  ~seed
+  ()
+  =
+  let run =
+    compile
+      ?transfers
+      ?check_indices
+      ~client
+      ~donate:(fun (state, _, _) -> leaves state)
+      (update ~shard_optimizer ~preset ~config ~bf16)
+  in
+  fun states ~step ~batch ->
+    let schedule = Schedule.create ~preset ~step in
+    let outputs =
+      map_replicas ~client states ~f:(fun state ~device:_ ~replica ->
+        let windows = batch ~replica in
+        let input = Batch.create ~dropout:config.dropout ~seed ~step ~replica ~windows in
+        state, input, schedule)
+      |> run
+    in
+    let state = Iarray.map outputs ~f:(fun (~state, ~loss:_) -> state) in
+    let loss = Iarray.map outputs ~f:(fun (~state:_, ~loss) -> loss) |> one_loss in
+    ~state, ~loss
+;;
+
 let with_update
   ?(shard_optimizer = false)
   ?transfers
@@ -437,35 +470,31 @@ let with_update
   =
   if microbatches < 1 then invalid_arg "Expected a positive microbatch count";
   check_local_count ~expected:(Openxla.Client.local_device_count client) initial;
-  let inputs ~step ~replica =
-    Batch.create
-      ~dropout:config.Network.Config.dropout
-      ~seed
-      ~step
-      ~replica
-      ~windows:(batch ~step ~replica)
-  in
   match microbatches with
   | 1 ->
-    let run =
-      compile
+    let apply =
+      make_update
+        ~shard_optimizer
         ?transfers
         ?check_indices
+        ~preset
         ~client
-        ~donate:(fun (state, _, _) -> leaves state)
-        (update ~shard_optimizer ~preset ~config ~bf16)
+        ~config
+        ~bf16
+        ~seed
+        ()
     in
     f ~update:(fun states ~step ->
-      let schedule = Schedule.create ~preset ~step in
-      let outputs =
-        map_replicas ~client states ~f:(fun state ~device:_ ~replica ->
-          state, inputs ~step ~replica, schedule)
-        |> run
-      in
-      let state = Iarray.map outputs ~f:(fun (~state, ~loss:_) -> state) in
-      let loss = Iarray.map outputs ~f:(fun (~state:_, ~loss) -> loss) |> one_loss in
-      ~state, ~loss)
+      apply states ~step ~batch:(fun ~replica -> batch ~step ~replica))
   | _ ->
+    let inputs ~step ~replica =
+      Batch.create
+        ~dropout:config.Network.Config.dropout
+        ~seed
+        ~step
+        ~replica
+        ~windows:(batch ~step ~replica)
+    in
     let carry_leaves (~weights, ~sums) =
       Value_tree.flatten (Network.tree_of_t weights) @ Accumulator.leaves sums
     in

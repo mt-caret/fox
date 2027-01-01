@@ -1,5 +1,8 @@
 # Train nanoGPT on Tiny Shakespeare or OpenWebText
 
+For a small byte-level example with bounded prefetch, JSON logging and
+background checkpoints, see [streaming training with Async](stream/README.md).
+
 Train the [character-level nanoGPT](https://github.com/karpathy/nanoGPT/blob/3adf61e154c3fe3fca428ad6bc3818b27a3b8291/config/train_shakespeare_char.py)
 from the Fox root after following the [CUDA setup](../../../README.md#device-values-and-cuda).
 Use its `ox` and `cuda_work` variables below. The wrapper supplies the CUDA

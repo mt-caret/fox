@@ -58,6 +58,25 @@ val make_evaluate
   -> batch:(replica:int -> Value.t)
   -> Value.t
 
+(** A single microbatch per update. Pass the host windows at submission time so a
+    streaming reader can supply an already prepared batch. [step] starts at one. This
+    consumes the old device states and returns a device loss. As in [with_update], keep
+    the windows unchanged until the call returns. *)
+val make_update
+  :  ?shard_optimizer:bool
+  -> ?transfers:Fox_jit.Transfers.t
+  -> ?check_indices:bool
+  -> preset:Preset.t
+  -> client:Openxla.Client.t
+  -> config:Network.Config.t
+  -> bf16:bool
+  -> seed:int
+  -> unit
+  -> State.t iarray
+  -> step:int
+  -> batch:(replica:int -> Value.t)
+  -> state:State.t iarray * loss:Value.t
+
 (** Compile a training step for a device-resident copy of [initial] per local device. Each
     update consumes the old states, returning their replacements and one global mean loss.
     [batch] draws a host window tensor per replica per microbatch. With several
