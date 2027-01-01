@@ -151,3 +151,106 @@ let%fox dequantize
    | _ -> invalid_arg "Block_fp8.dequantize: expected Float32 values and scales");
   Value.mul values ((expand ~format ~operand [@fox]) ~scales ~like:values)
 ;;
+
+let%fox rounded
+  ~(format : (format[@static]))
+  ~(operand : (operand[@static]))
+  (x : (Value.t[@shape [ rows; columns ]]))
+  : (Value.t[@shape [ rows; columns ]])
+  =
+  let ~values, ~scales = (quantize ~format ~operand [@fox]) x in
+  (dequantize ~format ~operand [@fox]) ~values ~scales
+;;
+
+(* Both matrices are rows of length k, including the right operand. Transpose before
+   calibration to put the current reduction on the final axis. *)
+let%fox product
+  ~(format : (format[@static]))
+  ~(right_operand : (operand[@static]))
+  ~(left : (Value.t[@shape [ m; k ]]))
+  ~(right : (Value.t[@shape [ n; k ]]))
+  : (Value.t[@shape [ m; n ]])
+  =
+  let a = (rounded ~format ~operand:Activation [@fox]) left in
+  let b = (rounded ~format ~operand:right_operand [@fox]) right in
+  let product = Value.matmul ~precision:`Highest a (Value.transpose b) in
+  match Value.type_ left with
+  | T Bfloat16 -> Value.cast product Bfloat16
+  | _ -> product
+;;
+
+let make_projection format =
+  let%fox project
+    ~(weight : (Value.t[@shape [ inputs; outputs ]]))
+    ~(x : (Value.t[@shape [ rows; inputs ]]))
+    : (Value.t[@shape [ rows; outputs ]])
+    =
+    (product ~format ~right_operand:Weight [@fox]) ~left:x ~right:(Value.transpose weight)
+  in
+  let%fox forward
+    ~(weight : (Value.t[@shape [ inputs; outputs ]]))
+    ~(x : (Value.t[@shape [ rows; inputs ]]))
+    : value:(Value.t[@shape [ rows; outputs ]])
+      * residuals:(weight:(Value.t[@shape [ inputs; outputs ]])
+                  * x:(Value.t[@shape [ rows; inputs ]]))
+    =
+    ~value:((project [@fox]) ~weight ~x), ~residuals:(~weight, ~x)
+  in
+  let%fox backward
+    ~(residuals :
+        weight:(Value.t[@shape [ inputs; outputs ]])
+        * x:(Value.t[@shape [ rows; inputs ]]))
+    ~(cotangents : (Value.t[@shape [ rows; outputs ]]))
+    : weight:(Value.t[@shape [ inputs; outputs ]]) * x:(Value.t[@shape [ rows; inputs ]])
+    =
+    let ~weight, ~x = residuals in
+    (* dX reduces over outputs. dW reduces over rows, so both factors in that contraction
+       use activation groups. Reuse neither rounded operands nor scales. *)
+    let dx =
+      (product ~format ~right_operand:Weight [@fox]) ~left:cotangents ~right:weight
+    in
+    let dw =
+      (product ~format ~right_operand:Activation [@fox])
+        ~left:(Value.transpose x)
+        ~right:(Value.transpose cotangents)
+    in
+    ~weight:dw, ~x:dx
+  in
+  Fox.custom_vjp project ~residuals:(Fox.Fn.input project) ~forward ~backward
+;;
+
+let projection =
+  let blockwise = make_projection Blockwise in
+  let mxfp8 = make_projection Mxfp8 in
+  function
+  | Blockwise -> blockwise
+  | Mxfp8 -> mxfp8
+;;
+
+let%fox linear
+  ~(format : (format[@static]))
+  ?(bias : (Value.t[@shape [ outputs ]]) option)
+  ~(weight : (Value.t[@shape [ inputs; outputs ]]))
+  (x : (Value.t[@shape prefix @ [ inputs ]]))
+  : (Value.t[@shape prefix @ [ outputs ]])
+  =
+  let dims = Value.dims x in
+  let prefix = Iarray.subo dims ~len:(Iarray.length dims - 1) in
+  let inputs = Iarray.last_exn dims in
+  let outputs = Iarray.last_exn (Value.dims weight) in
+  let rows = Iarray.fold prefix ~init:1 ~f:( * ) in
+  let x = Value.reshape x ~dims:[: rows; inputs :] in
+  (match Value.type_ x, Value.type_ weight with
+   | T Float32, T Float32 | T Bfloat16, T Bfloat16 -> ()
+   | _ -> invalid_arg "Block_fp8.linear: expected matching Float32 or Bfloat16 operands");
+  Option.iter bias ~f:(fun bias ->
+    if not (Type.Packed.equal (Value.type_ x) (Value.type_ bias))
+    then invalid_arg "Block_fp8.linear: bias must have the input type");
+  (* Keep the residuals in their original type. Quantization widens each operand inside
+     the relevant product, including both products in the pullback. *)
+  let y = (projection format [@fox]) ~weight ~x in
+  let y = Value.reshape y ~dims:(Iarray.append prefix [: outputs :]) in
+  match bias with
+  | None -> y
+  | Some bias -> Value.add y (Value.broadcast bias ~dims:(Value.dims y))
+;;

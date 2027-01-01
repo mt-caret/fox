@@ -2,7 +2,7 @@ open! Core
 open! Fox_core
 module B = Fox_nn.Block_fp8
 
-let run client =
+let check_rounded client =
   (* Exact thresholds and their two neighbours across the usable F32 exponent range. Keep
      one partial group and one nonfinite value in each row. *)
   let rows = 3 * 246 in
@@ -44,4 +44,45 @@ let run client =
               (expected : float)]
     done
   done
+;;
+
+let check_projection client format =
+  let matrix ~rows ~columns ~offset =
+    Tensor.init Float32 ~dims:[: rows; columns :] ~f:(fun i ->
+      let row = i.:(0) in
+      let column = i.:(1) in
+      let hash = (row * 13) + (column * 11) + offset in
+      let value =
+        if row % 32 = 0 || column % 32 = 0
+        then Float.ldexp 448. ((hash % 3) - 4)
+        else Float.of_int (hash % 31) *. 0.25
+      in
+      Float32.of_float value)
+    |> Value.of_tensor
+  in
+  (* Force distinct reduction lengths and partial tiles in all three directions. *)
+  let x = matrix ~rows:37 ~columns:65 ~offset:2 in
+  let weight = matrix ~rows:65 ~columns:129 ~offset:5 in
+  let cotangents = matrix ~rows:37 ~columns:129 ~offset:13 in
+  let pull = Fox.vjp (B.linear ~format) in
+  let run = Fox.jit ~client ~result:`Host pull in
+  let ~value, ~cotangent:(~bias:_, ~weight:dw, dx) = run ~weight x ~cotangents in
+  let ~value:y, ~cotangent:(~bias:_, ~weight:w, input) =
+    eval ~f:(fun () -> (pull [@fox]) ~weight x ~cotangents)
+  in
+  let check name ~actual ~expected =
+    if not (Tensor.allclose (Value.to_tensor_exn expected) (Value.to_tensor_exn actual))
+    then
+      raise_s
+        [%message "Block FP8 projection changed" (name : string) (format : B.format)]
+  in
+  check "forward" ~actual:value ~expected:y;
+  check "input" ~actual:dx ~expected:input;
+  check "weight" ~actual:dw ~expected:w
+;;
+
+let run client =
+  check_rounded client;
+  check_projection client Blockwise;
+  check_projection client Mxfp8
 ;;

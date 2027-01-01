@@ -928,3 +928,36 @@ let%expect_test "block-scale outlier isolation agrees on eager, Torch and XLA" =
       (type_ Float32))
     |}]
 ;;
+
+let%expect_test "a block FP8 pullback recalibrates transposed inputs on Torch" =
+  let module B = Fox_nn.Block_fp8 in
+  let input = Tensor.of_list2_exn Float32 [ [ 65536.s; 0.0625s ]; [ 2.s; 3.s ] ] in
+  let weight = Value.of_tensor (Tensor.of_list2_exn Float32 [ [ 5.s ]; [ 1.s ] ]) in
+  let cotangents = Value.of_tensor (Tensor.of_list2_exn Float32 [ [ 448.s ]; [ 2.s ] ]) in
+  let run format =
+    let pull = Fox.vjp (B.linear ~format) in
+    show input ~f:(fun x ->
+      let ~value:_, ~cotangent:(~bias:_, ~weight, _) =
+        (pull [@fox]) ~weight x ~cotangents
+      in
+      weight)
+  in
+  run Blockwise;
+  [%expect
+    {|
+    (Tensor
+      ((29360132)
+       (33))
+      (dims (2 1))
+      (type_ Float32))
+    |}];
+  run Mxfp8;
+  [%expect
+    {|
+    (Tensor
+      ((29360132)
+       (34))
+      (dims (2 1))
+      (type_ Float32))
+    |}]
+;;

@@ -43,3 +43,24 @@ val%fox dequantize
   -> values:(Value.t[@shape [ rows; columns ]])
   -> scales:(Value.t[@fox.spec grid_spec ~format ~operand])
   -> (Value.t[@shape [ rows; columns ]])
+
+(** Project the final axis and share [weight] across all leading axes. The input, weight,
+    optional bias and result share a type, either Float32 or Bfloat16. Round the operands
+    as in [quantize], multiply reconstructed Float32 values with the highest dot precision
+    and cast the result back before adding the bias.
+
+    Reverse mode uses a quantized training rule. For a flattened [m × k] activation and
+    [k × n] weight the forward product groups over [k], the input cotangent over [n], and
+    the weight cotangent over [m]. Recompute every group from the original operands and
+    output cotangent. Retain inputs in their original type. Each product widens its
+    operands internally and casts its result back to the input type. Treat both operands
+    of the weight gradient as activations. The bias gradient uses the incoming cotangent
+    directly.
+
+    These are surrogate gradients. This VJP-only rule does not support forward mode. *)
+val%fox linear
+  :  format:(format[@static])
+  -> ?bias:(Value.t[@shape [ outputs ]])
+  -> weight:(Value.t[@shape [ inputs; outputs ]])
+  -> (Value.t[@shape prefix @ [ inputs ]])
+  -> (Value.t[@shape prefix @ [ outputs ]])
