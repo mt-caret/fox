@@ -242,18 +242,18 @@ let rule t (rule : Fox_effect.Private.Rule.t) inputs =
     apply_rule t rule ~input ~tangents)
 ;;
 
-(* cuDNN only implements the forward and transposed operations. In reverse mode the
-   partial evaluator gives every differentiated input an unknown direction. A direction
-   independent of all of them contributes zero to the pullback. This includes captured
-   tensors transformed inside the function, which already have dual numbers of their own.
-   Emitting a tangent operation for these constants would send an unsupported cuDNN
-   tangent directly to the lowerer. *)
+(* [linearize] and reverse mode give each differentiated input an unknown direction. When
+   none of the attention directions depends on these inputs, the linear map is zero, even
+   for a captured tensor transformed inside the function. cuDNN has no tangent operation,
+   so avoid emitting one for this case. *)
 let attention_tangent t ~primal ~directions ~f =
   match t.mode with
-  | `Reverse _
-    when List.for_all directions ~f:(Partial_eval.is_known (Partial_eval.current ())) ->
-    broadcast_zero (Value.shape primal)
-  | `Forward | `Linearize _ | `Reverse _ -> f ()
+  | `Forward -> f ()
+  | `Linearize _ | `Reverse _ ->
+    let scope = Partial_eval.current () in
+    if List.for_all directions ~f:(Partial_eval.is_known scope)
+    then broadcast_zero (Value.shape primal)
+    else f ()
 ;;
 
 let handle_ops t ~regions ~f =

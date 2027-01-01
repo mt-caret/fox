@@ -122,9 +122,10 @@ val%fox document_attention
 (** Fused causal self-attention over separate BF16 queries, keys and values in a CUDA JIT.
     A single key and value head implements multi-query attention. Set [window] to a
     positive number of positions including the current token to restrict the context.
-    Differentiating the attention inputs requires [time >= 2]. A frozen block used while
-    differentiating other parameters only needs the forward pass. Use
-    [grouped_causal_attention] for higher derivatives or forward mode. *)
+    Differentiating the attention inputs requires [time >= 2]. A frozen block needs only
+    the forward pass when linearizing or taking gradients of downstream parameters. Use
+    [grouped_causal_attention] for higher derivatives or forward mode through the
+    attention inputs. *)
 val%fox fused_grouped_causal_attention
   :  ?window:(int[@static])
   -> (unit[@static])
@@ -179,10 +180,10 @@ val%fox fused_document_attention
     visible entries on a B300. Some kernels share mask decisions across query rows, as
     observed on Ada.
 
-    The forward pass accepts a single time step, including when differentiating only
-    downstream parameters. A gradient with respect to [qkv] requires at least two time
-    steps, with or without dropout. Use ordinary attention for single-step gradients,
-    forward-mode differentiation, higher derivatives or other backends. *)
+    The forward pass accepts a single time step, including when linearizing or taking
+    gradients of downstream parameters only. A gradient with respect to [qkv] requires at
+    least two time steps, with or without dropout. Use ordinary attention for a single
+    step gradient, forward mode or higher derivatives through [qkv], or other backends. *)
 val%fox fused_causal_attention
   :  dropout:(float[@static])
   -> ?key:(Value.t[@shape []])

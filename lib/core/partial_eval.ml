@@ -291,10 +291,12 @@ type scope = Tracer.t
 
 let current () = Effect.perform Tracer.Current
 
-let is_known scope x =
-  match Tracer.lift scope x with
-  | Known _ -> true
-  | Unknown _ -> false
+let rec is_known (scope : scope) x =
+  (* Unlike [Tracer.lift], a query must not add parameters to nested regions. *)
+  match Value.coerce x ~type_id:scope.type_id, scope.parent with
+  | Some (Unknown _), _ -> false
+  | Some (Known _), _ | None, None -> true
+  | None, Some parent -> is_known parent x
 ;;
 
 let primal scope x =
@@ -381,4 +383,28 @@ let region parent inputs ~f =
     Map.keys t.captures |> List.map ~f:(fun var -> Tracer.to_value parent (Unknown var))
   in
   ~primals, ~linear, ~captures, ~locals:t.locals
+;;
+
+let%expect_test "querying a parent tangent does not capture it in intervening regions" =
+  let parent = Tracer.create () in
+  let middle = Tracer.create ~parent () in
+  let inner = Tracer.create ~parent:middle () in
+  let x = Value.of_float 1. in
+  let tangent = Tracer.to_value parent (Unknown { name = "dx"; shape = Value.shape x }) in
+  let status =
+    List.map [ x; Tracer.to_value parent (Known x); tangent ] ~f:(is_known inner)
+  in
+  print_s [%sexp (status : bool list)];
+  [%expect {| (true true false) |}];
+  let show () =
+    let scopes = [ middle; inner ] in
+    let captures = List.map scopes ~f:(fun t -> Map.length t.captures) in
+    let names = List.map scopes ~f:(fun t -> t.name_counter) in
+    print_s [%message (captures : int list) (names : int list)]
+  in
+  show ();
+  [%expect {| ((captures (0 0)) (names (0 0))) |}];
+  ignore (Tracer.lift inner tangent : Partial_value.t);
+  show ();
+  [%expect {| ((captures (1 1)) (names (1 1))) |}]
 ;;

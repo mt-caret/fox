@@ -424,6 +424,80 @@ let%expect_test "grouped attention selects an explicit CUDA implementation" =
   [%expect {| (Invalid_argument "Fox.fused_grouped_attention: requires a CUDA jit") |}]
 ;;
 
+let%expect_test "linearize a nonlinear head over frozen attention" =
+  let features =
+    Tensor.Typed.create Bfloat16 ~dims:[: 1; 1; 1; 8 :] (Bfloat16.of_float 3.)
+    |> Value.of_typed_tensor
+  in
+  (* With one key the attention probability is exactly one. Interpret only this forward
+     operation on the CPU. Any attention tangent would still be rejected. *)
+  let handle = function
+    | Op.Fused_grouped_attention
+        { inputs = { query = _; key = _; value }
+        ; documents = None
+        ; window = None
+        ; pass = Forward
+        } -> value
+    | op -> eval ~f:(fun () -> Op.eval (module Value) op)
+  in
+  let head x =
+    let encoded =
+      (Fox_nn.fused_grouped_causal_attention () [@fox])
+        ~query:features
+        ~key:features
+        ~value:(Value.neg features)
+    in
+    let scale = Value.cast (Value.sum encoded) Float in
+    Value.O.(scale * x * x)
+  in
+  let directional x =
+    let _, push = linearize' ~f:head ~primals:x in
+    push (Value.of_float 2.)
+  in
+  let x = Value.of_float 3. in
+  eval_with ~handle ~f:(fun () -> directional x) |> [%sexp_of: Value.t] |> print_s;
+  [%expect {| (Tensor -288 Float) |}];
+  eval_with ~handle ~f:(fun () -> grad' ~f:directional ~x)
+  |> [%sexp_of: Value.t]
+  |> print_s;
+  [%expect {| (Tensor -96 Float) |}]
+;;
+
+let%expect_test "a linearization through an active attention input keeps the tangent" =
+  let shape : Shape.t = { dims = [: 1; 2; 1; 8 :]; type_ = T Bfloat16 } in
+  let trace ~f =
+    build_expr
+      (module Value)
+      (module Value)
+      ~in_tree_def:(Value_tree.Def.leaf_of_shape shape)
+      ~f
+  in
+  let directional x =
+    let f key =
+      (Fox_nn.fused_grouped_causal_attention () [@fox]) ~query:x ~key ~value:x
+    in
+    let _, push = linearize' ~primals:x ~f in
+    push x
+  in
+  let expr = trace ~f:directional in
+  let tangents =
+    List.count expr.equations ~f:(fun { op; var = _ } ->
+      match op with
+      | Fused_grouped_attention
+          { pass = Tangent _; inputs = _; documents = _; window = _ } -> true
+      | _ -> false)
+  in
+  print_s [%message (tangents : int)];
+  [%expect {| (tangents 1) |}];
+  require_does_raise (fun () ->
+    trace ~f:(fun x -> grad' ~x ~f:(fun y -> Value.sum (directional y))));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.fused_grouped_attention: use unfused attention for higher derivatives")
+    |}]
+;;
+
 let%expect_test "fused attention requires explicit CUDA compilation" =
   let qkv =
     Tensor.Typed.create Bfloat16 ~dims:[: 1; 64; 3; 1; 64 :] (Bfloat16.of_float 0.)
