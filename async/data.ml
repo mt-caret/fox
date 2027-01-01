@@ -62,7 +62,9 @@ let iter ?stop data ~start ~until ~max_bytes ~f =
           return ())
     in
     let rec consume () =
-      if stopped ()
+      if !next_step = until
+      then return (Ok `Finished)
+      else if stopped ()
       then return (Ok `Stopped)
       else (
         let%bind item = Pipe.read reader in

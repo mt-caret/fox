@@ -231,3 +231,31 @@ let%expect_test "checkpoint a donated training state at the consumed cursor and 
       List.iter [ !state; !uninterrupted ] ~f:Fox_jit.release;
       return ())
 ;;
+
+let%expect_test "a stop signal on an already committed range leaves it finished" =
+  let stop = Ivar.create () in
+  let run ~start =
+    let%map result =
+      Data.iter
+        (reader ())
+        ~start
+        ~until:3
+        ~max_bytes:24
+        ~stop:(Ivar.read stop)
+        ~f:(fun batch ->
+          show batch;
+          Ivar.fill_exn stop ();
+          return (Ok `Continue))
+    in
+    print_s [%sexp (result : Data.completion)]
+  in
+  let%bind () = run ~start:2 in
+  [%expect
+    {|
+    ((step 2) (rows ((10 11 12))))
+    ((next_step 3) (peak_bytes 24) (status (Ok Finished)))
+    |}];
+  let%bind () = run ~start:3 in
+  [%expect {| ((next_step 3) (peak_bytes 0) (status (Ok Finished))) |}];
+  return ()
+;;

@@ -25,7 +25,9 @@ type completion = private
     batch, including on errors. Save it with the corresponding model state. The caller is
     responsible for keeping those updates atomic.
 
-    [Ok `Stop] or a determined [stop] prevents another call to [f]. [iter] lets an active
+    [Ok `Stop] explicitly requests [`Stopped]. A determined [stop] prevents another call
+    to [f]. If the range is already complete, including an empty range or a final
+    [Ok `Continue], the signal leaves the status [`Finished]. [iter] lets an active
     callback finish, discards unused reads and joins the worker before returning. Errors
     from unused read-ahead are ignored. Keep mutable state such as sparse weights outside
     the reader. *)
