@@ -13,6 +13,7 @@
 #include <shared_mutex>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -382,6 +383,29 @@ int ClientInfo(void* client, char* platform, char* device, size_t size) {
     if (c->value->addressable_devices().empty()) return Invalid("Client has no addressable device");
     std::snprintf(platform, size, "%s", std::string(c->value->platform_name()).c_str());
     std::snprintf(device, size, "%s", std::string(c->value->addressable_devices()[0]->device_kind()).c_str());
+    return absl::OkStatus();
+  });
+}
+// Return a common CUDA capability only when every device in the global
+// topology reports the same value. All ranks must make the same decision.
+int ClientCudaCapability(void* client, char* out, size_t size) {
+  return Guard([&]() -> absl::Status {
+    const auto& c = *static_cast<Client*>(client);
+    if (size == 0) return Invalid("Missing capability output");
+    out[0] = '\0';
+    auto platform = c->value->platform_name();
+    if (platform != "cuda" && platform != "CUDA") return absl::OkStatus();
+    const std::string* common = nullptr;
+    for (auto* device : c->value->devices()) {
+      const auto& attributes = device->Attributes();
+      auto it = attributes.find("compute_capability");
+      if (it == attributes.end()) return absl::OkStatus();
+      const auto* cc = std::get_if<std::string>(&it->second);
+      if (!cc || (common && *common != *cc)) return absl::OkStatus();
+      common = cc;
+    }
+    if (common && common->size() < size)
+      std::memcpy(out, common->c_str(), common->size() + 1);
     return absl::OkStatus();
   });
 }
@@ -938,6 +962,20 @@ int Convert(void* operand, int dtype, void** out) {
     return SaveOp(a.builder, xla::ConvertElementType(a.value, Type(dtype)), out);
   });
 }
+int Bitcast(void* operand, int dtype, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& a = *static_cast<Op*>(operand);
+    CHECK_STATUS(Active(a.builder));
+    auto t = Type(dtype);
+    if (t == xla::PRIMITIVE_TYPE_INVALID) return Invalid("Unsupported element type");
+    TRY(shape, a.builder->value.GetShape(a.value));
+    if (!shape.IsArray()) return Invalid("Expected an array to bitcast");
+    if (xla::primitive_util::BitWidth(t) !=
+        xla::primitive_util::BitWidth(shape.element_type()))
+      return Invalid("Bitcast element widths must match");
+    return SaveOp(a.builder, xla::BitcastConvertType(a.value, t), out);
+  });
+}
 int OpShape(void* operand, ox_shape* out) {
   return Guard([&]() -> absl::Status {
     auto& a = *static_cast<Op*>(operand);
@@ -1418,13 +1456,13 @@ int Execute(void* executable, const ox_argument* arguments, int replicas,
 
 const ox_api api = {
     sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientShutdown, ClientInfo,
-    ClientDeviceCount, ClientProcessIndex,
+    ClientCudaCapability, ClientDeviceCount, ClientProcessIndex,
     ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
     BufferDonatedParameter, BufferDevice, BufferShape, BufferAwaitReady, BufferCopy, BuilderCreate,
     Parameter, Constant, Binary, Dot, Unary, OptimizationBarrierMany, Select, Slice,
     ReplicaId, AllGather, ReduceScatterSum, CollectivePermute, Iota, Argsort, Gather,
     IndexAdd, Concatenate, Reshape, Transpose,
-    Broadcast, Reduce, Convert, OpShape,
+    Broadcast, Reduce, Convert, Bitcast, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
     WhileLoop, TupleSize, Conditional, DynamicUpdateSlice, CudnnAttention, TritonCall};
 }  // namespace

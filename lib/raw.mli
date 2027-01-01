@@ -46,6 +46,7 @@ val gpu
 
 val shutdown : client -> unit
 val client_info : client -> string * string
+val cuda_capability : client -> string
 val device_count : client -> local_only:bool -> int
 val process_index : client -> int
 val element_type : ('a, 'b) Bigarray.kind -> int
@@ -97,6 +98,7 @@ val transpose : op -> int iarray @ local -> op
 val reduce : int -> op -> int iarray @ local -> op
 val broadcast : op -> int iarray @ local -> int iarray @ local -> op
 val convert : op -> int -> op
+val bitcast : op -> int -> op
 val op_shape : op @ local -> shape
 val computation : op iarray @ local -> bool -> alias iarray @ local -> computation
 
