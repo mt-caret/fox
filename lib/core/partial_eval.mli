@@ -11,10 +11,26 @@ module Partial_value : sig
   val shape : t -> Shape.t
 end
 
+module Pullback : sig
+  type t = private
+    { residuals : Value.t list
+    ; apply : residuals:Value.t list -> cotangents:Value.t list -> Value.t list
+    }
+end
+
+(** One entry per multi-result call. [apply] runs once per pullback invocation if any
+    output is live, after all its output cotangents have accumulated. *)
+val record_pullback
+  :  tangents:Value.t list
+  -> residuals:Value.t list
+  -> output_shapes:Shape.t Nonempty_list.t
+  -> apply:(residuals:Value.t list -> cotangents:Value.t list -> Value.t list)
+  -> Value.t list
+
 module Linearization : sig
   type t =
     { primal_outputs : Value.t list
-    ; expr : Value.t Expr.t
+    ; expr : (Value.t, Pullback.t) Expr.program
     ; blocks : int Expr.Var.Map.t (** the checkpoint that recorded each equation *)
     }
 end
@@ -38,3 +54,7 @@ val remat : f:('a -> 'b) -> 'a -> 'b
 (** Resolve deferred residuals on demand. Create once per invocation of the linear
     function or its transpose so replays never escape their evaluation context. *)
 val materializer : unit -> Value.t -> Value.t
+
+(** A custom rule's primal can itself use regions. Lift only the known arguments through
+    the current partial evaluator, leaving the surrounding AD handlers active. *)
+val with_primal_control : f:(unit -> 'a) -> 'a

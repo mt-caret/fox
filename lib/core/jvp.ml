@@ -12,10 +12,25 @@ module Dual_number = struct
   let to_value t : Value.t = Value.create ~value:t ~type_id ~shape:(Value.shape t.primal)
 end
 
-type t = { id : Id.t }
+type t =
+  { id : Id.t
+  ; mode : [ `Forward | `Reverse | `Linearize ]
+  }
 
-let create () = { id = Id.create () }
+let create ~mode = { id = Id.create (); mode }
 let zero_tangent shape = Tensor.zeros_of_shape shape |> Value.of_tensor
+
+let broadcast_zero ({ Shape.dims; type_ } as shape) =
+  if Iarray.is_empty dims || Iarray.mem dims 0 ~equal:Int.equal
+  then zero_tangent shape
+  else Value.broadcast (zero_tangent { dims = [::]; type_ }) ~dims
+;;
+
+let current_dual t value =
+  match Value.coerce value ~type_id:Dual_number.type_id with
+  | Some x when Id.equal t.id x.id -> Some x
+  | Some _ | None -> None
+;;
 
 let dual_number t ~primal ~tangent : Dual_number.t =
   Option.iter tangent ~f:(fun tangent ->
@@ -31,18 +46,17 @@ let lift_value t ~operand value : Dual_number.t =
     (* Build zeros for captured arrays from a scalar. An operand already requires an
        operation handler, but a function returning a bare device constant can run without
        one. *)
-    let dims = Value.dims value in
     let can_broadcast =
       Option.is_some (Value.coerce value ~type_id:Expr.Var.type_id)
       || (operand && Value.Private.is_device value)
     in
-    if can_broadcast && not (Iarray.mem dims 0 ~equal:Int.equal)
-    then Value.broadcast (Value.scalar_like value 0.) ~dims
+    if can_broadcast
+    then broadcast_zero (Value.shape value)
     else zero_tangent (Value.shape value)
   in
-  match Value.coerce value ~type_id:Dual_number.type_id with
-  | Some x when Id.equal t.id x.id -> x
-  | Some _ | None ->
+  match current_dual t value with
+  | Some x -> x
+  | None ->
     (match Value.type_ value with
      | T Float | T Float32 | T Bfloat16 ->
        dual_number t ~primal:value ~tangent:(Some (zeros ()))
@@ -126,14 +140,112 @@ let division_tangent ~a ~b ~quotient da db =
   Value.O.((da - (numerator * (db / denominator))) / b)
 ;;
 
-let handle t ~f =
+let pullback ~input ~tangents ~forward ~backward =
+  let ~value, ~residuals = forward input in
+  let outputs = Value_tree.to_def value in
+  let inputs = Value_tree.to_def input in
+  let saved = Value_tree.to_def residuals in
+  let apply ~residuals ~cotangents =
+    let result =
+      backward
+        ~residuals:(Value_tree.unflatten residuals ~def:saved)
+        ~cotangents:(Value_tree.unflatten cotangents ~def:outputs)
+    in
+    if not ([%compare.equal: Value_tree.Def.t] inputs (Value_tree.to_def result))
+    then
+      invalid_arg "Fox.custom_vjp: cotangents must match the input tree, shapes and types";
+    Value_tree.flatten result
+  in
+  let shapes = Value_tree.Def.flatten outputs in
+  List.iter shapes ~f:(fun shape ->
+    match Shape.type_ shape with
+    | T (Float | Float32 | Bfloat16) -> ()
+    | T (Int64 | Bool) ->
+      invalid_arg "Fox.custom_vjp: only floating-point outputs have cotangents");
+  let tangent =
+    match shapes with
+    | [] -> []
+    | shape :: shapes ->
+      Partial_eval.record_pullback
+        ~tangents:(Value_tree.flatten tangents)
+        ~residuals:(Value_tree.flatten residuals)
+        ~output_shapes:(Nonempty_list.create shape shapes)
+        ~apply
+  in
+  ~value, ~tangent:(Value_tree.unflatten tangent ~def:outputs)
+;;
+
+let apply_rule t ({ primal; derivative } : Fox_effect.Private.Rule.t) ~input ~tangents =
+  let apply () =
+    match derivative with
+    | Jvp tangent ->
+      let primal = primal input in
+      let tangent = tangent ~input ~primal ~tangent:tangents in
+      if not
+           ([%compare.equal: Value_tree.Def.t]
+              (Value_tree.to_def primal)
+              (Value_tree.to_def tangent))
+      then
+        invalid_arg "Fox.custom_jvp: tangent must match the output tree, shapes and types";
+      ~value:primal, ~tangent
+    | Vjp { forward; backward } ->
+      (match t.mode with
+       | `Forward | `Linearize ->
+         invalid_arg "Fox.custom_vjp: forward mode requires a custom JVP"
+       | `Reverse -> pullback ~input ~tangents ~forward ~backward)
+  in
+  let ~value:primal, ~tangent =
+    match t.mode with
+    | `Forward -> apply ()
+    | `Linearize | `Reverse -> Partial_eval.with_primal_control ~f:apply
+  in
+  let outputs =
+    List.map2_exn
+      (Value_tree.flatten primal)
+      (Value_tree.flatten tangent)
+      ~f:(fun primal tangent ->
+        dual_number t ~primal ~tangent:(Some tangent) |> Dual_number.to_value)
+  in
+  Some (Value_tree.unflatten outputs ~def:(Value_tree.to_def primal))
+;;
+
+let rule t (rule : Fox_effect.Private.Rule.t) inputs =
+  (* Lift would supply zeros even for constants and outer duals. First check whether this
+     trace owns any differentiable argument. Otherwise pass the rule through to the
+     enclosing trace, stripping only our own non-differentiable wrappers. *)
+  let primals, tangents =
+    Value_tree.flatten inputs
+    |> List.map ~f:(fun value ->
+      match current_dual t value with
+      | None -> value, None
+      | Some dual -> dual.primal, dual.tangent)
+    |> List.unzip
+  in
+  let def = Value_tree.to_def inputs in
+  let input = Value_tree.unflatten primals ~def in
+  if List.for_all tangents ~f:Option.is_none
+  then Some (rule.primal input)
+  else (
+    let tangents =
+      List.map2_exn primals tangents ~f:(fun x dx ->
+        Option.value_or_thunk dx ~default:(fun () ->
+          (* A custom rule may only forward its arguments. Outside staging it can run
+             without any handler for [Value.broadcast]. *)
+          let shape = Value.shape x in
+          if Staging.is_active () then broadcast_zero shape else zero_tangent shape))
+      |> Value_tree.unflatten ~def
+    in
+    apply_rule t rule ~input ~tangents)
+;;
+
+let handle_ops t ~regions ~f =
   let custom ({ primal; tangent } : Fox_effect.Private.Unary_rule.t) x =
     let x = lift_value t ~operand:true x in
     let primal = primal x.primal in
     let tangent = Option.map x.tangent ~f:(tangent ~input:x.primal ~primal) in
     Some (dual_number t ~primal ~tangent |> Dual_number.to_value)
   in
-  Fox_effect.Private.handle_jvp ~f ~custom ~handle:(fun op ->
+  Fox_effect.Private.handle_jvp_with regions ~f ~rule:(rule t) ~custom ~handle:(fun op ->
     (* Rotary tables are fixed model constants. A zero tangent constructed by [lift_value]
        for captured tables is safe to ignore. An active tangent is not. *)
     (match op with
@@ -299,4 +411,55 @@ let handle t ~f =
         Option.map value.tangent ~f:(Value.scatter_add ~dim ~indices:indices.primal ~size)
     in
     dual_number t ~primal ~tangent |> Dual_number.to_value)
+;;
+
+(* Every floating carry gets a tangent, even a constant initial carry. A later iteration
+   may make it depend on a differentiable input or shared weight. *)
+let pack t values =
+  let duals = List.map values ~f:(lift_value t ~operand:true) in
+  List.map duals ~f:Dual_number.primal @ List.filter_map duals ~f:Dual_number.tangent
+;;
+
+let unpack t ~count values =
+  let #(primals, tangents) = List.split_n values count in
+  let tangents, duals =
+    List.fold_map primals ~init:tangents ~f:(fun tangents primal ->
+      let tangent, rest =
+        match Value.type_ primal with
+        | T Bool | T Int64 -> None, tangents
+        | T Float | T Float32 | T Bfloat16 ->
+          Some (List.hd_exn tangents), List.tl_exn tangents
+      in
+      rest, Dual_number.to_value (dual_number t ~primal ~tangent))
+  in
+  assert (List.is_empty tangents);
+  duals
+;;
+
+let rec handle : type a. t -> f:(unit -> a) -> a =
+  fun t ~f ->
+  (* The primitive and region handlers must leave scope together while interpreting a
+     custom rule. Otherwise a scan inside its primal is differentiated a second time. *)
+  let regions = Control_flow.handler ~scan:(scan t) in
+  handle_ops t ~regions ~f
+
+and scan t ({ steps; reverse; init; inputs; step } : Control_flow.Scan.t) =
+  (match t.mode with
+   | `Linearize | `Reverse ->
+     invalid_arg "Fox.Control.scan: reverse mode is not available"
+   | `Forward -> ());
+  let carry_count = List.length init in
+  let output_count = Set_once.create () in
+  let step ~carry ~input =
+    let carry = unpack t ~count:carry_count carry in
+    let input = unpack t ~count:(List.length inputs) input in
+    let ~carry, ~output = handle t ~f:(fun () -> step ~carry ~input) in
+    Set_once.set_exn output_count ~here:[%here] (List.length output);
+    ~carry:(pack t carry), ~output:(pack t output)
+  in
+  let ~carry, ~outputs =
+    Control_flow.scan { steps; reverse; init = pack t init; inputs = pack t inputs; step }
+  in
+  ( ~carry:(unpack t ~count:carry_count carry)
+  , ~outputs:(unpack t ~count:(Set_once.get_exn output_count) outputs) )
 ;;

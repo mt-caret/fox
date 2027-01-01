@@ -900,3 +900,22 @@ let%expect_test "gather and scatter preserve empty row shapes on all three backe
   show ~f:Fox.Parallel.psum_scatter (Tensor.reshape x ~dims:[: 1; 0 :]);
   [%expect {| (Tensor ((dims (0))) (dims (0)) (type_ Float32)) |}]
 ;;
+
+let%expect_test "scan runs the same body through eager Torch primitives" =
+  let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+    : carry:(Value.t[@shape []]) * output:(Value.t[@shape []])
+    =
+    ~carry:(Value.add carry input), ~output:(Value.mul carry input)
+  in
+  let inputs = Value.of_tensor (Tensor.of_list Float [ 2.; 3.; 5. ]) in
+  let ~carry, ~outputs =
+    Fox_torch.Pytorch.handle ~f:(fun () ->
+      Fox.Control.scan step ~init:(Value.of_float 1.) inputs)
+  in
+  print_s [%message (carry : Value.t) (outputs : Value.t)];
+  [%expect
+    {|
+    ((carry (Tensor 11 Float))
+     (outputs (Tensor (2 9 30) (dims (3)) (type_ Float))))
+    |}]
+;;

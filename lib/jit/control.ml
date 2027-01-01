@@ -26,12 +26,11 @@ let outputs def ~unpack values =
 ;;
 
 module Make (Lower : sig
-    val parameter : Builder.t -> index:int -> Shape.t -> X.t
+    type bounds
 
-    val prepare
-      :  check_indices:bool
-      -> Value.t Expr.t
-      -> Value.t Expr.t * int Expr.Var.Map.t
+    val unchecked : bounds
+    val parameter : Builder.t -> index:int -> Shape.t -> X.t
+    val prepare : check_indices:bool -> Value.t Expr.t -> Value.t Expr.t * bounds
 
     val snapshot
       :  ?client:Openxla.Client.t
@@ -43,7 +42,7 @@ module Make (Lower : sig
       :  ?client:Openxla.Client.t
       -> Builder.t
       -> Value.t Expr.t
-      -> bounds:int Expr.Var.Map.t
+      -> bounds:bounds
       -> arguments:X.t list
       -> captures:X.t list
       -> X.t list * X.t option
@@ -220,7 +219,7 @@ struct
       let def = pair carry_def ys in
       let main = Builder.create "scan" in
       let expr, bounds =
-        if n = 0 then expr, Expr.Var.Map.empty else Lower.prepare ~check_indices expr
+        if n = 0 then expr, Lower.unchecked else Lower.prepare ~check_indices expr
       in
       let captures = if n = 0 then [] else Map.data expr.consts in
       let roots, valid =

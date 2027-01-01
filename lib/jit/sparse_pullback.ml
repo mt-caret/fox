@@ -48,6 +48,7 @@ let private_projection (expr : Value.t Expr.t) ~get ~capped ~update logits =
     | Value _ -> ()
   in
   List.iter expr.equations ~f:(fun eq -> List.iter (Op.to_list eq.op) ~f:count);
+  List.iter expr.regions ~f:(fun call -> List.iter call.operands ~f:count);
   Nonempty_list.iter expr.return_vals ~f:count;
   (* The classifier can add a channel bias after its product. Only the logits become
      writable. Check the complete projection path even for a zero bias that XLA may fold
@@ -237,8 +238,7 @@ let adjusted_normalizer ~(get : Var.t -> Value.t Expr.Atom.t Op.t option) normal
 
    Only this exact pullback can reduce [-update] instead of the wide [-s]. Multiple labels
    can name the same class, so the scatter must sum their cotangents. *)
-let find (expr : Value.t Expr.t) =
-  let equations = expr.equations in
+let find (expr : Value.t Expr.t) ~(equations : Value.t Eq.t list) =
   let open Option.Let_syntax in
   let definitions =
     lazy (List.map equations ~f:(fun { var; op } -> var, op) |> Var.Map.of_alist_exn)
@@ -360,7 +360,7 @@ let find (expr : Value.t Expr.t) =
     | _ -> None)
 ;;
 
-let plan (expr : Value.t Expr.t) =
+let plan (expr : Value.t Expr.t) ~equations =
   let open Option.Let_syntax in
   let%bind ( ({ selected
               ; gradient
@@ -373,22 +373,12 @@ let plan (expr : Value.t Expr.t) =
               } as call)
            , internal )
     =
-    find expr
-  in
-  (* Restrict the rewrite to the prefix before the first replay. No operation may cross a
-     replay boundary or move its operands outside a barrier. *)
-  let prefix, suffix =
-    if Map.is_empty expr.replay_blocks
-    then expr.equations, []
-    else
-      List.split_while expr.equations ~f:(fun eq ->
-        not (Map.mem expr.replay_blocks eq.var))
+    find expr ~equations
   in
   let replaced (eq : Value.t Expr.Eq.t) =
     Set.mem internal eq.var || Var.equal eq.var selected || Var.equal eq.var gradient
   in
-  let%bind () = Option.some_if (not (List.exists suffix ~f:replaced)) () in
-  let removed, other = List.partition_tf prefix ~f:replaced in
+  let removed, other = List.partition_tf equations ~f:replaced in
   (* The ordinary lowering infers each result shape. Check the equations we would bypass
      here too, including the broadcast and the dimensions of the update. *)
   let%bind () =
@@ -405,15 +395,18 @@ let plan (expr : Value.t Expr.t) =
     | Var var -> Set.mem internal var
     | Value _ -> false
   in
-  let needs_hidden (eq : Value.t Expr.Eq.t) = List.exists (Op.to_list eq.op) ~f:hidden in
+  let needs_hidden (eq : Value.t Expr.Eq.t) =
+    (not (replaced eq)) && List.exists (Op.to_list eq.op) ~f:hidden
+  in
   let arguments = [ logits; update; indices ] @ Option.to_list offsets in
   let%bind () =
     Option.some_if
       (not
          (List.exists arguments ~f:hidden
           || Nonempty_list.exists expr.return_vals ~f:hidden
-          || List.exists other ~f:needs_hidden
-          || List.exists suffix ~f:needs_hidden))
+          || List.exists expr.equations ~f:needs_hidden
+          || List.exists expr.regions ~f:(fun call -> List.exists call.operands ~f:hidden)
+         ))
       ()
   in
   (* Delay all consumers of the two outputs until the incoming cotangent is available. For
@@ -441,7 +434,6 @@ let plan (expr : Value.t Expr.t) =
       wait)
   in
   let%map () = Option.some_if (not (List.exists arguments ~f:delayed)) () in
-  let after = if List.is_empty suffix then after else after @ suffix in
   ~before, ~call, ~after
 ;;
 
@@ -594,12 +586,41 @@ module Env = struct
   type t = (Openxla.Op.t * Fox_core.Shape.t) Expr.Var.Map.t
 end
 
-let fold ~cuda (expr : Value.t Expr.t) ~init ~read ~f =
-  match if cuda then plan expr else None with
-  | None -> List.fold expr.equations ~init ~f
-  | Some (~before, ~call, ~after) ->
-    let env = List.fold before ~init ~f |> lower call ~read in
-    List.fold after ~init:env ~f
+(* Only move equations within a straight-line run. A scan or checkpoint can still observe
+   an intermediate from another run, so [plan] checks uses in the whole expression before
+   eliding a value or granting an output alias. *)
+let fold_cuda (expr : Value.t Expr.t) ~init ~f ~region ~fused =
+  let run env equations =
+    match plan expr ~equations with
+    | None -> List.fold equations ~init:env ~f
+    | Some (~before, ~call, ~after) ->
+      let env = List.fold before ~init:env ~f in
+      List.fold after ~init:(fused env call) ~f
+  in
+  if List.is_empty expr.regions && Map.is_empty expr.replay_blocks
+  then run init expr.equations
+  else (
+    let flush (env, pending) =
+      match pending with
+      | [] -> env
+      | _ -> run env (List.rev pending)
+    in
+    Expr.fold
+      expr
+      ~direction:`Forward
+      ~init:(init, [])
+      ~primitive:(fun ((env, pending) as acc) eq ->
+        if Map.mem expr.replay_blocks eq.var
+        then f (flush acc) eq, []
+        else env, eq :: pending)
+      ~region:(fun acc call -> region (flush acc) call, [])
+    |> flush)
+;;
+
+let fold ~cuda (expr : Value.t Expr.t) ~init ~read ~region ~f =
+  if cuda
+  then fold_cuda expr ~init ~f ~region ~fused:(fun env call -> lower call ~read env)
+  else Expr.fold expr ~direction:`Forward ~init ~primitive:f ~region
 ;;
 
 let%expect_test "fusing a row pullback and reusing a private projection" =
@@ -657,20 +678,12 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
           in
           ~value, ~gradient)
     in
-    match plan expr with
+    let skip acc _ = acc in
+    match
+      fold_cuda expr ~init:None ~f:skip ~region:skip ~fused:(fun _ call -> Some call)
+    with
     | None -> print_endline "separate"
-    | Some
-        ( ~before:_
-        , ~call:{ selected
-                ; gradient
-                ; reuse_logits
-                ; cap
-                ; logits = _
-                ; offsets = _
-                ; indices = _
-                ; update = _
-                }
-        , ~after:_ ) ->
+    | Some { selected; gradient; reuse_logits; cap; _ } ->
       if Option.is_some limit then print_s [%message (cap : float option)];
       print_s
         [%message
@@ -778,7 +791,7 @@ let%expect_test "a classifier can share one vector of offsets per group" =
       build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun x ->
         grad_and_value' ~x ~f:loss)
     in
-    match plan expr with
+    match plan expr ~equations:expr.equations with
     | None -> print_endline "separate"
     | Some (~before:_, ~call, ~after:_) ->
       let offsets = (Expr.Atom.shape (Option.value_exn call.offsets)).dims in
@@ -790,6 +803,20 @@ let%expect_test "a classifier can share one vector of offsets per group" =
   [%expect {| separate |}];
   show [: 3; 5; 17 :];
   [%expect {| separate |}]
+;;
+
+let identity_scan x =
+  let step ~carry ~input:_ = ~carry, ~output:[] in
+  let ~carry, ~outputs:_ =
+    Private.Control_flow.scan
+      { steps = 1
+      ; reverse = false
+      ; init = [ x ]
+      ; inputs = [ Value.indices [: 0 :] ]
+      ; step
+      }
+  in
+  List.hd_exn carry
 ;;
 
 let%expect_test "classifier columns used to construct the incoming cotangent" =
@@ -835,10 +862,9 @@ let%expect_test "classifier columns used to construct the incoming cotangent" =
         in
         ~value, ~gradient)
     in
-    match plan expr with
-    | None -> print_endline "separate"
-    | Some (~before:_, ~call, ~after:_) ->
-      print_s [%message "fused" ~reuse_logits:(call.reuse_logits : bool)]
+    let skip acc _ = acc in
+    fold_cuda expr ~init:() ~f:skip ~region:skip ~fused:(fun () call ->
+      print_s [%message "fused" ~reuse_logits:(call.reuse_logits : bool)])
   in
   show `Private;
   [%expect {| (fused (reuse_logits true)) |}];
@@ -882,7 +908,7 @@ let%expect_test "fusing the loss preserves the order of replica collectives" =
       | Pmean _ -> Some "pmean"
       | _ -> None)
   in
-  let ~before, ~call:_, ~after = Option.value_exn (plan expr) in
+  let ~before, ~call:_, ~after = Option.value_exn (plan expr ~equations:expr.equations) in
   print_s [%sexp (collectives (before @ after) : string list)];
   [%expect {| (psum pmean) |}]
 ;;
@@ -908,7 +934,10 @@ let%expect_test "a captured label tensor can be embedded before the sparse rewri
       grad_and_value' ~x ~f:loss)
     |> Expr.inline_consts ~f:Option.some
   in
-  let show expr = print_s [%message "" ~fused:(Option.is_some (plan expr) : bool)] in
+  let show expr =
+    print_s
+      [%message "" ~fused:(Option.is_some (plan expr ~equations:expr.equations) : bool)]
+  in
   show expr;
   [%expect {| (fused true) |}];
   (* A different tensor in the scatter does not establish that its labels match the
@@ -930,4 +959,45 @@ let%expect_test "a captured label tensor can be embedded before the sparse rewri
        ~return_vals:expr.return_vals
        ~out_tree_def:expr.out_tree_def);
   [%expect {| (fused false) |}]
+;;
+
+let%expect_test "fuse between scans and account for logits captured by a later scan" =
+  let loss logits =
+    let indices = Value.indices [: 1; 2 :] |> Value.reshape ~dims:[: 2; 1 :] in
+    Value.For_backend.online_log_softmax logits
+    |> Value.take_along_axis ~indices ~dim:(-1)
+    |> Value.sum
+  in
+  let show ~shared =
+    let in_tree_def =
+      Value_tree.Def.leaf_of_shape { dims = [: 2; 8 :]; type_ = T Bfloat16 }
+    in
+    let expr =
+      build_expr (module Value) (module Value.With_gradient) ~in_tree_def ~f:(fun x ->
+        let ones = Value.broadcast (Value.scalar_like x 1.) ~dims:[: 2; 2 :] in
+        let logits = Value.matmul ones (identity_scan x) in
+        let ~value, ~gradient = grad_and_value' ~x:logits ~f:loss in
+        let residual = identity_scan (if shared then logits else gradient) in
+        ~value, ~gradient:(Value.add gradient residual))
+    in
+    fold_cuda
+      expr
+      ~init:()
+      ~f:(fun () _ -> ())
+      ~region:(fun () _ -> print_endline "scan")
+      ~fused:(fun () { reuse_logits; _ } ->
+        print_s [%message "sparse_loss" (reuse_logits : bool)])
+  in
+  show ~shared:false;
+  [%expect {|
+    scan
+    (sparse_loss (reuse_logits true))
+    scan
+    |}];
+  show ~shared:true;
+  [%expect {|
+    scan
+    (sparse_loss (reuse_logits false))
+    scan
+    |}]
 ;;

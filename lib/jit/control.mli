@@ -5,12 +5,11 @@ open! Core
 open! Fox_core
 
 module Make (_ : sig
-    val parameter : Openxla.Builder.t -> index:int -> Shape.t -> Openxla.Op.t
+    type bounds
 
-    val prepare
-      :  check_indices:bool
-      -> Value.t Expr.t
-      -> Value.t Expr.t * int Expr.Var.Map.t
+    val unchecked : bounds
+    val parameter : Openxla.Builder.t -> index:int -> Shape.t -> Openxla.Op.t
+    val prepare : check_indices:bool -> Value.t Expr.t -> Value.t Expr.t * bounds
 
     val snapshot
       :  ?client:Openxla.Client.t
@@ -22,7 +21,7 @@ module Make (_ : sig
       :  ?client:Openxla.Client.t
       -> Openxla.Builder.t
       -> Value.t Expr.t
-      -> bounds:int Expr.Var.Map.t
+      -> bounds:bounds
       -> arguments:Openxla.Op.t list
       -> captures:Openxla.Op.t list
       -> Openxla.Op.t list * Openxla.Op.t option
