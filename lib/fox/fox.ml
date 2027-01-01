@@ -5,11 +5,28 @@ module Parallel = Value.Parallel
 module Spec = Spec
 
 module Fn = struct
+  type relation =
+    [ `Equal
+    | `Not_equal
+    | `Less
+    | `Less_equal
+    | `Greater
+    | `Greater_equal
+    ]
+  [@@deriving sexp_of]
+
+  type requirement =
+    { lhs : Dim.t
+    ; relation : relation
+    ; rhs : Dim.t
+    }
+  [@@deriving sexp_of]
+
   type signature =
     { name : string
     ; input : Spec.Schema.t
     ; output : Spec.Schema.t
-    ; requires : (Dim.t * Dim.t) list
+    ; requires : requirement list
     }
   [@@deriving sexp_of]
 
@@ -30,7 +47,7 @@ module Fn = struct
         { name : string
         ; input : 'a Spec.t
         ; output : 'b Spec.t
-        ; requires : (Dim.t * Dim.t) list
+        ; requires : requirement list
         ; body : check_shape:check_shape -> 'a -> 'b
         ; calls : 'calls
         ; grad : 'grad
@@ -114,23 +131,31 @@ module Fn = struct
       try f () with
       | exn -> Exn.reraise exn ("Fox function " ^ fn.name)
     in
-    let bindings =
-      check (fun () ->
-        let bindings = Spec.check_input fn.input x in
-        List.iter fn.requires ~f:(fun (lhs, rhs) ->
-          let left = Spec.eval_dim lhs ~bindings
-          and right = Spec.eval_dim rhs ~bindings in
-          if left <> right
-          then
-            raise_s
-              [%message
-                "Fox requirement failed"
-                  (lhs : Dim.t)
-                  (rhs : Dim.t)
-                  (left : int)
-                  (right : int)]);
-        bindings)
+    let check_requirements bindings =
+      List.iter fn.requires ~f:(fun { lhs; relation; rhs } ->
+        let left = Spec.eval_dim lhs ~bindings in
+        let right = Spec.eval_dim rhs ~bindings in
+        let satisfied =
+          match relation with
+          | `Equal -> left = right
+          | `Not_equal -> left <> right
+          | `Less -> left < right
+          | `Less_equal -> left <= right
+          | `Greater -> left > right
+          | `Greater_equal -> left >= right
+        in
+        if not satisfied
+        then
+          raise_s
+            [%message
+              "Fox requirement failed"
+                (lhs : Dim.t)
+                (relation : relation)
+                (rhs : Dim.t)
+                (left : int)
+                (right : int)])
     in
+    let bindings = check (fun () -> Spec.check_input fn.input x ~check_requirements) in
     let check_shape spec v =
       check (fun () -> Spec.check_output spec v ~bindings);
       v

@@ -60,6 +60,9 @@ val field : 'a t -> Value_tree.t -> string -> 'a
 (** Input axes and shape prefixes are bound afresh for each call. *)
 type bindings
 
-val check_input : 'a t -> 'a -> bindings
+(** Run [check_requirements] after binding all input axes and before evaluating any
+    computed input dimensions. *)
+val check_input : ?check_requirements:(bindings -> unit) -> 'a t -> 'a -> bindings
+
 val eval_dim : Dim.t -> bindings:bindings -> int
 val check_output : 'a t -> 'a -> bindings:bindings -> unit

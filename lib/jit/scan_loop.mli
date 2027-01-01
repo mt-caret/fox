@@ -7,11 +7,11 @@ open! Fox_core
 val prepend : int -> Shape.t -> Shape.t
 
 (** [items] and [outputs] describe one step. [step] returns the flattened next carry
-    followed by the output leaves, and an optional index check. The loop returns the final
-    carry followed by the stacked outputs. It conjoins the checks from all iterations,
-    leaving any cross-device check to the caller. An empty scan uses no captures and never
-    calls [step]. Inside a larger program [arguments] supplies existing operands.
-    [reverse] visits the last item first and writes results in input order. *)
+    followed by the output leaves, and an optional device check. The loop returns the
+    final carry followed by the stacked outputs. It conjoins the checks from all
+    iterations, leaving any cross-device check to the caller. An empty scan uses no
+    captures and never calls [step]. Inside a larger program [arguments] supplies existing
+    operands. [reverse] visits the last item first and writes results in input order. *)
 val lower
   :  ?arguments:Openxla.Op.t list
   -> ?reverse:bool
@@ -26,5 +26,5 @@ val lower
        (Openxla.Builder.t
         -> arguments:Openxla.Op.t list
         -> captures:Openxla.Op.t list
-        -> Openxla.Op.t list * Openxla.Op.t option)
-  -> Openxla.Op.t list * Openxla.Op.t option
+        -> Openxla.Op.t list * Device_check.t option)
+  -> Openxla.Op.t list * Device_check.t option

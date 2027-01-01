@@ -52,6 +52,12 @@ val partially_apply_expr_flat
 type scope
 
 val current : unit -> scope
+
+(** [is_known scope x] holds when [x] is independent of the unknown inputs of this partial
+    evaluation, including unknowns from parent regions. Querying a value does not capture
+    it in any region. *)
+val is_known : scope -> Value.t -> bool
+
 val primal : scope -> Value.t -> Value.t
 val result : scope -> Value.t -> Value.t
 

@@ -180,6 +180,8 @@ module Op = struct
         ; rate : float
         ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
         } [@quickcheck.do_not_generate]
+    | Fused_grouped_attention of 'value Operators_intf.Grouped_attention.t
+    [@quickcheck.do_not_generate]
     | Fused_layer_norm of
         { input : 'value
         ; weight : 'value
@@ -424,6 +426,7 @@ let op_generator ~values_by_shape =
     | Psum_scatter _
     | Online_log_softmax _
     | Fused_attention _
+    | Fused_grouped_attention _
     | Fused_layer_norm _
     | Random_bits _ -> return None
     | Argsort { value = (); dim = _; descending } ->

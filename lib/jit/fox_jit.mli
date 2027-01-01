@@ -7,9 +7,8 @@ open! Fox_core
 
 module Transfers : sig
   (** Optional cumulative counters for calls sharing this tracker. Uploads and downloads
-      count physical transfers, including scalar bounds checks and explicit host reads.
-      Embedded literals do not count. Larger host captures count once per cached trace.
-      Donations count output buffers for which PJRT actually consumed an input. *)
+      count physical transfers, including device checks and explicit host reads. Embedded
+      literals do not count. Larger host captures count once per cached trace. *)
   type t [@@deriving sexp_of]
 
   (** [measure_uploads] waits for fresh input uploads before each execution. Use this only
@@ -24,6 +23,9 @@ module Transfers : sig
   val downloads : t -> int
   val uploaded_elements : t -> int
   val downloaded_elements : t -> int
+
+  (** Number of input buffers consumed for aliased outputs, including results discarded
+      when a device check fails. A host check runs before execution and consumes none. *)
   val donations : t -> int
 end
 
@@ -83,10 +85,11 @@ val release : Value.t -> unit
     each call and reuses compiled code for equivalent expressions.
 
     Index bounds are checked by default. Where the upload cannot establish a bound, [jit]
-    checks the actual device indices and reads a single scalar. [~check_indices:false]
-    skips index validation. Gather, scatter-add, [take_along_axis] and
-    [scatter_add_along_axis] still clamp to the nearest endpoint of the indexed axis.
-    Shape and type checks always run.
+    checks the actual device indices. [~check_indices:false] skips only index validation.
+    Packed attention with fewer slots than tokens per row still checks document capacity.
+    Fox reads one Boolean for either check, or both Booleans in a single transfer. Gather,
+    scatter-add, [take_along_axis] and [scatter_add_along_axis] still clamp to the nearest
+    endpoint of the indexed axis. Shape and type checks always run.
 
     Donation choices and device index checks can select a different executable for the
     same trace. Both host and device inputs are accepted. Device inputs and captured
@@ -100,7 +103,7 @@ val release : Value.t -> unit
     The default [~dispatch:`Blocking] lets Fox collect unreachable buffers and retry a
     failed allocation once. Fox cannot retry execution after consuming donated inputs.
     [~dispatch:`Async] submits eligible device executions without waiting. Compilation,
-    host results and runtime index validation remain synchronous. Pending results can be
+    host results and runtime device checks remain synchronous. Pending results can be
     passed into another computation or released immediately. Use [block_until_ready] or a
     host read to observe any deferred execution error. Keep the number of outstanding
     steps bounded. Upload profiling waits on fresh input copies even with async dispatch.
@@ -182,9 +185,10 @@ val donation_aliases : 'a Expr.t -> Openxla.Computation.alias list
 (** Trace both branches once per typed input tree, then run only the selected branch on
     the device. The predicate is a scalar Bool. Branches must return the same tree of
     shapes and types. Only the selected branch contributes index checks, including checks
-    on captured indices. [~check_indices:false] skips validation and keeps index clamping.
-    As with [jit], call the staged function outside a trace. The call always waits for the
-    selected branch to finish. *)
+    on captured indices. [~check_indices:false] skips only index validation. Index
+    clamping and packed document capacity checks remain active. As with [jit], call the
+    staged function outside a trace. The call always waits for the selected branch to
+    finish. *)
 val cond
   :  (module Treeable.S with type t = 'a)
   -> (module Treeable.S with type t = 'b)
@@ -201,10 +205,10 @@ val cond
 (** [scan state ~f ()] stages a loop over the leading axis of a tensor. Each iteration
     calls [f ~carry ~input] to produce the next [~carry] and one [~output] slice. The
     carry tree, shapes and types must be invariant. Returns the final [~carry] and stacked
-    [~outputs]. The body is traced even for an empty leading axis. By default, a single
-    scalar reports index errors from all executed iterations. Pass [~check_indices:false]
-    to skip this check and keep index clamping. This standalone call always waits for the
-    loop to finish. *)
+    [~outputs]. The body is traced even for an empty leading axis. The device combines
+    checks over all executed iterations into one result. [~check_indices:false] skips only
+    index validation. Index clamping and packed document capacity checks remain active.
+    This standalone call always waits for the loop to finish. *)
 val scan
   :  (module Treeable.S with type t = 'a)
   -> ?client:Openxla.Client.t

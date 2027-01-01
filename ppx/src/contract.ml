@@ -69,15 +69,32 @@ let tensor_shape expr =
   | _ -> { prefix = None; suffix = dimensions expr }
 ;;
 
+type requirement =
+  { lhs : dimension
+  ; relation : string
+  ; rhs : dimension
+  }
+
 let rec requirements e =
   match e.pexp_desc with
   | Pexp_apply
-      ( { pexp_desc = Pexp_ident { txt = Lident "="; _ }; _ }
-      , [ (Nolabel, l); (Nolabel, r) ] ) -> [ dimension l, dimension r ]
-  | Pexp_apply
       ( { pexp_desc = Pexp_ident { txt = Lident "&&"; _ }; _ }
       , [ (Nolabel, l); (Nolabel, r) ] ) -> requirements l @ requirements r
-  | _ -> error ~loc:e.pexp_loc "expected dimension equalities joined by &&"
+  | Pexp_apply
+      ( { pexp_desc = Pexp_ident { txt = Lident op; _ }; _ }
+      , [ (Nolabel, l); (Nolabel, r) ] ) ->
+    let relation =
+      match op with
+      | "=" -> "Equal"
+      | "<>" -> "Not_equal"
+      | "<" -> "Less"
+      | "<=" -> "Less_equal"
+      | ">" -> "Greater"
+      | ">=" -> "Greater_equal"
+      | _ -> error ~loc:e.pexp_loc "unsupported dimension comparison %s" op
+    in
+    [ { lhs = dimension l; relation; rhs = dimension r } ]
+  | _ -> error ~loc:e.pexp_loc "expected dimension comparisons joined by &&"
 ;;
 
 type t =
@@ -245,7 +262,7 @@ type signature =
   ; statics : (string * string) list
   ; inputs : t list
   ; output : t
-  ; requires : (dimension * dimension) list
+  ; requires : requirement list
   }
 
 let function_declaration ~loc { name; statics; inputs; output; requires } =
@@ -257,7 +274,9 @@ let function_declaration ~loc { name; statics; inputs; output; requires } =
     tag
       ~loc
       "Requires"
-      (List.map (fun (a, b) -> tag ~loc "Equal" (List.map dim [ a; b ])) requires)
+      (List.map
+         (fun { lhs; relation; rhs } -> tag ~loc relation (List.map dim [ lhs; rhs ]))
+         requires)
   in
   declaration ~loc ("_fox_shape_" ^ name) (ptyp_tuple ~loc [ inputs; output; requires ])
 ;;

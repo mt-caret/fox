@@ -64,6 +64,11 @@ module Transfers = struct
     t.uploaded_elements <- t.uploaded_elements + elements shape
   ;;
 
+  let record_donation (t @ local) (buffer @ local) =
+    if Option.is_some (Openxla.Buffer.donated_parameter buffer)
+    then t.donations <- t.donations + 1
+  ;;
+
   let download (t @ local) ~shape (buffer @ local) =
     let tensor = tensor_of_buffer buffer ~shape in
     t.downloads <- t.downloads + 1;
@@ -278,15 +283,28 @@ let arguments client ~device ~(transfers : Transfers.t) values =
   loop ignore values
 ;;
 
-let rec release_buffers (buffers @ unique) =
+(* A device check can reject an entire batch after PJRT consumed its donors. Record the
+   same aliases when discarding the results as when handing them to the caller. *)
+let rec release_buffers ~transfers (buffers @ unique) =
   match buffers with
   | [] -> ()
   | b :: rest ->
+    Transfers.record_donation transfers (borrow_ b);
     Openxla.Buffer.release b;
-    release_buffers rest
+    release_buffers ~transfers rest
 ;;
 
-let results client ~device ~transfers ~result ~shapes ~checked (buffers @ unique) =
+(* Borrow the last buffer before creating device owners or downloading any results. Its
+   position in the tuple keeps the output indices used by donation unchanged. *)
+let rec validate_last ~transfers ~shape ~kind (buffers @ local) =
+  match buffers with
+  | [] -> invalid_arg "Fox: missing device check"
+  | [ flag ] -> Device_check.validate_exn kind (Transfers.download transfers ~shape flag)
+  | _ :: rest -> validate_last ~transfers ~shape ~kind rest
+;;
+
+let results client ~device ~transfers ~result ~shapes ~check (buffers @ unique) =
+  let check_index = if Option.is_some check then Iarray.length shapes - 1 else -1 in
   let download shape (buffer @ unique) =
     Openxla.Buffer.with_release buffer (Transfers.download transfers ~shape) [@nontail]
   in
@@ -296,18 +314,12 @@ let results client ~device ~transfers ~result ~shapes ~checked (buffers @ unique
     | b :: rest ->
       let shape = Iarray.get shapes i in
       (match
-         if checked && i = Iarray.length shapes - 1
+         if i = check_index
          then (
-           (* The predicate covers every replica. Read it once per process. *)
-           if device = 0
-           then (
-             if not (Tensor.item_exn Bool (download shape b))
-             then invalid_arg "Fox: index out of bounds")
-           else Openxla.Buffer.release b;
+           Openxla.Buffer.release b;
            acc)
          else (
-           if Option.is_some (Openxla.Buffer.donated_parameter (borrow_ b))
-           then transfers.donations <- transfers.donations + 1;
+           Transfers.record_donation transfers (borrow_ b);
            let value =
              match result with
              | `Host -> Value.of_tensor (download shape b)
@@ -317,11 +329,21 @@ let results client ~device ~transfers ~result ~shapes ~checked (buffers @ unique
        with
        | acc -> loop (i + 1) acc rest
        | exception exn ->
-         release_buffers rest;
+         release_buffers ~transfers rest;
          List.iter acc ~f:release;
          raise exn)
   in
-  loop 0 [] buffers
+  (* The check covers every replica. Read it once per process. *)
+  match check with
+  | Some kind when device = 0 ->
+    (match
+       validate_last ~transfers ~shape:shapes.:(check_index) ~kind (borrow_ buffers)
+     with
+     | () -> loop 0 [] buffers
+     | exception exn ->
+       release_buffers ~transfers buffers;
+       raise exn)
+  | _ -> loop 0 [] buffers
 ;;
 
 let owners inputs ~donors =
@@ -338,7 +360,7 @@ let owners inputs ~donors =
     List.map donors ~f:(fun i -> owner inputs.:(i))
 ;;
 
-let compile ?client ?(dispatch = `Blocking) ~out_shapes ~checked ~donors computation =
+let compile ?client ?(dispatch = `Blocking) ~out_shapes ~check ~donors computation =
   let client = client_or_default client in
   let executable = Openxla.Executable.compile client computation in
   let shapes = Iarray.of_list out_shapes in
@@ -353,7 +375,7 @@ let compile ?client ?(dispatch = `Blocking) ~out_shapes ~checked ~donors computa
        only preparation can be safely retried. *)
     let run (args @ unique) : Openxla.Buffer.t list @ unique =
       match dispatch, result with
-      | `Async, `Device when not checked ->
+      | `Async, `Device when Option.is_none check ->
         Openxla.Executable.run_donating_async executable args
       | _ -> Openxla.Executable.run_donating executable args
     in
@@ -362,7 +384,7 @@ let compile ?client ?(dispatch = `Blocking) ~out_shapes ~checked ~donors computa
       | [] -> retry_allocation (fun () -> run (prepare ()))
       | _ -> run (retry_allocation prepare)
     in
-    results client ~device:0 ~transfers ~result ~shapes ~checked buffers
+    results client ~device:0 ~transfers ~result ~shapes ~check buffers
 ;;
 
 (* The outer list is in local PJRT device order. Prepare all replicas before relinquishing
@@ -398,19 +420,19 @@ let replicated_arguments client ~transfers ~donors ~inputs ~consts =
   loop 0
 ;;
 
-let replicated_results client ~transfers ~result ~shapes ~checked (buffers @ unique) =
+let replicated_results client ~transfers ~result ~shapes ~check (buffers @ unique) =
   let rec release_rows (rows @ unique) =
     match rows with
     | [] -> ()
     | row :: rest ->
-      release_buffers row;
+      release_buffers ~transfers row;
       release_rows rest
   in
   let rec loop device acc (rows @ unique) =
     match rows with
     | [] -> Iarray.of_list_rev acc
     | row :: rest ->
-      (match results client ~device ~transfers ~result ~shapes ~checked row with
+      (match results client ~device ~transfers ~result ~shapes ~check row with
        | values -> loop (device + 1) (values :: acc) rest
        | exception exn ->
          release_rows rest;
@@ -420,7 +442,7 @@ let replicated_results client ~transfers ~result ~shapes ~checked (buffers @ uni
   loop 0 [] buffers
 ;;
 
-let compile_replicated ~client ~dispatch ~out_shapes ~checked ~donors computation =
+let compile_replicated ~client ~dispatch ~out_shapes ~check ~donors computation =
   let executable = Openxla.Executable.compile_replicated client computation in
   let shapes = Iarray.of_list out_shapes in
   fun ~transfers ~result ~inputs ~consts ->
@@ -435,9 +457,9 @@ let compile_replicated ~client ~dispatch ~out_shapes ~checked ~donors computatio
     in
     let buffers =
       match dispatch, result with
-      | `Async, `Device when not checked ->
+      | `Async, `Device when Option.is_none check ->
         Openxla.Executable.run_replicated_donating_async executable args
       | _ -> Openxla.Executable.run_replicated_donating executable args
     in
-    replicated_results client ~transfers ~result ~shapes ~checked buffers
+    replicated_results client ~transfers ~result ~shapes ~check buffers
 ;;

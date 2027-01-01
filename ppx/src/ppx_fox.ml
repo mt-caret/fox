@@ -256,7 +256,12 @@ let rec expand_function ~loc ~name ~requires expr =
   let output = spec statics signature.output in
   let requires =
     List.map
-      (fun (l, r) -> pexp_tuple ~loc (List.map (runtime_dim ~loc statics) [ l; r ]))
+      (fun { lhs; relation; rhs } ->
+        [%expr
+          { Fox.Fn.lhs = [%e runtime_dim ~loc statics lhs]
+          ; relation = [%e pexp_variant ~loc relation None]
+          ; rhs = [%e runtime_dim ~loc statics rhs]
+          }])
       signature.requires
   in
   let pat = tuple_pat ~loc labels (List.map (fun arg -> arg.pat) dynamic) in

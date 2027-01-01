@@ -49,11 +49,17 @@ For Int64 uploads up to 1 MiB, Fox can record the maximum when every
 index is nonnegative. This works for direct JIT inputs and explicit
 `Fox_jit.device_put` calls. `Fox.jit` can use this bound even after
 slicing and reshaping a batch. When the bound proves every index valid,
-the check needs no download. Otherwise Fox checks the actual device
-indices and reads one scalar. Changing only the IDs selects between at
-most two executables. All batches needing device checks share one fallback.
-For trusted inputs, `~check_indices:false` skips validation. Invalid indices
+the index check needs no download. Otherwise Fox checks the actual device
+indices. Changing only the IDs selects between at most two executables.
+All batches needing device index checks share one fallback. For trusted
+inputs, `~check_indices:false` skips index validation. Invalid indices
 still clamp and shape checks still run.
+
+Packed attention with fewer document slots than tokens per row always
+checks document capacity, even with `~check_indices:false`. Either check
+reads one Boolean from the device. When both are needed, Fox transfers the
+two Booleans together. The call waits for that result even with
+``~dispatch:`Async``.
 
 Fox supports `Float` (float64), `Float32`, `Bfloat16`, `Bool` and `Int64`. Only floating-point
 values have tangents. Typed `Float32` tensors use OxCaml's native `float32` scalars.
@@ -89,6 +95,24 @@ precision in the forward and backward passes. The default lets XLA choose
 and can use TF32 on NVIDIA GPUs. The setting leaves tensor types unchanged.
 The [GPT benchmark](benchmarks/gpt/README.md) requests the highest precision
 on every backend.
+
+### Grouped queries and packed documents
+
+The [attention functions](lib/nn/fox_nn.mli) take separate queries, keys
+and values with shape `[batch; time; heads; depth]`. For example, with
+eight query heads and two key/value heads, each group of four queries
+shares one key/value head. Use one key/value head for multi-query attention.
+
+Use `Fox_nn.grouped_causal_attention` for a single sequence per row or
+`Fox_nn.document_attention` for several. A Boolean `document_starts`
+marks where each new document begins. Reset other history such as n-grams
+separately and exclude next-token targets across boundaries.
+
+For BF16 on CUDA, `fused_grouped_causal_attention` and
+`fused_document_attention` use cuDNN and support an optional sliding
+window. The latter reserves `batch * slots_per_row` document slots across
+the batch. Overflow raises even if index checks are disabled. Use the
+dense functions for forward-mode or higher derivatives.
 
 ## JIT tracing
 
@@ -138,10 +162,10 @@ branches and checks their output shapes and types. Only the selected
 branch contributes runtime bounds checks, including for captured indices.
 
 Both `Fox.cond` and `Fox.scan` check indices by default. A scan combines the
-checks from all executed iterations into one scalar read. Pass
-`~check_indices:false` to skip validation and its host read. Out-of-range
-indices still clamp to the nearest endpoint. Shape and type checks remain
-active.
+checks from all executed iterations into one host read. Pass
+`~check_indices:false` to skip only the index check. Out-of-range indices
+still clamp to the nearest endpoint. Packed document capacity checks,
+shape checks and type checks remain active.
 
 Use `Fox.scan` and `Fox.cond` as the outermost compilation step. You can
 compute a gradient inside a step or branch. Differentiating the compiled
@@ -586,13 +610,17 @@ let%fox chunk
   : (Value.t [@shape [n / size; size]])
   =
   Value.reshape x ~dims:[: -1; size :]
-[@@requires n mod size = 0]
+[@@requires size > 0 && n mod size = 0]
 ;;
 ```
 
 Dimension expressions support nonnegative integers, names, `+`, `-`, `*`,
-integer `/` and `mod`. Requirements are equalities joined with `&&`. Bind
-each variable on at least one bare input axis or supply it as a static
+integer `/` and `mod`. Requirements compare dimensions with `=`, `<>`, `<`,
+`<=`, `>` or `>=`. Join comparisons with `&&`. Fox checks them left to
+right, stopping at the first failure. In `chunk`, `size > 0` guards the
+modulo and division.
+
+Bind each variable on at least one bare input axis or supply it as a static
 integer. Fox evaluates expressions once the variables are known. It cannot
 infer `h` and `w` from a product `h * w` alone.
 
@@ -686,7 +714,7 @@ val%fox chunk
   :  size:(int [@static])
   -> (Value.t [@shape [n]])
   -> (Value.t [@shape [n / size; size]])
-[@@requires n mod size = 0]
+[@@requires size > 0 && n mod size = 0]
 ```
 
 Here `type t [@@deriving fox]` exposes `fox_spec` and the two tree conversions
@@ -713,6 +741,11 @@ diagnostics for this kind of mismatch.
   intermediate bindings and the body's result during evaluation or tracing.
 
 ### Without the PPX
+
+If you build Fox functions by hand, `Fox.Fn.create` and
+`Fox.Fn.signature` now use a record for each requirement.
+Replace each pair `(lhs, rhs)` with ``{ lhs; relation = `Equal; rhs }``.
+The PPX continues to accept existing equality expressions.
 
 ```ocaml
 let norm_squared =
@@ -771,7 +804,7 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/cc22ee2c03c3882b5b8b8ae51e6461fb2a37983c)
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/8b7901b43f3c8493464f8ef049a9d7723205aa40)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
 the pin, reinstall the locked bindings, rebuild the runtime and check that
@@ -820,7 +853,7 @@ Dispatch waits for completion by default. With ``Fox.jit ~dispatch:`Async``
 you can pass a pending result directly to the next call. Reading it on
 the host or calling `Fox_jit.block_until_ready` waits and reports any
 execution errors. Donation still invalidates the old owner at submission.
-Host results and checks that need a device bounds flag still wait inside
+Host results and checks that need a device result still wait inside
 the call. Keep the number of pending steps bounded, as in the
 [GPT training loop](example/gpt/train.ml).
 
@@ -846,7 +879,7 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/cc22ee2c03c3882b5b8b8ae51e6461fb2a37983c/docs/building.md#cuda)
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/8b7901b43f3c8493464f8ef049a9d7723205aa40/docs/building.md#cuda)
 at the pinned revision. The CPU helper above builds only the adapter. To use
 the adapter and plugin from a CUDA Dune build, set both paths from the Fox
 root. Here `ox` points to the separate ocaml-openxla checkout and `cuda_work`

@@ -599,6 +599,15 @@ let%expect_test "host checks precede donation, device checks run after donation"
   let ids = Fox_jit.device_put bad in
   require_does_raise (fun () -> run (x, ids));
   [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
+  print_s
+    [%message
+      ""
+        ~donations:(Transfers.donations transfers : int)
+        ~downloaded_elements:(Transfers.downloaded_elements transfers : int)];
+  [%expect {|
+    ((donations           1)
+     (downloaded_elements 1))
+    |}];
   require_does_raise (fun () -> Value.to_tensor_exn x);
   [%expect {| (Invalid_argument "Fox: device value has been donated") |}];
   Fox_jit.release ids

@@ -8,14 +8,14 @@ type branch =
   { builder : Openxla.Builder.t
   ; operands : Openxla.Op.t list
   ; outputs : Openxla.Op.t list
-  ; valid : Openxla.Op.t option
+  ; valid : Device_check.t option
   }
 
 val conditional
   :  predicate:Openxla.Op.t
   -> on_true:branch
   -> on_false:branch
-  -> outputs:Openxla.Op.t list * valid:Openxla.Op.t option
+  -> outputs:Openxla.Op.t list * valid:Device_check.t option
 
 module Make (_ : sig
     type bounds
@@ -37,7 +37,7 @@ module Make (_ : sig
       -> bounds:bounds
       -> arguments:Openxla.Op.t list
       -> captures:Openxla.Op.t list
-      -> Openxla.Op.t list * Openxla.Op.t option
+      -> Openxla.Op.t list * Device_check.t option
   end) : sig
   val cond
     :  (module Treeable.S with type t = 'a)

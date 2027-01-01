@@ -242,6 +242,20 @@ let rule t (rule : Fox_effect.Private.Rule.t) inputs =
     apply_rule t rule ~input ~tangents)
 ;;
 
+(* [linearize] and reverse mode give each differentiated input an unknown direction. When
+   none of the attention directions depends on these inputs, the linear map is zero, even
+   for a captured tensor transformed inside the function. cuDNN has no tangent operation,
+   so avoid emitting one for this case. *)
+let attention_tangent t ~primal ~directions ~f =
+  match t.mode with
+  | `Forward -> f ()
+  | `Linearize _ | `Reverse _ ->
+    let scope = Partial_eval.current () in
+    if List.for_all directions ~f:(Partial_eval.is_known scope)
+    then broadcast_zero (Value.shape primal)
+    else f ()
+;;
+
 let handle_ops t ~regions ~f =
   let custom ({ primal; tangent } : Fox_effect.Private.Unary_rule.t) x =
     let x = lift_value t ~operand:true x in
@@ -284,16 +298,29 @@ let handle_ops t ~regions ~f =
           in
           Value.sub dx mean)
       | Fused_attention { qkv; seed; rate; pass = `Forward } ->
-        (* The CUDA primitive only supplies a pullback. Preserve the linear map as an
-           equation and let reverse mode transpose it before lowering. *)
         Option.map qkv.tangent ~f:(fun dx ->
-          Value.For_backend.fused_attention
-            qkv.primal
-            ~seed:seed.primal
-            ~rate
-            ~pass:(`Tangent dx))
+          attention_tangent t ~primal ~directions:[ dx ] ~f:(fun () ->
+            Value.For_backend.fused_attention
+              qkv.primal
+              ~seed:seed.primal
+              ~rate
+              ~pass:(`Tangent dx)))
       | Fused_attention _ ->
         invalid_arg "Fox.fused_attention: higher derivatives require unfused attention"
+      | Fused_grouped_attention
+          ({ inputs = { query; key; value }; pass = Forward; documents = _; window = _ }
+           as op) ->
+        let open Option.Let_syntax in
+        let%map query = query.tangent
+        and key = key.tangent
+        and value = value.tangent in
+        attention_tangent t ~primal ~directions:[ query; key; value ] ~f:(fun () ->
+          let op = Grouped_attention.map op ~f:Dual_number.primal in
+          Value.For_backend.fused_grouped_attention
+            { op with pass = Tangent { query; key; value } })
+      | Fused_grouped_attention _ ->
+        invalid_arg
+          "Fox.fused_grouped_attention: use unfused attention for higher derivatives"
       | Fused_layer_norm { input; weight; eps; pass = Forward } ->
         (* Keep both directions in one linear equation. Its transpose computes both
            gradients with a single CUDA kernel. *)

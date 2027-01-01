@@ -25,7 +25,7 @@ let%fox chunk ~size:(width : (int[@static])) (x : (Value.t[@shape [ length ]]))
   : (Value.t[@shape [ length / width; width ]])
   =
   Value.reshape x ~dims:[: -1; width :]
-[@@requires length mod width = 0]
+[@@requires width > 0 && length mod width = 0]
 ;;
 
 let%fox scale (k : (int[@static])) (x : (Value.t[@shape [ length ]]))

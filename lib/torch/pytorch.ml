@@ -130,6 +130,8 @@ module Eval = struct
       Tt.reshape value ~shape:(Iarray.to_list out.dims)
     | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
     | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
+    | Fused_grouped_attention _ ->
+      invalid_arg "Fox.fused_grouped_attention: requires a CUDA jit"
     | Fused_layer_norm _ -> invalid_arg "Fox.fused_layer_norm: requires a CUDA jit"
     | Random_bits { key; dims } ->
       let constant x = of_tensor (Tensor.of_lit Int64 x) in

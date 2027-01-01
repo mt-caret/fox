@@ -504,3 +504,40 @@ let%fox tensor_default ?(x : Value.t = Value.of_float 0.) (y : Value.t) : Value.
 Line _, characters _-_:
 Error: ppx_fox: only [@static] arguments can have default values
 |}]
+
+module type Strict_bound = module type of (
+struct
+  let%fox nonempty (x : (Value.t[@shape [ n ]])) : Value.t = x [@@requires n > 0]
+end :
+sig
+  val%fox nonempty : (Value.t[@shape [ n ]]) -> Value.t [@@requires n >= 0]
+end)
+
+[%%expect {|
+Line _, characters _-_:
+Error: Signature mismatch:
+       ...
+       Type declarations do not match:
+         type _fox_shape_nonempty =
+             [ `Inputs of [ `Tensor of [ `V0 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] *
+             [ `Requires of [ `Greater of [ `V0 ] * [ `D0 ] ] ]
+       is not included in
+         type _fox_shape_nonempty =
+             [ `Inputs of [ `Tensor of [ `V0 ] ] ] *
+             [ `Output of [ `Unconstrained ] ] *
+             [ `Requires of [ `Greater_equal of [ `V0 ] * [ `D0 ] ] ]
+       The type
+         [ `Inputs of [ `Tensor of [ `V0 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] *
+         [ `Requires of [ `Greater of [ `V0 ] * [ `D0 ] ] ]
+       is not equal to the type
+         [ `Inputs of [ `Tensor of [ `V0 ] ] ] *
+         [ `Output of [ `Unconstrained ] ] *
+         [ `Requires of [ `Greater_equal of [ `V0 ] * [ `D0 ] ] ]
+       The second variant type does not allow tag(s) `Greater
+       File "signature_errors.mlt", line 6, characters 2-75:
+         Expected declaration
+       File "signature_errors.mlt", line 3, characters 2-81:
+         Actual declaration
+|}]

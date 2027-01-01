@@ -13,20 +13,18 @@ type branch =
   { builder : Openxla.Builder.t
   ; operands : Openxla.Op.t list
   ; outputs : Openxla.Op.t list
-  ; valid : Openxla.Op.t option
+  ; valid : Device_check.t option
   }
 
 (* Return just the executed branch's check. An unchecked arm contributes true when its
    sibling has a check. The outer launchers and staged calls share this rule. *)
 let conditional ~predicate ~on_true ~on_false =
-  let checked = Option.is_some on_true.valid || Option.is_some on_false.valid in
+  let check = Device_check.common ~on_true:on_true.valid ~on_false:on_false.valid in
   let branch { builder; operands; outputs; valid } =
     let outputs =
-      if checked
-      then
-        outputs
-        @ [ Option.value_or_thunk valid ~default:(fun () -> X.scalar_pred builder true) ]
-      else outputs
+      match check with
+      | None -> outputs
+      | Some kind -> outputs @ [ Device_check.align builder kind valid ]
     in
     tuple outputs, Iarray.of_list operands
   in
@@ -34,11 +32,11 @@ let conditional ~predicate ~on_true ~on_false =
     C.conditional ~predicate ~on_true:(branch on_true) ~on_false:(branch on_false)
     |> Iarray.to_list
   in
-  if checked
-  then (
-    let #(outputs, valid) = List.split_n roots (List.length on_true.outputs) in
-    ~outputs, ~valid:(List.hd valid))
-  else ~outputs:roots, ~valid:None
+  match check with
+  | None -> ~outputs:roots, ~valid:None
+  | Some kind ->
+    let #(outputs, flags) = List.split_n roots (List.length on_true.outputs) in
+    ~outputs, ~valid:(Some { Device_check.kind; valid = List.hd_exn flags })
 ;;
 
 (* Check before looking up a specialization. The cache key only contains shapes and types,
@@ -77,18 +75,16 @@ module Make (Lower : sig
       -> bounds:bounds
       -> arguments:X.t list
       -> captures:X.t list
-      -> X.t list * X.t option
+      -> X.t list * Device_check.t option
   end) =
 struct
-  let compile ?client ~print_hlo ~transfers ~result ~checked ~shapes ~captures roots =
-    let computation = tuple roots in
-    if print_hlo then C.to_hlo_text computation |> String.strip |> print_endline;
-    let out_shapes =
-      match checked with
-      | true -> shapes @ [ flag_shape ]
-      | false -> shapes
+  let compile ?client ~print_hlo ~transfers ~result ~valid ~shapes ~captures main roots =
+    let ~outputs, ~out_shapes, ~check =
+      Device_check.finish main ~replicas:1 ~outputs:roots ~shapes valid
     in
-    let run = Runtime.compile ?client ~checked ~donors:[] ~out_shapes computation in
+    let computation = tuple outputs in
+    if print_hlo then C.to_hlo_text computation |> String.strip |> print_endline;
+    let run = Runtime.compile ?client ~check ~donors:[] ~out_shapes computation in
     (* Only upload once lowering and compilation have succeeded. A single snapshot owns
        all new uploads and rolls them back together on failure. *)
     let captures = Lower.snapshot ?client ~transfers captures in
@@ -157,17 +153,17 @@ struct
           ~on_true:(branch "then" yes ~bounds:yes_bounds)
           ~on_false:(branch "else" no ~bounds:no_bounds)
       in
-      let checked = Option.is_some valid in
       let run =
         compile
           ?client
           ~transfers
           ~result
           ~print_hlo
-          ~checked
+          ~valid
           ~shapes:(Def.flatten def)
           ~captures
-          (roots @ Option.to_list valid)
+          main
+          roots
       in
       fun inputs -> outputs def ~unpack:Out.t_of_tree (run inputs)
     in
@@ -261,8 +257,9 @@ struct
           ~result
           ~captures
           ~shapes:(Def.flatten def)
-          ~checked:(Option.is_some valid)
-          (roots @ Option.to_list valid)
+          ~valid
+          main
+          roots
       in
       fun inputs -> outputs def ~unpack:Pair.t_of_tree (execute inputs)
     in
