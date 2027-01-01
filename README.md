@@ -398,6 +398,11 @@ an Int64 scalar. Each replica must participate in the same collectives in
 the same order. Ordinary `Fox.jit`, eager evaluation and Torch have one
 replica, so the index is zero and the reductions are identities.
 
+[Named meshes and tensor shards](lib/jit/parallel.md#named-meshes-and-tensor-shards)
+let you assign named coordinates to replicas and partition host tensors.
+A shard's global shape and placement are separate from its local tensor
+shape. Uneven splits require explicit padding.
+
 ### Activation checkpointing
 
 Use `Fox.remat` on each block of a deep model so the backward pass can

@@ -1,6 +1,8 @@
 open! Core
 open! Fox_core
 module Dim = Dim
+module Mesh = Mesh
+module Sharding = Sharding
 module Parallel = Value.Parallel
 module Spec = Spec
 

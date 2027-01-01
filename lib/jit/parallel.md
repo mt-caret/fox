@@ -93,6 +93,49 @@ Both `psum` and `pmean` apply the same collective to incoming cotangents.
 Outside `pmap`, the global size is one, so gathering inserts a singleton
 axis and scattering removes it.
 
+## Named meshes and tensor shards
+
+A mesh gives each global replica one coordinate per named axis. In this
+example the rows of the device grid are `[2; 3]` and `[0; 1]`. Moving
+along `data` visits replicas 2 then 0, or 3 then 1. Moving along `model`
+visits replicas 2 then 3, or 0 then 1.
+
+```ocaml
+let mesh =
+  Fox.Mesh.create
+    ~axes:[: "data", 2; "model", 2 :]
+    ~devices:[: 2; 3; 0; 1 :]
+;;
+
+let weights = Tensor.indices [: 10; 20; 30 :]
+let layout =
+  Fox.Sharding.create
+    mesh
+    ~global:(Tensor.shape weights)
+    ~axes:[: Some "model" :]
+    ~padding:`Zero
+;;
+
+let mesh_client = Openxla.Client.cpus ~count:4
+let shards =
+  Fox_jit.device_put_sharded (module Value) ~client:mesh_client (fun ~replica ->
+    Fox.Sharding.partition layout weights ~replica |> Value.of_tensor)
+;;
+```
+
+Replicas 2 and 0 have model coordinate zero and receive `[10; 20]`.
+Replicas 3 and 1 receive `[30; 0]`. The host callback uses global IDs,
+and the resulting array stays in local client order. Keep the client
+alongside the shards for execution. The same layout works across
+processes when each process constructs only its own slices.
+
+Splits must divide the corresponding global extent exactly unless you
+request zero padding. `Fox.Sharding.slice layout ~replica` gives the
+logical offsets and valid lengths. Exclude padding when counting items
+or reducing over a sharded dimension. Unused mesh axes replicate the
+shard. `Fox.Sharding.is_primary` chooses the copy at coordinate zero
+along each of those axes.
+
 ## Placement and ownership
 
 Each call uses one executable for all replicas. The input trees, element
