@@ -134,7 +134,7 @@ let%expect_test "both moment layouts start with the same replicated weights" =
     [%expect {| ((before 4.1366) (after 3.9588)) |}])
 ;;
 
-let%expect_test "stacked layers train and resume with sharded Adam" =
+let%expect_test "stacked weights from either initializer resume with sharded Adam" =
   with_cpus ~count:2 ~f:(fun client ->
     with_checkpoint ~f:(fun path ->
       let recipe = Recipe.create ~micro_batch_size:2 Tiny in
@@ -150,19 +150,31 @@ let%expect_test "stacked layers train and resume with sharded Adam" =
           ~online_loss:false
           ~data
       in
-      let expected =
-        run ~seed ~start:0 (Host initial) ~f:(fun trainer ->
-          let before = rounded (trainer.validation_loss ()) in
-          let after = train trainer ~updates:8 in
-          print_s [%message (before : float) (after : float)];
-          [%expect {| ((before 4.1657) (after 3.7208)) |}];
-          trainer.save ~path;
-          train trainer ~updates:2)
+      let show initialization =
+        let expected =
+          run ~seed ~start:0 initialization ~f:(fun trainer ->
+            let before = rounded (trainer.validation_loss ()) in
+            let after = train trainer ~updates:8 in
+            print_s [%message (before : float) (after : float)];
+            trainer.save ~path;
+            train trainer ~updates:2)
+        in
+        let ~step, ~seed, ~state =
+          Fox_checkpoint.load_exn (module Step.State) ~path ~like:initial
+        in
+        let resumed = run ~seed ~start:step (Host state) ~f:(train ~updates:2) in
+        print_s [%message (step : int) (expected : float) (resumed : float)]
       in
-      let ~step, ~seed, ~state =
-        Fox_checkpoint.load_exn (module Step.State) ~path ~like:initial
-      in
-      let resumed = run ~seed ~start:step (Host state) ~f:(train ~updates:2) in
-      print_s [%message (step : int) (expected : float) (resumed : float)];
-      [%expect {| ((step 8) (expected 3.572) (resumed 3.572)) |}]))
+      show (Host initial);
+      [%expect
+        {|
+        ((before 4.1657) (after 3.7208))
+        ((step 8) (expected 3.572) (resumed 3.572))
+        |}];
+      show (On_device { scan = true });
+      [%expect
+        {|
+        ((before 4.1262) (after 3.7102))
+        ((step 8) (expected 3.5384) (resumed 3.5384))
+        |}]))
 ;;

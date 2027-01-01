@@ -88,8 +88,9 @@ Keep this option fixed when comparing two training runs. A resumed checkpoint
 always supplies the saved weights and moments through the host path.
 
 For the reference model size, start with a single Bfloat16 update on a machine
-with enough memory. The weights and two Adam moments alone take about 45 GiB
-per process on the host. Training also requires device space for the gradients,
+with enough memory. When using host initialization, the weights and both Adam
+moments together take about 45 GiB per process on the host. Training also
+requires device space for the gradients,
 activations and compiled programs.
 
 ```sh
@@ -111,15 +112,18 @@ replica layout. `-steps` includes completed updates.
 
 ## Scan the layers
 
-Pass `-scan` to stack each kind of block weight on the host before the first
-update. Adam, its moments and the gradients keep that layout between steps.
+With `-scan`, each block field gets a leading layer axis. The host initializer
+stacks these fields once. Add `-device-init` to build them directly on each
+replica. A loop initializes one layer at a time with the same six projection
+keys used by the unrolled device initializer. Adam, its moments and the
+gradients keep that layout between steps.
 The layer loop carries the evolving hidden state. Each iteration reads its own
 weights and six projection keys. Add `-remat` to replay a block from its input
 during backpropagation. The input stack already contains the layer weights.
 Use the same `-scan` setting when resuming from a checkpoint.
 
 ```sh
-dune exec example/clover/run/train.exe -- -scan -remat -steps 8
+dune exec example/clover/run/train.exe -- -scan -device-init -remat -steps 8
 dune exec example/clover/check/layers.exe -- -layers 8
 ```
 

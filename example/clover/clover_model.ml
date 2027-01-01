@@ -381,24 +381,22 @@ let initial_spec config =
 (* The scan input contains only random keys. Bind the block dimensions to the
    configuration since the input has no width or head axes to infer them from. *)
 let initial_block_spec config =
-  let width = Fox.Dim.const (Config.width config) in
-  let kv = Fox.Dim.const (Config.kv_width config) in
-  let hidden = Fox.Dim.const (4 * Config.width config) in
-  let heads = Fox.Dim.const config.heads in
-  let one = Fox.Dim.const 1 in
+  let width = Config.width config in
+  let kv = Config.kv_width config in
+  let tensor dims = Fox.Spec.Schema.Tensor (Some (List.map dims ~f:Fox.Dim.const)) in
   Fox.Spec.tree
     (module Block)
     ~schema:
       (Node
-         [ "query", Tensor (Some [ width; width ])
-         ; "key", Tensor (Some [ kv; width ])
-         ; "value", Tensor (Some [ kv; width ])
-         ; "project", Tensor (Some [ width; width ])
-         ; "scale", Tensor (Some [ one; heads; one; one ])
-         ; "attention_gain", Tensor (Some [ width ])
-         ; "up", Tensor (Some [ hidden; width ])
-         ; "down", Tensor (Some [ width; hidden ])
-         ; "mlp_gain", Tensor (Some [ width ])
+         [ "query", tensor [ width; width ]
+         ; "key", tensor [ kv; width ]
+         ; "value", tensor [ kv; width ]
+         ; "project", tensor [ width; width ]
+         ; "scale", tensor [ 1; config.heads; 1; 1 ]
+         ; "attention_gain", tensor [ width ]
+         ; "up", tensor [ 4 * width; width ]
+         ; "down", tensor [ width; 4 * width ]
+         ; "mlp_gain", tensor [ width ]
          ])
 ;;
 

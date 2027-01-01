@@ -93,6 +93,7 @@ let train
   let replicas = Openxla.Client.device_count client in
   let microbatches = Recipe.accumulation recipe ~replicas in
   let primary = Openxla.Client.process_index client = 0 in
+  let device_init = device_init && Option.is_none resume in
   if primary
   then (
     describe recipe;
@@ -106,6 +107,8 @@ let train
           (fused_attention : bool)
           (online_loss : bool)
           (scan : bool)
+          (device_init : bool)
+          ~resuming:(Option.is_some resume : bool)
           (remat : bool)
           (shard_optimizer : bool)]);
   let execution : Clover_model.Execution.t =
@@ -153,6 +156,7 @@ let train
      ; "remat", flag remat
      ; "shard_optimizer", flag shard_optimizer
      ; "device_init", flag device_init
+     ; "resuming", flag (Option.is_some resume)
      ; "seed", int seed
      ; "start", int start
      ; "steps", int steps
