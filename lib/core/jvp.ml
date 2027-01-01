@@ -294,6 +294,19 @@ let handle_ops t ~regions ~f =
             ~pass:(`Tangent dx))
       | Fused_attention _ ->
         invalid_arg "Fox.fused_attention: higher derivatives require unfused attention"
+      | Fused_grouped_attention
+          ({ inputs = { query; key; value }; pass = Forward; documents = _; window = _ }
+           as op) ->
+        let primal = Grouped_attention.map op ~f:Dual_number.primal in
+        let open Option.Let_syntax in
+        let%map query = query.tangent
+        and key = key.tangent
+        and value = value.tangent in
+        Value.For_backend.fused_grouped_attention
+          { primal with pass = Tangent { query; key; value } }
+      | Fused_grouped_attention _ ->
+        invalid_arg
+          "Fox.fused_grouped_attention: use unfused attention for higher derivatives"
       | Fused_layer_norm { input; weight; eps; pass = Forward } ->
         (* Keep both directions in one linear equation. Its transpose computes both
            gradients with a single CUDA kernel. *)

@@ -82,6 +82,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     | Psum_scatter _
     | Online_log_softmax _
     | Fused_attention _
+    | Fused_grouped_attention _
     | Fused_layer_norm _
     | Random_bits _
     | Cast _
@@ -359,6 +360,32 @@ let fused_attention qkv ~seed ~rate ~pass =
     A.backward call ~cotangent
 ;;
 
+let fused_grouped_attention op ~time ~checks =
+  let module A = Openxla.Op.Cudnn_attention in
+  let open Operators_intf.Grouped_attention in
+  let { inputs = { query; key; value }; documents; window; pass } = map op ~f:fst in
+  let segments =
+    Option.map documents ~f:(fun { starts; slots_per_row } ->
+      let segments = A.Segments.create ~slots_per_row starts in
+      if slots_per_row < time
+      then
+        checks
+        := Device_check.capacity ~overflow:(A.Segments.overflow segments) :: !checks;
+      segments)
+  in
+  let state = A.Separate.forward ?segments ?window ~query ~key ~value () in
+  match pass with
+  | Forward -> A.Separate.output state
+  | Tangent _ ->
+    invalid_arg "Fox.fused_grouped_attention: use unfused attention for forward mode"
+  | Backward { cotangent; wrt } ->
+    let ~query, ~key, ~value = A.Separate.backward state ~cotangent in
+    (match wrt with
+     | `Query -> query
+     | `Key -> key
+     | `Value -> value)
+;;
+
 let control_parameter builder ~index shape =
   fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
 ;;
@@ -620,6 +647,9 @@ let rec lower
         | Fused_attention { qkv = qkv, _; seed = seed, _; rate; pass } ->
           if not cuda then invalid_arg "Fox.fused_attention: requires a CUDA jit";
           fused_attention qkv ~seed ~rate ~pass
+        | Fused_grouped_attention op ->
+          if not cuda then invalid_arg "Fox.fused_grouped_attention: requires a CUDA jit";
+          fused_grouped_attention op ~time:(Expr.Var.dims var).:(1) ~checks
         | Fused_layer_norm { input = input, _; weight = weight, _; eps; pass } ->
           if not cuda then invalid_arg "Fox.fused_layer_norm: requires a CUDA jit";
           Layer_norm_kernel.lower

@@ -544,6 +544,39 @@ let eval_expr_transposed
               ~rate
               ~pass:(`Backward cotangent)
             |> accum_gradient ~ct_env var
+          | Fused_grouped_attention
+              { inputs = { query = Value query; key = Value key; value = Value value }
+              ; documents
+              ; window
+              ; pass = Tangent directions
+              } ->
+            let inputs : _ Grouped_attention.projections =
+              { query = materialize query
+              ; key = materialize key
+              ; value = materialize value
+              }
+            in
+            let documents =
+              Option.map
+                documents
+                ~f:(fun ({ starts; slots_per_row } : _ Grouped_attention.documents) ->
+                  match starts with
+                  | Value starts ->
+                    { Grouped_attention.starts = materialize starts; slots_per_row }
+                  | Var _ ->
+                    invalid_arg
+                      "Fox.fused_grouped_attention: document starts cannot have tangents")
+            in
+            let add ct_env ~wrt = function
+              | Expr.Atom.Value _ -> ct_env
+              | Var var ->
+                Value.For_backend.fused_grouped_attention
+                  { inputs; documents; window; pass = Backward { cotangent; wrt } }
+                |> accum_gradient ~ct_env var
+            in
+            let ct_env = add ct_env ~wrt:`Query directions.query in
+            let ct_env = add ct_env ~wrt:`Key directions.key in
+            add ct_env ~wrt:`Value directions.value
           | Fused_layer_norm
               { input = Value input
               ; weight = Value weight
@@ -697,6 +730,7 @@ let eval_expr_transposed
           | Psum_scatter _
           | Online_log_softmax _
           | Fused_attention _
+          | Fused_grouped_attention _
           | Fused_layer_norm _
           | Random_bits _
           | Cast _

@@ -53,6 +53,7 @@ type 'value t =
       ; rate : float
       ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
       }
+  | Fused_grouped_attention of 'value Operators_intf.Grouped_attention.t
   | Fused_layer_norm of
       { input : 'value
       ; weight : 'value

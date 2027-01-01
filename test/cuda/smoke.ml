@@ -245,6 +245,7 @@ let () =
   assert (String.Caseless.equal (Openxla.Client.platform_name client) "cuda");
   Device.run client;
   Attention.run client;
+  Grouped_attention.run client;
   Gelu.run client;
   Layer_norm.run client;
   Online_loss.run client;

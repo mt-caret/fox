@@ -1,4 +1,5 @@
 open! Core
+module Grouped_attention = Grouped_attention
 
 module Layer_norm = struct
   type 'a pass =
@@ -77,6 +78,7 @@ module type S = sig
       -> pass:[ `Forward | `Tangent of t | `Backward of t ]
       -> t
 
+    val fused_grouped_attention : t Grouped_attention.t -> t
     val fused_layer_norm : t -> weight:t -> eps:float -> pass:t Layer_norm.pass -> t
   end
 

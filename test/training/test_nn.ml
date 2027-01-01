@@ -405,6 +405,25 @@ let%expect_test "attention rounds Bfloat16 probabilities after the softmax" =
     |}]
 ;;
 
+let%expect_test "grouped attention selects an explicit CUDA implementation" =
+  let x =
+    Tensor.Typed.create Bfloat16 ~dims:[: 1; 13; 2; 64 :] (Bfloat16.of_float 0.)
+    |> Value.of_typed_tensor
+  in
+  let query = x
+  and key = x
+  and value = x in
+  let attention = Fox_nn.fused_grouped_causal_attention () in
+  require_does_raise (fun () -> eval ~f:(fun () -> (attention [@fox]) ~query ~key ~value));
+  [%expect {| (Invalid_argument "Fox.fused_grouped_attention: requires a CUDA jit") |}];
+  let document_starts =
+    Tensor.init Bool ~dims:[: 1; 13 :] ~f:(fun i -> i.:(1) = 8) |> Value.of_tensor
+  in
+  let run = Fox.jit (Fox_nn.fused_document_attention ~slots_per_row:2 ()) in
+  require_does_raise (fun () -> run ~document_starts ~query ~key ~value);
+  [%expect {| (Invalid_argument "Fox.fused_grouped_attention: requires a CUDA jit") |}]
+;;
+
 let%expect_test "fused attention requires explicit CUDA compilation" =
   let qkv =
     Tensor.Typed.create Bfloat16 ~dims:[: 1; 64; 3; 1; 64 :] (Bfloat16.of_float 0.)

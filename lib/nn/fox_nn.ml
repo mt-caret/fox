@@ -265,6 +265,54 @@ let%fox document_attention
   kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0 && depth > 0 && time > 0]
 ;;
 
+let%fox fused_grouped_causal_attention
+  ?(window : (int option[@static]))
+  (() : (unit[@static]))
+  ~(query : (Value.t[@shape [ batch; time; q_heads; depth ]]))
+  ~(key : (Value.t[@shape [ batch; time; kv_heads; depth ]]))
+  ~(value : (Value.t[@shape [ batch; time; kv_heads; depth ]]))
+  : (Value.t[@shape [ batch; time; q_heads; depth ]])
+  =
+  Value.For_backend.fused_grouped_attention
+    { inputs = { query; key; value }; documents = None; window; pass = Forward }
+[@@requires
+  batch > 0
+  && time > 0
+  && kv_heads > 0
+  && q_heads > 0
+  && q_heads mod kv_heads = 0
+  && depth > 0
+  && depth <= 128
+  && depth mod 8 = 0]
+;;
+
+let%fox fused_document_attention
+  ?(window : (int option[@static]))
+  ~(slots_per_row : (int[@static]))
+  (() : (unit[@static]))
+  ~(document_starts : (Value.t[@shape [ batch; time ]]))
+  ~(query : (Value.t[@shape [ batch; time; q_heads; depth ]]))
+  ~(key : (Value.t[@shape [ batch; time; kv_heads; depth ]]))
+  ~(value : (Value.t[@shape [ batch; time; kv_heads; depth ]]))
+  : (Value.t[@shape [ batch; time; q_heads; depth ]])
+  =
+  Value.For_backend.fused_grouped_attention
+    { inputs = { query; key; value }
+    ; documents = Some { starts = document_starts; slots_per_row }
+    ; window
+    ; pass = Forward
+    }
+[@@requires
+  batch > 0
+  && time > 0
+  && kv_heads > 0
+  && q_heads > 0
+  && q_heads mod kv_heads = 0
+  && depth > 0
+  && depth <= 128
+  && depth mod 8 = 0]
+;;
+
 let%fox fused_causal_attention
   ~(dropout : (float[@static]))
   ?(key : (Value.t[@shape []]) option)

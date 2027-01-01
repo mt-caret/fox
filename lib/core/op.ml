@@ -54,6 +54,7 @@ type 'value t =
       ; rate : float
       ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
       }
+  | Fused_grouped_attention of 'value Operators_intf.Grouped_attention.t
   | Fused_layer_norm of
       { input : 'value
       ; weight : 'value
@@ -165,6 +166,7 @@ let map t ~f =
       | `Backward x -> `Backward (f x)
     in
     Fused_attention { qkv = f qkv; seed = f seed; rate; pass }
+  | Fused_grouped_attention op -> Fused_grouped_attention (Grouped_attention.map op ~f)
   | Fused_layer_norm { input; weight; eps; pass } ->
     Fused_layer_norm
       { input = f input
@@ -208,6 +210,7 @@ let to_list = function
     (match pass with
      | `Forward -> [ qkv; seed ]
      | `Tangent x | `Backward x -> [ qkv; seed; x ])
+  | Fused_grouped_attention op -> Grouped_attention.operands op
   | Fused_layer_norm { input; weight; eps = _; pass } ->
     let rest =
       match pass with
@@ -293,6 +296,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     f a b
   | Fused_attention { qkv; seed; rate; pass } ->
     M.For_backend.fused_attention qkv ~seed ~rate ~pass
+  | Fused_grouped_attention op -> M.For_backend.fused_grouped_attention op
   | Fused_layer_norm { input; weight; eps; pass } ->
     M.For_backend.fused_layer_norm input ~weight ~eps ~pass
   | Online_log_softmax x -> M.For_backend.online_log_softmax x
@@ -331,6 +335,10 @@ let to_string t ~f =
       | `Backward x -> [%string " cotangent=%{f x}"]
     in
     [%string "fused_attention %{f qkv} seed=%{f seed} rate=%{rate#Float}%{pass}"]
+  | Fused_grouped_attention op ->
+    let op = Grouped_attention.map op ~f in
+    "fused_grouped_attention "
+    ^ Sexp.to_string_hum ([%sexp_of: string Grouped_attention.t] op)
   | Fused_layer_norm { input; weight; eps; pass } ->
     let pass =
       match pass with
@@ -445,6 +453,7 @@ let index_bound t ~dims =
   | Psum_scatter _
   | Online_log_softmax _
   | Fused_attention _
+  | Fused_grouped_attention _
   | Fused_layer_norm _
   | Random_bits _
   | Argsort _
@@ -595,6 +604,7 @@ let infer_shape (t : Shape.t t) : Shape.t Or_error.t =
        invalid
          "expected nonempty BF16 [batch, time, 3, heads, depth] with depth a multiple of \
           8 and a scalar Int64 key")
+  | Fused_grouped_attention op -> Grouped_attention.infer_shape op
   | Fused_layer_norm { input; weight; eps; pass } ->
     let invalid reason =
       Or_error.error_s
@@ -975,6 +985,8 @@ module Make_operators (M : sig
     let fused_attention qkv ~seed ~rate ~pass =
       eval (Fused_attention { qkv; seed; rate; pass })
     ;;
+
+    let fused_grouped_attention op = eval (Fused_grouped_attention op)
 
     let fused_layer_norm input ~weight ~eps ~pass =
       eval (Fused_layer_norm { input; weight; eps; pass })

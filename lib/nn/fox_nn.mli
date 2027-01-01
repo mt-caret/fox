@@ -119,6 +119,57 @@ val%fox document_attention
 [@@requires
   kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0 && depth > 0 && time > 0]
 
+(** Fused causal self-attention over separate BF16 queries, keys and values in a CUDA JIT.
+    A single key and value head implements multi-query attention. Set [window] to a
+    positive number of positions including the current token to restrict the context.
+    First-order reverse mode requires [time >= 2]. Use [grouped_causal_attention] for
+    higher derivatives or forward mode. *)
+val%fox fused_grouped_causal_attention
+  :  ?window:(int[@static])
+  -> (unit[@static])
+  -> query:(Value.t[@shape [ batch; time; q_heads; depth ]])
+  -> key:(Value.t[@shape [ batch; time; kv_heads; depth ]])
+  -> value:(Value.t[@shape [ batch; time; kv_heads; depth ]])
+  -> (Value.t[@shape [ batch; time; q_heads; depth ]])
+[@@requires
+  batch > 0
+  && time > 0
+  && kv_heads > 0
+  && q_heads > 0
+  && q_heads mod kv_heads = 0
+  && depth > 0
+  && depth <= 128
+  && depth mod 8 = 0]
+
+(** [fused_document_attention] shares the Boolean start mask convention of
+    [document_attention]. It uses the same CUDA kernel family and has the same
+    restrictions as [fused_grouped_causal_attention]. Each row starts a document
+    implicitly. The capacity for the whole batch is [batch * slots_per_row]. A single row
+    may use more slots if other rows use fewer. Choose a bound between two and [time].
+    Exceeding the capacity raises at run time, even with index checks disabled. Choosing
+    [time] avoids this check.
+
+    The pinned cuDNN frontend cannot run a deterministic backward pass for packed
+    documents on SM8x and SM12x. Use [document_attention] in that case. *)
+val%fox fused_document_attention
+  :  ?window:(int[@static])
+  -> slots_per_row:(int[@static])
+  -> (unit[@static])
+  -> document_starts:(Value.t[@shape [ batch; time ]])
+  -> query:(Value.t[@shape [ batch; time; q_heads; depth ]])
+  -> key:(Value.t[@shape [ batch; time; kv_heads; depth ]])
+  -> value:(Value.t[@shape [ batch; time; kv_heads; depth ]])
+  -> (Value.t[@shape [ batch; time; q_heads; depth ]])
+[@@requires
+  batch > 0
+  && time > 0
+  && kv_heads > 0
+  && q_heads > 0
+  && q_heads mod kv_heads = 0
+  && depth > 0
+  && depth <= 128
+  && depth mod 8 = 0]
+
 (** CUDA-only fused causal self-attention on packed BF16 queries, keys and values. The
     third axis selects Q, K and V in that order. Without a scalar Int64 [key] the
     operation evaluates without dropout. Supply a fresh key per layer and step during
