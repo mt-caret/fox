@@ -522,11 +522,7 @@ let rec lower
     List.fold2_exn (Nonempty_list.to_list results) values ~init:env ~f:(fun env var x ->
       Map.add_exn env ~key:var ~data:(x, Expr.Var.shape var))
   in
-  let fold ~f =
-    match expr.regions with
-    | [] -> Sparse_pullback.fold ~cuda expr ~read:read_atom ~init:env ~f
-    | _ -> Expr.fold expr ~direction:`Forward ~init:env ~primitive:f ~region
-  in
+  let fold ~f = Sparse_pullback.fold ~cuda expr ~read:read_atom ~init:env ~region ~f in
   let env =
     fold ~f:(fun env { var; op } ->
       let constant =

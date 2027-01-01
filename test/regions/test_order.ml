@@ -66,5 +66,23 @@ let%expect_test "a hand-written scan spec must put the carry first even if outpu
     {|
     (Invalid_argument
      "Fox.Control.scan: expected exactly two fields, fst and snd")
+    |}];
+  let module Renamed = struct
+    include Value.Tuple2
+
+    let tree_of_t (a, b) =
+      Fox.Spec.node [ "left", Value.tree_of_t a; "right", Value.tree_of_t b ]
+    ;;
+  end
+  in
+  check
+    ~input:(Fox.Spec.tree (module Renamed))
+    ~output:pair
+    ~init:(scalar 1.)
+    ~f:(fun (~carry, ~input) -> ~carry:(Value.add carry input), ~output:carry);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.Control.scan: expected exactly two fields, fst and snd")
     |}]
 ;;

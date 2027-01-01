@@ -393,9 +393,9 @@ module Control = struct
     inputs
     =
     let pair tree =
-      if Value_tree.num_children_exn tree <> 2
-      then invalid_arg "Fox.Control.scan: expected exactly two fields, fst and snd";
-      ~first:(Value_tree.get_exn tree "fst"), ~second:(Value_tree.get_exn tree "snd")
+      match Value_tree.to_pair tree with
+      | Some fields -> fields
+      | None -> invalid_arg "Fox.Control.scan: expected exactly two fields, fst and snd"
     in
     let ~first:initial, ~second:inputs =
       Spec.tree_of_t (Fn.input step) (~carry:init, ~input:inputs) |> pair

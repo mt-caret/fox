@@ -57,3 +57,37 @@ let%expect_test "a tangent rule cannot pass the tangent through a scan" =
     "Fox.custom_jvp: control flow may only compute tangent-independent coefficients")
    |}]
 ;;
+
+let%expect_test "even a discarded scan result cannot capture a tangent" =
+  let%fox tangent
+    ~(input : (Value.t[@shape []]))
+    ~(primal : (Value.t[@shape []]))
+    ~(tangent : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+    =
+    let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+      : carry:(Value.t[@shape []]) * output:unit
+      =
+      let _ = Value.mul carry tangent in
+      ~carry:(Value.add carry input), ~output:()
+    in
+    let ~carry, ~outputs:() = Fox.Control.scan step ~init:input (vector [ 2. ]) in
+    Value.O.((carry + primal) * tangent)
+  in
+  let f = Fox.custom_jvp loop ~tangent in
+  require_does_raise (fun () ->
+    eval ~f:(fun () ->
+      let _, push = linearize' ~f:(f [@fox]) ~primals:(scalar 2.) in
+      push (scalar 1.)));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.custom_jvp: control flow may only compute tangent-independent coefficients")
+    |}];
+  require_does_raise (fun () -> Fox.jit (Fox.grad f) (scalar 2.));
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.custom_jvp: control flow may only compute tangent-independent coefficients")
+    |}]
+;;
