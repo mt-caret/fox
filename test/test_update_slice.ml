@@ -27,26 +27,21 @@ let%expect_test "the start is a runtime input and both fitting endpoints are val
       |> List.count ~f:(String.is_prefix ~prefix:"HloModule ")
     in
     let eager = eval ~f |> Value.to_tensor_exn in
-    let torch = Fox_torch.Pytorch.handle ~f |> Value.to_tensor_exn in
-    print_s
-      [%message
-        (compilations : int) (compiled : Tensor.t) (eager : Tensor.t) (torch : Tensor.t)]
+    print_s [%message (compilations : int) (compiled : Tensor.t) (eager : Tensor.t)]
   in
   show (Value.of_i64 #0L);
   [%expect
     {|
     ((compilations 1)
      (compiled (7 8 3 4))
-     (eager    (7 8 3 4))
-     (torch    (7 8 3 4)))
+     (eager    (7 8 3 4)))
     |}];
   show (Value.of_i64 #2L);
   [%expect
     {|
     ((compilations 0)
      (compiled (1 2 7 8))
-     (eager    (1 2 7 8))
-     (torch    (1 2 7 8)))
+     (eager    (1 2 7 8)))
     |}];
   require_does_raise (fun () -> run ~base ~update ~start:(Value.of_i64 #3L));
   [%expect {| (Invalid_argument "index 3 out of bounds for size 3") |}];
@@ -119,16 +114,11 @@ let%expect_test "the pullback zeros the old interval and extracts the entire new
         }
     in
     let eager = Tensor.For_testing.eval_unchecked op in
-    let torch =
-      let module Torch = Fox_torch.Pytorch in
-      Op.map op ~f:Torch.of_tensor |> Torch.For_testing.eval_unchecked |> Torch.to_tensor
-    in
     let result = Value.to_tensor_exn result in
-    require (Tensor.allclose result eager);
-    require (Tensor.allclose result torch);
     print_s
       [%message
         (result : Tensor.t)
+          (eager : Tensor.t)
           ~dbase:(Value.to_tensor_exn dbase : Tensor.t)
           ~dupdate:(Value.to_tensor_exn dupdate : Tensor.t)]
   in
@@ -136,6 +126,7 @@ let%expect_test "the pullback zeros the old interval and extracts the entire new
   [%expect
     {|
     ((result (1 7 8 4))
+     (eager  (1 7 8 4))
      (dbase  (1 0 0 4))
      (dupdate (2 3)))
     |}];
@@ -143,6 +134,7 @@ let%expect_test "the pullback zeros the old interval and extracts the entire new
   [%expect
     {|
     ((result (1 2 7 8))
+     (eager  (1 2 7 8))
      (dbase  (1 2 0 0))
      (dupdate (3 4)))
     |}];
@@ -150,6 +142,7 @@ let%expect_test "the pullback zeros the old interval and extracts the entire new
   [%expect
     {|
     ((result (7 8 3 4))
+     (eager  (7 8 3 4))
      (dbase  (0 0 3 4))
      (dupdate (1 2)))
     |}]
@@ -222,21 +215,6 @@ let%expect_test "update a Boolean input with the result of a comparison" =
       ~update:(Value.gt (Value.indices [: 0; 2 :]) (Value.indices [: 1; 1 :]))
   in
   let eager = eval ~f |> Value.to_tensor_exn in
-  let module Torch = Fox_torch.Pytorch in
-  let torch =
-    let int64 ids = Torch.of_tensor (Tensor.indices ids) in
-    let start = Value.of_i64 #1L |> Value.to_tensor_exn |> Torch.of_tensor in
-    let update = Torch.Backend.gt (int64 [: 0; 2 :]) (int64 [: 1; 1 :]) in
-    Torch.Backend.update_slice
-      (Torch.of_tensor (Value.to_tensor_exn flags))
-      ~dim:0
-      ~start
-      ~update
-    |> Torch.to_tensor
-  in
-  print_s [%message (eager : Tensor.t) (torch : Tensor.t)];
-  [%expect {|
-    ((eager (true false true))
-     (torch (true false true)))
-    |}]
+  print_s [%sexp (eager : Tensor.t)];
+  [%expect {| (true false true) |}]
 ;;

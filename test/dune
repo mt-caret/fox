@@ -22,7 +22,7 @@
    test_integer_tensors
    test_numeric_torch
    test_runtime_indices
-   test_update_slice))
+   test_update_slice_torch))
  (inline_tests)
  (libraries
   core
@@ -45,7 +45,7 @@
   test_integer_tensors
   test_numeric_torch
   test_runtime_indices
-  test_update_slice)
+  test_update_slice_torch)
  (inline_tests)
  (libraries
   core
