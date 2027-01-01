@@ -165,11 +165,41 @@ let%fox joint_loss
     | Some raw -> (gap ~online:true [@fox]) ~targets (Value.stop_gradient raw)
   in
   let diff = column diff in
-  let ratio = Value.mul (column probability) (Value.exp diff) in
-  let one = Value.broadcast (Value.scalar_like diff 1.) ~dims:unit_column in
-  let total = Value.add one ratio in
+  let probability = column probability in
+  let ~target, ~gate, ~odds =
+    match online, raw with
+    (* Online and sampled losses already cap the scores. Keep the target as the origin, so
+       its logit is always zero and its exponential is one. *)
+    | true, _ | false, Some _ -> ~target:None, ~gate:diff, ~odds:(Value.exp diff)
+    | false, None ->
+      (* Subtract the larger score before exponentiating. At zero copy mass keep the
+         target as the origin, preserving the one-sided derivative -exp(diff). *)
+      let constant x =
+        Value.broadcast (Value.scalar_like diff x) ~dims:(Value.dims diff)
+      in
+      let zero = constant 0. in
+      let missing = Value.eq probability zero in
+      let shift x ~at_zero_mass =
+        Value.select ~mask:missing ~on_true:at_zero_mass ~on_false:(Value.minimum x zero)
+      in
+      let target = shift (Value.neg diff) ~at_zero_mass:zero in
+      let gate = shift diff ~at_zero_mass:diff in
+      let odds = Value.exp gate in
+      (* Only zero copy mass can give a positive gate here. When its derivative overflows,
+         discard it before forming 0 * infinity. *)
+      let overflow = Value.eq odds (constant Float.infinity) in
+      let odds = Value.select ~mask:overflow ~on_true:zero ~on_false:odds in
+      ~target:(Some target), ~gate, ~odds
+  in
+  let base =
+    match target with
+    | None -> Value.broadcast (Value.scalar_like diff 1.) ~dims:unit_column
+    | Some target -> Value.exp target
+  in
+  let numerator = Value.mul probability odds in
+  let total = Value.add base numerator in
   let weight = Value.slice weights ~dim:2 ~start:0 ~stop:1 in
-  let posterior = Value.stop_gradient (Value.div ratio total) in
+  let posterior = Value.stop_gradient (Value.div numerator total) in
   let copy = Value.mul weight posterior in
   let regular = Value.sub weight copy in
   let n = (Value.dims weights).:(2) in
@@ -188,9 +218,15 @@ let%fox joint_loss
       ~weights
       logits
   in
-  (* Moving [copy] of the label weight to the gate already subtracts [copy * diff]. Undo
-     this when subtracting the exact bonus. *)
-  let bonus = Value.sub (Value.mul weight (Value.log total)) (Value.mul copy diff) in
+  (* Undo the posterior-weighted logits already included in the sparse loss. Keep the same
+     shift as [total] to avoid subtracting two large, nearly equal scores. *)
+  let correction =
+    let gate = Value.mul copy gate in
+    match target with
+    | None -> gate
+    | Some target -> Value.add (Value.mul regular target) gate
+  in
+  let bonus = Value.sub (Value.mul weight (Value.log total)) correction in
   Value.sub loss (Value.mean bonus)
 ;;
 
@@ -362,4 +398,66 @@ let%expect_test "correcting a negative preserves the raw target and gate pullbac
   show ~read_raw:true;
   [%expect
     {| ((loss 0.79047) (pointer -0.56053) (classifier (-0.08496 0.16406 -0.0062))) |}]
+;;
+
+let%expect_test "the copy posterior saturates on unbounded Float32 logits" =
+  let labels =
+    Tensor.indices [: 0 :] |> Tensor.reshape ~dims:[: 1; 1; 1 :] |> Value.of_tensor
+  in
+  let weights =
+    Tensor.Typed.F32.create ~dims:[: 1; 1; 1 :] #1.s |> Value.of_typed_tensor
+  in
+  let%fox loss
+    ~(probability : (Value.t[@shape [ 1; 1 ]]))
+    (logits : (Value.t[@shape [ 1; 1; 3 ]]))
+    : (Value.t[@shape []])
+    =
+    (joint_loss ~online:false [@fox]) ~probability ~labels ~weights logits
+  in
+  let run = Fox.jit ~result:`Host (Fox.grad_and_value loss) in
+  let show ~gate ~mass =
+    let probability =
+      Tensor.Typed.F32.create ~dims:[: 1; 1 :] (F32.unbox mass) |> Value.of_typed_tensor
+    in
+    let logits =
+      Tensor.of_list Float32 [ 0.s; 0.s; gate ]
+      |> Tensor.reshape ~dims:[: 1; 1; 3 :]
+      |> Value.of_tensor
+    in
+    let ~value, ~gradient:(~probability, logits) = run ~probability logits in
+    let loss = Float.round_decimal (Value.to_float_exn value) ~decimal_digits:5 in
+    let pointer =
+      Tensor.get_exn Float32 (Value.to_tensor_exn probability) [: 0; 0 :]
+      |> Float32.to_float
+    in
+    print_s [%message (loss : float) (pointer : float) (logits : Value.t)]
+  in
+  (* The gate dominates. Its probability is one and the score is -log(1/4). This gap also
+     rounds away an unshifted log(1/4) correction in Float32. *)
+  show ~gate:1e8s ~mass:0.25s;
+  [%expect
+    {|
+    ((loss 1.38629) (pointer -4)
+     (logits (Tensor (((0 0 0))) (dims (1 1 3)) (type_ Float32))))
+    |}];
+  show ~gate:(-1000.s) ~mass:0.25s;
+  [%expect
+    {|
+    ((loss 0.69315) (pointer -0)
+     (logits (Tensor (((-0.5 0.5 0))) (dims (1 1 3)) (type_ Float32))))
+    |}];
+  (* No matching input. The classifier predicts this label, but the one-sided derivative
+     at zero copy mass is still -exp(gate) when that fits Float32. *)
+  show ~gate:(Float32.of_float (Float.log 2.)) ~mass:0.s;
+  [%expect
+    {|
+    ((loss 1.38629) (pointer -2)
+     (logits (Tensor (((-0.75 0.25 0.5))) (dims (1 1 3)) (type_ Float32))))
+    |}];
+  show ~gate:1000.s ~mass:0.s;
+  [%expect
+    {|
+    ((loss 1000) (pointer -0)
+     (logits (Tensor (((-1 0 1))) (dims (1 1 3)) (type_ Float32))))
+    |}]
 ;;

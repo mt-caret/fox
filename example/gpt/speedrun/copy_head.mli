@@ -38,12 +38,17 @@ val%fox bonus_per_token
   -> (Value.t[@shape [ batch; time; classes ]])
   -> (Value.t[@shape [ batch; time ]])
 
-(** Combine the first target and the gate into one weighted loss. [online] has the same
-    meaning as in [bonus]. Use only for first-order training. This holds the posterior
-    over the two predictions fixed during differentiation. With an adjusted denominator
-    pass [raw] to compute the posterior from the original Bfloat16 projection. Both the
-    primary target and the final gate must have zero log correction. Omit [raw] for
-    Float32 logits. *)
+(** Combine the first target and the gate into one weighted loss. Use only for first-order
+    training. This holds the posterior over the two predictions fixed during
+    differentiation.
+
+    Use [online:true] for the original Bfloat16 projection. For an adjusted denominator,
+    use [online:false] and pass that projection as [raw] alongside the adjusted Float32
+    logits. Both the primary target and the final gate must have zero log correction.
+
+    With [online:false] and no [raw], Float32 logits may be uncapped. At zero copy mass,
+    the pointer gradient uses the one-sided derivative unless the exponential overflows
+    Float32, in which case it is zero. *)
 val%fox joint_loss
   :  online:(bool[@static])
   -> ?raw:(Value.t[@shape [ batch; time; classes ]])

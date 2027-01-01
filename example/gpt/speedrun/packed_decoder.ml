@@ -177,3 +177,36 @@ let%expect_test "moving one document leaves its gradient contribution intact" =
   require_does_raise (fun () -> ignore (prepare params (row [: 1; 4 :])));
   [%expect {| (Invalid_argument "Packed_decoder: token outside the vocabulary") |}]
 ;;
+
+let%expect_test "a masked boundary cannot overflow the copy correction" =
+  let params =
+    { embedding =
+        Tensor.of_list2_exn Float32 [ [ 1.s ]; [ 0.s ]; [ 0.s ] ] |> Value.of_tensor
+    ; classifier = Tensor.of_list2_exn Float32 [ [ 0.s; 0.s; 500.s ] ] |> Value.of_tensor
+    ; pointer = Copy_head.create ~width:1 ~depth:1 ~seed:17
+    }
+  in
+  (* The first slot predicts BOS with a gate logit of 1000. Only BOS -> 1 is scored. *)
+  let windows =
+    Tensor.indices [: 0; Prediction.bos; 1 :] |> Tensor.reshape ~dims:[: 1; 3 :]
+  in
+  let ~batch, ~targets = prepare params windows in
+  let schedule = Tensor.of_list Float32 [ 1.s; 0.s; 0.s ] |> Value.of_tensor in
+  let%fox objective (memory : (Value.t[@shape [ 1; 1; 2; 1 ]])) : (Value.t[@shape []]) =
+    (loss [@fox]) ~batch ~schedule params memory
+  in
+  let memory =
+    Tensor.Typed.F32.create ~dims:[: 1; 1; 2; 1 :] #0.s |> Value.of_typed_tensor
+  in
+  let ~value, ~gradient = Fox.jit ~result:`Host (Fox.grad_and_value objective) memory in
+  let loss = Float.round_decimal (Value.to_float_exn value) ~decimal_digits:5 in
+  let gradient =
+    let dx = Value.to_typed_tensor_exn Float32 gradient in
+    List.init 2 ~f:(fun i ->
+      Tensor.Typed.get dx [: 0; 0; i; 0 :]
+      |> Float32.to_float
+      |> Float.round_decimal ~decimal_digits:3)
+  in
+  print_s [%message (targets : int) (loss : float) (gradient : float list)];
+  [%expect {| ((targets 1) (loss 1.09861) (gradient (0 333.333))) |}]
+;;
