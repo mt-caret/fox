@@ -286,6 +286,42 @@ let%expect_test "widening a matrix product also widens both transposed products"
     |}]
 ;;
 
+let%expect_test "a projection with a constant array can run without an Op handler" =
+  let%fox first ~(x : (Value.t[@shape []])) ~(other : (Value.t[@shape [ n ]]))
+    : (Value.t[@shape []])
+    =
+    let _ = other in
+    x
+  in
+  let%fox project
+    ~(input : x:(Value.t[@shape []]) * other:(Value.t[@shape [ n ]]))
+    ~(primal : (Value.t[@shape []]))
+    ~(tangent : x:(Value.t[@shape []]) * other:(Value.t[@shape [ n ]]))
+    : (Value.t[@shape []])
+    =
+    let _ = input, primal in
+    let ~x, ~other:_ = tangent in
+    x
+  in
+  let f = Fox.custom_jvp first ~tangent:project in
+  let run other =
+    let ~value, ~tangent =
+      jvp' ~primal:(scalar 3.) ~tangent:(scalar 7.) ~f:(fun x -> (f [@fox]) ~x ~other)
+    in
+    print_s [%message (value : Value.t) (tangent : Value.t)]
+  in
+  run (Value.of_tensor (Tensor.indices [: 1; 2 :]));
+  [%expect {|
+    ((value   (Tensor 3 Float))
+     (tangent (Tensor 7 Float)))
+    |}];
+  run (Value.of_tensor (Tensor.of_list Float [ 4.; 5. ]));
+  [%expect {|
+    ((value   (Tensor 3 Float))
+     (tangent (Tensor 7 Float)))
+    |}]
+;;
+
 let%expect_test "runtime masks and indices remain coefficients in both directions" =
   let%fox pick
     ~(x : (Value.t[@shape []]))

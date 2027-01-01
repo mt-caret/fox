@@ -171,7 +171,11 @@ let rule t (rule : Fox_effect.Private.Rule.t) inputs =
   else (
     let tangents =
       List.map2_exn primals tangents ~f:(fun x dx ->
-        Option.value_or_thunk dx ~default:(fun () -> broadcast_zero (Value.shape x)))
+        Option.value_or_thunk dx ~default:(fun () ->
+          (* A custom rule may only forward its arguments. Outside staging it can run
+             without any handler for [Value.broadcast]. *)
+          let shape = Value.shape x in
+          if Staging.is_active () then broadcast_zero shape else zero_tangent shape))
       |> Value_tree.unflatten ~def
     in
     apply_rule t rule ~input ~tangents)

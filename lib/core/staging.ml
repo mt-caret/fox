@@ -49,6 +49,14 @@ let intern_value t value : Value.t Expr.Atom.t =
 
 type _ Effect.t += Current : t Effect.t
 
+let current () =
+  match Effect.perform Current with
+  | exception Effect.Unhandled Current -> None
+  | t -> Some t
+;;
+
+let is_active () = Option.is_some (current ())
+
 (* Record all equations emitted by [f], including those from intervening transformation
    handlers. Use the position of the first emitted equation as a trace-local label. *)
 let replay t ~blocks ~block ~f =
@@ -67,12 +75,7 @@ let replay t ~blocks ~block ~f =
 let replayer () =
   (* Each invocation can have a different cotangent, even when it reuses a pullback from
      the same forward pass. Scope the block renaming to this invocation. *)
-  let staging =
-    lazy
-      (match Effect.perform Current with
-       | exception Effect.Unhandled Current -> None
-       | t -> Some (t, Int.Table.create ()))
-  in
+  let staging = lazy (Option.map (current ()) ~f:(fun t -> t, Int.Table.create ())) in
   fun ~block ~f ->
     match Lazy.force staging with
     | None -> f ()
