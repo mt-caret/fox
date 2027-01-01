@@ -38,9 +38,7 @@ let%expect_test "the window is positive and does not change packed attention sha
     |}]
 ;;
 
-let%expect_test "both custom calls carry the same causal window" =
-  let t = A.forward ~window:37 (packed ()) in
-  let grad = A.backward t ~cotangent:(A.output t) in
+let show_config grad =
   let hlo = Computation.build grad |> Computation.to_hlo_text in
   let fields = [ "custom_call_target="; {|"maskType":|}; {|"slidingWindowLength":|} ] in
   String.split_lines hlo
@@ -49,7 +47,12 @@ let%expect_test "both custom calls carry the same causal window" =
     |> List.iter ~f:(fun field ->
       let field = String.strip field |> String.rstrip ~drop:(Char.equal '}') in
       if List.exists fields ~f:(fun prefix -> String.is_prefix field ~prefix)
-      then print_endline field));
+      then print_endline field))
+;;
+
+let%expect_test "both custom calls carry the same causal window" =
+  let t = A.forward ~window:37 (packed ()) in
+  show_config (A.backward t ~cotangent:(A.output t));
   [%expect
     {|
     custom_call_target="__cudnn$fmhaPackedSoftmax"
@@ -58,6 +61,30 @@ let%expect_test "both custom calls carry the same causal window" =
     custom_call_target="__cudnn$fmhaPackedSoftmaxBackward"
     "maskType":"CAUSAL"
     "slidingWindowLength":37
+    |}];
+  let module S = A.Separate in
+  let builder = Builder.create "grouped_window" in
+  let input ~index heads =
+    Op.parameter builder ~index (Shape.create_iarray BF16 [: 2; 17; heads; 64 :])
+  in
+  let t =
+    S.forward
+      ~window:5
+      ~query:(input ~index:0 6)
+      ~key:(input ~index:1 2)
+      ~value:(input ~index:2 2)
+      ()
+  in
+  let ~query, ~key:_, ~value:_ = S.backward t ~cotangent:(S.output t) in
+  show_config query;
+  [%expect
+    {|
+    custom_call_target="__cudnn$fmhaSoftmax"
+    "maskType":"CAUSAL"
+    "slidingWindowLength":5
+    custom_call_target="__cudnn$fmhaSoftmaxBackward"
+    "maskType":"CAUSAL"
+    "slidingWindowLength":5
     |}]
 ;;
 
