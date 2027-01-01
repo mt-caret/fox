@@ -28,8 +28,9 @@ training run used Quartet II NVFP4. The built-in Float32 and Bfloat16 modes
 provide baselines for checking the model.
 
 With `-fused-attention`, cuDNN receives the original shared key and value
-heads. Custom configurations need a head depth divisible by eight and at
-most 128. Fox multiplies each normalized query by its learned scale and by
+heads. Training requires Bfloat16, at least two time steps and a head depth
+divisible by eight and at most 128. Fox multiplies each normalized query
+by its learned scale and by
 `sqrt(depth)` before rounding to Bfloat16 to cancel cuDNN's fixed scaling.
 The portable path applies the learned scale in Float32 after the query-key
 product. The two paths can differ in rounding, including when summing
@@ -55,10 +56,12 @@ dune exec example/clover/run/train.exe -- -preset probe -data /path/to/climbmix 
 
 To exercise the full layer count and context length on a smaller GPU, use
 `-preset scaled` and omit both batch-size flags. This runs 200 updates of 8,192
-tokens each at width 512. On an RTX 4090, fixed-batch validation loss on
-the small ClimbMix sample fell from 10.54 to 7.87 nats over those updates.
-This checks the 29-layer training loop on 1,638,400 sampled tokens. It does
-not predict the final loss of the 4B model.
+tokens each at width 512. On an RTX 4090, validation loss on one fixed
+window of 1,024 targets from the ClimbMix sample fell from 10.54 to 7.95 nats
+with grouped cuDNN attention. An earlier run that explicitly repeated the
+key and value heads reached 7.87 on the same window. These single runs check
+the 29-layer training loop on 1,638,400 sampled tokens. Estimating the effect
+on validation loss or extrapolating to the 4B model would require more data.
 
 The trainer averages gradients across microbatches and replicas. It uses Adam
 with betas 0.9 and 0.95, epsilon 0.000001, zero weight decay and no clipping.
