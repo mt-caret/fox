@@ -242,6 +242,46 @@ Branching on process-local state while staging can leave workers waiting
 for different collectives. The [two-axis replay test](../../test/training/test_gather_shards.ml)
 shows both schedules and their gradients.
 
+## Tensor-parallel projections
+
+Split the hidden dimension across a `model` axis. Each rank holds a
+column slice of the first matrix and bias and the matching rows of the
+second matrix. The input and final bias are replicated over `model`.
+One sum produces the replicated output. No rank gathers the hidden
+activations.
+
+```ocaml
+let%fox feed_forward
+  ~(axis : (Mesh.Axis.t[@static]))
+  ~(up : (Value.t[@shape [ width; local_hidden ]]))
+  ~(up_bias : (Value.t[@shape [ local_hidden ]]))
+  ~(down : (Value.t[@shape [ local_hidden; width ]]))
+  ~(down_bias : (Value.t[@shape [ width ]]))
+  (x : (Value.t[@shape prefix @ [ width ]]))
+  : (Value.t[@shape prefix @ [ width ]])
+  =
+  x
+  |> (Fox_nn.linear () [@fox]) ~weight:up ~bias:up_bias
+  |> (Fox_nn.relu [@fox])
+  |> (Fox_nn.row_parallel_linear ~axis () [@fox]) ~weight:down ~bias:down_bias
+;;
+```
+
+Evaluate the same loss on every rank of a model group. Give each
+independent data group the same number of examples. Differentiate
+before applying `Optim.average_sharded_gradients`. The transpose of
+the output sum adds one incoming gradient per model rank. The gradient
+of each local weight therefore includes those copies of the loss.
+A replicated leaf such as the final bias needs another sum across
+its copies. Dividing both cases by the number of replicas gives the
+gradient of the same mean loss as a single dense model.
+
+The [projection test](../../test/pmap/test_tensor_parallel.ml) compares
+the loss, both matrices, both biases and the input gradient on 1 × 4,
+4 × 1 and 2 × 2 meshes. Floating-point reductions can round differently
+when partitioned. For example, selecting a Float32 result for a Bfloat16
+product keeps the partial sums in Float32 until after the collective.
+
 ## Clipping mixed gradients
 
 If every replica contributes an equal-sized batch and all split parameters

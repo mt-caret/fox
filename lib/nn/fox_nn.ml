@@ -35,6 +35,21 @@ let%fox linear
   affine y bias ~f:Value.add
 ;;
 
+let%fox row_parallel_linear
+  ?(out_type : (Type.Packed.t option[@static]))
+  ?(precision : (Matmul_precision.t[@static]) = `Default)
+  ~(axis : (Mesh.Axis.t[@static]))
+  (() : (unit[@static]))
+  ?(bias : (Value.t[@shape [ outputs ]]) option)
+  ~(weight : (Value.t[@shape [ local_inputs; outputs ]]))
+  (x : (Value.t[@shape prefix @ [ local_inputs ]]))
+  : (Value.t[@shape prefix @ [ outputs ]])
+  =
+  let partial = (linear ?out_type ~precision () [@fox]) ~weight x in
+  let y = Fox.Parallel.Group.psum ~axis partial in
+  affine y bias ~f:Value.add
+;;
+
 let%fox embedding
   ~(weight : (Value.t[@shape [ vocabulary; width ]]))
   (ids : (Value.t[@shape prefix]))

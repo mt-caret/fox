@@ -19,6 +19,25 @@ val%fox linear
   -> (Value.t[@shape prefix @ [ inputs ]])
   -> (Value.t[@shape prefix @ [ outputs ]])
 
+(** Split the input features and the rows of [weight] over [axis]. Sum the local products
+    on that axis, then add the replicated bias once. The output is replicated along
+    [axis]. To split the preceding projection by output columns, call [linear] with a
+    local weight and bias and pass the result through a pointwise activation.
+
+    [out_type] and [precision] apply to each local product. Reduction uses the output
+    type, so rounding can differ from a single dense projection. The pullback sums output
+    cotangents over [axis]. With one loss per replica, differentiate before averaging the
+    local gradients with [Fox_optim.Make.average_sharded_gradients]. *)
+val%fox row_parallel_linear
+  :  ?out_type:(Type.Packed.t[@static])
+  -> ?precision:(Matmul_precision.t[@static])
+  -> axis:(Mesh.Axis.t[@static])
+  -> (unit[@static])
+  -> ?bias:(Value.t[@shape [ outputs ]])
+  -> weight:(Value.t[@shape [ local_inputs; outputs ]])
+  -> (Value.t[@shape prefix @ [ local_inputs ]])
+  -> (Value.t[@shape prefix @ [ outputs ]])
+
 (** Look up rows of a [vocabulary, width] matrix with an Int64 tensor of any rank.
     Repeated rows accumulate their gradients. *)
 val%fox embedding
