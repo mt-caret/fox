@@ -108,7 +108,7 @@ let%expect_test "both moment layouts start with the same replicated weights" =
   with_cpus ~count:2 ~f:(fun client ->
     let recipe = Recipe.create Tiny in
     let data = Climbmix.synthetic ~vocabulary:recipe.config.vocabulary in
-    let run ~shard_optimizer =
+    let run ~shard_optimizer ~scan =
       Step.with_trainer
         ~client
         ~recipe
@@ -118,15 +118,19 @@ let%expect_test "both moment layouts start with the same replicated weights" =
         ~data
         ~seed:42
         ~start:0
-        Step.On_device
+        (Step.On_device { scan })
         ~f:(fun trainer ->
           let before = rounded (trainer.validation_loss ()) in
           let after = train ~updates:4 trainer in
           print_s [%message (before : float) (after : float)])
     in
-    run ~shard_optimizer:false;
+    run ~shard_optimizer:false ~scan:false;
     [%expect {| ((before 4.1366) (after 3.9588)) |}];
-    run ~shard_optimizer:true;
+    run ~shard_optimizer:true ~scan:false;
+    [%expect {| ((before 4.1366) (after 3.9588)) |}];
+    run ~shard_optimizer:false ~scan:true;
+    [%expect {| ((before 4.1366) (after 3.9588)) |}];
+    run ~shard_optimizer:true ~scan:true;
     [%expect {| ((before 4.1366) (after 3.9588)) |}])
 ;;
 

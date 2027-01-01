@@ -15,7 +15,7 @@ type t = private
 
 type initialization =
   | Host of State.t
-  | On_device
+  | On_device of { scan : bool }
 
 (** Initialize on each replica with the same key at step zero, or upload a host state
     once. Keep weights, moments and accumulated gradients on the devices until [f]

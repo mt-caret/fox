@@ -66,9 +66,12 @@ type t [@@deriving fox]
 val create : config:Config.t -> seed:int -> t
 
 (** Initialize from a runtime Int64 key inside [jit] or [pmap]. Every matrix gets a
-    separate random stream. The distributions match [create], but the draws differ. *)
+    separate random stream. With [scan:true], initialize the stacked fields one layer at a
+    time with the same keys as the unrolled model. The distributions match [create], but
+    the draws differ. *)
 val%fox create_from_key
   :  config:(Config.t[@static])
+  -> scan:(bool[@static])
   -> (Value.t[@shape []])
   -> (t[@fox.spec initial_spec config])
 

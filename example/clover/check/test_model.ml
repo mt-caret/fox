@@ -153,7 +153,7 @@ let%expect_test "checkpointed projection injection preserves mixed-precision gra
 ;;
 
 let%expect_test "one compiled initializer draws a separate stream for each matrix" =
-  let initialize = Fox.jit ~result:`Host (create_from_key ~config) in
+  let initialize = Fox.jit ~result:`Host (create_from_key ~config ~scan:false) in
   let show seed =
     initialize (Fox_random.device_key (Fox_random.key seed))
     |> tree_of_t
@@ -189,6 +189,27 @@ let%expect_test "one compiled initializer draws a separate stream for each matri
     (0.00383 -0.00735 0.0051 -0.00919 0.01288 0.0191 0.02243 -0.00325 -0.04376
      0.00545 -0.0329 -0.00439 0.02327)
     |}]
+;;
+
+let%expect_test "the device scan uses the same streams in every stacked field" =
+  let initialize ~scan = Fox.jit ~result:`Host (create_from_key ~config ~scan) in
+  let stacked = initialize ~scan:true in
+  let unrolled = initialize ~scan:false in
+  let check seed =
+    let key = Fox_random.device_key (Fox_random.key seed) in
+    let fields model = tree_of_t model |> Value_tree.flatten in
+    let expected = unrolled key |> Clover_model.stack |> fields in
+    let actual = stacked key |> fields in
+    let matches =
+      List.count (List.zip_exn expected actual) ~f:(fun (x, y) ->
+        Tensor.allclose (Value.to_tensor_exn x) (Value.to_tensor_exn y))
+    in
+    print_s [%message (seed : int) ~fields:(List.length expected : int) (matches : int)]
+  in
+  check 23;
+  [%expect {| ((seed 23) (fields 11) (matches 11)) |}];
+  check 24;
+  [%expect {| ((seed 24) (fields 11) (matches 11)) |}]
 ;;
 
 (* Distinguish the per-projection keys in the numerical result itself. Reading an OCaml

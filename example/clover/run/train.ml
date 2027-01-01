@@ -111,13 +111,12 @@ let train
   let execution : Clover_model.Execution.t =
     { precision = Precision.model precision; fused_attention; checkpoint = remat }
   in
-  if scan && device_init then invalid_arg "-scan requires host initialization";
   let ~step:start, ~seed, ~initialization =
     match resume with
     | None ->
       let initialization =
         if device_init
-        then Step.On_device
+        then Step.On_device { scan }
         else Step.Host (Step.initial ~recipe ~seed ~scan)
       in
       ~step:0, ~seed, ~initialization

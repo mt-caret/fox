@@ -342,25 +342,28 @@ type t =
   }
 [@@deriving fox]
 
-let create_with ~config ~embedding ~block =
-  Config.validate config;
+let unrolled (config : Config.t) ~block =
+  Blocks.Unrolled
+    (Iarray.init config.layers ~f:(fun i -> Block.create config ~weight:(block i)))
+;;
+
+let create_with ~config ~embedding ~blocks =
   let width = Config.width config in
   { embedding = embedding ~input:width ~output:config.vocabulary
-  ; blocks =
-      Unrolled
-        (Iarray.init config.layers ~f:(fun i -> Block.create config ~weight:(block i)))
+  ; blocks
   ; final_gain = gain width
   }
 ;;
 
 let create ~config ~seed =
+  Config.validate config;
   let key = Fox_random.key seed in
   let key i = Fox_random.fold_in key i in
   let block i =
     let rng = key (i + 1) in
     fun j -> matrix (Fox_random.fold_in rng j)
   in
-  create_with ~config ~embedding:(matrix (key 0)) ~block
+  create_with ~config ~embedding:(matrix (key 0)) ~blocks:(unrolled config ~block)
 ;;
 
 let initial_spec config =
@@ -375,20 +378,64 @@ let initial_spec config =
          ])
 ;;
 
-let%fox create_from_key ~(config : (Config.t[@static])) (key : (Value.t[@shape []]))
+(* The scan input contains only random keys. Bind the block dimensions to the
+   configuration since the input has no width or head axes to infer them from. *)
+let initial_block_spec config =
+  let width = Fox.Dim.const (Config.width config) in
+  let kv = Fox.Dim.const (Config.kv_width config) in
+  let hidden = Fox.Dim.const (4 * Config.width config) in
+  let heads = Fox.Dim.const config.heads in
+  let one = Fox.Dim.const 1 in
+  Fox.Spec.tree
+    (module Block)
+    ~schema:
+      (Node
+         [ "query", Tensor (Some [ width; width ])
+         ; "key", Tensor (Some [ kv; width ])
+         ; "value", Tensor (Some [ kv; width ])
+         ; "project", Tensor (Some [ width; width ])
+         ; "scale", Tensor (Some [ one; heads; one; one ])
+         ; "attention_gain", Tensor (Some [ width ])
+         ; "up", Tensor (Some [ hidden; width ])
+         ; "down", Tensor (Some [ width; hidden ])
+         ; "mlp_gain", Tensor (Some [ width ])
+         ])
+;;
+
+let%fox create_from_key
+  ~(config : (Config.t[@static]))
+  ~(scan : (bool[@static]))
+  (key : (Value.t[@shape []]))
   : (t[@fox.spec initial_spec config])
   =
   Config.validate config;
   let per_block = 6 in
   let keys = Value.random_bits ~dims:[: 1 + (per_block * config.layers) :] key in
-  let weight index ~input ~output =
+  let weight keys index ~input ~output =
     let key =
       Value.slice keys ~dim:0 ~start:index ~stop:(index + 1) |> Value.reshape ~dims:[::]
     in
     (Fox_random.normal_from_key ~std:0.02 ~dims:[: output; input :] [@fox]) key
   in
-  let block i j = weight (1 + (per_block * i) + j) in
-  create_with ~config ~embedding:(weight 0) ~block
+  (* Keep key zero for the embedding. Both layouts use the next six keys in projection
+     order for each layer, independent of the optimizer layout. *)
+  let blocks =
+    match scan with
+    | false -> unrolled config ~block:(fun i j -> weight keys (1 + (per_block * i) + j))
+    | true ->
+      let%fox initialize ~(carry : unit) ~(input : (Value.t[@shape [ 6 ]]))
+        : carry:unit * output:(Block.t[@fox.spec initial_block_spec config])
+        =
+        ~carry, ~output:(Block.create config ~weight:(weight input))
+      in
+      let block_keys =
+        Value.slice keys ~dim:0 ~start:1 ~stop:(1 + (per_block * config.layers))
+        |> Value.reshape ~dims:[: config.layers; per_block :]
+      in
+      let ~carry:(), ~outputs = Fox.Control.scan initialize ~init:() block_keys in
+      Blocks.Stacked outputs
+  in
+  create_with ~config ~embedding:(weight keys 0) ~blocks
 ;;
 
 let stack model =

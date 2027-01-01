@@ -193,17 +193,18 @@ let upload ~client ~shard_optimizer state =
 
 type initialization =
   | Host of State.t
-  | On_device
+  | On_device of { scan : bool }
 
 let fresh_spec = Fox.Spec.tree (module Accumulator)
 
 let%fox create_accumulator
+  ~(scan : (bool[@static]))
   ~(config : (Clover_model.Config.t[@static]))
   ~(shard_optimizer : (bool[@static]))
   (key : (Value.t[@shape []]))
   : (Accumulator.t[@fox.spec fresh_spec])
   =
-  let params = (Clover_model.create_from_key ~config [@fox]) key in
+  let params = (Clover_model.create_from_key ~config ~scan [@fox]) key in
   let state =
     match shard_optimizer with
     | true -> (Adam.Sharded.init_on_device [@fox]) params
@@ -278,12 +279,14 @@ let with_trainer
   let states =
     match initialization with
     | Host state -> upload ~client ~shard_optimizer state
-    | On_device ->
+    | On_device { scan } ->
       if start <> 0 then invalid_arg "Fresh CloverLM weights require step zero";
       (* Training draws are keyed by the one-based step. Replicas must start with
          identical weights even though their data and quantization keys differ. *)
       let key = Fox_random.fold_in (Fox_random.key seed) 0 |> Fox_random.device_key in
-      let initialize = Fox.pmap ~client (create_accumulator ~config ~shard_optimizer) in
+      let initialize =
+        Fox.pmap ~client (create_accumulator ~config ~scan ~shard_optimizer)
+      in
       initialize (Iarray.init local ~f:(fun _ -> key))
   in
   let states = ref states in
