@@ -47,10 +47,11 @@ dune exec example/clover/run/train.exe -- -preset probe -data /path/to/climbmix 
 
 To exercise the full layer count and context length on a smaller GPU, use
 `-preset scaled` and omit both batch-size flags. This runs 200 updates of 8,192
-tokens each at width 512. On an RTX 4090, fixed-batch validation loss on
-the small ClimbMix sample fell from 10.54 to 7.87 nats over those updates.
-This checks the 29-layer training loop on 1,638,400 sampled tokens. It does
-not predict the final loss of the 4B model.
+tokens each at width 512 and scores eight fixed validation windows. An
+earlier RTX 4090 run on the small ClimbMix sample scored one window of 1,024
+targets. Loss on that window fell from 10.54 to 7.87 nats per target. This
+checks the 29-layer training loop on 1,638,400 sampled tokens. It does not
+predict the final loss of the 4B model.
 
 ### Quartet II
 
@@ -75,9 +76,14 @@ have the same shapes in both cases.
 
 The trainer averages gradients across microbatches and replicas. It uses Adam
 with betas 0.9 and 0.95, epsilon 0.000001, zero weight decay and no clipping.
-The weights, gradients and moments stay on the devices. Validation uses one
-fixed microbatch per replica. Rates include sampling and synchronized updates.
-The first update includes compilation. The rate excludes validation and checkpoint I/O.
+The weights, gradients and moments stay on the devices. Validation scores
+one fixed global batch in microbatches of the same size as training. At a
+fixed `-batch-size`, changing `-micro-batch-size` or the replica count
+preserves the validation windows. Losses can still differ due to reduction
+order or the activation scales used by Quartet.
+
+Rates include sampling and synchronized updates. The first update includes
+compilation. The rate excludes validation and checkpoint I/O.
 
 For new runs, `-device-init` sends the same scalar key to every replica.
 Each replica creates its Float32 weights and zero moments locally. With
@@ -173,9 +179,12 @@ uses the 32,000-entry TokenMonster vocabulary with end-of-text ID 14,199.
 Keep the original document separators in the stream. The reader maps each
 file and checks IDs as it samples, so startup does not scan the corpus.
 
-Each replica samples contiguous windows with replacement. The sampler follows
+During training each replica samples contiguous windows with replacement.
+The sampler follows
 [the reference data loader](https://github.com/IST-DASLab/CloverLM/blob/806f17598423b8a34a692578b324a691cb5c8c94/src/data/utils_data.py)
-with seed `654356 + replica * 2097593`. Tests check window starts against
+with seed `654356 + replica * 2097593`. Validation uses a separate stream
+with seed `654356` and splits its first global batch evenly across replicas
+in rank order. Tests check window starts against
 PyTorch 2.7.1's CPU `torch.randint` for both short and large streams.
 
 The reference batch comprises 512 sequences of 1,024 predictions. Eight

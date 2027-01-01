@@ -256,6 +256,42 @@ let%expect_test "derive the full reference checkpoint layout without allocating 
   [%expect {| ((leaves 33) (elements 12078659460)) |}]
 ;;
 
+let sampler data ~(recipe : Recipe.t) ~split ~replica ~skip =
+  Climbmix.sampler data ~split ~context:recipe.config.context ~replica ~seed:654356 ~skip
+;;
+
+let validation_batches ~(recipe : Recipe.t) ~data ~seed ~replica_ids ~microbatches =
+  let batch_size = recipe.micro_batch_size in
+  (* Each replica owns a consecutive slice of one stream, even across workers. *)
+  let draws =
+    Iarray.map replica_ids ~f:(fun replica ->
+      let skip = replica * microbatches * batch_size in
+      sampler data ~recipe ~split:`Validation ~replica:0 ~skip)
+  in
+  Iarray.init microbatches ~f:(fun index ->
+    Iarray.map2_exn replica_ids draws ~f:(fun replica draw ->
+      Batch.create ~seed ~replica ~step:0 ~index (draw ~batch_size)))
+;;
+
+let%expect_test "first validation token by round and local replica on each worker" =
+  let recipe = Recipe.create ~micro_batch_size:1 Tiny in
+  let data = Climbmix.synthetic ~vocabulary:recipe.config.vocabulary in
+  let show ~microbatches replica_ids =
+    validation_batches ~recipe ~data ~seed:42 ~replica_ids ~microbatches
+    |> Iarray.map ~f:(fun round ->
+      Iarray.map round ~f:(fun (batch : Batch.t) ->
+        Tensor.Typed.get (Value.to_typed_tensor_exn Int64 batch.windows) [: 0; 0 :]))
+    |> [%sexp_of: int64 iarray iarray]
+    |> print_s
+  in
+  show ~microbatches:8 [: 0 :];
+  [%expect {| ((0) (30) (20) (5) (29) (25) (30) (0)) |}];
+  show ~microbatches:2 [: 0; 1 :];
+  [%expect {| ((0 20) (30 5)) |}];
+  show ~microbatches:2 [: 2; 3 :];
+  [%expect {| ((29 30) (25 0)) |}]
+;;
+
 let with_trainer
   ~client
   ~(recipe : Recipe.t)
@@ -276,23 +312,14 @@ let with_trainer
   let local = Openxla.Client.local_device_count client in
   let microbatches = Recipe.accumulation recipe ~replicas in
   let batch_size = recipe.micro_batch_size in
-  let replica device = (Openxla.Client.process_index client * local) + device in
-  let sampler ~split ~skip device =
-    Climbmix.sampler
-      data
-      ~split
-      ~context:config.context
-      ~replica:(replica device)
-      ~seed:654356
-      ~skip
-  in
+  let first_replica = Openxla.Client.process_index client * local in
+  let replica_ids = Iarray.init local ~f:(fun device -> first_replica + device) in
   let skip = start * (recipe.batch_size / replicas) in
-  let samples = Iarray.init local ~f:(sampler ~split:`Train ~skip) in
-  let fixed =
-    Iarray.init local ~f:(fun device ->
-      let windows = sampler ~split:`Validation ~skip:0 device ~batch_size in
-      Batch.create ~seed ~replica:(replica device) ~step:0 ~index:0 windows)
+  let samples =
+    Iarray.map replica_ids ~f:(fun replica ->
+      sampler data ~recipe ~split:`Train ~replica ~skip)
   in
+  let fixed = validation_batches ~recipe ~data ~seed ~replica_ids ~microbatches in
   (* The sampler has checked every ID, including the final target of each window. *)
   let scan =
     Fox.pmap_scan
@@ -341,7 +368,7 @@ let with_trainer
         let inputs =
           Iarray.init microbatches ~f:(fun index ->
             let windows = samples.:(device) ~batch_size in
-            Batch.create ~seed ~replica:(replica device) ~step ~index windows)
+            Batch.create ~seed ~replica:replica_ids.:(device) ~step ~index windows)
           |> Fox.stack_host (module Batch)
         in
         ~init, ~inputs)
@@ -358,10 +385,15 @@ let with_trainer
         Iarray.iter outputs ~f:(fun (~next:_, ~loss) -> Fox_jit.release loss))
   in
   let validation_loss () =
-    let inputs =
-      Iarray.map2_exn !states fixed ~f:(fun x batch -> State.params x.state, batch)
+    (* Each round already averages the same number of targets over all replicas. *)
+    let total =
+      Iarray.fold fixed ~init:0. ~f:(fun total batches ->
+        let inputs =
+          Iarray.map2_exn !states batches ~f:(fun x batch -> State.params x.state, batch)
+        in
+        total +. read_loss (evaluate inputs).:(0))
     in
-    read_loss (evaluate inputs).:(0)
+    total /. Float.of_int microbatches
   in
   let save ~path =
     let states = Iarray.map !states ~f:(fun x -> x.state) in

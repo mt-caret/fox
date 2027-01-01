@@ -21,6 +21,36 @@ let train trainer ~updates =
   rounded (trainer.validation_loss ())
 ;;
 
+let%expect_test "changing microbatch size and replica count preserves the validation set" =
+  let recipe = Recipe.create Tiny in
+  let seed = 42 in
+  let data = Climbmix.synthetic ~vocabulary:recipe.config.vocabulary in
+  let initial = Step.initial ~recipe ~seed ~scan:false in
+  let score ~replicas ~micro_batch_size =
+    with_cpus ~count:replicas ~f:(fun client ->
+      Step.with_trainer
+        ~client
+        ~recipe:(Recipe.create ~micro_batch_size Tiny)
+        ~execution:Clover_model.Execution.float32
+        ~shard_optimizer:false
+        ~online_loss:false
+        ~data
+        ~seed
+        ~start:0
+        (Step.Host initial)
+        ~f:(fun trainer ->
+          let first = rounded (trainer.validation_loss ()) in
+          let repeated = rounded (trainer.validation_loss ()) in
+          print_s [%message (first : float) (repeated : float)]))
+  in
+  score ~replicas:1 ~micro_batch_size:8;
+  [%expect {| ((first 4.1512) (repeated 4.1512)) |}];
+  score ~replicas:1 ~micro_batch_size:1;
+  [%expect {| ((first 4.1512) (repeated 4.1512)) |}];
+  score ~replicas:2 ~micro_batch_size:2;
+  [%expect {| ((first 4.1512) (repeated 4.1512)) |}]
+;;
+
 let%expect_test "resume restores Adam, the schedule and the next sampled window" =
   with_cpus ~count:1 ~f:(fun client ->
     with_checkpoint ~f:(fun path ->
@@ -42,7 +72,7 @@ let%expect_test "resume restores Adam, the schedule and the next sampled window"
           let before = rounded (trainer.validation_loss ()) in
           let after = train trainer ~updates:12 in
           print_s [%message (before : float) (after : float)];
-          [%expect {| ((before 4.1542) (after 3.4206)) |}];
+          [%expect {| ((before 4.1512) (after 3.4119)) |}];
           trainer.save ~path;
           train trainer ~updates:3)
       in
@@ -51,7 +81,7 @@ let%expect_test "resume restores Adam, the schedule and the next sampled window"
       [%expect {| ((step 12) (seed 42)) |}];
       let resumed = run ~seed ~start:step (Step.Host state) ~f:(train ~updates:3) in
       print_s [%message (expected : float) (resumed : float)];
-      [%expect {| ((expected 3.2183) (resumed 3.2183)) |}]))
+      [%expect {| ((expected 3.2092) (resumed 3.2092)) |}]))
 ;;
 
 let%expect_test "two accumulated microbatches with sharded Adam agree with one larger \
@@ -121,13 +151,13 @@ let%expect_test "both moment layouts start with the same replicated weights" =
           print_s [%message (before : float) (after : float)])
     in
     run ~shard_optimizer:false ~scan:false;
-    [%expect {| ((before 4.1366) (after 3.9588)) |}];
+    [%expect {| ((before 4.1321) (after 3.9609)) |}];
     run ~shard_optimizer:true ~scan:false;
-    [%expect {| ((before 4.1366) (after 3.9588)) |}];
+    [%expect {| ((before 4.1321) (after 3.9609)) |}];
     run ~shard_optimizer:false ~scan:true;
-    [%expect {| ((before 4.1366) (after 3.9588)) |}];
+    [%expect {| ((before 4.1321) (after 3.9609)) |}];
     run ~shard_optimizer:true ~scan:true;
-    [%expect {| ((before 4.1366) (after 3.9588)) |}])
+    [%expect {| ((before 4.1321) (after 3.9609)) |}])
 ;;
 
 let%expect_test "stacked weights from either initializer resume with sharded Adam" =
@@ -162,13 +192,13 @@ let%expect_test "stacked weights from either initializer resume with sharded Ada
       show (Host initial);
       [%expect
         {|
-        ((before 4.1657) (after 3.7208))
-        ((step 8) (expected 3.572) (resumed 3.572))
+        ((before 4.1512) (after 3.7191))
+        ((step 8) (expected 3.579) (resumed 3.579))
         |}];
       show (On_device { scan = true });
       [%expect
         {|
-        ((before 4.1262) (after 3.7102))
-        ((step 8) (expected 3.5384) (resumed 3.5384))
+        ((before 4.1321) (after 3.725))
+        ((step 8) (expected 3.5756) (resumed 3.5756))
         |}]))
 ;;
