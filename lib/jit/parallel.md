@@ -212,6 +212,28 @@ Use `Sharding.Tree.pair ~fst ~snd` for two packed arguments and
 uses `Sharding.Tree.partition` to slice a global pair of host tensors, then
 applies one update and donates only the weight shards.
 
+## Replaying a parameter gather
+
+Use `Fox_nn.gather_shards ~layout ()` to reconstruct a parameter inside
+the block that needs it. The operation gathers along the split axes in
+tensor order, merges the rank axes and trims padding. Its pullback
+reduce-scatters in reverse order. The derivative of an unused padding
+element is zero.
+
+By default, `Fox.remat` retains needed collective outputs. A block using
+`Fox_nn.gather_shards ~layout ~replay_in_remat:true ()` can keep the
+local shard instead. This permits an extra gather during replay when
+the reverse pass needs the full parameter. You can also opt in on an
+individual `Fox.Parallel.Group.all_gather`. It does not make unrelated
+collectives replayable.
+
+The policy and group ordering must be identical on every worker. Use
+the same static block structure and call the same pullbacks in the same
+order. Fox traces a fixed collective schedule for the replicas in a call.
+Branching on process-local state while staging can leave workers waiting
+for different collectives. The [two-axis replay test](../../test/training/test_gather_shards.ml)
+shows both schedules and their gradients.
+
 ## Clipping mixed gradients
 
 After combining independent examples, copies of a gradient shard must

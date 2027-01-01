@@ -442,7 +442,9 @@ a gradient, checkpoint the gradient function as well to save memory.
 
 Fox records tensor operations within the block. Each pullback recomputes
 the intermediate values it needs from the block inputs and captures.
-Fox keeps needed collective results to avoid repeating their communication.
+By default Fox keeps needed collective results to avoid repeating their
+communication. You can [opt into replaying parameter gathers](lib/jit/parallel.md#replaying-a-parameter-gather)
+to trade extra communication for less retained data.
 Keep those values unchanged until the pullback finishes. Nested checkpoints
 share the outer block. During reverse mode, the JIT passes the block's
 external tensor inputs through one barrier. Both recomputation and the

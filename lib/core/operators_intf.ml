@@ -78,8 +78,13 @@ module type S = sig
 
       val pmean : axis:Mesh.Axis.t -> t -> t
 
-      (** Stack one row per member in rank order. Its transpose is [psum_scatter]. *)
-      val all_gather : axis:Mesh.Axis.t -> t -> t
+      (** Stack one row per member in rank order. Its transpose is [psum_scatter].
+
+          By default a checkpoint retains a needed result. With [~replay_in_remat:true],
+          it can keep the input shard instead and repeat this gather in the pullback.
+          Every worker must use the same checkpoint policy and trace the same collective
+          order. This flag does not affect other collectives. *)
+      val all_gather : ?replay_in_remat:bool -> axis:Mesh.Axis.t -> t -> t
 
       (** Sum within each group and return the row indexed by [axis_index], dropping the
           leading axis. Its length must equal [Mesh.Axis.size axis]. *)

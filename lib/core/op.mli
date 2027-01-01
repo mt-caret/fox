@@ -32,7 +32,7 @@ module Collective : sig
   type t =
     | Sum
     | Mean
-    | All_gather
+    | All_gather of { replay_in_remat : bool }
     | Sum_scatter
     | Permute of int option iarray
     | All_to_all of

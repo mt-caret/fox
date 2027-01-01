@@ -109,3 +109,17 @@ val%fox gelu
     especially for large negative inputs. *)
 val%fox gelu_tanh : (Value.t[@shape dims]) -> (Value.t[@shape dims])
 val%fox silu : (Value.t[@shape dims]) -> (Value.t[@shape dims])
+
+(** Reconstruct a parameter from its local shard. Gather once along each split dimension
+    in tensor order and remove any end padding. The pullback reduce-scatters the
+    contributions of all consumers into the original local shape.
+
+    Set [~replay_in_remat:true] inside a checkpoint to trade an extra gather in the
+    pullback for keeping only the local shard. All replicas must trace the same
+    checkpoints, gathers and pullbacks. *)
+val%fox gather_shards
+  :  ?replay_in_remat:(bool[@static])
+  -> layout:(Sharding.t[@static])
+  -> (unit[@static])
+  -> (Value.t[@fox.spec shard_spec layout])
+  -> (Value.t[@fox.spec global_spec layout])

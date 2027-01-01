@@ -36,7 +36,7 @@ module Collective = struct
   type t =
     | Sum
     | Mean
-    | All_gather
+    | All_gather of { replay_in_remat : bool }
     | Sum_scatter
     | Permute of int option iarray
     | All_to_all of
@@ -74,8 +74,8 @@ module Collective = struct
 
   let transpose = function
     | (Sum | Mean) as operation -> operation
-    | All_gather -> Sum_scatter
-    | Sum_scatter -> All_gather
+    | All_gather { replay_in_remat = _ } -> Sum_scatter
+    | Sum_scatter -> All_gather { replay_in_remat = false }
     | Permute targets ->
       Permute (inverse_targets ~size:(Iarray.length targets) targets |> Or_error.ok_exn)
     | All_to_all { split_axis; concat_axis } ->
@@ -321,7 +321,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     (match operation with
      | Sum -> G.psum ~axis value
      | Mean -> G.pmean ~axis value
-     | All_gather -> G.all_gather ~axis value
+     | All_gather { replay_in_remat } -> G.all_gather ~axis ~replay_in_remat value
      | Sum_scatter -> G.psum_scatter ~axis value
      | Permute targets -> G.ppermute ~axis ~targets value
      | All_to_all { split_axis; concat_axis } ->
@@ -616,7 +616,8 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     (match operation with
      | Sum -> infer_shape (Psum value)
      | Mean -> infer_shape (Pmean value)
-     | All_gather -> infer_shape (All_gather { value; replicas = size })
+     | All_gather { replay_in_remat = _ } ->
+       infer_shape (All_gather { value; replicas = size })
      | Sum_scatter -> infer_shape (Psum_scatter { value; replicas = size })
      | Permute targets ->
        let%map.Or_error (_ : int option iarray) =
@@ -1099,7 +1100,11 @@ module Make_operators (M : sig
 
       let psum ~axis x = with_float32_intermediates x ~f:(apply ~axis Sum)
       let pmean ~axis x = with_float32_intermediates x ~f:(apply ~axis Mean)
-      let all_gather ~axis x = apply ~axis All_gather x
+
+      let all_gather ?(replay_in_remat = false) ~axis x =
+        apply ~axis (All_gather { replay_in_remat }) x
+      ;;
+
       let psum_scatter ~axis x = with_float32_intermediates x ~f:(apply ~axis Sum_scatter)
       let ppermute ~axis ~targets x = apply ~axis (Permute targets) x
 

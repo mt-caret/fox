@@ -451,7 +451,7 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
       (* A static divisor avoids a second rendezvous. Keep [Value.div]'s rounding. *)
       let count = scalar var (F64.of_int size) |> Openxla.Op.optimization_barrier in
       Openxla.Op.div (Openxla.Op.all_reduce_sum ?groups x) count
-    | All_gather ->
+    | All_gather { replay_in_remat = _ } ->
       let row = Openxla.Op.reshape_iarray x (Iarray.append [: 1 :] (Shape.dims shape)) in
       if size = 1 then row else Openxla.Op.all_gather ?groups row ~axis:0 ~replicas
     | Sum_scatter ->
@@ -509,7 +509,7 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
         | Pmean x -> collective var Mean x
         | All_gather { value; replicas } ->
           check_replicas replicas;
-          collective var All_gather value
+          collective var (All_gather { replay_in_remat = false }) value
         | Psum_scatter { value; replicas } ->
           check_replicas replicas;
           collective var Sum_scatter value

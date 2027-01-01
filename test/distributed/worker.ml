@@ -137,6 +137,14 @@ let test_mesh () =
     |> Value.of_tensor
   in
   let results = Fox.pmap ~client ~result:`Host communicate [: row :] in
+  let%fox loss (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let keep = Group.all_gather ~axis:data x in
+    let replay = Group.all_gather ~axis:data ~replay_in_remat:true (Value.mul x x) in
+    Value.sum (Value.mul keep replay)
+  in
+  let pull = Fox.pmap ~client ~result:`Host (Fox.grad_and_value (Fox.remat loss)) in
+  let gradients = pull [: Value.of_float (Float.of_int (rank + 1)) :] in
+  let ~value, ~gradient = gradients.:(0) in
   Client.shutdown client;
   let ~coordinate, ~local, ~message, ~exchanged = results.:(0) in
   [%message
@@ -144,7 +152,9 @@ let test_mesh () =
       (coordinate : Value.t)
       (local : Value.t)
       (message : Value.t)
-      (exchanged : Value.t)]
+      (exchanged : Value.t)
+      (value : Value.t)
+      (gradient : Value.t)]
   |> Sexp.to_string
   |> print_endline
 ;;

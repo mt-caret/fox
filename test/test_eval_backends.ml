@@ -142,7 +142,7 @@ module Op = struct
       Generator.of_list
         [ Sum
         ; Mean
-        ; All_gather
+        ; All_gather { replay_in_remat = false }
         ; Sum_scatter
         ; Permute [: Some 0 :]
         ; Permute [: None :]

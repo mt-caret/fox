@@ -227,3 +227,49 @@ let%fox gelu_tanh (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =
 ;;
 
 let%fox silu (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) = Value.silu x
+
+let shape_spec (shape : Shape.t) =
+  Fox.Spec.tensor (Iarray.to_list shape.dims |> List.map ~f:Fox.Dim.const)
+;;
+
+let shard_spec layout = shape_spec (Sharding.local_shape layout)
+let global_spec layout = shape_spec (Sharding.global layout)
+
+let%fox gather_shards
+  ?(replay_in_remat : (bool[@static]) = false)
+  ~(layout : (Sharding.t[@static]))
+  (() : (unit[@static]))
+  (shard : (Value.t[@fox.spec shard_spec layout]))
+  : (Value.t[@fox.spec global_spec layout])
+  =
+  if Mesh.replicas (Sharding.mesh layout) <> Fox.Parallel.axis_size ()
+  then invalid_arg "gather_shards: mesh and replica count differ";
+  let expected = Sharding.local_shape layout in
+  if not (Shape.equal expected (Value.shape shard))
+  then invalid_arg "gather_shards: unexpected shard shape or type";
+  let global = (Sharding.global layout).dims
+  and padded = (Sharding.padded layout).dims in
+  Iarray.foldi (Sharding.axes layout) ~init:shard ~f:(fun dim x axis ->
+    match axis with
+    | None -> x
+    | Some axis ->
+      let dims = Value.dims x in
+      let rows = Fox.Parallel.Group.all_gather ~axis ~replay_in_remat x in
+      (* Move the new rank axis immediately before its local tensor dimension and merge
+         the pair, restoring the original coordinate order. *)
+      let rows =
+        if dim = 0
+        then rows
+        else (
+          let axes =
+            Iarray.init
+              (Iarray.length dims + 1)
+              ~f:(fun i -> if i < dim then i + 1 else if i = dim then 0 else i)
+          in
+          Value.permute rows ~axes)
+      in
+      let x = Value.reshape rows ~dims:(Iarray.set dims dim padded.:(dim)) in
+      if global.:(dim) = padded.:(dim)
+      then x
+      else Value.slice x ~dim ~start:0 ~stop:global.:(dim))
+;;

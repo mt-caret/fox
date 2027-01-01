@@ -89,10 +89,12 @@ let%expect_test "groups respect orthogonal axes across workers and send from 0 t
     ((rank 0) (coordinate (Tensor 1 Int64))
      (local (Tensor ((1) (2)) (dims (2 1)) (type_ Float)))
      (message (Tensor ((0) (0)) (dims (2 1)) (type_ Float)))
-     (exchanged (Tensor ((12 2)) (dims (1 2)) (type_ Float))))
+     (exchanged (Tensor ((12 2)) (dims (1 2)) (type_ Float)))
+     (value (Tensor 9 Float)) (gradient (Tensor 6 Float)))
     ((rank 1) (coordinate (Tensor 0 Int64))
      (local (Tensor ((11) (12)) (dims (2 1)) (type_ Float)))
      (message (Tensor ((1) (2)) (dims (2 1)) (type_ Float)))
-     (exchanged (Tensor ((11 1)) (dims (1 2)) (type_ Float))))
+     (exchanged (Tensor ((11 1)) (dims (1 2)) (type_ Float)))
+     (value (Tensor 9 Float)) (gradient (Tensor 24 Float)))
     |}]
 ;;
