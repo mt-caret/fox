@@ -106,3 +106,22 @@ shapes and types. Restored leaves are fresh host tensors. Reuse the same
 model configuration, data order, optimizer settings and seed. For a
 completed count of `n`, the next zero-based schedule and mask index is
 `n`, and the next Adam correction step is `n + 1`.
+
+## Named model weights
+
+Use the `fox.safetensors` library for a single
+[SafeTensors file](https://github.com/huggingface/safetensors#format).
+It supports F64, F32, BF16, I64 and BOOL.
+
+```ocaml
+let { Fox_safetensors.tensors; metadata = _ } =
+  Fox_safetensors.load_exn "model.safetensors"
+in
+Map.find_exn tensors "model.embed_tokens.weight" |> Value.of_tensor
+```
+
+`load` returns an `Or_error.t`. For larger files, `fold` reads one tensor
+at a time into independent host storage. Both APIs check the entire header
+and byte ranges first and accept `~max_bytes` to bound the file size.
+The model chooses names, dimension order and device placement. Save
+optimizer state and the training cursor with `Fox_checkpoint`.

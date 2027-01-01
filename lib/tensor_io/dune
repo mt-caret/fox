@@ -1,0 +1,6 @@
+(library
+ (name fox_tensor_io)
+ (package fox)
+ (libraries core fox_core ox.kernel unboxed.float32 unboxed_indexing)
+ (preprocess
+  (pps ppx_jane)))
