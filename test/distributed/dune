@@ -1,7 +1,7 @@
 (executable
  (name worker)
  (modules worker)
- (libraries core fox fox_core fox_jit openxla ox)
+ (libraries core fox fox_core fox_jit fox_nn openxla ox)
  (preprocess
   (pps ppx_jane ppx_fox)))
 

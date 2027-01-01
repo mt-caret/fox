@@ -148,3 +148,6 @@ val%fox gather_shards
   -> (unit[@static])
   -> (Value.t[@fox.spec shard_spec layout])
   -> (Value.t[@fox.spec global_spec layout])
+
+(** Explicit fixed-capacity dispatch and recombination over an expert mesh axis. *)
+module Expert_parallel = Expert_parallel

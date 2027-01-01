@@ -145,6 +145,24 @@ let test_mesh () =
   let pull = Fox.pmap ~client ~result:`Host (Fox.grad_and_value (Fox.remat loss)) in
   let gradients = pull [: Value.of_float (Float.of_int (rank + 1)) :] in
   let ~value, ~gradient = gradients.:(0) in
+  (* Both tokens target the other worker's expert. Its capacity admits only the first. *)
+  let module E = Fox_nn.Expert_parallel in
+  let plan = E.create ~axis:data ~experts:2 ~capacity:1 in
+  let%fox remote (x : (Value.t[@shape [ 2; 1 ]])) : (Value.t[@shape []]) =
+    let owner = Group.axis_index ~axis:data () in
+    let dims = [: 1; 2; 1 :] in
+    let indices = Value.broadcast (Value.sub (Value.of_i64 #1L) owner) ~dims in
+    let ~blocks, ~slots, ~dropped:_ =
+      (E.dispatch plan [@fox]) ~indices (Value.reshape x ~dims)
+    in
+    let scale = Value.add (Value.of_float 1.) (Value.cast owner Float) in
+    let weights = Value.broadcast (Value.of_float 1.) ~dims in
+    Value.mul blocks (Value.broadcast scale ~dims:(Value.dims blocks))
+    |> (E.combine plan [@fox]) ~slots ~weights
+    |> Value.sum
+  in
+  let experts = Fox.pmap ~client ~result:`Host (Fox.grad_and_value remote) [: row :] in
+  let ~value:expert_loss, ~gradient:expert_dx = experts.:(0) in
   Client.shutdown client;
   let ~coordinate, ~local, ~message, ~exchanged = results.:(0) in
   [%message
@@ -154,7 +172,9 @@ let test_mesh () =
       (message : Value.t)
       (exchanged : Value.t)
       (value : Value.t)
-      (gradient : Value.t)]
+      (gradient : Value.t)
+      (expert_loss : Value.t)
+      (expert_dx : Value.t)]
   |> Sexp.to_string
   |> print_endline
 ;;

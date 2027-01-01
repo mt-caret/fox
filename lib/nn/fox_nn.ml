@@ -288,3 +288,5 @@ let%fox gather_shards
       then x
       else Value.slice x ~dim ~start:0 ~stop:global.:(dim))
 ;;
+
+module Expert_parallel = Expert_parallel

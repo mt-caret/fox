@@ -282,6 +282,58 @@ the loss, both matrices, both biases and the input gradient on 1 × 4,
 when partitioned. For example, selecting a Float32 result for a Bfloat16
 product keeps the partial sums in Float32 until after the collective.
 
+## Expert-parallel dispatch
+
+`Fox_nn.Expert_parallel` takes the global expert IDs chosen by your
+router. Each group member owns a consecutive range of experts in axis
+rank order. Use an equal number of experts per member. For instance,
+with eight experts on two ranks, rank zero runs experts 0 through 3.
+
+```ocaml
+module E = Fox_nn.Expert_parallel
+
+let%fox expert_layer
+  (plan : (E.t[@static]))
+  ~(indices : (Value.t[@shape [ batch; time; k ]]))
+  ~(gates : (Value.t[@shape [ batch; time; k ]]))
+  ~(experts : (Value.t[@shape [ local_experts; width; outputs ]]))
+  (x : (Value.t[@shape [ batch; time; width ]]))
+  : y:(Value.t[@shape [ batch; time; outputs ]]) * dropped:(Value.t[@shape []])
+  =
+  let ~blocks, ~slots, ~dropped = (E.dispatch plan [@fox]) ~indices x in
+  let y =
+    Value.matmul blocks experts
+    |> (E.combine plan [@fox]) ~slots ~weights:gates
+  in
+  ~y, ~dropped
+;;
+```
+
+Create the static plan with `E.create ~axis ~experts:8 ~capacity:32`.
+Each source can send **up to 32 assignments to each expert**, including
+repeated IDs. With two sources, `blocks` has shape `[4; 64; width]`.
+An all-to-all exchanges fixed-size buffers. Empty rows are zero.
+Keep each expert's computation independent across rows because padding
+can occur in any source's segment. The inverse exchange restores source
+order. The source applies the original gate weights to the returned
+outputs.
+
+A source that sends over its quota keeps the earliest assignments in
+batch, time and choice order. Overflow contributes zero, including to
+gradients. Surviving gates keep their original weights. Other sources'
+unused slots stay empty. Monitor `dropped` on each source or sum it over
+the expert axis. Choosing a capacity that covers the busiest source can
+be expensive under severe imbalance. This implementation stably sorts
+the expert IDs and their markers, inverts that permutation with a second
+sort, and packs local rows before communicating. It uses neither a
+token-by-expert routing matrix nor variable-size transfers.
+
+The [expert tests](../../test/pmap/test_expert_parallel.ml) compare
+softmax top-k routing against dense evaluation, including gradients of
+the input, router logits and expert weights. They also cover duplicate
+IDs, asymmetric routes and overload. The [distributed worker](../../test/distributed/worker.ml)
+checks that gradients return to the correct source across processes.
+
 ## Clipping mixed gradients
 
 If every replica contributes an equal-sized batch and all split parameters
