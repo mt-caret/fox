@@ -62,19 +62,63 @@ module Eq = struct
   ;;
 end
 
-type 'a t =
+(* Interleave each region immediately after [after] primitive equations. This preserves
+   the existing primitive-only representation for optimizers while making the ordering of
+   calls (including adjacent calls) explicit. The body type is different for an executable
+   program and a transient linearization. *)
+module Region = struct
+  type ('a, 'body) t =
+    { after : int
+    ; operands : 'a Atom.t list
+    ; results : Var.t Nonempty_list.t
+    ; body : 'body
+    }
+  [@@deriving sexp_of, compare, hash]
+end
+
+type ('a, 'body) program =
   { parameters : Var.t list
   ; consts : 'a Map.M(Var).t
   ; equations : 'a Eq.t list
+  ; regions : ('a, 'body) Region.t list [@sexp.omit_nil]
   ; replay_blocks : int Map.M(Var).t
   ; return_vals : 'a Atom.t Nonempty_list.t
   ; out_tree_def : Value_tree.Def.t
   }
 [@@deriving sexp_of, compare, hash, fields ~getters]
 
+type 'a t = ('a, Nothing.t) program [@@deriving sexp_of, compare, hash]
+
+let without_regions_exn t : _ t =
+  match t.regions with
+  | [] -> { t with regions = [] }
+  | _ :: _ -> invalid_arg "Fox: a reverse-only rule has no forward linearization"
+;;
+
+let fold t ~direction ~init ~primitive ~region =
+  let equations, regions, start, increment =
+    match direction with
+    | `Forward -> t.equations, t.regions, 0, 1
+    | `Reverse -> List.rev t.equations, List.rev t.regions, List.length t.equations, -1
+  in
+  let rec loop i acc equations (regions : (_, _) Region.t list) =
+    match regions with
+    | r :: rs when i = r.after -> loop i (region acc r) equations rs
+    | _ ->
+      (match equations, regions with
+       | [], [] -> acc
+       | [], _ -> invalid_arg "Fox: invalid region position"
+       | e :: es, rs -> loop (i + increment) (primitive acc e) es rs)
+  in
+  loop start init equations regions
+;;
+
 let map t ~f =
   { t with
     consts = Map.map t.consts ~f
+  ; regions =
+      List.map t.regions ~f:(fun r ->
+        { r with operands = List.map r.operands ~f:(Atom.map ~f) })
   ; equations = List.map t.equations ~f:(Eq.map ~f)
   ; return_vals = Nonempty_list.map t.return_vals ~f:(Atom.map ~f)
   }
@@ -104,11 +148,26 @@ let inline_consts t ~f =
     let equations =
       List.map t.equations ~f:(fun eq -> { eq with op = Op.map eq.op ~f:embed })
     in
-    { t with consts; equations; return_vals = Nonempty_list.map t.return_vals ~f:embed })
+    let regions =
+      List.map t.regions ~f:(fun r -> { r with operands = List.map r.operands ~f:embed })
+    in
+    { t with
+      consts
+    ; equations
+    ; regions
+    ; return_vals = Nonempty_list.map t.return_vals ~f:embed
+    })
 ;;
 
 let to_string_hum
-  { parameters; consts; equations; return_vals; out_tree_def = _; replay_blocks = _ }
+  ({ parameters
+   ; consts
+   ; equations = _
+   ; regions = _
+   ; return_vals
+   ; out_tree_def = _
+   ; replay_blocks = _
+   } as t)
   ~value_to_string
   =
   let parameters = String.concat ~sep:" " (List.map parameters ~f:Var.to_string) in
@@ -125,7 +184,21 @@ let to_string_hum
       [%string "\nconsts:\n%{consts}"]
   in
   let equations =
-    String.concat ~sep:"\n" (List.map equations ~f:(Eq.to_string ~value_to_string))
+    fold
+      t
+      ~direction:`Reverse
+      ~init:[]
+      ~primitive:(fun lines eq -> Eq.to_string ~value_to_string eq :: lines)
+      ~region:(fun lines { after = _; operands; results; body = _ } ->
+        let inputs =
+          List.map operands ~f:(Atom.to_string ~value_to_string)
+          |> String.concat ~sep:", "
+        in
+        let outputs =
+          List.map (Nonempty_list.to_list results) ~f:Var.name |> String.concat ~sep:", "
+        in
+        [%string "%{outputs} = call(%{inputs});"] :: lines)
+    |> String.concat ~sep:"\n"
   in
   let return_vals =
     Nonempty_list.to_list return_vals
@@ -136,8 +209,14 @@ let to_string_hum
 ;;
 
 let validate
-  ({ parameters; consts; equations; return_vals; out_tree_def = _; replay_blocks = _ } as
-   t)
+  ({ parameters
+   ; consts
+   ; equations = _
+   ; regions = _
+   ; return_vals
+   ; out_tree_def = _
+   ; replay_blocks = _
+   } as t)
   =
   let env = Var.Set.of_list (parameters @ Map.keys consts) in
   let validate_atoms ~env (atoms : Value.t Atom.t list) =
@@ -156,18 +235,26 @@ let validate
             ~expr:(to_string_hum t ~value_to_string:Value.to_string)]
   in
   let env =
-    List.fold equations ~init:env ~f:(fun env { var; op } ->
-      Op.to_list op |> validate_atoms ~env;
-      Set.add env var)
+    fold
+      t
+      ~init:env
+      ~direction:`Forward
+      ~region:(fun env { after = _; operands; results; body = _ } ->
+        validate_atoms ~env operands;
+        Nonempty_list.fold results ~init:env ~f:Set.add)
+      ~primitive:(fun env { var; op } ->
+        Op.to_list op |> validate_atoms ~env;
+        Set.add env var)
   in
   Nonempty_list.to_list return_vals |> validate_atoms ~env
 ;;
 
-let create ~parameters ~consts ~equations ~return_vals ~out_tree_def =
+let create_program ~parameters ~consts ~equations ~regions ~return_vals ~out_tree_def =
   let t =
     { parameters
     ; consts
     ; equations
+    ; regions
     ; return_vals
     ; out_tree_def
     ; replay_blocks = Var.Map.empty
@@ -175,6 +262,10 @@ let create ~parameters ~consts ~equations ~return_vals ~out_tree_def =
   in
   validate t;
   t
+;;
+
+let create ~parameters ~consts ~equations ~return_vals ~out_tree_def =
+  create_program ~parameters ~consts ~equations ~regions:[] ~return_vals ~out_tree_def
 ;;
 
 let with_replay_blocks t groups =

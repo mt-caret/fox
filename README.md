@@ -406,6 +406,41 @@ rejecting products of two tangents and comparisons on tangents. Pass traced
 tensors explicitly to the descriptor. Static configuration can stay in a
 closure. The usual `Fox.jit` purity and retracing rules apply.
 
+Use `Fox.custom_vjp` when you have an explicit pullback. The forward rule
+computes the same output as the original function and returns the residual
+tree needed by the backward rule.
+
+```ocaml
+let%fox cube (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+  Value.O.(x * x * x)
+;;
+
+let%fox save (x : (Value.t[@shape []]))
+  : value:(Value.t[@shape []]) * residuals:(Value.t[@shape []])
+  =
+  let square = Value.mul x x in
+  ~value:(Value.mul square x), ~residuals:square
+;;
+
+let%fox pull
+  ~(residuals : (Value.t[@shape []]))
+  ~(cotangents : (Value.t[@shape []]))
+  : (Value.t[@shape []])
+  =
+  Value.scale (Value.mul residuals cotangents) 3.
+;;
+
+let custom_cube =
+  Fox.custom_vjp cube ~residuals:Fox.Spec.scalar ~forward:save ~backward:pull
+;;
+```
+
+Every live call accumulates all its output cotangents before applying the
+pullback once, passing zero for each unused output. `Fox.remat` retains
+explicit residuals. Their dependence on the primal is preserved when taking
+higher derivatives. Calling `Fox.jvp` or `Fox_core.linearize` directly on a
+VJP-only rule raises an error.
+
 ### Replica collectives
 
 [Data-parallel training](lib/jit/parallel.md) uses `Fox.pmap ~client step`

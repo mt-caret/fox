@@ -38,13 +38,20 @@ module Private : sig
   val forward_jvp : Unary_rule.t -> Value0.t -> Value0.t option
 
   module Rule : sig
+    type derivative =
+      | Jvp of
+          (input:Value_tree.t
+           -> primal:Value_tree.t
+           -> tangent:Value_tree.t
+           -> Value_tree.t)
+      | Vjp of
+          { forward : Value_tree.t -> value:Value_tree.t * residuals:Value_tree.t
+          ; backward : residuals:Value_tree.t -> cotangents:Value_tree.t -> Value_tree.t
+          }
+
     type t =
       { primal : Value_tree.t -> Value_tree.t
-      ; tangent :
-          input:Value_tree.t
-          -> primal:Value_tree.t
-          -> tangent:Value_tree.t
-          -> Value_tree.t
+      ; derivative : derivative
       }
   end
 

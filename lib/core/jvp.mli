@@ -21,8 +21,12 @@ end
     [Dual_number]s, propagating tangents alongside primals. *)
 type t
 
-val create : unit -> t
+val create : mode:[ `Forward | `Reverse ] -> t
 val zero_tangent : Shape.t -> Value.t
+
+(** Build the zero from a scalar when running under an operation handler. *)
+val broadcast_zero : Shape.t -> Value.t
+
 val dual_number : t -> primal:Value.t -> tangent:Value.t option -> Dual_number.t
 
 (** Views an arbitrary [Value.t] as a [Dual_number]: a value already tagged by this tracer

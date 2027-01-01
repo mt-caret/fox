@@ -137,13 +137,32 @@ let checked ~linear_output ~f =
     value)
 ;;
 
+let checked_primal primal input =
+  checked ~linear_output:false ~f:(fun ~constant ~linear:_ -> primal (constant input))
+;;
+
 let custom_jvp ~primal ~tangent =
-  let primal input =
-    checked ~linear_output:false ~f:(fun ~constant ~linear:_ -> primal (constant input))
-  in
   let tangent ~input ~primal ~tangent:dx =
     checked ~linear_output:true ~f:(fun ~constant ~linear ->
       tangent ~input:(constant input) ~primal:(constant primal) ~tangent:(linear dx))
   in
-  Fox_effect.Private.apply_rule { primal; tangent }
+  Fox_effect.Private.apply_rule
+    { primal = checked_primal primal; derivative = Jvp tangent }
+;;
+
+let custom_vjp ~primal ~forward ~backward =
+  let forward input =
+    let tree =
+      checked ~linear_output:false ~f:(fun ~constant ~linear:_ ->
+        let ~value, ~residuals = forward (constant input) in
+        Value_tree.pair value residuals)
+    in
+    ~value:(Value_tree.get_exn tree "fst"), ~residuals:(Value_tree.get_exn tree "snd")
+  in
+  let backward ~residuals ~cotangents =
+    checked ~linear_output:false ~f:(fun ~constant ~linear:_ ->
+      backward ~residuals:(constant residuals) ~cotangents:(constant cotangents))
+  in
+  Fox_effect.Private.apply_rule
+    { primal = checked_primal primal; derivative = Vjp { forward; backward } }
 ;;

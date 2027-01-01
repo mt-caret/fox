@@ -89,11 +89,22 @@ module Checkpoint = struct
   ;;
 end
 
+(* A pullback lives only until its caller finishes transposing this linearization. The
+   executable trace sees the operations performed by [apply], never the closure. *)
+module Pullback = struct
+  type t =
+    { residuals : Value.t list
+    ; apply : residuals:Value.t list -> cotangents:Value.t list -> Value.t list
+    }
+end
+
 (* The partial-evaluation tracer. [Known] inputs are evaluated through; an op with any
    [Unknown] operand is recorded as an equation and produces a fresh [Unknown]. *)
 module Tracer = struct
   type t =
-    { mutable equations : Value.t Expr.Eq.t list
+    { mutable primitive_count : int
+    ; mutable pullbacks : (Value.t, Pullback.t) Expr.Region.t list
+    ; mutable equations : Value.t Expr.Eq.t list
     ; mutable name_counter : int
     ; type_id : Partial_value.t Type_equal.Id.t
     ; checkpoint : Checkpoint.t option ref
@@ -101,7 +112,9 @@ module Tracer = struct
     }
 
   let create () =
-    { equations = []
+    { primitive_count = 0
+    ; pullbacks = []
+    ; equations = []
     ; name_counter = 0
     ; type_id = Type_equal.Id.create ~name:"Partial_value" [%sexp_of: Partial_value.t]
     ; checkpoint = ref None
@@ -149,6 +162,31 @@ module Tracer = struct
         | Some checkpoint -> Checkpoint.residual checkpoint value
       in
       Value residual
+  ;;
+
+  let bind t ~shape =
+    let var = fresh_var t ~shape in
+    Option.iter !(t.checkpoint) ~f:(fun { id; recipes = _ } ->
+      t.blocks <- Map.set t.blocks ~key:var ~data:(id :> int));
+    var
+  ;;
+
+  let record_pullback ~tangents ~residuals ~output_shapes ~apply =
+    let t = Effect.perform Current in
+    let operands = List.map tangents ~f:(fun x -> value_to_atom t (lift t x)) in
+    (* Keep explicit residuals even under remat. Peeling just the current wrapper retains
+       the outer derivative of each residual for higher-order AD. *)
+    let residuals =
+      List.map residuals ~f:(fun x ->
+        match lift t x with
+        | Known value -> value
+        | Unknown _ -> invalid_arg "Fox: a residual cannot depend on a tangent")
+    in
+    let results = Nonempty_list.map output_shapes ~f:(fun shape -> bind t ~shape) in
+    t.pullbacks
+    <- { after = t.primitive_count; operands; results; body = { residuals; apply } }
+       :: t.pullbacks;
+    Nonempty_list.to_list results |> List.map ~f:(fun var -> to_value t (Unknown var))
   ;;
 
   let known_operands op =
@@ -206,9 +244,8 @@ module Tracer = struct
           Known result
         | None ->
           let shape = Op.map op ~f:Partial_value.shape |> Op.infer_shape_exn in
-          let binder = fresh_var t ~shape in
-          Option.iter !(t.checkpoint) ~f:(fun { id; recipes = _ } ->
-            t.blocks <- Map.set t.blocks ~key:binder ~data:(id :> int));
+          let binder = bind t ~shape in
+          t.primitive_count <- t.primitive_count + 1;
           t.equations
           <- { var = binder; op = Op.map op ~f:(value_to_atom t) } :: t.equations;
           Unknown binder
@@ -219,13 +256,14 @@ module Tracer = struct
   let equations t = List.rev t.equations
 end
 
+let record_pullback = Tracer.record_pullback
 let remat = Tracer.remat
 let materializer = Checkpoint.materializer
 
 module Linearization = struct
   type t =
     { primal_outputs : Value.t list
-    ; expr : Value.t Expr.t
+    ; expr : (Value.t, Pullback.t) Expr.program
     ; blocks : int Expr.Var.Map.t
     }
 end
@@ -258,7 +296,8 @@ let partially_apply_expr_flat
   in
   let expr =
     match
-      Expr.create
+      Expr.create_program
+        ~regions:(List.rev partial.pullbacks)
         ~parameters:
           (List.filter_map inputs ~f:(function
             | Partial_value.Known _ -> None

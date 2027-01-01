@@ -47,13 +47,20 @@ module Private = struct
   ;;
 
   module Rule = struct
+    type derivative =
+      | Jvp of
+          (input:Value_tree.t
+           -> primal:Value_tree.t
+           -> tangent:Value_tree.t
+           -> Value_tree.t)
+      | Vjp of
+          { forward : Value_tree.t -> value:Value_tree.t * residuals:Value_tree.t
+          ; backward : residuals:Value_tree.t -> cotangents:Value_tree.t -> Value_tree.t
+          }
+
     type t =
       { primal : Value_tree.t -> Value_tree.t
-      ; tangent :
-          input:Value_tree.t
-          -> primal:Value_tree.t
-          -> tangent:Value_tree.t
-          -> Value_tree.t
+      ; derivative : derivative
       }
   end
 

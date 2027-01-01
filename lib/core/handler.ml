@@ -29,7 +29,8 @@ let eval ~f =
     |> Value.of_tensor)
 ;;
 
-let jvp
+let jvp_with_mode
+  ~mode
   (type in_ out)
   (module In : Treeable_intf.S with type t = in_)
   (module Out : Treeable_intf.S with type t = out)
@@ -37,7 +38,7 @@ let jvp
   ~(primals : in_)
   ~(tangents : in_)
   =
-  let jvp = Jvp.create () in
+  let jvp = Jvp.create ~mode in
   let primals_tree, tangents_tree = In.tree_of_t primals, In.tree_of_t tangents in
   let primals_tree_def, tangents_tree_def =
     Value_tree.to_def primals_tree, Value_tree.to_def tangents_tree
@@ -70,6 +71,10 @@ let jvp
   let out_tree_def = Set_once.get_exn out_tree_def in
   ( ~value:(Out.t_of_tree (Value_tree.unflatten primals ~def:out_tree_def))
   , ~tangent:(Out.t_of_tree (Value_tree.unflatten tangents ~def:out_tree_def)) )
+;;
+
+let jvp input output ~f ~primals ~tangents =
+  jvp_with_mode ~mode:`Forward input output ~f ~primals ~tangents
 ;;
 
 let jvp' ~f ~primal ~tangent =
@@ -236,6 +241,7 @@ let linearize
   let output =
     Value_tree.unflatten primal_outputs ~def:expr.out_tree_def |> Out.t_of_tree
   in
+  let expr = Expr.without_regions_exn expr in
   let f_lin (tangents : in_) =
     In.tree_of_t tangents
     |> Value_tree.flatten
@@ -308,7 +314,12 @@ let transpose_matmul ~precision ~(out_type : Type.Packed.t option) ~side var v c
   | _ -> transpose v cotangent
 ;;
 
-let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
+let eval_expr_transposed
+  (expr : (Value.t, Partial_eval.Pullback.t) Expr.program)
+  args
+  ~cotangents
+  ~blocks
+  =
   (* Only replay values read by the transpose. For example, the tangent of [x @ w] can
      contain a known [x @ zero] summand whose value the pullback never needs. *)
   let materialize = materializer ~blocks in
@@ -328,9 +339,31 @@ let eval_expr_transposed (expr : Value.t Expr.t) args ~cotangents ~blocks =
         ct_env
       | Var var -> accum_gradient ~ct_env var cotangent)
   in
+  let region
+    ct_env
+    ({ after = _; operands; results; body } : (_, Partial_eval.Pullback.t) Expr.Region.t)
+    =
+    if not (Nonempty_list.exists results ~f:(Map.mem ct_env))
+    then ct_env
+    else
+      replay (Nonempty_list.hd results) ~f:(fun () ->
+        let cotangents =
+          Nonempty_list.to_list results
+          |> List.map ~f:(fun var ->
+            Map.find ct_env var
+            |> Option.value_or_thunk ~default:(fun () ->
+              Jvp.broadcast_zero (Expr.Var.shape var)))
+        in
+        let ct_env = Nonempty_list.fold results ~init:ct_env ~f:Map.remove in
+        let gradients = body.apply ~residuals:body.residuals ~cotangents in
+        List.fold2_exn operands gradients ~init:ct_env ~f:(fun ct_env atom gradient ->
+          match atom with
+          | Expr.Atom.Value _ -> ct_env
+          | Var var -> accum_gradient ~ct_env var gradient))
+  in
+  let transpose = Expr.fold expr ~direction:`Reverse ~init:ct_env ~region in
   let ct_env =
-    List.rev expr.equations
-    |> List.fold ~init:ct_env ~f:(fun ct_env { var; op } ->
+    transpose ~primitive:(fun ct_env { var; op } ->
       (* An unused result has no path to the output. Transposing it with a numerical zero
          could replay a failed operation or introduce a NaN. *)
       Option.value_map (Map.find ct_env var) ~default:ct_env ~f:(fun cotangent ->
@@ -594,7 +627,8 @@ let vjp
     partially_apply_expr_flat inputs ~f:(fun inputs ->
       let #(primals, tangents) = List.split_n inputs primals_length in
       let ~value:out_primal, ~tangent:out_tangent =
-        jvp
+        jvp_with_mode
+          ~mode:`Reverse
           (module In)
           (module Out)
           ~f

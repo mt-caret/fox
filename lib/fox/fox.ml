@@ -178,6 +178,36 @@ let custom_jvp
   Fn.Fn { fn with body }
 ;;
 
+let custom_vjp
+  (type a b r)
+  (Fn.Fn fn : (a -> b, _, _, _) Fn.descriptor)
+  ~residuals:(saved : r Spec.t)
+  ~(forward : (a -> value:b * residuals:r, _, _, _) Fn.descriptor)
+  ~(backward : ((residuals:r * cotangents:b) -> a, _, _, _) Fn.descriptor)
+  =
+  let body ~check_shape input =
+    let primal x =
+      fn.body ~check_shape (Spec.t_of_tree fn.input x) |> Spec.tree_of_t fn.output
+    in
+    let forward x =
+      let ~value, ~residuals = Fn.call forward (Spec.t_of_tree fn.input x) in
+      ignore (Spec.check_input saved residuals : Spec.bindings);
+      ~value:(Spec.tree_of_t fn.output value), ~residuals:(Spec.tree_of_t saved residuals)
+    in
+    let backward ~residuals ~cotangents =
+      Fn.call
+        backward
+        ( ~residuals:(Spec.t_of_tree saved residuals)
+        , ~cotangents:(Spec.t_of_tree fn.output cotangents) )
+      |> Spec.tree_of_t fn.input
+    in
+    Spec.tree_of_t fn.input input
+    |> Fox_core.Private.Derivatives.custom_vjp ~primal ~forward ~backward
+    |> Spec.t_of_tree fn.output
+  in
+  Fn.Fn { fn with body }
+;;
+
 let jit_uncurried
   (type a b)
   ?client

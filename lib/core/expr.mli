@@ -32,15 +32,32 @@ module Eq : sig
   [@@deriving sexp_of, compare, hash, fields ~getters]
 end
 
-type 'a t = private
+(* Interleave each region immediately after [after] primitive equations. This preserves
+   the existing primitive-only representation for optimizers while making the ordering of
+   calls (including adjacent calls) explicit. The body type is different for an executable
+   program and a transient linearization. *)
+module Region : sig
+  type ('a, 'body) t =
+    { after : int
+    ; operands : 'a Atom.t list
+    ; results : Var.t Nonempty_list.t
+    ; body : 'body
+    }
+  [@@deriving sexp_of, compare, hash]
+end
+
+type ('a, 'body) program = private
   { parameters : Var.t list
   ; consts : 'a Map.M(Var).t
   ; equations : 'a Eq.t list
+  ; regions : ('a, 'body) Region.t list [@sexp.omit_nil]
   ; replay_blocks : int Map.M(Var).t
   ; return_vals : 'a Atom.t Nonempty_list.t
   ; out_tree_def : Value_tree.Def.t
   }
 [@@deriving sexp_of, compare, hash, fields ~getters]
+
+type 'a t = ('a, Nothing.t) program [@@deriving sexp_of, compare, hash]
 
 val create
   :  parameters:Var.t list
@@ -49,6 +66,26 @@ val create
   -> return_vals:Value.t Atom.t Nonempty_list.t
   -> out_tree_def:Value_tree.Def.t
   -> Value.t t
+
+(** [create_program] is used by transformations that also record calls. *)
+val create_program
+  :  parameters:Var.t list
+  -> consts:Value.t Var.Map.t
+  -> equations:Value.t Eq.t list
+  -> regions:(Value.t, 'body) Region.t list
+  -> return_vals:Value.t Atom.t Nonempty_list.t
+  -> out_tree_def:Value_tree.Def.t
+  -> (Value.t, 'body) program
+
+val without_regions_exn : ('a, 'body) program -> 'a t
+
+val fold
+  :  ('a, 'body) program
+  -> direction:[ `Forward | `Reverse ]
+  -> init:'acc
+  -> primitive:('acc -> 'a Eq.t -> 'acc)
+  -> region:('acc -> ('a, 'body) Region.t -> 'acc)
+  -> 'acc
 
 (** Group consecutive equations of a checkpoint's linear map or transpose, including the
     residuals they recompute. Each contiguous run with the same label gets a fresh block
@@ -70,4 +107,4 @@ val mapi_consts : 'a t -> f:(key:Var.t -> data:'a -> 'a) -> 'a t
     use, including direct returns. [None] keeps the constant as a parameter. *)
 val inline_consts : 'a t -> f:('a -> 'a option) -> 'a t
 
-val to_string_hum : 'a t -> value_to_string:('a -> string) -> string
+val to_string_hum : ('a, 'body) program -> value_to_string:('a -> string) -> string

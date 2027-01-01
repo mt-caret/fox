@@ -12,9 +12,12 @@ module Dual_number = struct
   let to_value t : Value.t = Value.create ~value:t ~type_id ~shape:(Value.shape t.primal)
 end
 
-type t = { id : Id.t }
+type t =
+  { id : Id.t
+  ; mode : [ `Forward | `Reverse ]
+  }
 
-let create () = { id = Id.create () }
+let create ~mode = { id = Id.create (); mode }
 let zero_tangent shape = Tensor.zeros_of_shape shape |> Value.of_tensor
 
 let broadcast_zero ({ Shape.dims; type_ } as shape) =
@@ -136,12 +139,59 @@ let division_tangent ~a ~b ~quotient da db =
   Value.O.((da - (numerator * (db / denominator))) / b)
 ;;
 
-let apply_rule t ({ primal; tangent } : Fox_effect.Private.Rule.t) ~input ~tangents =
-  let primal = primal input in
-  let tangent = tangent ~input ~primal ~tangent:tangents in
-  let def = Value_tree.to_def primal in
-  if not ([%compare.equal: Value_tree.Def.t] def (Value_tree.to_def tangent))
-  then invalid_arg "Fox.custom_jvp: tangent must match the output tree, shapes and types";
+let pullback ~input ~tangents ~forward ~backward =
+  let ~value, ~residuals = forward input in
+  let outputs = Value_tree.to_def value in
+  let inputs = Value_tree.to_def input in
+  let saved = Value_tree.to_def residuals in
+  let apply ~residuals ~cotangents =
+    let result =
+      backward
+        ~residuals:(Value_tree.unflatten residuals ~def:saved)
+        ~cotangents:(Value_tree.unflatten cotangents ~def:outputs)
+    in
+    if not ([%compare.equal: Value_tree.Def.t] inputs (Value_tree.to_def result))
+    then
+      invalid_arg "Fox.custom_vjp: cotangents must match the input tree, shapes and types";
+    Value_tree.flatten result
+  in
+  let shapes = Value_tree.Def.flatten outputs in
+  List.iter shapes ~f:(fun shape ->
+    match Shape.type_ shape with
+    | T (Float | Float32 | Bfloat16) -> ()
+    | T (Int64 | Bool) ->
+      invalid_arg "Fox.custom_vjp: only floating-point outputs have cotangents");
+  let tangent =
+    match shapes with
+    | [] -> []
+    | shape :: shapes ->
+      Partial_eval.record_pullback
+        ~tangents:(Value_tree.flatten tangents)
+        ~residuals:(Value_tree.flatten residuals)
+        ~output_shapes:(Nonempty_list.create shape shapes)
+        ~apply
+  in
+  ~value, ~tangent:(Value_tree.unflatten tangent ~def:outputs)
+;;
+
+let apply_rule t ({ primal; derivative } : Fox_effect.Private.Rule.t) ~input ~tangents =
+  let ~value:primal, ~tangent =
+    match derivative with
+    | Jvp tangent ->
+      let primal = primal input in
+      let tangent = tangent ~input ~primal ~tangent:tangents in
+      if not
+           ([%compare.equal: Value_tree.Def.t]
+              (Value_tree.to_def primal)
+              (Value_tree.to_def tangent))
+      then
+        invalid_arg "Fox.custom_jvp: tangent must match the output tree, shapes and types";
+      ~value:primal, ~tangent
+    | Vjp { forward; backward } ->
+      (match t.mode with
+       | `Forward -> invalid_arg "Fox.custom_vjp: forward mode requires a custom JVP"
+       | `Reverse -> pullback ~input ~tangents ~forward ~backward)
+  in
   let outputs =
     List.map2_exn
       (Value_tree.flatten primal)
@@ -149,7 +199,7 @@ let apply_rule t ({ primal; tangent } : Fox_effect.Private.Rule.t) ~input ~tange
       ~f:(fun primal tangent ->
         dual_number t ~primal ~tangent:(Some tangent) |> Dual_number.to_value)
   in
-  Some (Value_tree.unflatten outputs ~def)
+  Some (Value_tree.unflatten outputs ~def:(Value_tree.to_def primal))
 ;;
 
 let rule t (rule : Fox_effect.Private.Rule.t) inputs =
