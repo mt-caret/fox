@@ -74,7 +74,9 @@ immutable releases, and an authenticated GitHub CLI with access to read
 the repository setting and the workflow artifacts and write releases.
 To publish the checked run, use the same command with `--publish`.
 
-The publisher creates a draft, uploads `libopenxla.so` and
+The publisher requires a single unexpired CPU artifact for the run,
+downloads it by ID and refuses an existing draft for the same tag.
+It creates a new draft, uploads `libopenxla.so` and
 `manifest.json`, and checks the uploaded digests and sizes before
 publishing. It refuses an existing tag. If it stops after creating a
 draft, inspect the draft and the error before retrying. Pin the printed

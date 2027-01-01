@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from zipfile import ZipFile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -31,7 +32,9 @@ class Publication(unittest.TestCase):
         self.tag = release.tag_for(REV)
         self.assets = [dict(name=p.name, state="uploaded", size=p.stat().st_size,
                             digest="sha256:" + h) for p, h in self.files.items()]
+        self.url = f"https://uploads.github.com/repos/{release.REPO}/releases/15/assets"
         self.draft = dict(id=15, target_commitish=REV, tag_name=self.tag,
+                          upload_url=self.url + "{?name,label}",
                           draft=True, prerelease=True, assets=self.assets)
 
     @patch.object(release, "api")
@@ -48,6 +51,26 @@ class Publication(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "bindings"):
             release.check_run(7, REV)
 
+    @patch.object(release, "collect")
+    @patch.object(release.subprocess, "run")
+    def test_artifact(self, cli, collect):
+        for matches in ([], ["1", "2"]):
+            collect.return_value = matches
+            with self.assertRaisesRegex(SystemExit, "exactly one"):
+                release.download_run(7, self.folder)
+        cli.assert_not_called()
+
+        def download(args, stdout, check):
+            self.assertIn(f"repos/{release.REPO}/actions/artifacts/19/zip", args)
+            with ZipFile(stdout, "w") as files:
+                files.writestr("manifest.json", "{}")
+                files.writestr("libopenxla.so", "library")
+
+        collect.return_value = ["19"]
+        cli.side_effect = download
+        release.download_run(7, self.folder)
+        self.assertEqual(self.library.read_text(), "library")
+
     @patch.object(release.cpu_ci, "verify")
     def test_package(self, verify):
         files = release.check_package(self.folder, REV)
@@ -62,21 +85,30 @@ class Publication(unittest.TestCase):
 
     @patch.object(release.subprocess, "run")
     @patch.object(release, "api")
-    def test_publish(self, api, cli):
+    @patch.object(release, "collect", return_value=[])
+    def test_publish(self, collect, api, cli):
         enabled = {"enabled": True}
         published = {**self.draft, "draft": False, "immutable": True, "html_url": "test"}
         api.side_effect = [enabled, [], self.draft, self.draft, enabled, published,
-                           published, {"object": {"sha": REV}}]
+                           published, {"object": {"type": "commit", "sha": REV}}]
         release.publish(self.files, REV, 7)
-        self.assertEqual(cli.call_args.args[0][:4], ["gh", "release", "upload", self.tag])
+        self.assertEqual([call.args[0][6] for call in cli.call_args_list],
+                         [f"{self.url}?name={p.name}" for p in self.files])
         self.assertEqual(api.call_args_list[5].args, ("releases/15", "PATCH",
                                                      {"draft": False, "make_latest": "false"}))
 
     @patch.object(release.subprocess, "run")
     @patch.object(release, "api")
-    def test_refuse_publication(self, api, cli):
+    @patch.object(release, "collect", return_value=[])
+    def test_refuse_publication(self, collect, api, cli):
         enabled = {"enabled": True}
-        for replies in [[{}], [enabled, [{"existing": True}]],
+        collect.return_value = [self.tag]
+        api.side_effect = [enabled, []]
+        with self.assertRaisesRegex(SystemExit, "draft"):
+            release.publish(self.files, REV, 7)
+        cli.assert_not_called()
+        collect.return_value = []
+        for replies in [[{}], [enabled, [{"ref": f"refs/tags/{self.tag}"}]],
                         [enabled, [], self.draft, self.draft, {"enabled": False}],
                         [enabled, [], self.draft, {**self.draft, "assets": []}],
                         [enabled, [], self.draft, {**self.draft, "target_commitish": "main"}]]:

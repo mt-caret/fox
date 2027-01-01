@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from zipfile import ZipFile
 
 import common
 import cpu_ci
@@ -17,8 +18,14 @@ def api(path, method="GET", body=None):
     args = ["gh", "api", "--hostname", "github.com", "-X", method, f"repos/{REPO}/{path}"]
     if body is not None:
         args += ["--input", "-"]
-    return json.loads(subprocess.check_output(args, input=json.dumps(body) if body else None,
+    return json.loads(subprocess.check_output(args, input=json.dumps(body) if body is not None else None,
                                               text=True))
+
+
+def collect(path, query):
+    return subprocess.check_output(
+        ["gh", "api", "--hostname", "github.com", "--paginate", "--jq", query,
+         f"repos/{REPO}/{path}"], text=True).splitlines()
 
 
 def check_run(run_id, revision):
@@ -34,13 +41,30 @@ def check_run(run_id, revision):
             raise SystemExit(f"Missing successful {name} job")
 
 
+def download_run(run_id, folder):
+    matches = collect(f"actions/runs/{run_id}/artifacts?per_page=100",
+                      '.artifacts[] | select(.name == "openxla-cpu" and .expired == false) | .id')
+    if len(matches) != 1 or not matches[0].isdecimal():
+        raise SystemExit("Expected exactly one unexpired openxla-cpu artifact")
+    # Fetch by ID so another run attempt cannot replace an artifact between requests.
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run(["gh", "api", "--hostname", "github.com",
+                        f"repos/{REPO}/actions/artifacts/{matches[0]}/zip"],
+                       check=True, stdout=archive)
+        with ZipFile(archive) as files:
+            if sorted(files.namelist()) != [cpu_ci.LIBRARY, "manifest.json"]:
+                raise SystemExit("Unexpected CPU artifact contents")
+            files.extractall(folder)
+
+
 def check_package(folder, revision):
     receipt = folder / "manifest.json"
     library = folder / cpu_ci.LIBRARY
     if any(not path.is_file() or path.is_symlink() for path in (receipt, library)):
         raise SystemExit("Expected two regular files from the CPU job")
     manifest = json.loads(receipt.read_bytes())
-    if manifest.get("revision") != revision or not manifest.get("image"):
+    if (not isinstance(manifest, dict) or manifest.get("revision") != revision
+            or not isinstance(manifest.get("image"), str) or not manifest["image"]):
         raise SystemExit("CPU artifact does not match this checkout")
     cpu_ci.verify(manifest, library, manifest["image"])
     return {receipt: common.digest(receipt), library: manifest["sha256"]}
@@ -68,8 +92,11 @@ def publish(files, revision, run_id):
     tag = tag_for(revision)
     if api("immutable-releases").get("enabled") is not True:
         raise SystemExit(f"Enable immutable releases for {REPO} before publishing")
-    if api(f"git/matching-refs/tags/{tag}"):
+    refs = api(f"git/matching-refs/tags/{tag}")
+    if any(ref["ref"] == f"refs/tags/{tag}" for ref in refs):
         raise SystemExit(f"Refusing to replace tag {tag}")
+    if tag in collect("releases?per_page=100", ".[].tag_name"):
+        raise SystemExit(f"Refusing to replace an existing draft or release for {tag}")
     sums = "\n".join(f"{digest}  {p.name}" for p, digest in files.items())
     notes = (f"CPU adapter for {revision}. [CI run](https://github.com/{REPO}/actions/runs/"
              f"{run_id})\n\nSHA-256\n\n```\n{sums}\n```")
@@ -77,15 +104,22 @@ def publish(files, revision, run_id):
                                         draft=True, prerelease=True, body=notes))
     endpoint = f"releases/{draft['id']}"
     print(f"Created draft {draft['id']}. If publishing fails, inspect the draft before retrying.")
-    subprocess.run(["gh", "release", "upload", tag, *files, "--repo", f"github.com/{REPO}"],
-                   check=True)
+    # A draft need not have a Git tag. Upload by its unique release ID.
+    upload_url = draft["upload_url"].split("{", 1)[0]
+    if upload_url != f"https://uploads.github.com/repos/{REPO}/{endpoint}/assets":
+        raise SystemExit("Unexpected release upload endpoint")
+    for path in files:
+        subprocess.run(["gh", "api", "--hostname", "github.com", "-X", "POST",
+                        f"{upload_url}?name={path.name}", "-H", "Content-Type: application/octet-stream",
+                        "--input", path, "--silent"], check=True)
     check_assets(api(endpoint), files, revision, draft=True)
     if api("immutable-releases").get("enabled") is not True:
         raise SystemExit("Immutable releases were disabled while staging the draft")
     api(endpoint, "PATCH", {"draft": False, "make_latest": "false"})
     result = api(endpoint)
     check_assets(result, files, revision, draft=False)
-    if api(f"git/ref/tags/{tag}")["object"]["sha"] != revision:
+    target = api(f"git/ref/tags/{tag}")["object"]
+    if target["type"] != "commit" or target["sha"] != revision:
         raise SystemExit("Published tag does not point to the checked revision")
     print(result["html_url"])
 
@@ -98,8 +132,7 @@ def main():
     revision = cpu_ci.git("rev-parse", "HEAD")
     check_run(args.run, revision)
     with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(["gh", "run", "download", str(args.run), "--repo", f"github.com/{REPO}",
-                        "--name", "openxla-cpu", "--dir", tmp], check=True)
+        download_run(args.run, Path(tmp))
         files = check_package(Path(tmp), revision)
         print(tag_for(revision))
         for path, digest in files.items():
