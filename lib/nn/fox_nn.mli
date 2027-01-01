@@ -92,6 +92,49 @@ val%fox grouped_attention
 [@@requires
   kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0 && depth > 0 && keys > 0]
 
+(** A fixed-capacity cache for one self-attention layer. All batch rows advance together.
+    Thread the returned state through the decode loop. No state is kept on the compiled
+    function. *)
+module Kv_cache : sig
+  type t [@@deriving fox]
+
+  (** Create an empty host cache. Dimensions must be strictly positive. *)
+  val empty
+    :  type_:Type.Precision.t
+    -> batch:int
+    -> capacity:int
+    -> kv_heads:int
+    -> depth:int
+    -> t
+
+  (** Next write position as a scalar Int64. It is available inside a traced function
+      without a host read. *)
+  val%fox length : t -> (Value.t[@shape []])
+
+  (** Return a cache containing the old prefix followed by [steps] new positions. Use the
+      next write position to rotate the keys before appending them. Keep index checks
+      enabled. An append past capacity raises. A position computed on device can require a
+      synchronization on every JIT invocation. By default the old cache is still usable
+      after a failed append. With explicit donation, a device-side failure consumes
+      donated inputs. *)
+  val%fox append
+    :  t
+    -> key:(Value.t[@shape [ batch; steps; kv_heads; depth ]])
+    -> value:(Value.t[@shape [ batch; steps; kv_heads; depth ]])
+    -> t
+  [@@requires steps > 0 && steps <= capacity]
+
+  (** Attend to all valid positions including the newest. Pass one query for that position
+      per head, after any rotary embedding. A query against an empty cache yields zero. *)
+  val%fox attend_last
+    :  ?precision:(Matmul_precision.t[@static])
+    -> (unit[@static])
+    -> t
+    -> query:(Value.t[@shape [ batch; 1; q_heads; depth ]])
+    -> (Value.t[@shape [ batch; 1; q_heads; depth ]])
+  [@@requires kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0]
+end
+
 (** Self-attention with grouped query heads. Position [i] attends to keys [0..i]. *)
 val%fox grouped_causal_attention
   :  ?precision:(Matmul_precision.t[@static])

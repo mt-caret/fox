@@ -71,6 +71,23 @@ by the shared weight matrix once and restores the batch and sequence axes.
 Attention still uses separate products for each head. Both layers accept
 the same optional precision request as `Value.matmul`.
 
+## Incremental self-attention
+
+Keep one `Fox_nn.Kv_cache.t` per layer. Rotate new keys and queries starting
+at `Kv_cache.length`. Append the keys and values before calling
+`Kv_cache.attend_last ()` for the newest query. Unlike square causal
+attention, this one-row query sees **all** positions in the valid prefix.
+All batch rows share one position. Use separate caches for different lengths.
+
+A cache has fixed capacity. Pass it as an input and return the new cache on
+each call to `Fox.jit`. This reuses the checked executable as the position
+changes. Moving from a host length to a device-computed length can trigger
+one more compilation. Keep the default index checks on. They can synchronize
+each decode call to read an error flag. Overflow raises and leaves the prior
+state intact unless you explicitly donate it. After a device-side error
+the donated state is consumed, so restart from a retained prefix or refill
+a fresh cache. Fox never slides or renumbers positions automatically.
+
 ## Training state
 
 Define `module Opt = Fox_optim.Make (Params)` for a tree of floating-point

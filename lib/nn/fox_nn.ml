@@ -1,4 +1,5 @@
 open! Core
+open! Ox_kernel
 open! Fox_core
 
 let affine x param ~f =
@@ -214,6 +215,68 @@ let%fox grouped_attention
 [@@requires
   kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0 && depth > 0 && keys > 0]
 ;;
+
+module Kv_cache = struct
+  type t =
+    { key : Value.t [@shape [ batch; capacity; kv_heads; depth ]]
+    ; value : Value.t [@shape [ batch; capacity; kv_heads; depth ]]
+    ; length : Value.t [@shape []]
+    }
+  [@@deriving fox]
+
+  let empty ~(type_ : Type.Precision.t) ~batch ~capacity ~kv_heads ~depth =
+    let type_, bytes =
+      match type_ with
+      | Float -> Type.Packed.T Float, 8
+      | Float32 -> T Float32, 4
+      | Bfloat16 -> T Bfloat16, 2
+    in
+    let dims = [: batch; capacity; kv_heads; depth :] in
+    let (_ : int) =
+      Iarray.fold dims ~init:bytes ~f:(fun size n ->
+        if n <= 0 || size > Int.max_value / n
+        then raise_s [%message "Invalid KV cache shape" (dims : int iarray)];
+        size * n)
+    in
+    let zeros () = Tensor.zeros_of_shape { dims; type_ } |> Value.of_tensor in
+    { key = zeros (); value = zeros (); length = Value.of_i64 #0L }
+  ;;
+
+  let%fox length (t : t) : (Value.t[@shape []]) = t.length
+
+  let%fox append
+    (t : t)
+    ~(key : (Value.t[@shape [ batch; steps; kv_heads; depth ]]))
+    ~(value : (Value.t[@shape [ batch; steps; kv_heads; depth ]]))
+    : t
+    =
+    let put base ~update = Value.update_slice base ~dim:1 ~start:t.length ~update in
+    let steps = (Value.dims key).:(1) in
+    { key = put t.key ~update:key
+    ; value = put t.value ~update:value
+    ; length = Value.add t.length (Value.of_i64 (I64.of_int steps))
+    }
+  [@@requires steps > 0 && steps <= capacity]
+  ;;
+
+  let%fox attend_last
+    ?(precision : (Matmul_precision.t[@static]) = `Default)
+    (() : (unit[@static]))
+    (t : t)
+    ~(query : (Value.t[@shape [ batch; 1; q_heads; depth ]]))
+    : (Value.t[@shape [ batch; 1; q_heads; depth ]])
+    =
+    let dims = Value.dims t.key in
+    let batch, capacity = dims.:(0), dims.:(1) in
+    let positions = Value.indices (Iarray.init capacity ~f:Fn.id) in
+    let mask =
+      Value.lt positions (Value.broadcast t.length ~dims:[: capacity :])
+      |> Value.broadcast ~dims:[: batch; 1; capacity :]
+    in
+    (grouped_attention ~precision () [@fox]) ~mask ~query ~key:t.key ~value:t.value
+  [@@requires kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0]
+  ;;
+end
 
 let%fox grouped_causal_attention
   ?(precision : (Matmul_precision.t[@static]) = `Default)
