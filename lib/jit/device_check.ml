@@ -13,8 +13,27 @@ type t =
   ; valid : X.t
   }
 
-let indices valid = { kind = Indices; valid }
-let capacity ~overflow = { kind = Capacity; valid = X.bit_not overflow }
+let check_predicate name op =
+  let shape = X.shape op in
+  match Openxla.Shape.element_type shape with
+  | Pred when Openxla.Shape.rank shape = 0 -> ()
+  | _ ->
+    raise_s
+      [%message
+        "Device_check requires a scalar predicate"
+          (name : string)
+          ~shape:(Openxla.Shape.to_string shape : string)]
+;;
+
+let indices valid =
+  check_predicate "indices" valid;
+  { kind = Indices; valid }
+;;
+
+let capacity ~overflow =
+  check_predicate "capacity" overflow;
+  { kind = Capacity; valid = X.bit_not overflow }
+;;
 
 let shape kind : Shape.t =
   let dims =

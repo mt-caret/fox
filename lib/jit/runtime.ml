@@ -286,7 +286,17 @@ let rec release_buffers (buffers @ unique) =
     release_buffers rest
 ;;
 
+(* Borrow the last buffer before creating device owners or downloading any results. Its
+   position in the tuple keeps the output indices used by donation unchanged. *)
+let rec validate_last ~transfers ~shape ~kind (buffers @ local) =
+  match buffers with
+  | [] -> invalid_arg "Fox: missing device check"
+  | [ flag ] -> Device_check.validate_exn kind (Transfers.download transfers ~shape flag)
+  | _ :: rest -> validate_last ~transfers ~shape ~kind rest
+;;
+
 let results client ~device ~transfers ~result ~shapes ~check (buffers @ unique) =
+  let check_index = if Option.is_some check then Iarray.length shapes - 1 else -1 in
   let download shape (buffer @ unique) =
     Openxla.Buffer.with_release buffer (Transfers.download transfers ~shape) [@nontail]
   in
@@ -296,14 +306,11 @@ let results client ~device ~transfers ~result ~shapes ~check (buffers @ unique) 
     | b :: rest ->
       let shape = Iarray.get shapes i in
       (match
-         match check with
-         | Some kind when i = Iarray.length shapes - 1 ->
-           (* The check covers every replica. Read it once per process. *)
-           if device = 0
-           then Device_check.validate_exn kind (download shape b)
-           else Openxla.Buffer.release b;
-           acc
-         | _ ->
+         if i = check_index
+         then (
+           Openxla.Buffer.release b;
+           acc)
+         else (
            if Option.is_some (Openxla.Buffer.donated_parameter (borrow_ b))
            then transfers.donations <- transfers.donations + 1;
            let value =
@@ -311,7 +318,7 @@ let results client ~device ~transfers ~result ~shapes ~check (buffers @ unique) 
              | `Host -> Value.of_tensor (download shape b)
              | `Device -> Device.create client ~device ~shape ~transfers b
            in
-           value :: acc
+           value :: acc)
        with
        | acc -> loop (i + 1) acc rest
        | exception exn ->
@@ -319,7 +326,17 @@ let results client ~device ~transfers ~result ~shapes ~check (buffers @ unique) 
          List.iter acc ~f:release;
          raise exn)
   in
-  loop 0 [] buffers
+  (* The check covers every replica. Read it once per process. *)
+  match check with
+  | Some kind when device = 0 ->
+    (match
+       validate_last ~transfers ~shape:shapes.:(check_index) ~kind (borrow_ buffers)
+     with
+     | () -> loop 0 [] buffers
+     | exception exn ->
+       release_buffers buffers;
+       raise exn)
+  | _ -> loop 0 [] buffers
 ;;
 
 let owners inputs ~donors =

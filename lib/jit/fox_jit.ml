@@ -1847,13 +1847,13 @@ let%expect_test "device checks follow the chosen branch, every iteration and eve
         ~donors:[]
         (Openxla.Computation.tuple_iarray (Iarray.of_list outputs))
     in
-    fun ~left ~right ->
+    fun ~result ~left ~right ->
       let transfers = Transfers.create () in
       let outcome =
         Or_error.try_with (fun () ->
           run
             ~transfers
-            ~result:`Device
+            ~result
             ~inputs:[: [ Value.indices left ]; [ Value.indices right ] :]
             ~consts:[: []; [] :]
           |> Iarray.iter ~f:(List.iter ~f:release))
@@ -1867,7 +1867,7 @@ let%expect_test "device checks follow the chosen branch, every iteration and eve
   let ok = [: 0; -2; 0 :] in
   let overflow = [: 0; -1; 0 :] in
   let invalid = [: 0; 1; 0 :] in
-  let capacity = setup ~steps:3 ~indices:false in
+  let capacity = setup ~steps:3 ~indices:false ~result:`Device in
   capacity ~left:ok ~right:invalid;
   [%expect {| ((outcome (Ok ())) (downloads 1) (elements 1)) |}];
   capacity ~left:ok ~right:overflow;
@@ -1878,7 +1878,8 @@ let%expect_test "device checks follow the chosen branch, every iteration and eve
        (Invalid_argument "Fox: packed attention exceeded document capacity")))
      (downloads 1) (elements 1))
     |}];
-  let mixed = setup ~steps:3 ~indices:true in
+  let both = setup ~steps:3 ~indices:true in
+  let mixed = both ~result:`Device in
   mixed ~left:ok ~right:invalid;
   [%expect
     {|
@@ -1904,7 +1905,17 @@ let%expect_test "device checks follow the chosen branch, every iteration and eve
     |}];
   mixed ~left:ok ~right:ok;
   [%expect {| ((outcome (Ok ())) (downloads 1) (elements 2)) |}];
-  setup ~steps:0 ~indices:true ~left:[::] ~right:[::];
+  both ~result:`Host ~left:ok ~right:overflow;
+  [%expect
+    {|
+    ((outcome
+      (Error
+       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+     (downloads 1) (elements 2))
+    |}];
+  both ~result:`Host ~left:ok ~right:ok;
+  [%expect {| ((outcome (Ok ())) (downloads 3) (elements 4)) |}];
+  setup ~steps:0 ~indices:true ~result:`Device ~left:[::] ~right:[::];
   [%expect {| ((outcome (Ok ())) (downloads 0) (elements 0)) |}];
   Openxla.Client.shutdown client
 ;;
@@ -1918,8 +1929,15 @@ let%expect_test "a mandatory check survives combining flags from the same comput
   let flags =
     Device_check.all main [ Device_check.indices valid; Device_check.capacity ~overflow ]
   in
+  let batch = { scalar with dims = [: 1024 :] } in
+  let expanded = X.broadcast_in_dim_iarray valid ~dims:batch.dims ~axes:[::] in
   let ~outputs, ~out_shapes, ~check =
-    Device_check.finish main ~replicas:1 ~outputs:[ valid ] ~shapes:[ scalar ] flags
+    Device_check.finish
+      main
+      ~replicas:1
+      ~outputs:[ valid; expanded ]
+      ~shapes:[ scalar; batch ]
+      flags
   in
   let run =
     Runtime.compile
@@ -1929,32 +1947,64 @@ let%expect_test "a mandatory check survives combining flags from the same comput
       ~donors:[]
       (Openxla.Computation.tuple_iarray (Iarray.of_list outputs))
   in
-  let show ~valid ~overflow =
+  let show ~result ~valid ~overflow =
     let transfers = Transfers.create () in
     let value x = Value.of_tensor (Tensor.of_lit Bool x) in
     let outcome =
       Or_error.try_with (fun () ->
-        run ~transfers ~result:`Device [ value valid; value overflow ] []
-        |> List.iter ~f:release)
+        run ~transfers ~result [ value valid; value overflow ] [] |> List.iter ~f:release)
     in
     print_s
       [%message
-        (outcome : unit Or_error.t) ~downloads:(Transfers.downloads transfers : int)]
+        (outcome : unit Or_error.t)
+          ~downloads:(Transfers.downloads transfers : int)
+          ~elements:(Transfers.downloaded_elements transfers : int)]
   in
-  show ~valid:true ~overflow:true;
+  show ~result:`Device ~valid:true ~overflow:true;
   [%expect
     {|
     ((outcome
       (Error
        (Invalid_argument "Fox: packed attention exceeded document capacity")))
-     (downloads 1))
+     (downloads 1) (elements 2))
     |}];
-  show ~valid:false ~overflow:false;
+  show ~result:`Device ~valid:false ~overflow:false;
   [%expect
     {|
     ((outcome (Error (Invalid_argument "Fox: index out of bounds")))
-     (downloads 1))
+     (downloads 1) (elements 2))
     |}];
-  show ~valid:true ~overflow:false;
-  [%expect {| ((outcome (Ok ())) (downloads 1)) |}]
+  show ~result:`Device ~valid:true ~overflow:false;
+  [%expect {| ((outcome (Ok ())) (downloads 1) (elements 2)) |}];
+  show ~result:`Host ~valid:false ~overflow:false;
+  [%expect
+    {|
+    ((outcome (Error (Invalid_argument "Fox: index out of bounds")))
+     (downloads 1) (elements 2))
+    |}];
+  show ~result:`Host ~valid:true ~overflow:false;
+  [%expect {| ((outcome (Ok ())) (downloads 3) (elements 1027)) |}]
+;;
+
+let%expect_test "device checks require scalar predicate inputs" =
+  let module X = Openxla.Op in
+  let b = Openxla.Builder.create "flags" in
+  let yes = X.scalar_pred b true in
+  let vector = X.reshape_iarray yes [: 1 :] in
+  let show f =
+    let result = Or_error.try_with (fun () -> ignore (f () : Device_check.t)) in
+    print_s [%sexp (result : unit Or_error.t)]
+  in
+  show (fun () -> Device_check.indices vector);
+  [%expect
+    {|
+    (Error
+     ("Device_check requires a scalar predicate" (name indices) (shape pred[1])))
+    |}];
+  show (fun () -> Device_check.capacity ~overflow:(X.scalar_s64 b #0L));
+  [%expect
+    {|
+    (Error
+     ("Device_check requires a scalar predicate" (name capacity) (shape s64[])))
+    |}]
 ;;

@@ -9,7 +9,8 @@ module Transfers : sig
   (** Optional cumulative counters for calls sharing this tracker. Uploads and downloads
       count physical transfers, including scalar bounds checks and explicit host reads.
       Embedded literals do not count. Larger host captures count once per cached trace.
-      Donations count output buffers for which PJRT actually consumed an input. *)
+      Donations count returned output buffers for which PJRT consumed an input. A failing
+      device check can still consume donated inputs. *)
   type t [@@deriving sexp_of]
 
   (** [measure_uploads] waits for fresh input uploads before each execution. Use this only

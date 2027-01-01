@@ -12,7 +12,9 @@ type t =
   ; valid : X.t
   }
 
+(** Both constructors require scalar predicates. *)
 val indices : X.t -> t
+
 val capacity : overflow:X.t -> t
 val shape : kind -> Shape.t
 val all : Openxla.Builder.t -> t list -> t option
