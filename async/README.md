@@ -1,5 +1,9 @@
 # Using Fox with Async
 
+For streaming training batches, see [bounded token prefetch](data.md). The reader
+tracks the next uncommitted batch so a checkpoint can resume without skipping
+prefetched data.
+
 Install `fox_async` alongside the matching Fox package and [OpenXLA runtime](../README.md#openxla-runtime).
 
 ```sh

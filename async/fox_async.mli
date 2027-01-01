@@ -12,6 +12,7 @@ open! Ox
 open! Async
 open! Fox_core
 module Checkpoint = Checkpoint
+module Data = Data
 
 (** Wait for the producer without downloading. Host values are ready immediately. *)
 val ready : Value.t -> unit Deferred.Or_error.t

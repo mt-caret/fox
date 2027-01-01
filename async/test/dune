@@ -23,7 +23,9 @@
   core_unix.filename_unix
   fox
   fox.async
+  expect_test_helpers_core
   fox_checkpoint
+  fox_data
   openxla
   fox_core
   fox_jit

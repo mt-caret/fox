@@ -3,6 +3,7 @@ open! Ox
 open! Async
 open! Fox_core
 module Checkpoint = Checkpoint
+module Data = Data
 
 let with_value value ~host ~device =
   match Fox_jit.Private.with_buffer value ~f:device with
