@@ -73,6 +73,36 @@ val%fox scaled_dot_product_attention
   -> value:(Value.t[@shape batch @ [ keys; width ]])
   -> (Value.t[@shape batch @ [ queries; width ]])
 
+(** Portable grouped-query attention. Each batch row has one Boolean mask shared by all
+    heads. A true entry allows a query to attend to that key. An all-false row returns
+    zero for finite inputs. Supply the full mask, including any causal or window
+    restrictions. The implementation computes dense scores.
+
+    Contiguous query heads share keys and values. With four query heads and two key/value
+    heads, queries 0 and 1 share head 0, queries 2 and 3 share head 1. Use one key/value
+    head for multi-query attention. Both products use [precision]. *)
+val%fox grouped_attention
+  :  ?precision:(Matmul_precision.t[@static])
+  -> (unit[@static])
+  -> mask:(Value.t[@shape [ batch; queries; keys ]])
+  -> query:(Value.t[@shape [ batch; queries; q_heads; depth ]])
+  -> key:(Value.t[@shape [ batch; keys; kv_heads; depth ]])
+  -> value:(Value.t[@shape [ batch; keys; kv_heads; depth ]])
+  -> (Value.t[@shape [ batch; queries; q_heads; depth ]])
+[@@requires
+  kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0 && depth > 0 && keys > 0]
+
+(** Self-attention with grouped query heads. Position [i] attends to keys [0..i]. *)
+val%fox grouped_causal_attention
+  :  ?precision:(Matmul_precision.t[@static])
+  -> (unit[@static])
+  -> query:(Value.t[@shape [ batch; time; q_heads; depth ]])
+  -> key:(Value.t[@shape [ batch; time; kv_heads; depth ]])
+  -> value:(Value.t[@shape [ batch; time; kv_heads; depth ]])
+  -> (Value.t[@shape [ batch; time; q_heads; depth ]])
+[@@requires
+  kv_heads > 0 && q_heads > 0 && q_heads mod kv_heads = 0 && depth > 0 && time > 0]
+
 (** CUDA-only fused causal self-attention on packed BF16 queries, keys and values. The
     third axis selects Q, K and V in that order. Without a scalar Int64 [key] the
     operation evaluates without dropout. Supply a fresh key per layer and step during
