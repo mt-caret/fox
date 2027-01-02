@@ -458,49 +458,82 @@ let transpose_matmul ~precision ~(out_type : Type.Packed.t option) ~side var v c
   | _ -> transpose v cotangent
 ;;
 
-(* The transpose visits the slices of a split projection from right to left. Join adjacent
-   pieces once. On a gap, overlap or change of axis, materialize the current run and
-   resume ordinary addition in the original order. *)
+(* The transpose can visit disjoint slices of a split projection in any order (for
+   example, right-to-left when bound sequentially, or left-to-right when passed as
+   labelled function arguments). Keep disjoint slices on the same axis sorted by [start]
+   and materialize them with one [Value.concat]. On an overlap or change of axis,
+   materialize the accumulated pieces and resume ordinary addition in arrival order. *)
 module Gradient = struct
+  type piece =
+    { start : int
+    ; stop : int
+    ; value : Value.t
+    }
+
   type t =
     | Full of Value.t
-    | Run of
+    | Slices of
         { dim : int
-        ; start : int
-        ; stop : int
-        ; pieces : Value.t Nonempty_list.t
+        ; pieces : piece Nonempty_list.t
         }
+
+  let insert_disjoint (pieces : piece Nonempty_list.t) (piece : piece) =
+    let rec loop = function
+      | [] -> Some [ piece ]
+      | ({ start; stop; _ } as head) :: tail ->
+        if piece.stop <= start
+        then Some (piece :: head :: tail)
+        else if piece.start >= stop
+        then Option.map (loop tail) ~f:(fun rest -> head :: rest)
+        else None
+    in
+    match loop (Nonempty_list.to_list pieces) with
+    | Some (first :: rest) -> Some Nonempty_list.(first :: rest)
+    | Some [] | None -> None
+  ;;
 
   let value var = function
     | Full x -> x
-    | Run { dim; start; stop; pieces } ->
+    | Slices { dim; pieces } ->
       let dims = Expr.Var.dims var in
+      let pad sample size =
+        Value.broadcast (Value.scalar_like sample 0.) ~dims:(Iarray.set dims dim size)
+      in
+      let sample = (Nonempty_list.hd pieces).value in
+      let rec assemble cursor acc = function
+        | [] ->
+          let tail = dims.:(dim) - cursor in
+          let acc = if tail > 0 then pad sample tail :: acc else acc in
+          List.rev acc
+        | { start; stop; value } :: rest ->
+          let gap = start - cursor in
+          let acc = if gap > 0 then pad sample gap :: acc else acc in
+          assemble stop (value :: acc) rest
+      in
+      let segments = assemble 0 [] (Nonempty_list.to_list pieces) in
       let x =
-        match pieces with
-        | [ x ] -> x
-        | _ ->
-          let x = Value.concat pieces ~dim in
-          (* Each piece would have received at least one positive padding zero. Preserve
-             the resulting sign even when x contains negative zeros. *)
-          Value.add x (Value.broadcast (Value.scalar_like x 0.) ~dims:(Value.dims x))
+        match segments with
+        | [ single ] -> single
+        | first :: rest -> Value.concat Nonempty_list.(first :: rest) ~dim
+        | [] -> assert false
       in
-      let pad size =
-        Value.broadcast (Value.scalar_like x 0.) ~dims:(Iarray.set dims dim size)
-      in
-      (match start, dims.:(dim) - stop with
-       | 0, 0 -> x
-       | 0, after -> Value.concat [ x; pad after ] ~dim
-       | before, 0 -> Value.concat [ pad before; x ] ~dim
-       | before, after -> Value.concat [ pad before; x; pad after ] ~dim)
+      (match pieces with
+       | [ _ ] -> x
+       | _ :: _ :: _ ->
+         (* Each piece would have received at least one positive padding zero. Preserve
+            the resulting sign even when x contains negative zeros. *)
+         Value.add x (Value.broadcast (Value.scalar_like x 0.) ~dims:(Value.dims x)))
   ;;
 
   let accumulate ~ct_env var next =
     Map.update ct_env var ~f:(fun previous ->
       match previous, next with
       | None, _ -> next
-      | Some (Run rest), Run { dim; start; stop; pieces = [ x ] }
-        when dim = rest.dim && stop = rest.start ->
-        Run { rest with start; pieces = Nonempty_list.cons x rest.pieces }
+      | Some (Slices { dim; pieces }), Slices { dim = next_dim; pieces = [ piece ] }
+        when dim = next_dim ->
+        (match insert_disjoint pieces piece with
+         | Some merged -> Slices { dim; pieces = merged }
+         | None -> Full (Value.add (value var (Slices { dim; pieces })) (value var next)))
       | Some previous, _ -> Full (Value.add (value var previous) (value var next)))
   ;;
 end
@@ -820,7 +853,9 @@ let eval_expr_transposed
             if Iarray.mem (Value.dims cotangent) 0 ~equal:Int.equal
             then ct_env
             else (
-              let slice = Gradient.Run { dim; start; stop; pieces = [ cotangent ] } in
+              let slice =
+                Gradient.Slices { dim; pieces = [ { start; stop; value = cotangent } ] }
+              in
               (* Keep checkpointed slices inside their replay blocks. *)
               if Map.is_empty blocks
               then Gradient.accumulate ~ct_env var slice

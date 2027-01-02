@@ -52,7 +52,41 @@ let%expect_test "a split projection rejoins its gradients in column order" =
       | _ -> None)
   in
   print_s [%message (concatenations : int Nonempty_list.t list)];
-  [%expect {| (concatenations ((1 1 2))) |}]
+  [%expect {| (concatenations ((1 1 2))) |}];
+  (* Reversed and out-of-order disjoint slices also coalesce into one concatenation,
+     matching OCaml's right-to-left argument evaluation on split projections. *)
+  let check_order pieces =
+    compare_gradients pieces;
+    let expr = build_expr' ~in_dims:dims ~f:(gradient pieces) in
+    let concatenations =
+      List.filter_map expr.equations ~f:(fun { op; var = _ } ->
+        match op with
+        | Concat { values; dim } ->
+          Some (Nonempty_list.map values ~f:(fun atom -> (Expr.Atom.dims atom).:(dim)))
+        | _ -> None)
+    in
+    print_s [%message (concatenations : int Nonempty_list.t list)]
+  in
+  check_order
+    [ { dim = 1; start = 2; stop = 4; weight = 3. }
+    ; { dim = 1; start = 1; stop = 2; weight = 2. }
+    ; { dim = 1; start = 0; stop = 1; weight = 1. }
+    ];
+  [%expect
+    {|
+    ((eager ((1 2 3 3) (1 2 3 3))) (jit ((1 2 3 3) (1 2 3 3))))
+    (concatenations ((1 1 2)))
+    |}];
+  check_order
+    [ { dim = 1; start = 1; stop = 2; weight = 2. }
+    ; { dim = 1; start = 3; stop = 4; weight = 4. }
+    ; { dim = 1; start = 0; stop = 1; weight = 1. }
+    ];
+  [%expect
+    {|
+    ((eager ((1 2 0 4) (1 2 0 4))) (jit ((1 2 0 4) (1 2 0 4))))
+    (concatenations ((1 1 1 1)))
+    |}]
 ;;
 
 let%expect_test "a run can have padding on both sides" =
