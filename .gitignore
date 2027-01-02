@@ -3,3 +3,5 @@
 /_build-cuda/
 /_opam/
 **/__pycache__/
+/ci-inputs/
+/_bazel/

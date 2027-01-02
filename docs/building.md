@@ -22,6 +22,40 @@ Use `opam install ./openxla.opam --locked` to install only the bindings, or
 [`openxla_run`](distributed.md) to install just the worker launcher.
 [Async support](async.md) has its own package and lock.
 
+## Linux CPU CI
+
+The [workflow](../.github/workflows/cpu.yml) builds the same pinned
+adapter online in a temporary checkout. The regular Dune build remains
+offline. The hosted build uses Ubuntu 24.04, the pinned XLA toolchain
+and an explicit x86-64-v3 baseline. Its cache key covers the exact
+runner image version, native source tree, XLA gitlink, patches, flags,
+build scripts and recipe. A binding-only change can reuse a matching
+build in [GitHub's cache scope](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache).
+On a cache hit we still verify the bytes and record both the original
+build revision and the current binding revision. An interrupted cold
+build can resume from a separate cache of completed Bazel actions.
+
+A clean second job checks the manifest digest and the library before
+running the CPU binding, bytecode, loader and ownership tests. It also
+runs vector addition and matrix multiplication on an emulated Haswell
+CPU without TSX. This
+exercises the adapter and a JIT computation with the baseline ISA.
+
+To repeat the test stage locally, use a trusted `openxla-cpu` CI
+artifact for the exact checkout. Extract it to `ci-inputs/`, check the
+manifest digest against the producing run, then run the commands below.
+Use the value of `image` from the verified manifest.
+
+```sh
+python3 tools/cpu_ci.py check --image "$image"
+OPENXLA_CI_INPUTS=1 dune build @install @runtest examples/vector_add.exe
+```
+
+Setting `OPENXLA_CI_INPUTS=1` selects `ci-inputs/libopenxla.so` as a
+Dune dependency while keeping the development profile and its warnings.
+Dune does not download or authenticate that file. Use the normal
+source build for untrusted or unsupported packages.
+
 ## Native build
 
 Use Linux x86-64, Git, Python 3.9+, tar, curl, GNU patch, a C compiler and Bubblewrap.
