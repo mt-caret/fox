@@ -1219,7 +1219,8 @@ absl::Status Unpack(const BuilderRef& builder, xla::XlaOp tuple, int count, void
 
 // The CUDA plugin reads the packed projection and writes its gradient
 // in [batch, time, 3, heads, depth] order. Attention drops the third axis.
-int CudnnAttention(double rate, int backward, void* const* operands, int count, void** out) {
+int CudnnAttention(int64_t window, double rate, int backward, void* const* operands,
+                   int count, void** out) {
   return Guard([&]() -> absl::Status {
     const bool dropout = rate != 0;
     if (!(rate >= 0 && static_cast<float>(rate) < 1) ||
@@ -1273,6 +1274,10 @@ int CudnnAttention(double rate, int backward, void* const* operands, int count, 
     config->set_fmha_scale(1.0 / std::sqrt(static_cast<double>(depth)));
     config->set_mask_type(xla::gpu::CudnnfMHABackendConfig::CAUSAL);
     config->set_max_seg_per_batch(1);
+    // Canonicalize an unrestricted window before narrowing to XLA's int32 field.
+    if (window >= time) window = 0;
+    if (window < 0 || window > INT32_MAX) return Invalid("Invalid attention window");
+    config->set_sliding_window_length(static_cast<int32_t>(window));
     config->set_dropout_rate(rate);
     std::string json;
     CHECK_STATUS(tsl::protobuf::util::MessageToJsonString(backend, &json));

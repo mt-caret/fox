@@ -573,7 +573,7 @@ let packed_nvfp4_dot ~lhs ~rhs ~lhs_scales ~rhs_scales ~scale =
      : op value)]
 ;;
 
-let cudnn_attention ~backward ~rate (operands @ local) =
+let cudnn_attention ~window ~backward ~rate (operands @ local) =
   [%c.alloc
     ({|
     CAMLlocal1(outputs);
@@ -584,7 +584,8 @@ let cudnn_attention ~backward ~rate (operands @ local) =
     outputs = allocate_ops(count);
     void **args = tuple_storage(%{operands}, Atom(0), count);
     void **out = args + n;
-    int status = api->cudnn_attention(Double_val(%{rate:float value}), backward, args, n, out);
+    int status = api->cudnn_attention(Long_val(%{window:int value}),
+                                       Double_val(%{rate:float value}), backward, args, n, out);
     finish_tuple(status, args, out, outputs);
     CAMLreturn(outputs);
   |}

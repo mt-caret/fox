@@ -78,8 +78,10 @@ Bazel uses a [cuDNN redistribution patch](../native/cudnn-redist.patch)
 during preparation and compilation. The offline CUDA build also applies the
 [packed attention patch](../native/packed-attention.patch) to its private
 XLA copy. This adds packed attention with an optional device seed and offset
-for dropout. The CPU build and the Git submodule
-use unmodified XLA sources.
+for dropout. Use `Op.Cudnn_attention.forward ~window:384 qkv` to restrict
+each query to its own position and the previous 383 keys. The backward pass
+uses the same window. Omit `~window` for full causal attention. These CUDA
+patches leave the CPU build and the Git submodule unchanged.
 
 ```sh
 cuda_work="$HOME/.cache/ocaml-openxla/cuda-work"

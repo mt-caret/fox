@@ -104,7 +104,7 @@
 
 (library
  (name replicas)
- (modules replicas distributed triton bitcast nvfp4 ragged)
+ (modules replicas distributed triton bitcast nvfp4 ragged attention_window)
  (inline_tests
   (enabled_if
    (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))

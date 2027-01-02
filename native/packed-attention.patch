@@ -31,7 +31,7 @@
  bool IsCustomCallTofMHAF8(const HloInstruction& hlo) {
 --- a/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
 +++ b/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
-@@ -511,10 +511,97 @@
+@@ -511,10 +511,98 @@
    return graph;
  }
 
@@ -46,7 +46,7 @@
 +  auto& config = *gpu_config.mutable_cudnn_fmha_backend_config();
 +  TF_RET_CHECK(config.mask_type() == CudnnfMHABackendConfig::CAUSAL);
 +  TF_RET_CHECK(config.max_seg_per_batch() == 1 && !config.is_paged_attention());
-+  TF_RET_CHECK(config.sliding_window_length() == 0);
++  const int window = config.sliding_window_length();
 +  TF_RET_CHECK(call->called_computations().empty());
 +  const double rate = config.dropout_rate();
 +  const bool dropout = rate > 0;
@@ -74,6 +74,7 @@
 +  const auto b = qkv.dimensions(0), t = qkv.dimensions(1);
 +  const auto h = qkv.dimensions(3), d = qkv.dimensions(4);
 +  TF_RET_CHECK(b > 0 && t > 0 && h > 0 && d > 0 && d % 8 == 0);
++  TF_RET_CHECK(window >= 0 && window < t);
 +
 +  // A dense [B,T,3,H,D] projection has the row and batch strides of
 +  // [B,T,3*H,D]. Each cuDNN view sees H heads. The thunk supplies the
@@ -95,7 +96,7 @@
 +    return se::gpu::GetCudnnFlashAttentionOperationGraph(
 +        dnn_support, gpu_device_info, lhs, lhs, rhs, o, std::nullopt,
 +        activation, std::nullopt, std::nullopt, config.fmha_scale(), dropout,
-+        rate, mask, 0, 1, nullptr, /*packed=*/true);
++        rate, mask, window, 1, nullptr, /*packed=*/true);
 +  }
 +
 +  TF_RET_CHECK(ShapeUtil::Equal(call->shape().tuple_shapes(0), qkv));
@@ -114,7 +115,7 @@
 +  return se::gpu::GetCudnnFlashAttentionBackwardOperationGraph(
 +      dnn_support, gpu_device_info, rhs, rhs, p, lhs, dy, grad, grad, grad,
 +      std::nullopt, std::nullopt, rate, std::nullopt, config.fmha_scale(),
-+      dropout, false, mask, config.force_deterministic(), 0, 1, nullptr,
++      dropout, false, mask, config.force_deterministic(), window, 1, nullptr,
 +      /*packed=*/true);
 +}
 +
@@ -129,7 +130,7 @@
    if (IsFwdCustomCallTofMHA(*custom_call)) {
      return BuildGraphForCustomCallToForwardFMHA(dnn_support, gpu_device_info,
                                                  custom_call);
-@@ -564,3 +651,11 @@
+@@ -564,3 +652,11 @@
 +    // Set the deterministic bit before looking up the workspace. A cache
 +    // hit skips graph construction, but the thunk still needs the same key.
 +    if (hlo->custom_call_target() == kCudnnPackedAttentionBackward) {
@@ -176,7 +177,7 @@
  }  // namespace
 
  //===----------------------------------------------------------------------===//
-@@ -1239,11 +1265,32 @@
+@@ -1239,11 +1265,35 @@
      dropout_seed = gpu_config.cudnn_fmha_backend_config().seed();
    }
 +  auto slices = kernel_arguments.GetArgumentShapedSlices();
@@ -194,11 +195,14 @@
 +    // Dense causal self-attention writes every output and statistic. cuDNN
 +    // initializes its own dQ accumulator inside the workspace (frontend
 +    // SDPA backward, collect_tensors_in_workspace_node). Keep the default
-+    // clearing for other graphs, versions, and the two extra dropout inputs.
++    // clearing for windowed graphs, other versions and dropout.
 +    const auto dnn = ir_emitter_context_->gpu_device_info().dnn_version();
 +    if (dnn.major_version() == 9 && dnn.minor_version() >= 29 &&
 +        instr->operand_count() == (packed_backward ? 4 : 1)) {
-+      clear_outputs = false;
++      ABSL_ASSIGN_OR_RETURN(const auto config,
++                            instr->backend_config<GpuBackendConfig>());
++      if (config.cudnn_fmha_backend_config().sliding_window_length() == 0)
++        clear_outputs = false;
 +    }
 +  }
    return ThunkSequence::Of<CuDnnThunk>(
