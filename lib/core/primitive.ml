@@ -19,7 +19,7 @@ type 'p declaration =
   { id : 'p Id.t
   ; compare : 'p -> 'p -> int
   ; fold : Hash.state -> 'p -> Hash.state
-  ; cost : [ `Cheap | `Product ]
+  ; cost : [ `Cheap | `Product | `Shared_product ]
   ; infer : 'p -> Shape.t iarray -> Shape.t Or_error.t
   ; implementations : 'p Implementations.t
   }

@@ -311,6 +311,78 @@ let lift_op t (op : Value.t Op.t) : Dual_number.t Op.t =
   | Scatter_add _ -> lift ()
 ;;
 
+let primitive_tangent t primitive ~operands ~primal =
+  match Value.type_ primal with
+  | T (Bool | Int64) -> None
+  | T (Float | Float32 | Bfloat16) ->
+    let directions = Iarray.map operands ~f:Dual_number.tangent in
+    (* Reverse mode and linearization can prove an operand is frozen even when its primal
+       was computed by an operation inside this transformation. *)
+    let tangents =
+      match t.mode with
+      | `Forward -> directions
+      | `Reverse _ | `Linearize _ ->
+        let scope = Partial_eval.current () in
+        Iarray.map
+          directions
+          ~f:(Option.filter ~f:(fun d -> not (Partial_eval.is_known scope d)))
+    in
+    let operands = Iarray.map operands ~f:Dual_number.primal in
+    let shape = Value.shape primal in
+    let tangent () =
+      if Iarray.for_all tangents ~f:Option.is_none
+      then broadcast_zero shape
+      else (
+        let vjp = Primitive.find primitive ~backend:Derivatives.primitive_vjp in
+        match t.mode, vjp with
+        | `Reverse _, Some rule ->
+          let active = Iarray.map tangents ~f:Option.is_some in
+          (* The recorded call contains only active directions, in operand order. *)
+          let accumulate_into =
+            Option.bind rule.accumulate_into ~f:(fun index ->
+              if index < 0 || index >= Iarray.length active
+              then
+                raise_s
+                  [%message
+                    "Invalid primitive accumulation operand"
+                      (primitive : Primitive.t)
+                      (index : int)];
+              if active.:(index)
+              then Some (Iarray.count (Iarray.subo active ~len:index) ~f:Fn.id)
+              else None)
+          in
+          (* Capture only the activity mask. The operands themselves must pass through the
+             checkpoint's residual policy, including inside scans. *)
+          let apply ~residuals ~accumulated cotangents =
+            Derivatives.pullback
+              primitive
+              ~rule
+              ~accumulated
+              ~active
+              ~operands:(Iarray.of_list residuals)
+              ~cotangent:(List.hd_exn cotangents)
+          in
+          Partial_eval.record_primitive
+            ~accumulate_into
+            ~primitive
+            ~operands
+            ~tangents:(Iarray.to_list tangents |> List.filter_opt)
+            ~shape
+            ~apply
+        | (`Linearize _ | `Forward), (Some _ | None) | `Reverse _, None ->
+          Derivatives.pushforward
+            primitive
+            ~operands
+            ~primal
+            ~tangents
+            ~transpose:(Option.is_none vjp))
+    in
+    Some
+      (match t.mode with
+       | `Forward -> tangent ()
+       | `Reverse _ | `Linearize _ -> Partial_eval.with_primal_control ~f:tangent)
+;;
+
 let handle_ops t ~regions ~f =
   let custom ({ primal; tangent } : Fox_effect.Private.Unary_rule.t) x =
     match current_dual t x with
@@ -327,11 +399,7 @@ let handle_ops t ~regions ~f =
     let op = lift_op t op in
     let tangent =
       match op with
-      | Custom { primitive; operands = _ } ->
-        (match Value.type_ primal with
-         | T (Bool | Int64) -> None
-         | T (Float | Float32 | Bfloat16) ->
-           raise_s [%message "Missing primitive derivative" (primitive : Primitive.t)])
+      | Custom { primitive; operands } -> primitive_tangent t primitive ~operands ~primal
       | Unary (kind, a) ->
         Option.map a.tangent ~f:(unary_tangent kind ~input:a.primal ~primal)
       | Cast (value, T type_) ->

@@ -104,7 +104,12 @@ end
 module Linear_call = struct
   type t =
     { residuals : Value.t list
-    ; apply : residuals:Value.t list -> Value.t list -> Value.t list
+    ; accumulate_into : int option
+    ; apply :
+        residuals:Value.t list
+        -> accumulated:Value.t option
+        -> Value.t list
+        -> Value.t list
     }
 end
 
@@ -208,9 +213,16 @@ module Tracer = struct
     var
   ;;
 
-  let record_call ~tangents ~residuals ~output_shapes ~apply =
+  let record_call
+    ~accumulate_into
+    ~checkpoint_for_call
+    ~tangents
+    ~residuals
+    ~output_shapes
+    ~apply
+    =
     let t = Effect.perform Current in
-    let checkpoint = !(t.checkpoint) in
+    let checkpoint = checkpoint_for_call !(t.checkpoint) in
     let operands = List.map tangents ~f:(fun x -> value_to_atom ~checkpoint (lift t x)) in
     (* Apply the same checkpoint policy to explicit and inferred residuals. A value
        without a recipe (for example a collective result) stays live. *)
@@ -224,7 +236,11 @@ module Tracer = struct
       Nonempty_list.map output_shapes ~f:(fun shape -> bind t ~checkpoint ~shape)
     in
     t.calls
-    <- { after = t.primitive_count; operands; results; body = { residuals; apply } }
+    <- { after = t.primitive_count
+       ; operands
+       ; results
+       ; body = { residuals; accumulate_into; apply }
+       }
        :: t.calls;
     Nonempty_list.to_list results |> List.map ~f:(fun var -> to_value t (Unknown var))
   ;;
@@ -333,7 +349,30 @@ let with_primal_control ~f =
   Effect.Deep.try_with f () regions
 ;;
 
-let record_call = Tracer.record_call
+let record_call ~tangents ~residuals ~output_shapes ~apply =
+  Tracer.record_call
+    ~accumulate_into:None
+    ~checkpoint_for_call:Fn.id
+    ~tangents
+    ~residuals
+    ~output_shapes
+    ~apply:(fun ~residuals ~accumulated:_ inputs -> apply ~residuals inputs)
+;;
+
+let record_primitive ~primitive ~operands ~tangents ~shape ~accumulate_into ~apply =
+  let checkpoint_for_call checkpoint =
+    Checkpoint.for_equation checkpoint (Op.Custom { primitive; operands })
+  in
+  Tracer.record_call
+    ~checkpoint_for_call
+    ~accumulate_into
+    ~residuals:(Iarray.to_list operands)
+    ~tangents
+    ~output_shapes:[ shape ]
+    ~apply
+  |> List.hd_exn
+;;
+
 let remat = Tracer.remat
 let materializer = Checkpoint.materializer
 

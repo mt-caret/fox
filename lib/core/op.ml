@@ -405,7 +405,8 @@ let replay_kind = function
   | Custom { primitive; operands = _ } ->
     (match Primitive.cost primitive with
      | `Cheap -> `Ordinary
-     | `Product -> `Product)
+     | `Product -> `Product
+     | `Shared_product -> `Shared_product)
   | Grouped { operation; axis = _; value = _ } ->
     (match operation with
      | All_gather { replay_in_remat = true } -> `Replayed_gather

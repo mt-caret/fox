@@ -211,13 +211,17 @@ let rec eval_expr_flat (expr : Value.t Expr.t) input =
         operands)
 ;;
 
-let apply_linear ~materialize (body : Partial_eval.Linear_call.t) values =
+let apply_linear ~accumulated ~materialize (body : Partial_eval.Linear_call.t) values =
   let residuals = List.map body.residuals ~f:materialize in
-  body.apply ~residuals values
+  body.apply ~residuals ~accumulated values
 ;;
 
 let eval_linear expr ~blocks input =
-  eval_program_flat expr input ~blocks:(Some blocks) ~call:apply_linear
+  eval_program_flat
+    expr
+    input
+    ~blocks:(Some blocks)
+    ~call:(apply_linear ~accumulated:None)
 ;;
 
 let eager_scan request =
@@ -549,7 +553,17 @@ let eval_expr_transposed
           Nonempty_list.to_list results |> List.map ~f:(cotangent ct_env)
         in
         let ct_env = Nonempty_list.fold results ~init:ct_env ~f:Map.remove in
-        let gradients = apply_linear ~materialize body cotangents in
+        (* Take the existing contribution out of the environment before adding every
+           returned gradient. Aliased operands must not count it twice. *)
+        let ~accumulated, ~ct_env =
+          match body.accumulate_into with
+          | None -> ~accumulated:None, ~ct_env
+          | Some index ->
+            (match List.nth_exn operands index with
+             | Expr.Atom.Value _ -> ~accumulated:None, ~ct_env
+             | Var var -> ~accumulated:(find ct_env var), ~ct_env:(Map.remove ct_env var))
+        in
+        let gradients = apply_linear ~accumulated ~materialize body cotangents in
         List.fold2_exn operands gradients ~init:ct_env ~f:(fun ct_env atom gradient ->
           match atom with
           | Expr.Atom.Value _ -> ct_env

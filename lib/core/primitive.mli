@@ -26,9 +26,11 @@ type t [@@deriving compare, equal, hash, sexp_of]
     identities even if they share a name. Names are for diagnostics. Duplicate backend
     keys raise. The shape rule must validate operand count, element types and dimensions.
     Mark expensive products with [~cost:`Product] to save their results under
-    [Fox.remat ~policy:`Save_products]. The default cost is [`Cheap]. *)
+    [Fox.remat ~policy:`Save_products]. Use [`Shared_product] if the pullback reconstructs
+    the forward call to reuse its saved results. In this case the pullback must also see
+    the same operand identities, without a replay barrier. The default cost is [`Cheap]. *)
 val declare
-  :  ?cost:[ `Cheap | `Product ]
+  :  ?cost:[ `Cheap | `Product | `Shared_product ]
   -> name:string
   -> (module Static with type t = 'p)
   -> infer:('p -> Shape.t iarray -> Shape.t Or_error.t)
@@ -42,7 +44,7 @@ val apply : 'p declaration -> 'p -> t
 val matches : 'p declaration -> t -> 'p option
 
 val name : t -> string
-val cost : t -> [ `Cheap | `Product ]
+val cost : t -> [ `Cheap | `Product | `Shared_product ]
 val infer : t -> Shape.t iarray -> Shape.t Or_error.t
 val find : t -> backend:'backend Type_equal.Id.t -> 'backend option
 val find_exn : t -> backend:'backend Type_equal.Id.t -> 'backend
