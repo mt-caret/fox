@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 25
+#define OX_ABI_VERSION 27
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -31,10 +31,11 @@ enum ox_binary {
   OX_ADD, OX_SUB, OX_MUL, OX_DIV, OX_MIN, OX_MAX,
   OX_EQ, OX_NE, OX_LT, OX_LE, OX_GT, OX_GE, OX_AND, OX_OR, OX_XOR, OX_POW
 };
+enum ox_collective { OX_ALL_REDUCE_SUM, OX_ALL_GATHER, OX_REDUCE_SCATTER_SUM, OX_REPLICA_RANK };
 enum ox_unary {
   OX_NEG, OX_EXP, OX_LOG, OX_TANH, OX_SQRT, OX_ABS,
   OX_SIN, OX_COS, OX_NOT, OX_EXPM1, OX_LOG1P, OX_RSQRT, OX_ERF,
-  OX_ZEROS_LIKE, OX_ONES_LIKE, OX_OPTIMIZATION_BARRIER, OX_ALL_REDUCE_SUM,
+  OX_ZEROS_LIKE, OX_ONES_LIKE, OX_OPTIMIZATION_BARRIER,
   OX_ROUND_F4E2M1FN, OX_ROUND_F8E4M3FN, OX_ROUND_F8E5M2, OX_DECODE_F8E4M3FN
 };
 
@@ -44,6 +45,12 @@ typedef struct {
   int64_t dims[OX_MAX_RANK];
 } ox_shape;
 
+/* [members] is a row-major array of [replicas] global IDs. NULL denotes one
+   group in replica order. Only a global sum may leave [replicas] unspecified (0). */
+typedef struct {
+  int replicas, group_size;
+  const int64_t *members;
+} ox_replica_groups;
 typedef struct { int64_t parameter, output; } ox_alias;
 typedef struct { void *buffer; int donate; } ox_argument;
 
@@ -93,8 +100,8 @@ typedef struct {
   int (*slice)(void *operand, int rank, const int64_t *starts, const int64_t *limits,
                const int64_t *strides, void **out);
   int (*replica_id)(void *builder, void **out);
-  int (*all_gather)(void *operand, int axis, int replicas, void **out);
-  int (*reduce_scatter_sum)(void *operand, int axis, int replicas, void **out);
+  int (*collective)(int operation, void *operand, int axis, const ox_replica_groups *groups,
+                    void **out);
   int (*collective_permute)(void *operand, const int64_t *targets, int replicas, void **out);
   int (*iota)(void *builder, const ox_shape *shape, int axis, void **out);
   int (*argsort)(void *operand, int axis, int descending, void **out);

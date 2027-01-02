@@ -191,7 +191,7 @@ absl::Status Active(const BuilderRef& b) {
   return b->built ? Invalid("Builder has already been consumed by Computation.build")
                   : absl::OkStatus();
 }
-// Gather output sizes and permutation destinations depend on the global
+// Shape-dependent collectives and explicit groups constrain the global
 // replica count before the builder is associated with a client.
 absl::Status RequireReplicas(const BuilderRef& builder, int replicas) {
   if (replicas == 0) return absl::OkStatus();
@@ -647,21 +647,6 @@ int ReplicaId(void* builder, void** out) {
     return SaveOp(b, xla::ConvertElementType(id, xla::S64), out);
   });
 }
-int AllGather(void* operand, int axis, int replicas, void** out) {
-  return Guard([&]() -> absl::Status {
-    auto& a = *static_cast<Op*>(operand);
-    CHECK_STATUS(Active(a.builder));
-    TRY(shape, a.builder->value.GetShape(a.value));
-    if (replicas <= 0 || axis < 0 || axis >= shape.dimensions_size())
-      return Invalid("Invalid all-gather replica count or axis");
-    CHECK_STATUS(RequireReplicas(a.builder, replicas));
-    // XLA's collective verifier infers the group size from the ratio of
-    // output and input sizes on this dimension.
-    auto value = shape.dimensions(axis) == 0 || replicas == 1
-        ? a.value : xla::AllGather(a.value, axis, replicas);
-    return SaveOp(a.builder, value, out);
-  });
-}
 int CollectivePermute(void* operand, const int64_t* targets, int replicas, void** out) {
   return Guard([&]() -> absl::Status {
     auto& a = *static_cast<Op*>(operand);
@@ -688,22 +673,58 @@ absl::StatusOr<xla::XlaComputation> ScalarAdd(xla::PrimitiveType type) {
   auto right = xla::Parameter(&add, 1, scalar, "right");
   return add.Build(xla::Add(left, right));
 }
-int ReduceScatterSum(void* operand, int axis, int replicas, void** out) {
+int Collective(int operation, void* operand, int axis, const ox_replica_groups* groups,
+               void** out) {
   return Guard([&]() -> absl::Status {
     auto& a = *static_cast<Op*>(operand);
     CHECK_STATUS(Active(a.builder));
     TRY(shape, a.builder->value.GetShape(a.value));
-    if (replicas <= 0 || axis < 0 || axis >= shape.dimensions_size())
-      return Invalid("Invalid reduce-scatter replica count or axis");
+    int replicas = groups->replicas, size = groups->group_size;
+    bool global_sum = operation == OX_ALL_REDUCE_SUM && !groups->members;
+    if (!global_sum && (size <= 0 || replicas <= 0 || replicas % size != 0))
+      return Invalid("Invalid collective group size");
+    std::vector<xla::ReplicaGroup> layout;
+    if (groups->members) {
+      layout.resize(replicas / size);
+      for (int i = 0; i < replicas; ++i)
+        layout[i / size].add_replica_ids(groups->members[i]);
+    }
+    if (operation == OX_REPLICA_RANK) {
+      if (!groups->members) return Invalid("Replica rank requires explicit groups");
+      CHECK_STATUS(RequireReplicas(a.builder, replicas));
+      std::vector<int64_t> ranks(replicas);
+      for (int i = 0; i < replicas; ++i) ranks.at(groups->members[i]) = i % size;
+      auto table = xla::ConstantR1<int64_t>(&a.builder->value, ranks);
+      auto rank = xla::DynamicSlice(table, {a.value}, {1});
+      return SaveOp(a.builder, xla::Reshape(rank, {}), out);
+    }
+    if (operation != OX_ALL_REDUCE_SUM && (axis < 0 || axis >= shape.dimensions_size()))
+      return Invalid("Invalid collective axis");
+    if (operation == OX_ALL_GATHER) {
+      CHECK_STATUS(RequireReplicas(a.builder, replicas));
+      // The verifier infers group size from the ratio of output and input widths.
+      auto value = shape.dimensions(axis) == 0 || size == 1
+          ? a.value : xla::AllGather(a.value, axis, size, layout);
+      return SaveOp(a.builder, value, out);
+    }
+    if (operation != OX_ALL_REDUCE_SUM && operation != OX_REDUCE_SCATTER_SUM)
+      return Invalid("Unknown collective operation");
     if (shape.element_type() == xla::PRED)
-      return Invalid("Reduce-scatter sum requires a numeric operand");
-    if (shape.dimensions(axis) % replicas != 0)
-      return Invalid("Reduce-scatter dimension must be divisible by the replica count");
+      return Invalid(operation == OX_ALL_REDUCE_SUM
+          ? "All-reduce sum requires a numeric operand"
+          : "Reduce-scatter sum requires a numeric operand");
+    if (operation == OX_REDUCE_SCATTER_SUM && shape.dimensions(axis) % size != 0)
+      return Invalid(groups->members
+          ? "Reduce-scatter dimension must be divisible by the group size"
+          : "Reduce-scatter dimension must be divisible by the replica count");
     CHECK_STATUS(RequireReplicas(a.builder, replicas));
-    if (shape.dimensions(axis) == 0 || replicas == 1)
+    if (size == 1 || (operation == OX_REDUCE_SCATTER_SUM && shape.dimensions(axis) == 0))
       return SaveOp(a.builder, a.value, out);
     TRY(add, ScalarAdd(shape.element_type()));
-    return SaveOp(a.builder, xla::ReduceScatter(a.value, add, axis, replicas), out);
+    auto value = operation == OX_ALL_REDUCE_SUM
+        ? xla::AllReduce(a.value, add, layout)
+        : xla::ReduceScatter(a.value, add, axis, size, layout);
+    return SaveOp(a.builder, value, out);
   });
 }
 // Narrow values stay inside the graph. Host buffers use the regular F32 API.
@@ -850,14 +871,6 @@ int Unary(int operation, void* operand, void** out) {
         if (operation == OX_ROUND_F4E2M1FN) type = xla::F4E2M1FN;
         if (operation == OX_ROUND_F8E5M2) type = xla::F8E5M2;
         value = xla::ConvertElementType(Narrow(a.value, type), xla::F32);
-        break;
-      }
-      case OX_ALL_REDUCE_SUM: {
-        TRY(shape, a.builder->value.GetShape(a.value));
-        if (shape.element_type() == xla::PRED)
-          return Invalid("All-reduce sum requires a numeric operand");
-        TRY(add, ScalarAdd(shape.element_type()));
-        value = xla::AllReduce(a.value, add);
         break;
       }
       default: return Invalid("Unknown unary operation");
@@ -1621,7 +1634,7 @@ const ox_api api = {
     ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
     BufferDonatedParameter, BufferDevice, BufferShape, BufferAwaitReady, BufferCopy, BuilderCreate,
     Parameter, Constant, Binary, Dot, Unary, OptimizationBarrierMany, Select, Slice,
-    ReplicaId, AllGather, ReduceScatterSum, CollectivePermute, Iota, Argsort, Gather,
+    ReplicaId, Collective, CollectivePermute, Iota, Argsort, Gather,
     IndexAdd, Concatenate, Reshape, Transpose,
     Broadcast, Reduce, Convert, Bitcast, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,

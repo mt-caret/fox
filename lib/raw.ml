@@ -35,6 +35,12 @@ type alias =
   ; output : int
   }
 
+type collective =
+  | All_reduce_sum
+  | All_gather
+  | Reduce_scatter_sum
+  | Replica_rank
+
 type builder
 type op
 type computation : value mod contended portable
@@ -691,20 +697,34 @@ let replica_id builder =
      : op value)]
 ;;
 
-let all_gather operand ~axis ~replicas =
+let collective operation operand ~axis ~replicas ~members =
   [%c.alloc
     ({|
-    RETURN_OP(all_gather, OP(%{operand:op value}), Int_val(%{axis:int value}),
-              Int_val(%{replicas:int value}));
-  |}
-     : op value)]
-;;
-
-let reduce_scatter_sum operand ~axis ~replicas =
-  [%c.alloc
-    ({|
-    RETURN_OP(reduce_scatter_sum, OP(%{operand:op value}), Int_val(%{axis:int value}),
-              Int_val(%{replicas:int value}));
+    CAMLlocal1(result);
+    mlsize_t rows = Wosize_val(%{members:int iarray iarray value});
+    int total = Int_val(%{replicas:int value});
+    int size = rows ? total / (int)rows : total;
+    result = allocate_handle(OX_OP, 1024);
+    void *input = OP(%{operand:op value});
+    int64_t *ids = NULL;
+    if (rows) {
+      if (size <= 0 || rows * size != (mlsize_t)total)
+        caml_invalid_argument("Openxla: inconsistent replica groups");
+      for (mlsize_t g = 0; g < rows; ++g)
+        if (Wosize_val(Field(%{members}, g)) != (mlsize_t)size)
+          caml_invalid_argument("Openxla: inconsistent replica group size");
+      ids = malloc(total * sizeof(int64_t));
+      if (!ids) caml_raise_out_of_memory();
+      for (mlsize_t g = 0; g < rows; ++g)
+        for (int i = 0; i < size; ++i)
+          ids[g * size + i] = Long_val(Field(Field(%{members}, g), i));
+    }
+    ox_replica_groups groups = {.replicas = total, .group_size = size, .members = ids};
+    int status = api->collective(Int_val(%{operation:collective value}), input,
+                                 Int_val(%{axis:int value}), &groups, &Handle(result)->pointer);
+    free(ids);
+    check(status);
+    CAMLreturn(result);
   |}
      : op value)]
 ;;

@@ -108,6 +108,14 @@ with `Op.all_reduce_sum`, concatenate with `Op.all_gather`, distribute a sum
 in slices with `Op.reduce_scatter_sum` and send values to selected peers with
 `Op.collective_permute`.
 
+Each collective also accepts `~groups`. For example,
+`Replica_groups.create [: [: 2; 0 :]; [: 3; 1 :] :]` forms two independent
+pairs. `Op.all_gather ~groups x ~axis:0 ~replicas:4` concatenates replica
+2's slice then replica 0's slice on both members of the first pair.
+`Op.replica_rank builder ~groups` gives replica 0 the rank 1. When supplying
+permutation targets, use the ranks within a group. The executable still
+needs four global replicas.
+
 [Launch workers](docs/distributed.md) with
 `openxla-run --devices 0,1 -- ./train.exe` for one OCaml process per GPU.
 Use `--devices 0,1,2,3 --devices-per-process 2` for two processes with two
