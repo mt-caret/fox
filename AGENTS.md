@@ -56,6 +56,9 @@ into scope, such as `I64.of_int` and `F32.box`. Use `open! Ox_kernel` in
 installable libraries that support bytecode toplevels. Loading `Ox` there
 fails its native runtime check, even when a library only uses scalar types.
 
+After using `tools/build-openxla`, set `OPENXLA_CI_INPUTS=1` and
+`OPENXLA_LIBRARY="$PWD/openxla/ci-inputs/libopenxla.so"` as described in
+[the build instructions](README.md#openxla-runtime).
 Run `dune build @default @install @runtest @fmt`.
 For changes to device execution, run `dune build @runtest-gpu --force` when a
 CUDA runtime is available.

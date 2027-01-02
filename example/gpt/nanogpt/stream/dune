@@ -1,6 +1,7 @@
 (test
  (name stream)
  (build_if %{lib-available:fox_async})
+ (enabled_if %{file-available:../../../../async/fox_async.cmxa})
  (deps
   (sandbox always))
  (action
