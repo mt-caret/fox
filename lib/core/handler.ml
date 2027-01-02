@@ -478,7 +478,7 @@ module Gradient = struct
       let x =
         match pieces with
         | [ x ] -> x
-        | _ ->
+        | _ :: _ :: _ ->
           let x = Value.concat pieces ~dim in
           (* Each piece would have received at least one positive padding zero. Preserve
              the resulting sign even when x contains negative zeros. *)
@@ -497,11 +497,12 @@ module Gradient = struct
   let accumulate ~ct_env var next =
     Map.update ct_env var ~f:(fun previous ->
       match previous, next with
-      | None, _ -> next
+      | None, (Full _ | Run _) -> next
       | Some (Run rest), Run { dim; start; stop; pieces = [ x ] }
         when dim = rest.dim && stop = rest.start ->
         Run { rest with start; pieces = Nonempty_list.cons x rest.pieces }
-      | Some previous, _ -> Full (Value.add (value var previous) (value var next)))
+      | Some ((Full _ | Run _) as previous), (Full _ | Run _) ->
+        Full (Value.add (value var previous) (value var next)))
   ;;
 end
 

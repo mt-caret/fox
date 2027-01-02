@@ -42,6 +42,15 @@ let%expect_test "tensor trees traverse siblings by name, including empty branche
     |}];
   require_does_raise (fun () -> Tree.unflatten (List.tl_exn values) ~def);
   [%expect {| ("Expected singleton leaf value" (values ())) |}];
+  let scalar = Tree.Def.leaf ~dims:[::] in
+  require_does_raise (fun () -> Tree.unflatten [ first; other ] ~def:scalar);
+  [%expect
+    {|
+    ("Expected singleton leaf value" (
+      values (
+        (Tensor -2 Float)
+        (Tensor -4 Float))))
+    |}];
   require_does_raise (fun () -> Tree.unflatten (values @ [ Value.of_float 5. ]) ~def);
   [%expect
     {| ("Values remaining after unflattening" (remaining_values ((Tensor 5 Float)))) |}]
