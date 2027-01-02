@@ -661,14 +661,15 @@ let%expect_test "fused layer normalization rejects unsupported backends and type
   require_does_raise (fun () -> Fox.jit layer ~weight:x x);
   [%expect
     {|
-    ("fused_layer_norm: expected a nonempty Float32 or Bfloat16 input with 32-bit offsets and a Float32 gain matching its final axis (a multiple of 8 up to 1024)"
-     (op (
-       Fused_layer_norm
-       (input ((dims (8)) (type_ Float)))
-       (weight ((dims (8)) (type_ Float)))
-       (eps  1E-05)
-       (kind Layer)
-       (pass Forward))))
+    (("Invalid primitive operands" (
+       primitive (
+         Fox_nn.normalization (
+           (kind Layer)
+           (eps  1E-05)))))
+     ("fused_layer_norm: expected a nonempty Float32 or Bfloat16 input with 32-bit offsets and a Float32 gain matching its final axis (a multiple of 8 up to 1024)"
+      (operands (
+        ((dims (8)) (type_ Float))
+        ((dims (8)) (type_ Float))))))
     |}]
 ;;
 

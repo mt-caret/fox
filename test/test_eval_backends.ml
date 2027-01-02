@@ -240,13 +240,6 @@ module Op = struct
         { primitive : Primitive.t
         ; operands : 'value iarray
         } [@quickcheck.do_not_generate]
-    | Fused_layer_norm of
-        { input : 'value
-        ; weight : 'value
-        ; eps : float
-        ; kind : Operators_intf.Layer_norm.kind
-        ; pass : 'value Operators_intf.Layer_norm.pass
-        } [@quickcheck.do_not_generate]
     | Random_bits of
         { key : 'value
         ; dims : int iarray
@@ -512,7 +505,6 @@ let op_generator ~values_by_shape =
     | Psum_scatter _
     | Soft_cap _
     | Online_log_softmax _
-    | Fused_layer_norm _
     | Ragged_dot _
     | Custom _
     | Random_bits _ -> return None

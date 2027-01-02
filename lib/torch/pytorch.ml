@@ -170,8 +170,6 @@ module Eval = struct
     | Soft_cap _ -> invalid_arg "Fox.soft_cap: requires jit"
     | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
     | Ragged_dot _ -> invalid_arg "Fox.ragged_dot: requires a CUDA jit"
-    | Fused_layer_norm { kind; input = _; weight = _; eps = _; pass = _ } ->
-      Operators_intf.Layer_norm.requires_cuda kind
     | Custom { primitive; operands } ->
       (* [handle_on_device] enters this interpreter directly. Validate the external
          implementation even when the call bypasses [Op.Make_operators]. *)

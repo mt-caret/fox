@@ -1,8 +1,12 @@
 open! Core
 open! Fox_core
 
+type kind =
+  | Layer
+  | Rms
+
 let%fox normalize
-  ~(kind : (Operators_intf.Layer_norm.kind[@static]))
+  ~(kind : (kind[@static]))
   ~(fused : (bool[@static]))
   ~(residual : (bool[@static]))
   ~(weight : (Value.t[@shape [ width ]]))
@@ -105,7 +109,7 @@ let check client ~kind ~width ~rows ~residual ~bf16 =
 let run client =
   (* Include a single row, masked columns, both nanoGPT widths and residual accumulation.
      The full batch uses the same per-program tiling. *)
-  List.iter [ Operators_intf.Layer_norm.Layer; Rms ] ~f:(fun kind ->
+  List.iter [ Layer; Rms ] ~f:(fun kind ->
     List.iter [ false; true ] ~f:(fun bf16 ->
       let check = check ~kind ~bf16 in
       check client ~width:8 ~rows:1 ~residual:false;

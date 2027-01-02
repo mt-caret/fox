@@ -88,13 +88,6 @@ type 'value t =
       { primitive : Primitive.t
       ; operands : 'value iarray
       }
-  | Fused_layer_norm of
-      { input : 'value
-      ; weight : 'value
-      ; eps : float
-      ; kind : Operators_intf.Layer_norm.kind
-      ; pass : 'value Operators_intf.Layer_norm.pass
-      }
   | Random_bits of
       { key : 'value
       ; dims : int iarray

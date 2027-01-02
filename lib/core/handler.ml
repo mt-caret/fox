@@ -622,39 +622,6 @@ let eval_expr_transposed
                  (Value.select ~mask ~on_true:zero ~on_false:cotangent))
           | Custom { primitive; operands = _ } ->
             raise_s [%message "Missing primitive transpose" (primitive : Primitive.t)]
-          | Fused_layer_norm
-              { input = Value input
-              ; weight = Value weight
-              ; eps
-              ; kind
-              ; pass = Tangent { input = dx; weight = dw }
-              } ->
-            (* A residual path may have already contributed to dx. Pass that term into the
-               kernel to avoid another full activation read and write. Both results must
-               describe the same call so XLA can share them. *)
-            let skip =
-              match dx with
-              | Var var -> find ct_env var
-              | Value _ -> None
-            in
-            let input = materialize input in
-            let weight = materialize weight in
-            let gradient wrt =
-              Value.For_backend.fused_layer_norm
-                input
-                ~kind
-                ~weight
-                ~eps
-                ~pass:(Backward { cotangent; skip; wrt })
-            in
-            let ct_env =
-              match dx with
-              | Value _ -> ct_env
-              | Var var -> Map.set ct_env ~key:var ~data:(Full (gradient `Input))
-            in
-            (match dw with
-             | Value _ -> ct_env
-             | Var var -> accum_gradient ~ct_env var (gradient `Weight))
           | Ragged_dot { lhs = Var var; rhs = Value rhs; ids = Value ids; groups; mode }
             ->
             let dot = Value.For_backend.ragged_dot ~ids:(materialize ids) ~groups in
@@ -848,7 +815,6 @@ let eval_expr_transposed
           | Psum_scatter _
           | Soft_cap _
           | Online_log_softmax _
-          | Fused_layer_norm _
           | Ragged_dot _
           | Random_bits _
           | Cast _

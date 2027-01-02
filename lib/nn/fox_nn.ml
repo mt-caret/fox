@@ -389,7 +389,10 @@ let%fox fused_layer_norm
   (x : (Value.t[@shape prefix @ [ width ]]))
   : (Value.t[@shape prefix @ [ width ]])
   =
-  Value.For_backend.fused_layer_norm x ~kind:Layer ~weight ~eps ~pass:Forward
+  Primitive.call
+    Layer_norm_kernel.forward
+    ~static:{ kind = Layer; eps }
+    ~operands:[: x; weight :]
 ;;
 
 let%fox fused_rms_norm
@@ -399,7 +402,10 @@ let%fox fused_rms_norm
   (x : (Value.t[@shape prefix @ [ width ]]))
   : (Value.t[@shape prefix @ [ width ]])
   =
-  Value.For_backend.fused_layer_norm x ~kind:Rms ~weight ~eps ~pass:Forward
+  Primitive.call
+    Layer_norm_kernel.forward
+    ~static:{ kind = Rms; eps }
+    ~operands:[: x; weight :]
 ;;
 
 let%fox causal_mask ~(queries : (int[@static])) ~(keys : (int[@static])) (() : unit)
