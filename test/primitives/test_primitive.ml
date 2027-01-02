@@ -118,6 +118,31 @@ let%expect_test "cache identity includes the declaration and static parameters" 
   [%expect {| (true false false) |}]
 ;;
 
+let%expect_test "backend identity is independent of its diagnostic name" =
+  let key sexp_of = Type_equal.Id.create ~name:"display" sexp_of in
+  let integer = key Int.sexp_of_t in
+  let text = key String.sexp_of_t in
+  let declaration =
+    Primitive.declare
+      ~name:"format"
+      (module Int)
+      ~infer
+      [: Implements (integer, Core.Fn.id); Implements (text, sprintf "n=%d") :]
+  in
+  let op = Primitive.apply declaration 7 in
+  print_s
+    [%message
+      ""
+        ~number:(Primitive.find_exn op ~backend:integer : int)
+        ~formatted:(Primitive.find_exn op ~backend:text : string)];
+  [%expect {|
+    ((number    7)
+     (formatted n=7))
+    |}];
+  print_s [%sexp (Primitive.find op ~backend:(key Int.sexp_of_t) : int option)];
+  [%expect {| () |}]
+;;
+
 let%expect_test "missing implementations and duplicate backend slots" =
   let unknown = Primitive.declare ~name:"unknown" (module Unit) ~infer [::] in
   let%fox call (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
