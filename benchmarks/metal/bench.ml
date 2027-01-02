@@ -24,6 +24,12 @@ let%fox matmul_op
   Value.matmul ~precision a b
 ;;
 
+let torch_backend = function
+  | `Torch_cpu -> ~device:Torch.Device.Cpu, ~framework:"fox-torch-cpu", ~sync:Fn.ignore
+  | `Torch_mps ->
+    ~device:Torch.Device.Mps, ~framework:"fox-torch-mps", ~sync:Torch.Mps.synchronize
+;;
+
 let bench_gemm ~backend ~size ~dtype ~precision ~warmup ~iters =
   let a_host =
     Fox_random.normal ~type_:Float32 ~std:1.0 ~dims:[: size; size :] (Fox_random.key 1)
@@ -81,6 +87,14 @@ let bench_gemm ~backend ~size ~dtype ~precision ~warmup ~iters =
         Fox_jit.release c;
         ms ~start:t0 ~stop:t1)
     in
+    (* Each jit has its own compilation cache. Wait for the asynchronous warmup before
+       starting the queued timer. *)
+    for _ = 1 to warmup do
+      let c = f_async a b in
+      Exn.protect
+        ~f:(fun () -> Fox_jit.block_until_ready c)
+        ~finally:(fun () -> Fox_jit.release c)
+    done;
     let t0 = now Monotonic in
     let last = ref None in
     for _ = 1 to iters do
@@ -106,16 +120,7 @@ let bench_gemm ~backend ~size ~dtype ~precision ~warmup ~iters =
       ~queued_ms
       ~checksum
   | (`Torch_cpu | `Torch_mps) as kind ->
-    let device =
-      match kind with
-      | `Torch_cpu -> Torch.Device.Cpu
-      | `Torch_mps -> Torch.Device.Mps
-    in
-    let sync () =
-      match kind with
-      | `Torch_mps -> Torch.Mps.synchronize ()
-      | `Torch_cpu -> ()
-    in
+    let ~device, ~framework, ~sync = torch_backend kind in
     let a = Pytorch.device_put ~device a_host in
     let b = Pytorch.device_put ~device b_host in
     sync ();
@@ -147,10 +152,7 @@ let bench_gemm ~backend ~size ~dtype ~precision ~warmup ~iters =
       Tensor.Typed.get t [: 0; 0 :] |> Float32.to_float
     in
     report
-      ~framework:
-        (match kind with
-         | `Torch_cpu -> "fox-torch-cpu"
-         | `Torch_mps -> "fox-torch-mps")
+      ~framework
       ~device:(Sexp.to_string [%sexp (device : Torch.Device.t)])
       ~med_ms:(median times)
       ~queued_ms
@@ -228,12 +230,8 @@ let%fox gpt_step
   ~state, ~loss
 ;;
 
-let bench_gpt_torch ~device ~bf16 ~steps ~warmup =
-  let sync () =
-    match device with
-    | Torch.Device.Mps -> Torch.Mps.synchronize ()
-    | _ -> ()
-  in
+let bench_gpt_torch ~backend ~bf16 ~steps ~warmup =
+  let ~device, ~framework, ~sync = torch_backend backend in
   let corpus = Gpt.Corpus.load () in
   let vocabulary = Array.length corpus.chars in
   let seed = 42 in
@@ -288,11 +286,8 @@ let bench_gpt_torch ~device ~bf16 ~steps ~warmup =
   let tokens = Float.of_int (Gpt.Corpus.batch_size * Gpt.Model.context) in
   let losses_fwd = List.rev !losses in
   printf
-    {|{"backend":"fox-torch-%s","bf16":%b,"steps":%d,"warmup":%d,"median_update_ms":%.4f,"update_tokens_per_second":%.2f,"end_to_end_seconds":%.4f,"end_to_end_tokens_per_second":%.2f,"first_loss":%.6f,"final_loss":%.6f}|}
-    (match device with
-     | Mps -> "mps"
-     | Cpu -> "cpu"
-     | Cuda _ -> "cuda")
+    {|{"backend":"%s","bf16":%b,"steps":%d,"warmup":%d,"median_update_ms":%.4f,"update_tokens_per_second":%.2f,"end_to_end_seconds":%.4f,"end_to_end_tokens_per_second":%.2f,"first_loss":%.6f,"final_loss":%.6f}|}
+    framework
     bf16
     steps
     warmup
@@ -355,8 +350,8 @@ let gpt_torch_cmd =
   and steps = flag "-steps" (optional_with_default 50 int) ~doc:"N Total steps"
   and warmup = flag "-warmup" (optional_with_default 5 int) ~doc:"N Warmup steps" in
   fun () ->
-    let device = if mps then Torch.Device.Mps else Torch.Device.Cpu in
-    bench_gpt_torch ~device ~bf16 ~steps ~warmup
+    let backend = if mps then `Torch_mps else `Torch_cpu in
+    bench_gpt_torch ~backend ~bf16 ~steps ~warmup
 ;;
 
 let () =
