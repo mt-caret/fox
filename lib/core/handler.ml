@@ -622,26 +622,6 @@ let eval_expr_transposed
                  (Value.select ~mask ~on_true:zero ~on_false:cotangent))
           | Custom { primitive; operands = _ } ->
             raise_s [%message "Missing primitive transpose" (primitive : Primitive.t)]
-          | Quartet_linear
-              { input = Value input
-              ; weight = Value weight
-              ; key = Value key
-              ; pass = Tangent { input = dx; weight = dw }
-              } ->
-            let input = materialize input in
-            let weight = materialize weight in
-            let key = materialize key in
-            let add ct_env ~wrt = function
-              | Expr.Atom.Value _ -> ct_env
-              | Var var ->
-                Value.For_backend.quartet_linear
-                  ~key
-                  ~weight
-                  ~pass:(Backward { cotangent; wrt })
-                  input
-                |> accum_gradient ~ct_env var
-            in
-            add (add ct_env ~wrt:`Input dx) ~wrt:`Weight dw
           | Fused_layer_norm
               { input = Value input
               ; weight = Value weight
@@ -870,7 +850,6 @@ let eval_expr_transposed
           | Online_log_softmax _
           | Fused_layer_norm _
           | Ragged_dot _
-          | Quartet_linear _
           | Random_bits _
           | Cast _
           | Argmax _

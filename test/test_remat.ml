@@ -389,33 +389,6 @@ let%expect_test "save products retains the matrix result and replays the pointwi
     |}]
 ;;
 
-let%expect_test "Save_products retains Quartet across the pullback" =
-  let%fox projection (x : (Value.t[@shape [ n; n ]])) : (Value.t[@shape []]) =
-    let key = Value.of_i64 #42L in
-    let y = Value.For_backend.quartet_linear ~key ~weight:x ~pass:Forward x in
-    Value.sum (Value.mul y y)
-  in
-  let show policy =
-    let in_tree_def =
-      Value_tree.Def.leaf_of_shape { dims = [: 128; 128 :]; type_ = T Bfloat16 }
-    in
-    let trace =
-      Fox.Fn.trace (Fox.grad_and_value (Fox.remat ~policy projection)) ~in_tree_def
-    in
-    let projections =
-      List.count trace.equations ~f:(fun eq ->
-        match eq.op with
-        | Quartet_linear { pass = Forward; input = _; weight = _; key = _ } -> true
-        | _ -> false)
-    in
-    print_s [%message (projections : int)]
-  in
-  show `Recompute;
-  [%expect {| (projections 2) |}];
-  show `Save_products;
-  [%expect {| (projections 1) |}]
-;;
-
 let print_replay_inputs trace =
   Expr.replay_inputs trace
   |> Map.map ~f:(fun inputs -> Set.to_list inputs |> List.map ~f:Expr.Var.name)

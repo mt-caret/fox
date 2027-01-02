@@ -1073,7 +1073,6 @@ let eval_unchecked (op : t Op.t) =
     Operators_intf.Layer_norm.requires_cuda kind
   | Custom { primitive; operands } ->
     Primitive.find_exn primitive ~backend:primitive_backend operands
-  | Quartet_linear _ -> invalid_arg "Fox.quartet_linear: use jit on CPU or CUDA"
   | Random_bits { key; dims } ->
     let key = Typed.I64.item (to_typed_exn Int64 key) in
     T

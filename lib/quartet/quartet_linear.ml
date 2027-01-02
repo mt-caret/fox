@@ -1,6 +1,5 @@
 open! Core
 open! Ox_kernel
-open! Fox_core
 module X = Openxla.Op
 
 type encoding =
@@ -201,7 +200,9 @@ let unscaled (q : Quantized.t) =
 let packed_values (q : Quantized.t) =
   match Openxla.Shape.element_type (X.shape q.values) with
   | U8 -> true
-  | _ -> false
+  | F32 -> false
+  | BF16 | F16 | F64 | S8 | S16 | U16 | S32 | S64 | Pred ->
+    invalid_arg "Fox_quartet: expected packed U8 codes or decoded F32 values"
 ;;
 
 (* A packed operand that the backwards pass needs can be decoded two columns at a time.
@@ -421,51 +422,50 @@ let eden b ~kernels ~matrix ~noise operand : Quantized.t =
   { values; scales; scale }
 ;;
 
-let lower b ~kernels ~random_bits ~key ~weight ~pass input =
+let kernels_for = function
+  | `Cpu -> None
+  | `Cuda capability -> Some (select (Lazy.force capability))
+;;
+
+let forward () ({ builder = b; operands; target; _ } : Fox_jit.Primitive.context) =
+  let kernels = kernels_for target in
   let cuda = Option.is_some kernels in
-  let four_over_six = four_over_six b ~kernels in
-  match (pass : X.t Operators_intf.Quartet.pass) with
-  | Forward ->
-    let lhs = four_over_six input in
-    let rhs = four_over_six weight in
-    (* An operand beyond the signed indexing limit uses the XLA fallback. *)
-    if packed_values lhs && packed_values rhs
-    then dot ~cuda ~packed:true ~lhs ~rhs
-    else dot ~cuda ~packed:false ~lhs:(unpack b lhs) ~rhs:(unpack b rhs)
-  | Tangent _ ->
-    invalid_arg "Fox.quartet_linear: use vjp or grad for the stochastic pullback"
-  | Backward { cotangent; wrt } ->
-    let seeds = random_bits ~key ~dims:[: 5 :] in
-    let bits ~stream ~dims =
-      let seed = X.slice_iarray seeds ~starts:[: stream :] ~limits:[: stream + 1 :] in
-      random_bits ~key:(X.reshape_iarray seed [::]) ~dims
-    in
-    let matrix = rotation b ~bits in
-    (* Both operands of the scaled product must use the same representation. *)
-    let fits x =
-      Openxla.Shape.num_elements (X.shape x) <= Int32.to_int_exn Int32.max_value
-    in
-    let other =
-      match wrt with
-      | `Input -> weight
-      | `Weight -> input
-    in
-    let kernels = Option.filter kernels ~f:(fun _ -> fits cotangent && fits other) in
-    let packed = Option.is_some kernels in
-    let quantize stream = eden b ~kernels ~matrix ~noise:(bits ~stream) in
-    (match wrt with
-     | `Input ->
-       dot
-         ~cuda
-         ~packed
-         ~lhs:(quantize 1 (Direct cotangent))
-         ~rhs:(quantize 2 (Saved (four_over_six weight)))
-     | `Weight ->
-       dot
-         ~cuda
-         ~packed
-         ~lhs:(quantize 3 (Transposed cotangent))
-         ~rhs:(quantize 4 (Saved (four_over_six input))))
+  let lhs = four_over_six b ~kernels operands.:(0) in
+  let rhs = four_over_six b ~kernels operands.:(1) in
+  (* An operand beyond the signed indexing limit uses the XLA fallback. *)
+  if packed_values lhs && packed_values rhs
+  then dot ~cuda ~packed:true ~lhs ~rhs
+  else dot ~cuda ~packed:false ~lhs:(unpack b lhs) ~rhs:(unpack b rhs)
+;;
+
+let backward
+  wrt
+  ({ builder = b; operands; target; random_bits; _ } : Fox_jit.Primitive.context)
+  =
+  let cotangent = operands.:(0) in
+  let other = operands.:(1) in
+  let key = operands.:(2) in
+  let kernels = kernels_for target in
+  let cuda = Option.is_some kernels in
+  let seeds = random_bits ~key ~dims:[: 5 :] in
+  let bits ~stream ~dims =
+    let seed = X.slice_iarray seeds ~starts:[: stream :] ~limits:[: stream + 1 :] in
+    random_bits ~key:(X.reshape_iarray seed [::]) ~dims
+  in
+  let matrix = rotation b ~bits in
+  (* Both operands of the scaled product must use the same representation. *)
+  let fits x =
+    Openxla.Shape.num_elements (X.shape x) <= Int32.to_int_exn Int32.max_value
+  in
+  let saved = Saved (four_over_six b ~kernels other) in
+  let kernels = Option.filter kernels ~f:(fun _ -> fits cotangent && fits other) in
+  let packed = Option.is_some kernels in
+  let quantize stream = eden b ~kernels ~matrix ~noise:(bits ~stream) in
+  match wrt with
+  | `Input ->
+    dot ~cuda ~packed ~lhs:(quantize 1 (Direct cotangent)) ~rhs:(quantize 2 saved)
+  | `Weight ->
+    dot ~cuda ~packed ~lhs:(quantize 3 (Transposed cotangent)) ~rhs:(quantize 4 saved)
 ;;
 
 let%expect_test "both Quartet conversions require a common SM 10.3 target" =

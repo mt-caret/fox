@@ -53,9 +53,10 @@ let () =
       Bfloat16.of_float (Random.State.float state 2. -. 1.))
     |> Value.of_tensor
   in
+  (* Keep all axes distinct to exercise the three different contractions. *)
   let m = 128
-  and n = 256
-  and k = 128 in
+  and n = 384
+  and k = 256 in
   let input = sample ~rows:m ~cols:k in
   let weight = sample ~rows:n ~cols:k in
   let cotangent = sample ~rows:m ~cols:n in

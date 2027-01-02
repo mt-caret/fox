@@ -239,20 +239,6 @@ let rule t (rule : Fox_effect.Private.Rule.t) inputs =
     apply_rule t rule ~input ~tangents)
 ;;
 
-(* [linearize] and reverse mode give each differentiated input an unknown direction. If
-   all directions are known, the linear map is zero, even for a captured tensor
-   transformed inside the function. For primitives with only a pullback, emitting a
-   tangent in this case would put an unsupported operation in the primal graph. *)
-let reverse_only_tangent t ~primal ~directions ~f =
-  match t.mode with
-  | `Forward -> f ()
-  | `Linearize _ | `Reverse _ ->
-    let scope = Partial_eval.current () in
-    if List.for_all directions ~f:(Partial_eval.is_known scope)
-    then broadcast_zero (Value.shape primal)
-    else f ()
-;;
-
 (* A custom derivative sees an absent direction for a captured operand. In particular, do
    not allocate a full-sized zero for an inactive weight or a discrete key. *)
 let lift_op t (op : Value.t Op.t) : Dual_number.t Op.t =
@@ -408,18 +394,6 @@ let handle_ops t ~regions ~f =
             |> Value.broadcast ~dims:(Value.dims primal)
           in
           Value.sub dx mean)
-      | Quartet_linear { input; weight; key; pass = Forward } ->
-        (* Preserve the two directions until the reverse pass can request the stochastic
-           pullback. The estimator is not a forward derivative. *)
-        Option.map2 input.tangent weight.tangent ~f:(fun dx dw ->
-          reverse_only_tangent t ~primal ~directions:[ dx; dw ] ~f:(fun () ->
-            Value.For_backend.quartet_linear
-              ~key:key.primal
-              ~weight:weight.primal
-              ~pass:(Tangent { input = dx; weight = dw })
-              input.primal))
-      | Quartet_linear _ ->
-        invalid_arg "Fox.quartet_linear: higher derivatives are unavailable"
       | Fused_layer_norm { input; weight; eps; kind; pass = Forward } ->
         (* Keep both directions in one linear equation. Its transpose computes both
            gradients with a single CUDA kernel. *)

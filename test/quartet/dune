@@ -19,6 +19,6 @@
  (name quartet_test)
  (modules test_frozen)
  (inline_tests)
- (libraries core fox fox_core fox_quartet ox)
+ (libraries core expect_test_helpers_core fox fox_core fox_quartet ox)
  (preprocess
   (pps ppx_jane ppx_fox)))

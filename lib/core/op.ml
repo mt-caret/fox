@@ -123,12 +123,6 @@ type 'value t =
       { primitive : Primitive.t
       ; operands : 'value iarray
       }
-  | Quartet_linear of
-      { input : 'value
-      ; weight : 'value
-      ; key : 'value
-      ; pass : 'value Operators_intf.Quartet.pass
-      }
   | Fused_layer_norm of
       { input : 'value
       ; weight : 'value
@@ -252,13 +246,6 @@ let map t ~f =
     Ragged_dot { lhs = f lhs; rhs = f rhs; ids = f ids; groups; mode }
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
-  | Quartet_linear { input; weight; key; pass } ->
-    Quartet_linear
-      { input = f input
-      ; weight = f weight
-      ; key = f key
-      ; pass = Operators_intf.Quartet.map pass ~f
-      }
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     Fused_layer_norm
       { input = f input
@@ -312,7 +299,6 @@ let as_custom = function
   | Soft_cap _
   | Online_log_softmax _
   | Ragged_dot _
-  | Quartet_linear _
   | Fused_layer_norm _
   | Random_bits _
   | Argsort _
@@ -345,14 +331,6 @@ let to_list = function
   | Psum a
   | Pmean a -> [ a ]
   | Ragged_dot { lhs; rhs; ids; groups = _; mode = _ } -> [ lhs; rhs; ids ]
-  | Quartet_linear { input; weight; key; pass } ->
-    let rest =
-      match pass with
-      | Forward -> []
-      | Tangent { input; weight } -> [ input; weight ]
-      | Backward { cotangent; wrt = _ } -> [ cotangent ]
-    in
-    input :: weight :: key :: rest
   | Fused_layer_norm { input; weight; eps = _; kind = _; pass } ->
     let rest =
       match pass with
@@ -402,7 +380,7 @@ let replay_kind = function
      | All_gather { replay_in_remat = false }
      | Sum | Mean | Sum_scatter | Permute _ | All_to_all _ -> `Collective)
   | Psum _ | Pmean _ | All_gather _ | Psum_scatter _ -> `Collective
-  | Matmul _ | Ragged_dot _ | Quartet_linear _ -> `Product
+  | Matmul _ | Ragged_dot _ -> `Product
   | Unary _
   | Binary _
   | Cast _
@@ -518,8 +496,6 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Lt -> M.lt
     in
     f a b
-  | Quartet_linear { input; weight; key; pass } ->
-    M.For_backend.quartet_linear ~key ~weight ~pass input
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     M.For_backend.fused_layer_norm input ~kind ~weight ~eps ~pass
   | Soft_cap { input; limit; part } -> M.For_backend.soft_cap input ~limit ~part
@@ -567,15 +543,6 @@ let to_string t ~f =
       | `Outer_sum -> "outer_sum"
     in
     [%string "ragged_%{pass} %{f lhs} %{f rhs} ids=%{f ids} groups=%{groups#Int}"]
-  | Quartet_linear { input; weight; key; pass } ->
-    let detail =
-      match pass with
-      | Forward -> ""
-      | Tangent { input; weight } -> [%string " d_input=%{f input} d_weight=%{f weight}"]
-      | Backward { cotangent; wrt = `Input } -> [%string " d_input_from=%{f cotangent}"]
-      | Backward { cotangent; wrt = `Weight } -> [%string " d_weight_from=%{f cotangent}"]
-    in
-    [%string "quartet_linear %{f input} weight=%{f weight} key=%{f key}%{detail}"]
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     let pass =
       match pass with
@@ -733,7 +700,6 @@ let index_bound t ~dims =
   | Online_log_softmax _
   | Fused_layer_norm _
   | Custom _
-  | Quartet_linear _
   | Random_bits _
   | Argsort _
   | Cast _
@@ -906,30 +872,6 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
            "online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit row and \
             column counts"
              ~op:(t : Shape.t t)])
-  | Quartet_linear { input; weight; key; pass } ->
-    let invalid message =
-      Or_error.error_s
-        [%message [%string "quartet_linear: %{message}"] ~op:(t : Shape.t t)]
-    in
-    let valid n = n > 0 && n % 128 = 0 in
-    (match input.type_, input.dims, weight.type_, weight.dims, key.type_, key.dims with
-     | T Bfloat16, [: m; k :], T Bfloat16, [: n; width :], T Int64, [::]
-       when valid m && valid n && valid k && width = k ->
-       let result = { input with dims = [: m; n :] } in
-       (match pass with
-        | Forward -> Ok result
-        | Tangent { input = dx; weight = dw }
-          when Shape.equal dx input && Shape.equal dw weight -> Ok result
-        | Backward { cotangent; wrt } when Shape.equal cotangent result ->
-          Ok
-            (match wrt with
-             | `Input -> input
-             | `Weight -> weight)
-        | Tangent _ | Backward _ -> invalid "direction shape or type mismatch")
-     | _ ->
-       invalid
-         "expected BF16 [m,k] and [n,k] with positive multiples of 128 and a scalar \
-          Int64 key")
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     let invalid reason =
       Or_error.error_s
@@ -1503,10 +1445,6 @@ module Make_operators (M : sig
     let custom ~primitive ~operands = eval (Custom { primitive; operands })
     let soft_cap input ~limit ~part = eval (Soft_cap { input; limit; part })
     let online_log_softmax x = eval (Online_log_softmax x)
-
-    let quartet_linear ~key ~weight ~pass input =
-      eval (Quartet_linear { input; weight; key; pass })
-    ;;
 
     let fused_layer_norm input ~kind ~weight ~eps ~pass =
       eval (Fused_layer_norm { input; weight; eps; kind; pass })

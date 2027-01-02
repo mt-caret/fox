@@ -194,7 +194,6 @@ module Eval = struct
           [%message
             "Incorrect Torch primitive result device" (primitive : Fox_core.Primitive.t)];
       result
-    | Quartet_linear _ -> invalid_arg "Fox.quartet_linear: use jit on CPU or CUDA"
     | Random_bits { key; dims } ->
       let constant x =
         of_tensor (Tensor.of_lit Int64 x) |> Tt.to_device ~device:(Tt.device key)
