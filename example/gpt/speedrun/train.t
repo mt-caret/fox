@@ -101,65 +101,114 @@ them after step five in the second run, retaining the Adam moments.
   5 3.2785
   10 3.1792
 
+  $ check_close () {
+  >   tol=$1
+  >   actual=$2
+  >   awk -v tol="$tol" '
+  >     NR == FNR { expected[NR] = $0; n = NR; next }
+  >     {
+  >       m++
+  >       nf = split(expected[m], e)
+  >       if (NF != nf) { print "line", m, "fields:", $0, "vs", expected[m]; err = 1; next }
+  >       for (i = 1; i <= NF; i++) {
+  >         if (i == NF && $i ~ /^-?[0-9]+\.[0-9]+$/) {
+  >           d = $i - e[i]; if (d < 0) d = -d
+  >           if (d > tol) { printf "line %d: got %s expected %s (diff %.6f > %.6f)\n", m, $0, expected[m], d, tol; err = 1 }
+  >         } else if ($i != e[i]) {
+  >           print "line", m, "got:", $0, "expected:", expected[m]; err = 1
+  >         }
+  >       }
+  >     }
+  >     END { if (m != n) { print "lines:", m, "vs", n; err = 1 }; if (!err) print "ok"; exit err }
+  >   ' - "$actual"
+  > }
+
 Train the classifier with straight-through gradients, then train both
 projection families with rounded cotangents on two replicas. Each run
 evaluates the learned weights with the ordinary Bfloat16 projections.
+FP8 quantization sits near rounding boundaries across CPU ISAs, so check
+losses within 5e-4 while comparing paired runs directly.
 
-  $ train 1 4 -optimizer normuon12 -record-rates -bias -fp8-head ste
-  0 3.4657
-  5 3.2233
-  10 3.1099
+  $ train 1 4 -optimizer normuon12 -record-rates -bias -fp8-head ste >fp8.out
+  $ check_close 0.0005 fp8.out <<'EOF'
+  > 0 3.4657
+  > 5 3.2233
+  > 10 3.1099
+  > EOF
+  ok
 
-  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-dscale 64
-  0 3.4657
-  5 3.2233
-  10 3.1097
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-dscale 64 >fp8_joint.out
+  $ check_close 0.0005 fp8_joint.out <<'EOF'
+  > 0 3.4657
+  > 5 3.2233
+  > 10 3.1097
+  > EOF
+  ok
 
 Enabling both projections separately reproduces the joint flag. Enabling
 only the expansion keeps the contraction in Bfloat16. The
 contraction alone can use peaks from the preceding update.
 
-  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp-up full -fp8-mlp-down full -fp8-dscale 64
-  0 3.4657
-  5 3.2233
-  10 3.1097
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp-up full -fp8-mlp-down full -fp8-dscale 64 >fp8_separate.out
+  $ diff -u fp8_joint.out fp8_separate.out
 
-  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp-up full -fp8-dscale 64
-  0 3.4657
-  5 3.2234
-  10 3.1098
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp-up full -fp8-dscale 64 >fp8.out
+  $ check_close 0.0005 fp8.out <<'EOF'
+  > 0 3.4657
+  > 5 3.2234
+  > 10 3.1098
+  > EOF
+  ok
 
-  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp-down full -fp8-lagged
-  0 3.4657
-  5 3.2233
-  10 3.1096
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp-down full -fp8-lagged >fp8.out
+  $ check_close 0.0005 fp8.out <<'EOF'
+  > 0 3.4657
+  > 5 3.2233
+  > 10 3.1096
+  > EOF
+  ok
 
 Switch after the fifth update. The first validation matches the all-FP8
 run above and the second reflects five Bfloat16 updates. Setting the
 prefix length to zero also runs the first five updates in Bfloat16.
 
-  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-updates 5
-  0 3.4657
-  5 3.2233
-  10 3.1094
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-updates 5 >fp8_switch.out
+  $ check_close 0.0005 fp8_switch.out <<'EOF'
+  > 0 3.4657
+  > 5 3.2233
+  > 10 3.1094
+  > EOF
+  ok
 
-  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-updates 0
-  0 3.4657
-  5 3.2229
-  10 3.1095
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-updates 0 >fp8.out
+  $ check_close 0.0005 fp8.out <<'EOF'
+  > 0 3.4657
+  > 5 3.2229
+  > 10 3.1095
+  > EOF
+  ok
 
 Use the preceding update's MLP ranges on each replica. Both runs see the
 same prefix. The second changes to Bfloat16 after five FP8 updates.
 
-  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-lagged
-  0 3.4657
-  5 3.2233
-  10 3.1098
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-lagged >fp8_lagged.out
+  $ check_close 0.0005 fp8_lagged.out <<'EOF'
+  > 0 3.4657
+  > 5 3.2233
+  > 10 3.1098
+  > EOF
+  ok
 
-  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-lagged -fp8-updates 5
-  0 3.4657
-  5 3.2233
-  10 3.1094
+  $ train 2 2 -optimizer normuon12 -record-rates -bias -fp8-head full -fp8-mlp full -fp8-lagged -fp8-updates 5 >fp8_lagged_switch.out
+  $ head -n 2 fp8_lagged.out >fp8_lagged_prefix.out
+  $ head -n 2 fp8_lagged_switch.out >fp8_lagged_switch_prefix.out
+  $ diff -u fp8_lagged_prefix.out fp8_lagged_switch_prefix.out
+  $ check_close 0.0005 fp8_lagged_switch.out <<'EOF'
+  > 0 3.4657
+  > 5 3.2233
+  > 10 3.1094
+  > EOF
+  ok
 
 For six updates train on 24 classes per microbatch. The first training loss
 is log 24. Validation scores all 32 classes even before the switch.
@@ -168,8 +217,8 @@ is log 24. Validation scores all 32 classes even before the switch.
   0 3.4657
   5 3.1611
   10 3.0115
-  $ awk -F'[ =]' '/^update step=1 / { printf "%.5f\n", $5 }' training.log
-  3.17805
+  $ awk -F'[ =]' '/^update step=1 / { printf "%.4f\n", $5 }' training.log
+  3.1781
 
 Weighting the sampled negatives by inverse inclusion probabilities recovers
 the full partition for uniform scores. There are 22 exact positive classes
@@ -379,10 +428,13 @@ microbatch with a full vocabulary, then switch to Bfloat16 at count three.
 
 Round both attention projections, including the projection cotangents.
 
-  $ train 1 4 -optimizer normuon12 -record-rates -bias -fp8-qkv full -fp8-attention-output full
-  0 3.4657
-  5 3.2230
-  10 3.1095
+  $ train 1 4 -optimizer normuon12 -record-rates -bias -fp8-qkv full -fp8-attention-output full >fp8.out
+  $ check_close 0.0005 fp8.out <<'EOF'
+  > 0 3.4657
+  > 5 3.2230
+  > 10 3.1095
+  > EOF
+  ok
 
 One copy gate belongs to the classifier in every replica. Repeated input
 tokens become useful once the 32-token synthetic stream wraps around.
@@ -571,11 +623,14 @@ FP8 calibration slots to update.
   $ ./train.exe -tiny -compact-mlp 0 -compact-mlp 1 -compact-factor 3 \
   >   -batch 2 -context 8 -steps 8 -gap 4 -accumulation 2 \
   >   -optimizer normuon12 -record-rates -bias -fp8-mlp full -fp8-lagged >compact.log
-  $ awk -F'[ =]' '/^compact_mlps/ {print} /^validation/ {printf "%d %.4f\n", $3, $5}' compact.log
-  compact_mlps=0,1 hidden=48
-  0 3.4657
-  4 3.2744
-  8 3.1813
+  $ awk -F'[ =]' '/^compact_mlps/ {print} /^validation/ {printf "%d %.4f\n", $3, $5}' compact.log >compact.out
+  $ check_close 0.0005 compact.out <<'EOF'
+  > compact_mlps=0,1 hidden=48
+  > 0 3.4657
+  > 4 3.2744
+  > 8 3.1813
+  > EOF
+  ok
 
 The suffix predictor changes only validation. Its output stays separate
 from the learned model's loss, even when both use the copy head.
@@ -604,16 +659,19 @@ of training targets.
   $ awk -F'[ =]' '
   >   /^(suffix|validation) / {printf "%s %d %.4f\n", $1,$3,$5}
   >   /^update step=9 / {print $6,$7}
-  > ' combined.log
-  suffix 0 3.4965
-  validation 0 3.4965
-  suffix 3 3.2565
-  validation 3 3.2565
-  suffix 6 3.0249
-  validation 6 3.0249
-  tokens 540
-  suffix 9 2.9285
-  validation 9 2.9285
+  > ' combined.log >combined.out
+  $ check_close 0.0005 combined.out <<'EOF'
+  > suffix 0 3.4965
+  > validation 0 3.4965
+  > suffix 3 3.2565
+  > validation 3 3.2565
+  > suffix 6 3.0249
+  > validation 6 3.0249
+  > tokens 540
+  > suffix 9 2.9285
+  > validation 9 2.9285
+  > EOF
+  ok
 
 Track the late projection average on both replicas. Replacing the donated
 accumulator three times must leave the ordinary validation path intact.

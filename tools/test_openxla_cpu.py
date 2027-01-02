@@ -48,9 +48,12 @@ class Package(unittest.TestCase):
             p = patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
-        p = patch.object(cpu, "supported", return_value=(2, 38, 0))
-        p.start()
-        self.addCleanup(p.stop)
+        for obj, name, value in [(cpu, "supported", (2, 38, 0)),
+                                 (cpu.platform, "system", "Linux"),
+                                 (cpu.platform, "machine", "x86_64")]:
+            p = patch.object(obj, name, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
         self.inputs = cpu.cpu_ci.native_input_id()
         self.lib = self.root / "libopenxla.so"
         subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", self.lib],
@@ -218,9 +221,12 @@ class Package(unittest.TestCase):
         self.assertFalse(cpu.PIN.exists())
 
     def test_wrong_pin_platform(self):
-        with patch.object(cpu.platform, "machine", return_value="aarch64"):
-            with self.assertRaisesRegex(SystemExit, "Linux x86-64"):
-                cpu.pin_release(self.root)
+        for system, machine in (("Linux", "aarch64"), ("Darwin", "arm64")):
+            with self.subTest(system=system, machine=machine), \
+                    patch.object(cpu.platform, "system", return_value=system), \
+                    patch.object(cpu.platform, "machine", return_value=machine):
+                with self.assertRaisesRegex(SystemExit, "Linux x86-64"):
+                    cpu.pin_release(self.root)
         self.request.assert_not_called()
 
     def test_fallback(self):

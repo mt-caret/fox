@@ -1,4 +1,4 @@
-available: os = "linux" & arch = "x86_64"
+available: (os = "linux" & arch = "x86_64") | (os = "macos" & arch = "arm64")
 build: [
   ["dune" "build" "-p" name "-j" jobs "@install" "@bin/runtest" {with-test} "@doc" {with-doc}]
 ]

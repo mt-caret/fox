@@ -1,4 +1,5 @@
 """Fast regression tests for the portability bugs found during the experiment."""
+import hashlib
 import os
 from pathlib import Path
 import sys
@@ -7,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).absolute().parent.parent / "tools"))
-from common import copy_source, dependency_digest, digest, overlay_cuda
+from common import copy_source, dependency_digest, digest, host_platform, manifest, overlay_cuda
 from prepare import build_cpu_online, prepare_bazel, relocate_vendor_links
 
 
@@ -96,6 +97,57 @@ printf '%s\n' "$@" > bazel-bin/adapter/libopenxla.so
                 prepare_bazel(dest, {"bazel_sha256": digest(installed)})
                 run.assert_not_called()
             self.assertEqual(dest.read_bytes(), installed.read_bytes())
+
+    def test_platform_manifest_and_bazel_download(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "xla"
+            native = root / "native"
+            (checkout / "third_party").mkdir(parents=True)
+            native.mkdir()
+            (checkout / ".bazelversion").write_text("8.8.2\n")
+            (checkout / "MODULE.bazel").write_text("module(name = \"xla\")\n")
+            (native / "BUILD.bazel").write_text("# build\n")
+            (native / "build-flags.json").write_text('["--jobs=4"]')
+            (native / "macos-flags.json").write_text('["--config=macos_arm64"]')
+            (native / "pins.json").write_text(
+                '{"bazel_sha256":{"darwin-arm64":"mac-sha","linux-x86_64":"linux-sha"}}')
+            with patch("common.OPENXLA", checkout), patch("common.NATIVE", native):
+                with patch("common.platform.system", return_value="Darwin"), \
+                        patch("common.platform.machine", return_value="arm64"):
+                    self.assertEqual(host_platform(), "darwin-arm64")
+                    mac = manifest(cuda=False)
+                    self.assertEqual(mac["flags"], ["--jobs=4", "--config=macos_arm64"])
+                    self.assertEqual(mac["pins"]["bazel_sha256"], "mac-sha")
+                    self.assertEqual(mac["pins"]["platform"], "darwin-arm64")
+                    with self.assertRaisesRegex(SystemExit, "Linux x86-64"):
+                        manifest(cuda=True)
+                with patch("common.platform.system", return_value="Linux"), \
+                        patch("common.platform.machine", return_value="x86_64"):
+                    self.assertEqual(host_platform(), "linux-x86_64")
+                    linux = manifest(cuda=False)
+                    self.assertEqual(linux["flags"], ["--jobs=4"])
+                    self.assertEqual(linux["pins"]["bazel_sha256"], "linux-sha")
+                with patch("common.platform.system", return_value="Darwin"), \
+                        patch("common.platform.machine", return_value="x86_64"):
+                    with self.assertRaisesRegex(SystemExit, "Linux x86-64 or macOS arm64"):
+                        host_platform()
+
+            dest = root / "bazel"
+            payload = b"darwin bazel binary"
+
+            def fake_curl(cmd, **_kwargs):
+                self.assertIn("bazel-8.8.2-darwin-arm64", cmd[-1])
+                Path(cmd[cmd.index("--output") + 1]).write_bytes(payload)
+
+            with patch("prepare.shutil.which", return_value=None), \
+                    patch("prepare.run", side_effect=fake_curl):
+                prepare_bazel(dest, {
+                    "bazel_version": "8.8.2",
+                    "platform": "darwin-arm64",
+                    "bazel_sha256": hashlib.sha256(payload).hexdigest(),
+                })
+            self.assertEqual(dest.read_bytes(), payload)
 
     def test_copy_source_preserves_prepared_lock(self):
         with tempfile.TemporaryDirectory() as temporary:

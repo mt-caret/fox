@@ -256,7 +256,7 @@ depends: [
   "variantslib" {= "v0.18~preview.133.03+642"}
   "yojson" {= "2.2.2+ox"}
 ]
-available: os = "linux" & arch = "x86_64"
+available: (os = "linux" & arch = "x86_64") | (os = "macos" & arch = "arm64")
 build: [
   "dune"
   "build"
