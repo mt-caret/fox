@@ -209,6 +209,116 @@ let%expect_test "a stopped coefficient needs no primitive derivative at any orde
   [%expect {| 0 |}]
 ;;
 
+let%expect_test "a frozen scan input stays frozen as an explicit branch argument" =
+  let op = declare [::] in
+  let%fox scale ~(coefficient : (Value.t[@shape []])) ~(x : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+    =
+    Value.mul x ((square ~op [@fox]) coefficient)
+  in
+  let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+    : carry:(Value.t[@shape []]) * output:unit
+    =
+    let predicate = Value.gt input (scalar 0.) in
+    let carry =
+      Control.cond ~predicate ~on_true:scale ~on_false:scale ~coefficient:input ~x:carry
+    in
+    ~carry, ~output:()
+  in
+  let%fox run (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let coefficients = Value.of_tensor (Tensor.of_list Float [ 3.; -2. ]) in
+    let ~carry, ~outputs:() = Control.scan (remat step) ~init:x coefficients in
+    carry
+  in
+  let x = scalar 1. in
+  let ~value:_, ~tangent = jit ~result:`Host (jvp run) x ~tangents:(scalar 2.) in
+  show tangent;
+  [%expect {| 72 |}];
+  show (jit ~result:`Host (grad run) x);
+  [%expect {| 36 |}]
+;;
+
+let traced_derivatives ~traces f =
+  let forward = jit ~result:`Host (jvp f) in
+  let reverse = jit ~result:`Host (grad f) in
+  fun x ->
+    let ~value:_, ~tangent = forward (scalar x) ~tangents:(scalar 2.) in
+    let gradient = reverse (scalar x) in
+    print_s
+      [%message
+        ""
+          ~tangent:(Value.to_float_exn tangent : float)
+          ~gradient:(Value.to_float_exn gradient : float)
+          ~traces:(!traces : int)]
+;;
+
+let%expect_test "cond joins activity per result across both traces of a dynamic branch" =
+  let op = declare [::] in
+  let traces = ref 0 in
+  let%fox branch ~(use_input : (bool[@static])) (x : (Value.t[@shape []]))
+    : factor:(Value.t[@shape []]) * value:(Value.t[@shape []])
+    =
+    Int.incr traces;
+    ~factor:(scalar 3.), ~value:(if use_input then x else scalar 1.)
+  in
+  let%fox f (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let ~factor, ~value =
+      Control.cond
+        ~predicate:(Value.gt x (scalar 0.))
+        ~on_true:(branch ~use_input:false)
+        ~on_false:(branch ~use_input:true)
+        x
+    in
+    Value.mul ((square ~op [@fox]) factor) value
+  in
+  let run = traced_derivatives ~traces f in
+  run 1.;
+  [%expect {|
+    ((tangent  0)
+     (gradient 0)
+     (traces   4))
+    |}];
+  run (-1.);
+  [%expect {|
+    ((tangent  18)
+     (gradient 9)
+     (traces   4))
+    |}]
+;;
+
+let%expect_test "scan output activity comes from the step and an empty scan is identity" =
+  let op = declare [::] in
+  let traces = ref 0 in
+  let%fox f ~(empty : (bool[@static])) (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let%fox step ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+      : carry:(Value.t[@shape []]) * output:(Value.t[@shape []])
+      =
+      Int.incr traces;
+      let carry = Value.add carry x in
+      ~carry, ~output:(if empty then carry else input)
+    in
+    let items =
+      Value.of_tensor (Tensor.of_list Float (if empty then [] else [ 2.; 3. ]))
+    in
+    let ~carry, ~outputs = Control.scan step ~init:(scalar 3.) items in
+    let norm = Value.sum ((product ~op [@fox]) ~left:outputs ~right:outputs) in
+    let scale = if empty then (square ~op [@fox]) carry else carry in
+    Value.mul x (Value.add scale norm)
+  in
+  traced_derivatives ~traces (f ~empty:false) 2.;
+  [%expect {|
+    ((tangent  48)
+     (gradient 24)
+     (traces   2))
+    |}];
+  traced_derivatives ~traces (f ~empty:true) 2.;
+  [%expect {|
+    ((tangent  18)
+     (gradient 9)
+     (traces   4))
+    |}]
+;;
+
 let%expect_test "an automatically transposed pushforward must be linear" =
   let op =
     declare

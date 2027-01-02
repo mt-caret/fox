@@ -210,18 +210,18 @@ let apply_rule t ({ primal; derivative } : Fox_effect.Private.Rule.t) ~input ~ta
   Some (Value_tree.unflatten outputs ~def:(Value_tree.to_def primal))
 ;;
 
+(* Lift would supply zeros even for constants and outer duals. Strip only this trace's
+   wrappers and keep absent directions distinct from explicit zeros. *)
+let directions t values =
+  List.map values ~f:(fun value ->
+    match current_dual t value with
+    | None -> value, None
+    | Some dual -> dual.primal, dual.tangent)
+  |> List.unzip
+;;
+
 let rule t (rule : Fox_effect.Private.Rule.t) inputs =
-  (* Lift would supply zeros even for constants and outer duals. First check whether this
-     trace owns any differentiable argument. Otherwise pass the rule through to the
-     enclosing trace, stripping only our own non-differentiable wrappers. *)
-  let primals, tangents =
-    Value_tree.flatten inputs
-    |> List.map ~f:(fun value ->
-      match current_dual t value with
-      | None -> value, None
-      | Some dual -> dual.primal, dual.tangent)
-    |> List.unzip
-  in
+  let primals, tangents = directions t (Value_tree.flatten inputs) in
   let def = Value_tree.to_def inputs in
   let input = Value_tree.unflatten primals ~def in
   if List.for_all tangents ~f:Option.is_none
@@ -621,21 +621,59 @@ let pack t values =
   List.map duals ~f:Dual_number.primal @ List.filter_map duals ~f:Dual_number.tangent
 ;;
 
-let unpack t ~count values =
-  let #(primals, tangents) = List.split_n values count in
+let differentiable x =
+  match Value.type_ x with
+  | T Float | T Float32 | T Bfloat16 -> true
+  | T Int64 | T Bool -> false
+;;
+
+let split_inputs t values =
+  let primals, directions = directions t values in
+  let active = List.map directions ~f:Option.is_some in
+  ~primals, ~tangents:(List.filter_opt directions), ~active
+;;
+
+let activity t values =
+  List.map values ~f:(fun value ->
+    Option.is_some (Option.bind (current_dual t value) ~f:Dual_number.tangent))
+;;
+
+(* Initial and final carries can differ in activity. While tracing a step, any floating
+   carry may be active from an earlier iteration. An empty scan returns exactly its
+   initial carry and fresh empty stacks, independent of what the body would compute. *)
+let scan_activity t ~steps ~init ~outputs =
+  if steps = 0
+  then ~carry:(activity t init), ~outputs:(List.map outputs ~f:(Fn.const false))
+  else ~carry:(List.map init ~f:differentiable), ~outputs
+;;
+
+let unpack t ~slots ~active values =
+  let #(primals, tangents) = List.split_n values (List.length active) in
   let tangents, duals =
-    List.fold_map primals ~init:tangents ~f:(fun tangents primal ->
-      let tangent, rest =
-        match Value.type_ primal with
-        | T Bool | T Int64 -> None, tangents
-        | T Float | T Float32 | T Bfloat16 ->
-          Some (List.hd_exn tangents), List.tl_exn tangents
-      in
-      rest, Dual_number.to_value (dual_number t ~primal ~tangent))
+    List.fold_map
+      (List.zip_exn primals active)
+      ~init:tangents
+      ~f:(fun tangents (primal, active) ->
+        if active
+        then (
+          let tangent = Some (List.hd_exn tangents) in
+          List.tl_exn tangents, Dual_number.to_value (dual_number t ~primal ~tangent))
+        else (
+          (* Result slots have a common layout across branches. Consume a zero placeholder
+             without turning it into an active direction. *)
+          let rest =
+            match slots with
+            | `Results when differentiable primal -> List.tl_exn tangents
+            | `Inputs | `Results -> tangents
+          in
+          rest, primal))
   in
   assert (List.is_empty tangents);
   duals
 ;;
+
+let unpack_inputs t = unpack t ~slots:`Inputs
+let unpack_results t = unpack t ~slots:`Results
 
 let rec handle : type a. t -> f:(unit -> a) -> a =
   fun t ~f ->
@@ -650,38 +688,45 @@ let rec handle : type a. t -> f:(unit -> a) -> a =
   handle_ops t ~regions ~f
 
 and cond t ({ predicate; inputs; on_true; on_false } : Control_flow.Cond.t) =
-  let count = List.length inputs in
-  let outputs = Set_once.create () in
-  let branch f values =
-    let values = unpack t ~count values in
+  let ~primals, ~tangents, ~active = split_inputs t inputs in
+  let yes = Set_once.create () in
+  let no = Set_once.create () in
+  let branch outputs f values =
+    let values = unpack_inputs t ~active values in
     let values = handle t ~f:(fun () -> f values) in
-    if Option.is_none (Set_once.get outputs)
-    then Set_once.set_exn outputs ~here:[%here] (List.length values);
+    Set_once.set_exn outputs ~here:[%here] (activity t values);
     pack t values
   in
   let results =
     Control_flow.cond
       { predicate = (lift t predicate).primal
-      ; inputs = pack t inputs
-      ; on_true = branch on_true
-      ; on_false = branch on_false
+      ; inputs = primals @ tangents
+      ; on_true = branch yes on_true
+      ; on_false = branch no on_false
       }
   in
-  unpack t ~count:(Set_once.get_exn outputs) results
+  (* The predicate can change between calls to the same compiled program. *)
+  let active = List.map2_exn (Set_once.get_exn yes) (Set_once.get_exn no) ~f:( || ) in
+  unpack_results t ~active results
 
 and scan t ({ steps; reverse; init; inputs; step } : Control_flow.Scan.t) =
-  let carry_count = List.length init in
-  let output_count = Set_once.create () in
+  let ~primals, ~tangents, ~active = split_inputs t inputs in
+  let carry_slots = List.map init ~f:differentiable in
+  let output_activity = Set_once.create () in
   let step ~carry ~input =
-    let carry = unpack t ~count:carry_count carry in
-    let input = unpack t ~count:(List.length inputs) input in
+    let carry = unpack_results t ~active:carry_slots carry in
+    let input = unpack_inputs t ~active input in
     let ~carry, ~output = handle t ~f:(fun () -> step ~carry ~input) in
-    Set_once.set_exn output_count ~here:[%here] (List.length output);
+    Set_once.set_exn output_activity ~here:[%here] (activity t output);
     ~carry:(pack t carry), ~output:(pack t output)
   in
   let ~carry, ~outputs =
-    Control_flow.scan { steps; reverse; init = pack t init; inputs = pack t inputs; step }
+    Control_flow.scan
+      { steps; reverse; init = pack t init; inputs = primals @ tangents; step }
   in
-  ( ~carry:(unpack t ~count:carry_count carry)
-  , ~outputs:(unpack t ~count:(Set_once.get_exn output_count) outputs) )
+  let ~carry:carry_active, ~outputs:outputs_active =
+    scan_activity t ~steps ~init ~outputs:(Set_once.get_exn output_activity)
+  in
+  ( ~carry:(unpack_results t ~active:carry_active carry)
+  , ~outputs:(unpack_results t ~active:outputs_active outputs) )
 ;;

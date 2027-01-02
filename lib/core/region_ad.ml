@@ -1,12 +1,7 @@
 open! Core
 module PE = Partial_eval
 
-let differentiable x =
-  match Value.type_ x with
-  | T Float | T Float32 | T Bfloat16 -> true
-  | T Int64 | T Bool -> false
-;;
-
+let differentiable = Jvp.differentiable
 let zero x = Jvp.broadcast_zero (Value.shape x)
 
 let split t values =
@@ -14,21 +9,26 @@ let split t values =
   ~primals, ~tangents
 ;;
 
-(* Only floating leaves take part in the linear computation. In particular an index vector
-   is available to the derivative without occupying a slot in the cotangents. *)
-let linearize t ~parent ~primals ~f =
-  let count = List.length primals in
+(* Allocate parameters only for active inputs. Giving a frozen input its own tangent would
+   force derivatives of every primitive that consumes it. *)
+let linearize t ~parent ~primals ~active ~f =
   let inputs =
     List.map primals ~f:(fun x -> PE.Partial_value.Known x)
-    @ (List.filter primals ~f:differentiable
+    @ (List.zip_exn primals active
+       |> List.filter_map ~f:(fun (x, active) -> Option.some_if active x)
        |> List.mapi ~f:(fun i x ->
          PE.Partial_value.Unknown { name = [%string "a_%{i#Int}"]; shape = Value.shape x })
       )
   in
-  PE.region parent inputs ~f:(fun inputs ->
-    let outputs = Jvp.handle t ~f:(fun () -> f (Jvp.unpack t ~count inputs)) in
-    let ~primals, ~tangents = split t outputs in
-    primals, tangents, Staging.flat_def tangents)
+  let activity = Set_once.create () in
+  let region =
+    PE.region parent inputs ~f:(fun inputs ->
+      let outputs = Jvp.handle t ~f:(fun () -> f (Jvp.unpack_inputs t ~active inputs)) in
+      Set_once.set_exn activity ~here:[%here] (Jvp.activity t outputs);
+      let ~primals, ~tangents = split t outputs in
+      primals, tangents, Staging.flat_def tangents)
+  in
+  ~region, ~activity:(Set_once.get_exn activity)
 ;;
 
 (* Trace the derivative once. Its captures tell us exactly which forward values are needed
@@ -64,20 +64,28 @@ let derivative ~evaluate ~differentiate ~linear ~locals ~reuse =
 let scan ~direction ~evaluate ~differentiate t (request : Control_flow.Scan.t) =
   let { Control_flow.Scan.steps; reverse; init; inputs; step = _ } = request in
   let parent = PE.current () in
-  let ~primals, ~tangents = split t (init @ inputs) in
+  let ~primals:init, ~tangents:carry_tangents = split t init in
+  let ~primals:inputs, ~tangents:input_tangents, ~active = Jvp.split_inputs t inputs in
+  let active = List.map init ~f:differentiable @ active in
   let count = List.length init in
-  let #(init, inputs) = List.split_n (List.map primals ~f:(PE.primal parent)) count in
-  let n_carry = List.count init ~f:differentiable in
-  let n_input = List.count inputs ~f:differentiable in
+  let init = List.map init ~f:(PE.primal parent) in
+  let inputs = List.map inputs ~f:(PE.primal parent) in
+  let n_carry = List.length carry_tangents in
+  let n_input = List.length input_tangents in
   let info = Set_once.create () in
   let step ~carry ~input =
-    let ~primals, ~linear, ~captures, ~locals =
-      linearize t ~parent ~primals:(carry @ input) ~f:(Control_flow.Scan.step request)
+    let ~region:(~primals, ~linear, ~captures, ~locals), ~activity =
+      linearize
+        t
+        ~parent
+        ~primals:(carry @ input)
+        ~active
+        ~f:(Control_flow.Scan.step request)
     in
     let reuse = Value.On_id.Map.of_alist_exn (List.zip_exn input inputs) in
     let derivative = derivative ~evaluate ~differentiate ~linear ~locals ~reuse in
     let #(carry, output) = List.split_n primals count in
-    Set_once.set_exn info ~here:[%here] (List.length output, captures, derivative);
+    Set_once.set_exn info ~here:[%here] (List.drop activity count, captures, derivative);
     let saved =
       match derivative with
       | None -> []
@@ -90,8 +98,8 @@ let scan ~direction ~evaluate ~differentiate t (request : Control_flow.Scan.t) =
      them along with the visible results so the outer transpose can save them. *)
   let carry = List.map carry ~f:(PE.result parent) in
   let outputs = List.map outputs ~f:(PE.result parent) in
-  let n_output, captures, derivative = Set_once.get_exn info in
-  let #(outputs, saved) = List.split_n outputs n_output in
+  let output_activity, captures, derivative = Set_once.get_exn info in
+  let #(outputs, saved) = List.split_n outputs (List.length output_activity) in
   let primals = carry @ outputs in
   let floating = List.filter primals ~f:differentiable in
   let tangents =
@@ -135,12 +143,17 @@ let scan ~direction ~evaluate ~differentiate t (request : Control_flow.Scan.t) =
           carry @ outputs
       in
       PE.record_call
-        ~tangents:(tangents @ captures)
+        ~tangents:(carry_tangents @ input_tangents @ captures)
         ~residuals:(reuse @ saved)
         ~output_shapes:(Nonempty_list.of_list_exn (List.map floating ~f:Value.shape))
         ~apply
   in
-  let values = Jvp.unpack t ~count:(List.length primals) (primals @ tangents) in
+  let ~carry:carry_active, ~outputs:outputs_active =
+    Jvp.scan_activity t ~steps ~init:request.init ~outputs:output_activity
+  in
+  let values =
+    Jvp.unpack_results t ~active:(carry_active @ outputs_active) (primals @ tangents)
+  in
   let #(carry, outputs) = List.split_n values count in
   ~carry, ~outputs
 ;;
@@ -148,17 +161,18 @@ let scan ~direction ~evaluate ~differentiate t (request : Control_flow.Scan.t) =
 module Branch = struct
   type t =
     { body : Staging.Derivative.t
+    ; activity : bool list
     ; captures : Value.t list
     ; saved : Value.t list
     ; run : (residuals:Value.t list -> Value.t list -> Value.t list) option
     }
 
-  let trace t ~parent ~stage ~evaluate ~differentiate ~inputs ~f =
+  let trace t ~parent ~stage ~evaluate ~differentiate ~inputs ~active ~f =
     let info = Set_once.create () in
     let body =
       stage ~shapes:(List.map inputs ~f:Value.shape) ~f:(fun args ->
-        let ~primals, ~linear, ~captures, ~locals =
-          linearize t ~parent ~primals:args ~f
+        let ~region:(~primals, ~linear, ~captures, ~locals), ~activity =
+          linearize t ~parent ~primals:args ~active ~f
         in
         let reuse = Value.On_id.Map.of_alist_exn (List.zip_exn args inputs) in
         let ~reuse, ~saved, ~run =
@@ -166,11 +180,11 @@ module Branch = struct
           | None -> ~reuse:[], ~saved:[], ~run:None
           | Some (~reuse, ~save, ~run) -> ~reuse, ~saved:save, ~run:(Some run)
         in
-        Set_once.set_exn info ~here:[%here] (~captures, ~reuse, ~saved, ~run);
+        Set_once.set_exn info ~here:[%here] (~activity, ~captures, ~reuse, ~saved, ~run);
         primals @ saved)
     in
-    let ~captures, ~reuse, ~saved, ~run = Set_once.get_exn info in
-    { body; captures; saved; run }, reuse
+    let ~activity, ~captures, ~reuse, ~saved, ~run = Set_once.get_exn info in
+    { body; activity; captures; saved; run }, reuse
   ;;
 end
 
@@ -179,12 +193,15 @@ let cond ~direction ~trace ~evaluate ~differentiate t (request : Control_flow.Co
   let predicate =
     PE.primal parent (Jvp.lift t request.predicate |> Jvp.Dual_number.primal)
   in
-  let ~primals, ~tangents = split t request.inputs in
+  let ~primals, ~tangents, ~active = Jvp.split_inputs t request.inputs in
   let inputs = List.map primals ~f:(PE.primal parent) in
-  let branch = Branch.trace t ~parent ~stage:trace ~evaluate ~differentiate ~inputs in
+  let branch =
+    Branch.trace t ~parent ~stage:trace ~evaluate ~differentiate ~inputs ~active
+  in
   let yes, yes_inputs = branch ~f:request.on_true in
   let no, no_inputs = branch ~f:request.on_false in
-  let count = Nonempty_list.length (fst yes.body).return_vals - List.length yes.saved in
+  let active = List.map2_exn yes.activity no.activity ~f:( || ) in
+  let count = List.length active in
   (* Both arms must have one output signature. Reserve a separate residual slice for each
      and fill the other with zeros. Only the selected body ever executes. *)
   let on_true args = evaluate yes.body args @ List.map no.saved ~f:zero in
@@ -244,7 +261,7 @@ let cond ~direction ~trace ~evaluate ~differentiate t (request : Control_flow.Co
         ~output_shapes:(Nonempty_list.of_list_exn (List.map floating ~f:Value.shape))
         ~apply
   in
-  Jvp.unpack t ~count (outputs @ derivatives)
+  Jvp.unpack_results t ~active (outputs @ derivatives)
 ;;
 
 let rules ~direction ~trace ~evaluate ~differentiate : Jvp.regions =
