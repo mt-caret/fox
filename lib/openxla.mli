@@ -180,7 +180,8 @@ module Client : sig @@ portable
   val process_index : t -> int
 
   (** Allocator bytes currently in use on the first local device if the backend reports
-      them. This includes allocations outside the bindings and excludes idle pool space. *)
+      them. This includes allocations outside the bindings and excludes idle pool space. A
+      completed transfer can still have an allocator cleanup callback in flight. *)
   val bytes_in_use : t -> int64 option
 end
 

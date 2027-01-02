@@ -146,6 +146,23 @@ let device_memory client =
   (* Fence the upload with a read. Check allocator usage without forcing a GC between
      ownership transitions. *)
   let bytes () = Option.value_exn (Client.bytes_in_use client) in
+  (* The callback can publish the result before it drops its final PJRT reference. Poll
+     the allocator only if that cleanup is still visible. No collection or extra device
+     work should be necessary to release the allocation. *)
+  let after_release ~at_most =
+    let rec check remaining =
+      let live = bytes () in
+      if Int64.(live <= at_most)
+      then live
+      else if remaining = 0
+      then
+        raise_s [%message "PJRT retained device memory" (at_most : int64) (live : int64)]
+      else (
+        Thread.delay 0.001;
+        check (remaining - 1))
+    in
+    check 100
+  in
   match Client.bytes_in_use client with
   | None -> Stdlib.print_endline "PJRT allocator statistics unavailable"
   | Some _ ->
@@ -161,12 +178,12 @@ let device_memory client =
     Buffer.release b;
     let retained = bytes () in
     Buffer.release hold;
-    let after = bytes () in
+    let expected = Int64.of_int (size * 4) in
+    let after = after_release ~at_most:Int64.(retained - expected) in
     Stdlib.print_endline
       [%string
         "PJRT bytes before=%{before#Int64} live=%{live#Int64} retained=%{retained#Int64} \
          released=%{after#Int64}"];
-    let expected = Int64.of_int (size * 4) in
     assert (Int64.(live - before >= expected));
     assert (Int64.(retained - after >= expected));
     for i = 1 to 8 do
@@ -179,7 +196,7 @@ let device_memory client =
        with
        | () -> assert (i % 2 = 1)
        | exception Stdlib.Exit -> assert (i % 2 = 0));
-      assert (Int64.equal (bytes ()) after)
+      [%test_eq: int64] (after_release ~at_most:after) after
     done;
     let e = program client size in
     let inputs (scope @ local) = exclave_
@@ -189,7 +206,7 @@ let device_memory client =
     let baseline = bytes () in
     (* The first callback raises, leaving another output still to release. *)
     expect_exit (fun () -> Executable.run_map e ~inputs ~f:(fun _ _ -> raise Stdlib.Exit));
-    assert (Int64.equal (bytes ()) baseline);
+    [%test_eq: int64] (after_release ~at_most:baseline) baseline;
     ignore (Executable.run_map e ~inputs ~f:(fun _ b -> Buffer.shape b));
-    assert (Int64.equal (bytes ()) baseline)
+    [%test_eq: int64] (after_release ~at_most:baseline) baseline
 ;;

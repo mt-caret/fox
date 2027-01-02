@@ -520,12 +520,20 @@ int BufferCopy(void* handle, void* data, size_t bytes) {
   return Guard([&]() -> absl::Status {
     TRY(buffer, Borrow(handle));
     if (buffer->completion) CHECK_STATUS(buffer->completion->Await());
-    TRY(literal, buffer->value->ToLiteralSync());
-    auto shape = xla::ShapeUtil::MakeShape(literal->shape().element_type(), literal->shape().dimensions());
-    auto row_major = literal->Relayout(shape);
-    if (bytes != static_cast<size_t>(row_major.size_bytes())) return Invalid("Output size mismatch");
-    if (bytes) std::memcpy(data, row_major.untyped_data(), bytes);
-    return absl::OkStatus();
+    // Request the Bigarray's dense row-major layout. PJRT handles any device
+    // permutation and unpacks sub-byte elements into one byte per element.
+    auto& value = *buffer->value;
+    TRY(shape, xla::ShapeUtil::MakeValidatedShape(value.element_type(), value.dimensions()));
+    if (!shape.IsArray() || value.has_dynamic_dimensions())
+      return Invalid("Only static array buffers can be copied");
+    if (bytes != static_cast<size_t>(xla::ShapeUtil::ByteSizeOf(shape)))
+      return Invalid("Output size mismatch");
+    if (bytes && !data) return Invalid("Missing output storage");
+    // A null pointer means a size query in the PJRT C API. Even an empty
+    // transfer must wait for the producer and propagate its errors.
+    char empty;
+    xla::MutableBorrowingLiteral destination(bytes ? static_cast<char*>(data) : &empty, shape);
+    return value.ToLiteralSync(&destination);
   });
 }
 int BuilderCreate(const char* name, void** out) {
