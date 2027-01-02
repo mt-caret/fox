@@ -9,25 +9,47 @@ from unittest.mock import patch
 
 import openxla_cpu as cpu
 
-REV = "c" * 40
 DIGEST = "b" * 64
 
 
 class Package(unittest.TestCase):
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        for name, value in (("OUTPUT", self.root / "out/libopenxla.so"),
-                            ("PIN", self.root / "pin.json")):
-            p = patch.object(cpu, name, value)
+        source = self.root / "openxla"
+        self.native = source / "native"
+        self.native.mkdir(parents=True)
+        (self.native / "openxla.h").write_text("#define OX_ABI_VERSION 19\n"
+                                               "typedef struct { long fields[2]; } ox_api;\n")
+        (self.root / ".gitmodules").write_text('[submodule "openxla/vendor/openxla"]\n'
+                                               '\tpath = openxla/vendor/openxla\n'
+                                               '\turl = https://github.com/openxla/xla.git\n')
+        self.git("init", "-q")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "user.name", "Test")
+        self.git("add", ".gitmodules", "openxla/native")
+        self.git("commit", "-qm", "base")
+        self.xla = self.git("rev-parse", "HEAD")
+        self.git("update-index", "--add", "--cacheinfo",
+                 "160000," + self.xla + ",openxla/vendor/openxla")
+        (source / "vendor/openxla").mkdir(parents=True)
+        self.git("commit", "-qm", "pin")
+        self.rev = self.git("rev-parse", "HEAD")
+        for obj, name, value in [(cpu, "OUTPUT", source / "ci-inputs/libopenxla.so"),
+                                 (cpu, "PIN", source / "cpu-release.json"),
+                                 (cpu.cpu_ci, "ROOT", source),
+                                 (cpu.cpu_ci.common, "NATIVE", self.native)]:
+            p = patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
-        for name, value in (("source", (REV, DIGEST)), ("supported", (2, 38, 0)),
-                            ("header_abi", (19, 16))):
-            p = patch.object(cpu, name, return_value=value)
-            p.start()
-            self.addCleanup(p.stop)
+        p = patch.object(cpu, "supported", return_value=(2, 38, 0))
+        p.start()
+        self.addCleanup(p.stop)
+        self.inputs = cpu.cpu_ci.native_input_id()
         self.lib = self.root / "libopenxla.so"
         subprocess.run(["cc", "-shared", "-fPIC", "-x", "c", "-", "-o", self.lib],
                        text=True, check=True,
@@ -35,17 +57,22 @@ class Package(unittest.TestCase):
                              "void *ocaml_openxla_get_api(int v) { return v == 19 ? table : 0; }\n")
         digest = hashlib.sha256(self.lib.read_bytes()).hexdigest()
         self.info = dict(sha256=digest, size=self.lib.stat().st_size, glibc="2.38.0",
-                         platform="ubuntu-24.04", recipe=cpu.RECIPE, revision=REV, abi=19)
+                         platform="ubuntu-24.04", recipe=cpu.cpu_ci.RECIPE, revision=self.rev,
+                         native_inputs=self.inputs, openxla=self.xla, build_revision=self.rev, abi=19)
         self.commit()
-        self.release = dict(immutable=True, draft=False, tag_name=cpu.tag(self.info),
-                            target_commitish=REV, assets=[
+        self.release = dict(immutable=True, draft=False, prerelease=True, tag_name=cpu.tag(self.info),
+                            target_commitish=self.rev, assets=[
                                 dict(name="manifest.json", state="uploaded", digest="sha256:" + self.sha(),
                                      size=(self.root / "manifest.json").stat().st_size),
                                 dict(name="libopenxla.so", state="uploaded", digest="sha256:" + digest,
                                      size=self.info["size"])])
         (self.root / "release.json").write_text(json.dumps(self.release))
+        (self.root / "ref.json").write_text(json.dumps({"object": {"type": "commit", "sha": self.rev}}))
+
         def request(url, path):
-            self.assertIn(cpu.tag(dict(abi=19, revision=REV)), url)
+            self.assertIn("github.com/", url)
+            self.assertIn("/mt-caret/fox/", url)
+            self.assertIn(cpu.tag(dict(abi=19, revision=self.rev)), url)
             path.write_bytes((self.root / path.name).read_bytes())
 
         p = patch.object(cpu, "request", side_effect=request)
@@ -57,7 +84,7 @@ class Package(unittest.TestCase):
 
     def commit(self, **overrides):
         (self.root / "manifest.json").write_text(json.dumps(self.info))
-        pin = dict(abi=19, api_size=16, revision=REV, source_sha256=DIGEST,
+        pin = dict(abi=19, api_size=16, revision=self.rev, native_inputs=self.inputs,
                    manifest_sha256=self.sha())
         cpu.PIN.write_text(json.dumps({**pin, **overrides}))
 
@@ -74,8 +101,48 @@ class Package(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "immutable"):
             cpu.pin_release(work)
 
+    def test_matching_ancestor(self):
+        (self.root / "fox.ml").touch()
+        self.git("add", "fox.ml")
+        self.git("commit", "-qm", "Fox change")
+        work = self.root / "work"
+        work.mkdir()
+        cpu.pin_release(work, self.rev)
+        self.assertEqual(json.loads(cpu.PIN.read_bytes())["revision"], self.rev)
+        self.assertTrue(cpu.fetch())
+
+    def test_reject_unrelated_revision(self):
+        self.git("commit", "--allow-empty", "-qm", "not an ancestor")
+        other = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "--detach", self.rev)
+        with self.assertRaisesRegex(SystemExit, "ancestor"):
+            cpu.pin_release(self.root, other)
+        self.request.assert_not_called()
+
+    def test_changed_native_inputs(self):
+        (self.native / "openxla.cc").touch()
+        self.assertFalse(cpu.fetch())
+        self.git("add", "openxla/native/openxla.cc")
+        self.assertFalse(cpu.fetch())
+        self.git("commit", "-qm", "Native change")
+        self.assertFalse(cpu.fetch())
+        with self.assertRaisesRegex(SystemExit, "different native inputs"):
+            cpu.pin_release(self.root, self.rev)
+        self.request.assert_not_called()
+
+    def test_wrong_tag(self):
+        work = self.root / "work"
+        work.mkdir()
+        cpu.PIN.unlink()
+        for obj in [{"type": "commit", "sha": self.xla}, {"type": "tag", "sha": self.rev}]:
+            (self.root / "ref.json").write_text(json.dumps({"object": obj}))
+            with self.assertRaisesRegex(SystemExit, "tag"):
+                cpu.pin_release(work)
+        self.assertFalse(cpu.PIN.exists())
+
     def test_malformed_pin(self):
         for key, bad in (("manifest_sha256", None), ("manifest_sha256", 1),
+                         ("revision", "../other"), ("native_inputs", None),
                          ("abi", "../other"), ("abi", True), ("abi", 0),
                          ("abi", 2**32 + 19), ("api_size", 16.0)):
             with self.subTest(key=key, bad=bad):
@@ -136,10 +203,10 @@ class Package(unittest.TestCase):
         self.assertEqual(cpu.OUTPUT.read_bytes(), b"old")
 
     def test_identity(self):
-        self.commit(revision="a" * 40)
-        with self.assertRaisesRegex(SystemExit, "stale"):
-            cpu.fetch()
-        for key in ("revision", "recipe", "platform", "abi"):
+        self.commit(native_inputs=DIGEST)
+        self.assertFalse(cpu.fetch())
+        self.request.assert_not_called()
+        for key in ("revision", "recipe", "platform", "abi", "native_inputs", "openxla", "build_revision"):
             with self.subTest(key=key), patch.dict(self.info, {key: "wrong"}):
                 self.commit()
                 with self.assertRaisesRegex(SystemExit, key):

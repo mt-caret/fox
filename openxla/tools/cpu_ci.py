@@ -27,15 +27,19 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT).decode().strip()
 
 
+class DirtyInputs(SystemExit):
+    pass
+
+
 def ensure_clean_inputs():
     if git("status", "--porcelain", "--ignore-submodules=none", "--", *INPUTS):
-        raise SystemExit("Native build inputs differ from HEAD")
+        raise DirtyInputs("Native build inputs differ from HEAD")
 
 
-def native_input_id():
+def native_input_id(revision="HEAD"):
     """Identify the adapter sources shared by CI and pinned Fox releases."""
     ensure_clean_inputs()
-    records = git("ls-tree", "-rz", "HEAD", "--", *INPUTS)
+    records = git("ls-tree", "-rz", revision, "--", *INPUTS)
     if not any(re.fullmatch(r"160000 commit [0-9a-f]{40}\tvendor/openxla", entry)
                for entry in records.split("\0")):
         raise SystemExit("Missing vendor/openxla gitlink")

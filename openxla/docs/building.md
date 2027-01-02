@@ -90,6 +90,25 @@ manifest digest in the consumer only after the final check confirms
 that the release is immutable and the tag targets the requested commit.
 CUDA plugins are built separately.
 
+## Pin a CPU release in Fox
+
+On Linux x86-64 with a C compiler, run the following from the Fox root.
+Omit `--revision` to use `HEAD`. An older release must be an ancestor with
+the same native input digest. The pin command checks GitHub's immutable
+release metadata, tag target and asset digests before writing
+`openxla/cpu-release.json`. Review and commit this file.
+
+```sh
+python3 tools/openxla_cpu.py pin --revision "$published_commit"
+python3 tools/openxla_cpu.py fetch
+```
+
+Fetching checks the pinned manifest, XLA gitlink, library digest, host
+capabilities and ABI before replacing `openxla/ci-inputs/libopenxla.so`.
+A shallow checkout is sufficient for this step. An absent or stale pin,
+local native edits or an unsupported host produce exit code 3, allowing
+a source build. Verification failures stop the download with an error.
+
 ## Native build
 
 Use Linux x86-64, Git, Python 3.9+, tar, curl, GNU patch, a C compiler and Bubblewrap.
