@@ -23,6 +23,9 @@ module Packed : sig
   type 'a typed := 'a t
   type t = T : 'a typed -> t [@@deriving enumerate, equal, compare, hash, sexp]
 
+  (** Integer and floating-point types support addition. *)
+  val is_numeric : t -> bool
+
   val is_float : t -> bool
 
   (** The floating-point precision of [t]. Raises for booleans and integers. *)

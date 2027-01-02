@@ -12,6 +12,14 @@ let jit f x =
 let vec l = Value.of_tensor (Tensor.of_list Float l)
 let mat l = Value.of_tensor (Tensor.of_list2_exn Float l)
 
+let%expect_test "cumsum rejects Boolean inputs even when no addition is needed" =
+  let sum xs = Value.cumsum (Value.of_tensor (Tensor.of_list Bool xs)) ~dim:0 in
+  require_does_raise (fun () -> sum []);
+  [%expect {| (Invalid_argument "cumsum: expected a numeric tensor") |}];
+  require_does_raise (fun () -> sum [ true ]);
+  [%expect {| (Invalid_argument "cumsum: expected a numeric tensor") |}]
+;;
+
 let%expect_test "invalid spatial parameters are rejected before dispatch" =
   (* Without a handler, even the first padding broadcast or gather would raise an
      unhandled effect. *)
