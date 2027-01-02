@@ -36,12 +36,7 @@ let render_rotation ~inputs ~source =
   render_eden ~blocks:512 ~load ~conversion:Quartet_source.eden_sm103
 ;;
 
-let rotate_bf16 ~row_stride ~col_stride =
-  let source =
-    Quartet_source.eden_bf16
-    |> String.substr_replace_all ~pattern:"$ROW_STRIDE" ~with_:row_stride
-    |> String.substr_replace_all ~pattern:"$COL_STRIDE" ~with_:col_stride
-  in
+let rotate_bf16 source =
   let inputs = "      %source: !tt.ptr<bf16> {tt.divisibility = 16 : i32}," in
   render_rotation ~inputs ~source
 ;;
@@ -77,15 +72,19 @@ let portable =
 ;;
 
 let sm103 =
-  let direct = rotate_bf16 ~row_stride:"%row_major" ~col_stride:"%unit_stride" in
-  let transposed = rotate_bf16 ~row_stride:"%unit_stride" ~col_stride:"%col_major" in
+  let direct = rotate_bf16 Quartet_source.eden_direct in
+  let transposed =
+    rotate_bf16 (Quartet_source.eden_transpose ^ Quartet_source.eden_bf16)
+  in
   let saved =
     let inputs =
       {|      %codes_base: !tt.ptr<i8> {tt.divisibility = 16 : i32},
       %scale_base: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
       %global_base: !tt.ptr<f32>,|}
     in
-    render_rotation ~inputs ~source:Quartet_source.eden_saved
+    render_rotation
+      ~inputs
+      ~source:(Quartet_source.eden_transpose ^ Quartet_source.eden_saved)
   in
   kernels
     ~encoding:Packed
@@ -338,14 +337,13 @@ let eden_cuda ~name ~ir ~grid ~shape operands =
   | _ -> assert false
 ;;
 
-(* E is contiguous. Group 64 adjacent rows of width 128 to avoid strided loads and stores.
-   A transpose needs the original leading dimension. The two-dimensional CUDA grid limits
-   its second axis to 65535 programs. *)
+(* Direct tiles are contiguous, so the whole input fits along X. Transposed operands need
+   the original leading dimension and CUDA limits the grid's Y extent to 65535. *)
 let rotation_grid ~contiguous shape =
   let x = shape.:(1) / 128 in
   let y = shape.:(0) / 64 in
-  if contiguous && x * y <= 65_535
-  then Some (~x:1, ~y:(x * y), ~z:1)
+  if contiguous
+  then Some (~x:(x * y), ~y:1, ~z:1)
   else if y <= 65_535
   then Some (~x, ~y, ~z:1)
   else None
@@ -552,11 +550,13 @@ let%expect_test "rotation groups contiguous tiles and respects the CUDA Y limit"
     | Some (~x, ~y, ~z) -> print_s [%message (x : int) (y : int) (z : int)]
   in
   show ~contiguous:true [: 32_768; 3_584 :];
-  [%expect {| ((x 1) (y 14336) (z 1)) |}];
+  [%expect {| ((x 14336) (y 1) (z 1)) |}];
   show ~contiguous:false [: 3_584; 32_768 :];
   [%expect {| ((x 256) (y 56) (z 1)) |}];
   show ~contiguous:true [: 32_768; 16_384 :];
-  [%expect {| ((x 128) (y 512) (z 1)) |}];
+  [%expect {| ((x 65536) (y 1) (z 1)) |}];
+  show ~contiguous:true [: 128; 16_777_088 :];
+  [%expect {| ((x 262142) (y 1) (z 1)) |}];
   show ~contiguous:false [: 4_194_176; 128 :];
   [%expect {| ((x 1) (y 65534) (z 1)) |}];
   show ~contiguous:false [: 4_194_304; 128 :];
