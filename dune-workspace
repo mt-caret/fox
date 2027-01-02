@@ -1,0 +1,5 @@
+(lang dune 3.1)
+
+; Keep build, runtest and install on the same sandbox mode. Changing modes
+; invalidates Dune's action cache and would repeat the full native build.
+(sandboxing_preference copy)

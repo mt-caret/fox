@@ -7,7 +7,7 @@
 (generate_opam_files true)
 
 (source
- (github mt-caret/ocaml-openxla))
+ (github mt-caret/fox))
 
 (authors "Masayuki Takeda")
 
@@ -46,6 +46,7 @@
 
 (package
  (name openxla_async)
+ (allow_empty)
  (synopsis "Wait for OpenXLA buffers, copy results and compile from Async")
  (depends
   (ocaml (>= 5.4))

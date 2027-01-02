@@ -1,6 +1,7 @@
 (library
  (name openxla_async)
  (public_name openxla_async)
+ (optional)
  (inline_tests)
  (libraries async core openxla ox unique)
  (preprocess

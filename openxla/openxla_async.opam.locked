@@ -5,8 +5,8 @@ synopsis: "Wait for OpenXLA buffers, copy results and compile from Async"
 maintainer: "Masayuki Takeda"
 authors: "Masayuki Takeda"
 license: "MIT"
-homepage: "https://github.com/mt-caret/ocaml-openxla"
-bug-reports: "https://github.com/mt-caret/ocaml-openxla/issues"
+homepage: "https://github.com/mt-caret/fox"
+bug-reports: "https://github.com/mt-caret/fox/issues"
 depends: [
   "am_running_test" {= "v0.18~preview.133.03+642"}
   "astring" {= "0.8.5"}
@@ -268,5 +268,5 @@ build: [
   "@async/runtest" {with-test}
   "@doc" {with-doc}
 ]
-dev-repo: "git+https://github.com/mt-caret/ocaml-openxla.git"
+dev-repo: "git+https://github.com/mt-caret/fox.git"
 build-env: OPENXLA_BINDINGS_ONLY = "1"

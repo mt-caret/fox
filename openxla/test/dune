@@ -19,8 +19,9 @@
   ownership
   donation)
  (modes byte exe)
- ; Prefer this checkout's generated C symbols over any installed stubs.
- (ocamlc_flags :standard -I lib)
+ ; ocamlc links from the build root, either Fox or the standalone bindings.
+ ; Prefer the local generated C symbols over any installed stubs.
+ (ocamlc_flags :standard -I openxla/lib -I lib)
  (libraries base openxla bigarray ox.kernel threads)
  (preprocess
   (pps ppx_jane)))

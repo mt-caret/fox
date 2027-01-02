@@ -60,7 +60,7 @@ def submodule_revision():
         run(["git", "submodule", "update", "--init", "vendor/openxla"], cwd=ROOT)
     def revision(path, ref):
         return subprocess.check_output(["git", "rev-parse", ref], cwd=path, text=True).strip()
-    commit = revision(ROOT, ":vendor/openxla")
+    commit = revision(ROOT, ":./vendor/openxla")
     if revision(OPENXLA, "HEAD") != commit:
         raise SystemExit("OpenXLA checkout differs from the gitlink. Run git submodule update.")
     return commit
