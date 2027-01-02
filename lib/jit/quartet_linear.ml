@@ -193,7 +193,6 @@ let stochastic_scale b ~noise x =
       ~on_false:(X.bit_and bits (word b (lnot 0xfffff)))
   in
   X.select ~mask:(X.lt x (scalar b 0.015625)) ~on_true:x ~on_false:(X.bitcast rounded F32)
-  |> X.round_f8e4m3fn
 ;;
 
 let eden_blocks b rotated =
@@ -258,6 +257,13 @@ let eden b ~kernels ~matrix ~noise input : Quantized.t =
       b
       ~noise:(noise ~dims:(dims corrected))
       (X.div corrected (nonzero scale))
+  in
+  (* The CUDA scaled dot rounds each adjusted scale to E4M3. The portable implementation
+     also serves the CPU dot and needs explicit rounding. *)
+  let scales =
+    match kernels with
+    | Some _ -> scales
+    | None -> X.round_f8e4m3fn scales
   in
   { values; scales; scale }
 ;;
