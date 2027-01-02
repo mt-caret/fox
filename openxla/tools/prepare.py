@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 
 from common import (OPENXLA, ROOT, bazel_command, copy_source, digest,
                     environment, manifest, overlay_adapter, overlay_cuda, require_platform, run)
@@ -64,6 +65,31 @@ def submodule_revision():
     if revision(OPENXLA, "HEAD") != commit:
         raise SystemExit("OpenXLA checkout differs from the gitlink. Run git submodule update.")
     return commit
+
+
+def build_cpu_online(output, config, *, flags, cache=None):
+    """Build in a private source copy, without creating an offline vendor bundle."""
+    with tempfile.TemporaryDirectory(prefix="openxla-cpu-") as tmp:
+        work = Path(tmp)
+        source = work / "xla"
+        copy_source(source)
+        overlay_adapter(source)
+        bazel = work / "bazel"
+        prepare_bazel(bazel, config["pins"])
+        bazel.chmod(0o755)
+        if cache is not None:
+            cache.mkdir(parents=True, exist_ok=True)
+            flags = [*flags, f"--disk_cache={cache}"]
+        run([str(bazel), "--batch", "--nosystem_rc", "--nohome_rc",
+             f"--output_user_root={work}/state", "build", "--repository_cache=",
+             "--repo_contents_cache=", *flags, config["target"]],
+            cwd=source, env=environment(work))
+        package, name = config["target"].removeprefix("//").split(":")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=output.parent) as stage:
+            staged = Path(stage) / name
+            shutil.copy2(source / "bazel-bin" / package / name, staged)
+            staged.replace(output)
 
 
 def main():

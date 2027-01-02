@@ -8,10 +8,47 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).absolute().parent.parent / "tools"))
 from common import copy_source, dependency_digest, digest, overlay_cuda
-from prepare import prepare_bazel, relocate_vendor_links
+from prepare import build_cpu_online, prepare_bazel, relocate_vendor_links
 
 
 class SourceTests(unittest.TestCase):
+    def test_online_build_uses_local_sources_in_a_disposable_checkout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "xla"
+            native = root / "native"
+            checkout.mkdir()
+            native.mkdir()
+            (checkout / ".git").write_text("checkout metadata")
+            (native / "coordinator.patch").write_text(
+                "--- a/input\n+++ b/input\n@@ -1 +1 @@\n-base\n+patched\n")
+            (checkout / "input").write_text("base\n")
+            for name in ("BUILD.bazel", "openxla.cc", "openxla.h"):
+                (native / name).write_text("local edit")
+
+            def bazel(path, pins):
+                self.assertEqual(pins, {"version": "pinned"})
+                path.write_text("""#!/bin/sh
+set -eu
+test ! -e .git
+test "$(cat input)" = patched
+test "$(cat ocaml_openxla/openxla.cc)" = "local edit"
+mkdir -p bazel-bin/adapter
+printf '%s\n' "$@" > bazel-bin/adapter/libopenxla.so
+""")
+
+            output = root / "out" / "libopenxla.so"
+            config = {"pins": {"version": "pinned"}, "target": "//adapter:libopenxla.so"}
+            with patch("common.OPENXLA", checkout), patch("common.NATIVE", native), \
+                    patch("prepare.prepare_bazel", bazel):
+                build_cpu_online(output, config, flags=["--jobs=3"], cache=root / "cache")
+            args = output.read_text().splitlines()
+            self.assertIn("--jobs=3", args)
+            self.assertIn(f"--disk_cache={root / 'cache'}", args)
+            self.assertEqual(args[-1], config["target"])
+            self.assertEqual((checkout / "input").read_text(), "base\n")
+            self.assertFalse((checkout / "ocaml_openxla").exists())
+
     def test_patch_change_invalidates_preparation(self):
         with tempfile.TemporaryDirectory() as temporary:
             checkout = Path(temporary)

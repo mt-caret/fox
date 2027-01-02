@@ -6,12 +6,10 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
-import tempfile
 
 import common
-from prepare import prepare_bazel
+from prepare import build_cpu_online
 
 ROOT = common.ROOT
 PACKAGE = ROOT / "ci-inputs"
@@ -94,30 +92,14 @@ def build(image):
         raise SystemExit("Expected the pinned vendor/openxla checkout")
     ensure_clean_inputs()
     config = common.manifest(cuda=False)
-    with tempfile.TemporaryDirectory(prefix="openxla-cpu-") as tmp:
-        work = Path(tmp)
-        source = work / "xla"
-        common.copy_source(source)
-        common.overlay_adapter(source)
-        bazel = work / "bazel"
-        prepare_bazel(bazel, config["pins"])
-        bazel.chmod(0o755)
-        cache = ROOT / "_bazel"
-        cache.mkdir(exist_ok=True)
-        common.run([str(bazel), "--batch", "--nosystem_rc", "--nohome_rc",
-                    f"--output_user_root={work}/state", "build", "--repository_cache=",
-                    "--repo_contents_cache=", f"--disk_cache={cache}", *flags(), config["target"]],
-                   cwd=source, env=common.environment(work))
-        package, name = config["target"].removeprefix("//").split(":")
-        PACKAGE.mkdir(exist_ok=True)
-        library = PACKAGE / LIBRARY
-        shutil.copy2(source / "bazel-bin" / package / name, library)
-        metadata = dict(recipe=RECIPE, platform=PLATFORM, image=image, abi=abi(),
-                        native_inputs=native_input_id(), openxla=xla_revision(),
-                        build_revision=git("rev-parse", "HEAD"), flags=flags(), pins=common.read_json("pins.json"),
-                        bazel_version=config["pins"]["bazel_version"],
-                        sha256=common.digest(library), size=library.stat().st_size, **inspect_elf(library))
-        (PACKAGE / "build.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
+    library = PACKAGE / LIBRARY
+    build_cpu_online(library, config, flags=flags(), cache=ROOT / "_bazel")
+    metadata = dict(recipe=RECIPE, platform=PLATFORM, image=image, abi=abi(),
+                    native_inputs=native_input_id(), openxla=xla_revision(),
+                    build_revision=git("rev-parse", "HEAD"), flags=flags(), pins=common.read_json("pins.json"),
+                    bazel_version=config["pins"]["bazel_version"],
+                    sha256=common.digest(library), size=library.stat().st_size, **inspect_elf(library))
+    (PACKAGE / "build.json").write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n")
 
 
 def verify(metadata, library, image):
