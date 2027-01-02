@@ -59,28 +59,6 @@ module Quartet = struct
   ;;
 end
 
-module Fp8 = struct
-  type format =
-    [ `E4m3fn
-    | `E5m2
-    ]
-  [@@deriving sexp_of, compare, hash]
-
-  let valid_scale scale =
-    let valid x =
-      let x = Float32.of_float x in
-      Float32.is_finite x && Float32.(x > 0.s)
-    in
-    valid scale && valid (1. /. scale)
-  ;;
-
-  let unsupported () =
-    invalid_arg
-      "Fox_nn.fp8_linear: gradient_scale supports only first-order reverse mode. Omit \
-       gradient_scale for forward or higher derivatives."
-  ;;
-end
-
 module type S = sig
   type t
 
@@ -164,12 +142,6 @@ module type S = sig
   (** Backend-specific primitives used by higher-level layers and transformations. *)
   module For_backend : sig
     val custom : primitive:Primitive.t -> operands:t iarray -> t
-    val scaled_e4m3fn : t -> factor:float -> t
-    val scaled_e5m2 : t -> factor:float -> t
-
-    (** A marker in a linearized program. Only the transpose interprets this request. *)
-    val fp8_pullback : t -> format:Fp8.format -> scale:float -> t
-
     val soft_cap : t -> limit:float -> part:[ `Value | `Slope ] -> t
     val online_log_softmax : t -> t
 

@@ -51,7 +51,6 @@ let donation_source (op : _ Expr.Atom.t Op.t) =
   | Pmean _
   | All_gather _
   | Psum_scatter _
-  | Fp8_pullback _
   | Soft_cap _
   | Online_log_softmax _
   | Fused_qkv _
@@ -909,7 +908,6 @@ let rec lower
         | Psum_scatter { value; replicas } ->
           check_replicas replicas;
           collective var Sum_scatter value
-        | Fp8_pullback _ -> Operators_intf.Fp8.unsupported ()
         | Soft_cap { input = value, _; limit; part } ->
           soft_cap builder ~dims:(Expr.Var.dims var) ~limit ~part value
         | Online_log_softmax (input, _) ->

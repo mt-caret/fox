@@ -1066,7 +1066,6 @@ let eval_unchecked (op : t Op.t) =
     let (T t) = value in
     let out = Op.map op ~f:shape |> Op.infer_shape_exn in
     T (Typed.reshape t ~dims:out.dims)
-  | Fp8_pullback _ -> Operators_intf.Fp8.unsupported ()
   | Soft_cap _ -> invalid_arg "Fox.soft_cap: requires jit"
   | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
   | Fused_qkv _ -> invalid_arg "Fox.fused_qkv: requires a CUDA jit"

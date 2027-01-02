@@ -260,17 +260,9 @@ let%expect_test "compressed reverse products reject forward and higher derivativ
   let x = bf16 ~dims:[::] [ 1.0625 ] in
   require_does_raise (fun () ->
     eval ~f:(fun () -> (Fox.jvp objective [@fox]) x ~tangents:x));
-  [%expect
-    {|
-    (Invalid_argument
-     "Fox_nn.fp8_linear: gradient_scale supports only first-order reverse mode. Omit gradient_scale for forward or higher derivatives.")
-    |}];
+  [%expect {| (Invalid_argument "Fox.custom_vjp: forward mode requires a custom JVP") |}];
   require_does_raise (fun () -> Fox.jit ~result:`Host (Fox.jvp objective) x ~tangents:x);
-  [%expect
-    {|
-    (Invalid_argument
-     "Fox_nn.fp8_linear: gradient_scale supports only first-order reverse mode. Omit gradient_scale for forward or higher derivatives.")
-    |}];
+  [%expect {| (Invalid_argument "Fox.custom_vjp: forward mode requires a custom JVP") |}];
   require_does_raise (fun () -> Fox.jit ~result:`Host (Fox.grad (Fox.grad objective)) x);
   [%expect
     {|

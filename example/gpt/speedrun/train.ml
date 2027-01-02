@@ -348,7 +348,7 @@ let run
       | Some Ste -> Straight_through
       | Some Full ->
         let scale = scale *. local_tokens in
-        if not (Operators_intf.Fp8.valid_scale scale)
+        if not (Fox_nn.valid_fp8_scale scale)
         then invalid_arg "Expected a positive invertible Float32 FP8 gradient scale";
         Round_gradients { scale }
     in

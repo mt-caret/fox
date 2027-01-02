@@ -22,6 +22,9 @@ val%fox linear
   -> (Value.t[@shape prefix @ [ inputs ]])
   -> (Value.t[@shape prefix @ [ outputs ]])
 
+(** A fixed FP8 scale and its reciprocal must both be positive, finite Float32 values. *)
+val valid_fp8_scale : float -> bool
+
 (** A Bfloat16 [linear] layer with E4M3FN-rounded operands. Each operand [x] is replaced
     by [round_e4m3fn (x * scale) / scale], using Float32 for scaling and rounding. Values
     beyond [448 / scale] in magnitude saturate. The bias is added in Bfloat16. [precision]
