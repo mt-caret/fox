@@ -1069,8 +1069,6 @@ let eval_unchecked (op : t Op.t) =
   | Soft_cap _ -> invalid_arg "Fox.soft_cap: requires jit"
   | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
   | Ragged_dot _ -> invalid_arg "Fox.ragged_dot: requires a CUDA jit"
-  | Fused_layer_norm { kind; input = _; weight = _; eps = _; pass = _ } ->
-    Operators_intf.Layer_norm.requires_cuda kind
   | Custom { primitive; operands } ->
     Primitive.find_exn primitive ~backend:primitive_backend operands
   | Random_bits { key; dims } ->

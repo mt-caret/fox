@@ -9,22 +9,6 @@
 ; Keep TTIR as source, compiled by XLA when a CUDA computation is built.
 
 (rule
- (target layer_norm_sources.ml)
- (action
-  (with-stdout-to
-   %{target}
-   (progn
-    (echo "let types = {ttir|")
-    (cat %{dep:kernels/layer_norm_types.mlir})
-    (echo "|ttir}\nlet load = {ttir|")
-    (cat %{dep:kernels/layer_norm_load.mlir})
-    (echo "|ttir}\nlet forward = {ttir|")
-    (cat %{dep:kernels/layer_norm_forward.mlir})
-    (echo "|ttir}\nlet backward = {ttir|")
-    (cat %{dep:kernels/layer_norm_backward.mlir})
-    (echo "|ttir}")))))
-
-(rule
  (target online_log_softmax_source.ml)
  (action
   (with-stdout-to

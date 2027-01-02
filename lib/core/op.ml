@@ -123,13 +123,6 @@ type 'value t =
       { primitive : Primitive.t
       ; operands : 'value iarray
       }
-  | Fused_layer_norm of
-      { input : 'value
-      ; weight : 'value
-      ; eps : float
-      ; kind : Operators_intf.Layer_norm.kind
-      ; pass : 'value Operators_intf.Layer_norm.pass
-      }
   | Random_bits of
       { key : 'value
       ; dims : int iarray
@@ -246,14 +239,6 @@ let map t ~f =
     Ragged_dot { lhs = f lhs; rhs = f rhs; ids = f ids; groups; mode }
   | Unary (kind, a) -> Unary (kind, f a)
   | Binary (kind, a, b) -> Binary (kind, f a, f b)
-  | Fused_layer_norm { input; weight; eps; kind; pass } ->
-    Fused_layer_norm
-      { input = f input
-      ; weight = f weight
-      ; eps
-      ; kind
-      ; pass = Operators_intf.Layer_norm.map pass ~f
-      }
   | Random_bits { key; dims } -> Random_bits { key = f key; dims }
   | Argsort { value; dim; descending } -> Argsort { value = f value; dim; descending }
   | Cast (a, type_) -> Cast (f a, type_)
@@ -299,7 +284,6 @@ let as_custom = function
   | Soft_cap _
   | Online_log_softmax _
   | Ragged_dot _
-  | Fused_layer_norm _
   | Random_bits _
   | Argsort _
   | Argmax _
@@ -331,14 +315,6 @@ let to_list = function
   | Psum a
   | Pmean a -> [ a ]
   | Ragged_dot { lhs; rhs; ids; groups = _; mode = _ } -> [ lhs; rhs; ids ]
-  | Fused_layer_norm { input; weight; eps = _; kind = _; pass } ->
-    let rest =
-      match pass with
-      | Forward -> []
-      | Tangent { input; weight } -> [ input; weight ]
-      | Backward { cotangent; skip; wrt = _ } -> cotangent :: Option.to_list skip
-    in
-    input :: weight :: rest
   | Argsort { value = a; dim = _; descending = _ }
   | Random_bits { key = a; dims = _ }
   | Soft_cap { input = a; limit = _; part = _ }
@@ -388,7 +364,6 @@ let replay_kind = function
   | Group_index _
   | Soft_cap _
   | Online_log_softmax _
-  | Fused_layer_norm _
   | Random_bits _
   | Argsort _
   | Argmax _
@@ -496,8 +471,6 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Lt -> M.lt
     in
     f a b
-  | Fused_layer_norm { input; weight; eps; kind; pass } ->
-    M.For_backend.fused_layer_norm input ~kind ~weight ~eps ~pass
   | Soft_cap { input; limit; part } -> M.For_backend.soft_cap input ~limit ~part
   | Online_log_softmax x -> M.For_backend.online_log_softmax x
   | Ragged_dot { lhs; rhs; ids; groups; mode } ->
@@ -543,25 +516,6 @@ let to_string t ~f =
       | `Outer_sum -> "outer_sum"
     in
     [%string "ragged_%{pass} %{f lhs} %{f rhs} ids=%{f ids} groups=%{groups#Int}"]
-  | Fused_layer_norm { input; weight; eps; kind; pass } ->
-    let pass =
-      match pass with
-      | Forward -> ""
-      | Tangent { input; weight } -> [%string " d_input=%{f input} d_weight=%{f weight}"]
-      | Backward { cotangent; skip; wrt } ->
-        let wrt =
-          match wrt with
-          | `Input -> "input"
-          | `Weight -> "weight"
-        in
-        let skip =
-          Option.value_map skip ~default:"" ~f:(fun x -> [%string " skip=%{f x}"])
-        in
-        [%string " cotangent=%{f cotangent}%{skip} wrt=%{wrt}"]
-    in
-    [%string
-      "fused_%{Operators_intf.Layer_norm.name kind} %{f input} weight=%{f weight} \
-       eps=%{eps#Float}%{pass}"]
   | Axis_index -> "axis_index"
   | Group_index axis -> [%string "axis_index %{Mesh.Axis.name axis}"]
   | Grouped { operation; axis; value } ->
@@ -698,7 +652,6 @@ let index_bound t ~dims =
   | Psum_scatter _
   | Soft_cap _
   | Online_log_softmax _
-  | Fused_layer_norm _
   | Custom _
   | Random_bits _
   | Argsort _
@@ -872,47 +825,6 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
            "online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit row and \
             column counts"
              ~op:(t : Shape.t t)])
-  | Fused_layer_norm { input; weight; eps; kind; pass } ->
-    let invalid reason =
-      Or_error.error_s
-        [%message
-          [%string "fused_%{Operators_intf.Layer_norm.name kind}: %{reason}"]
-            ~op:(t : Shape.t t)]
-    in
-    (* TTIR uses signed 32-bit offsets, including masked lanes in the last tile. *)
-    let elements =
-      Iarray.fold input.dims ~init:1 ~f:(fun n dim ->
-        if dim <= 0 || n > (0x7fff_ffff - 1024) / dim then 0 else n * dim)
-    in
-    let eps = Float32.to_float (Float32.of_float eps) in
-    (match input.type_, weight.type_, weight.dims with
-     | (T Float32 | T Bfloat16), T Float32, [: width :]
-       when (not (Iarray.is_empty input.dims))
-            && Iarray.last_exn input.dims = width
-            && width >= 8
-            && width <= 1024
-            && width % 8 = 0
-            && elements > 0 ->
-       let output = { input with type_ = T Bfloat16 } in
-       if not (Float.is_finite eps && Float.(eps > 0.))
-       then invalid "eps must be finite and positive in Float32"
-       else (
-         match pass with
-         | Forward -> Ok output
-         | Tangent { input = dx; weight = dw }
-           when Shape.equal dx input && Shape.equal dw weight -> Ok output
-         | Backward { cotangent; skip; wrt }
-           when Shape.equal cotangent output && Option.for_all skip ~f:(Shape.equal input)
-           ->
-           Ok
-             (match wrt with
-              | `Input -> input
-              | `Weight -> weight)
-         | Tangent _ | Backward _ -> invalid "direction shape or type mismatch")
-     | _ ->
-       invalid
-         "expected a nonempty Float32 or Bfloat16 input with 32-bit offsets and a \
-          Float32 gain matching its final axis (a multiple of 8 up to 1024)")
   | Random_bits { key; dims } ->
     if not (Type.Packed.equal key.type_ (T Int64) && Iarray.is_empty key.dims)
     then Or_error.error_string "random_bits: expected a scalar Int64 key"
@@ -1445,10 +1357,6 @@ module Make_operators (M : sig
     let custom ~primitive ~operands = eval (Custom { primitive; operands })
     let soft_cap input ~limit ~part = eval (Soft_cap { input; limit; part })
     let online_log_softmax x = eval (Online_log_softmax x)
-
-    let fused_layer_norm input ~kind ~weight ~eps ~pass =
-      eval (Fused_layer_norm { input; weight; eps; kind; pass })
-    ;;
 
     let ragged_dot ~lhs ~rhs ~ids ~groups ~mode =
       eval (Ragged_dot { lhs; rhs; ids; groups; mode })

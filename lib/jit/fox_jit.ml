@@ -53,7 +53,6 @@ let donation_source (op : _ Expr.Atom.t Op.t) =
   | Psum_scatter _
   | Soft_cap _
   | Online_log_softmax _
-  | Fused_layer_norm _
   | Ragged_dot _
   | Custom _
   | Random_bits _
@@ -865,15 +864,6 @@ let rec lower
         | Online_log_softmax (input, _) ->
           if not cuda then invalid_arg "Fox.online_log_softmax: requires a CUDA jit";
           Online_log_softmax.lower ?report input
-        | Fused_layer_norm { input = input, _; weight = weight, _; eps; kind; pass } ->
-          if not cuda then Operators_intf.Layer_norm.requires_cuda kind;
-          Layer_norm_kernel.lower
-            builder
-            input
-            ~kind
-            ~weight
-            ~eps
-            ~pass:(Operators_intf.Layer_norm.map pass ~f:fst)
         | Random_bits { key = key, _; dims } -> random_bits builder ~key ~dims
         | Ragged_dot { lhs = lhs, _; rhs = rhs, _; ids = ids, _; groups; mode } ->
           if not cuda then invalid_arg "Fox.ragged_dot: requires a CUDA jit";

@@ -1,42 +1,5 @@
 open! Core
 
-module Layer_norm = struct
-  type kind =
-    | Layer
-    | Rms
-  [@@deriving sexp_of, compare, hash, quickcheck]
-
-  let name = function
-    | Layer -> "layer_norm"
-    | Rms -> "rms_norm"
-  ;;
-
-  let requires_cuda kind =
-    invalid_arg [%string "Fox.fused_%{name kind}: requires a CUDA jit"]
-  ;;
-
-  type 'a pass =
-    | Forward
-    | Tangent of
-        { input : 'a
-        ; weight : 'a
-        }
-    | Backward of
-        { cotangent : 'a
-        ; skip : 'a option
-        ; wrt : [ `Input | `Weight ]
-        }
-  [@@deriving sexp_of, compare, hash, quickcheck]
-
-  let map pass ~f =
-    match pass with
-    | Forward -> Forward
-    | Tangent { input; weight } -> Tangent { input = f input; weight = f weight }
-    | Backward { cotangent; skip; wrt } ->
-      Backward { cotangent = f cotangent; skip = Option.map skip ~f; wrt }
-  ;;
-end
-
 module type S = sig
   type t
 
@@ -131,14 +94,6 @@ module type S = sig
       -> ids:t
       -> groups:int
       -> mode:[ `Matmul | `Matmul_transposed | `Outer_sum ]
-      -> t
-
-    val fused_layer_norm
-      :  t
-      -> kind:Layer_norm.kind
-      -> weight:t
-      -> eps:float
-      -> pass:t Layer_norm.pass
       -> t
   end
 
