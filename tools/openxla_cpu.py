@@ -74,6 +74,10 @@ def asset(pin, name):
 def manifest(work, pin):
     path = work / "manifest.json"
     download(asset(pin, path.name), path, pin["manifest_sha256"])
+    return read_manifest(path, pin)
+
+
+def read_manifest(path, pin):
     result = json.loads(path.read_bytes())
     if not isinstance(result, dict):
         raise SystemExit("Expected a CPU manifest object")
@@ -85,6 +89,8 @@ def manifest(work, pin):
             raise SystemExit(f"Unexpected CPU package {field}")
     if not is_revision(result.get("build_revision")):
         raise SystemExit("Invalid CPU build_revision")
+    if not isinstance(result.get("image"), str) or not result["image"]:
+        raise SystemExit("Invalid CPU build image")
     if not positive(result.get("size")):
         raise SystemExit("Invalid CPU library size")
     if not is_digest(result.get("sha256")):
@@ -103,10 +109,10 @@ def check_abi(library, pin):
         raise SystemExit("OpenXLA backend ABI mismatch")
 
 
-def fetch():
+def compatible_pin():
     if not PIN.exists():
         print("No CPU release pinned for this checkout", file=sys.stderr)
-        return False
+        return None
     pin = json.loads(PIN.read_bytes())
     if (not isinstance(pin, dict) or not positive(pin.get("abi")) or pin["abi"] > 2**31 - 1
             or not positive(pin.get("api_size")) or not is_digest(pin.get("manifest_sha256"))
@@ -118,16 +124,24 @@ def fetch():
         inputs = cpu_ci.native_input_id()
     except cpu_ci.DirtyInputs as exc:
         print(exc, file=sys.stderr)
-        return False
+        return None
     if pin["native_inputs"] != inputs:
         print(f"Stale {PIN.name} for these native inputs", file=sys.stderr)
-        return False
+        return None
     if pin["abi"] != cpu_ci.abi():
         raise SystemExit("CPU pin ABI does not match the native header")
     glibc = supported()
     if not glibc:
         print("Host does not advertise x86-64-v3 with glibc", file=sys.stderr)
+        return None
+    return pin, glibc
+
+
+def fetch(*, ci=False):
+    candidate = compatible_pin()
+    if candidate is None:
         return False
+    pin, glibc = candidate
     OUTPUT.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUTPUT.parent) as tmp:
         work = Path(tmp)
@@ -139,10 +153,35 @@ def fetch():
         download(asset(pin, library.name), library, info["sha256"])
         if library.stat().st_size != info["size"]:
             raise SystemExit("CPU library size mismatch")
+        if ci:
+            cpu_ci.verify(info, library, info["image"])
         check_abi(library, pin)
         library.replace(OUTPUT)
+        if ci:
+            # Preserve the exact published receipt. Only a source build can
+            # produce build.json or be packaged against a new Fox revision.
+            (work / "manifest.json").replace(OUTPUT.with_name(publish_cpu.RELEASE_MANIFEST))
     print(f"Verified {OUTPUT} from {tag(pin)}")
     return True
+
+
+def check_release():
+    """Verify a CI handoff against this checkout without network access."""
+    candidate = compatible_pin()
+    if candidate is None:
+        raise SystemExit("Expected a matching CPU release pin on this runner")
+    pin, glibc = candidate
+    receipt = OUTPUT.with_name(publish_cpu.RELEASE_MANIFEST)
+    if any(not p.is_file() or p.is_symlink() for p in (receipt, OUTPUT)):
+        raise SystemExit("Expected two regular files from the CPU job")
+    if cpu_ci.common.digest(receipt) != pin["manifest_sha256"]:
+        raise SystemExit("SHA-256 mismatch for the pinned CPU manifest")
+    info = read_manifest(receipt, pin)
+    if glibc < version(info["glibc"]):
+        raise SystemExit("The release requires a newer glibc")
+    cpu_ci.verify(info, OUTPUT, info["image"])
+    check_abi(OUTPUT, pin)
+    print(f"Verified {tag(pin)} built at {info['build_revision']} on image {info['image']}")
 
 
 def header_abi(work):
@@ -213,10 +252,14 @@ if __name__ == "__main__":
     commands = parser.add_subparsers(dest="command", required=True)
     pin = commands.add_parser("pin")
     pin.add_argument("--revision", default="HEAD", help="Published ancestor to pin (default HEAD)")
-    commands.add_parser("fetch")
+    fetch_cmd = commands.add_parser("fetch")
+    fetch_cmd.add_argument("--ci", action="store_true", help="Check the ELF and save the release receipt")
+    commands.add_parser("check-release", help="Verify a release downloaded by the CPU job")
     args = parser.parse_args()
     if args.command == "pin":
         with tempfile.TemporaryDirectory() as tmp:
             pin_release(Path(tmp), args.revision)
-    elif not fetch():
+    elif args.command == "check-release":
+        check_release()
+    elif not fetch(ci=args.ci):
         sys.exit(3)

@@ -30,31 +30,46 @@ Use `opam install ./openxla.opam --locked` to install only the bindings, or
 
 ## Linux CPU CI
 
-The [Fox workflow](../../.github/workflows/build.yml) builds the same pinned
-adapter online in a temporary checkout. The regular Dune build remains
-offline. The hosted build uses Ubuntu 24.04, the pinned XLA toolchain
-and an explicit x86-64-v3 baseline. The manifest records a `native_inputs`
+The [Fox workflow](../../.github/workflows/build.yml) uses Ubuntu 24.04,
+the pinned XLA toolchain and an explicit x86-64-v3 baseline. The regular
+Dune build remains offline. The manifest records a `native_inputs`
 digest of the native sources, XLA gitlink, root `.gitmodules`, patches,
 flags, build scripts, platform and recipe. The cache key also includes
 the exact runner image version. A binding-only change can reuse a matching
 build in [GitHub's cache scope](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache).
-On a cache hit we still verify the bytes and record both the original
-build revision and the current binding revision. An interrupted cold
-build can resume from a separate cache of completed Bazel actions.
+On a cache hit we verify the bytes and record both the original build
+revision and the current binding revision.
 
-A clean second job checks the manifest digest and the library before
-running the CPU binding, bytecode, loader and ownership tests. It also
-runs vector addition and matrix multiplication on an emulated Haswell
-CPU without TSX. This
-exercises the adapter and a JIT computation with the baseline ISA.
+On a cache miss, CI tries the [pinned CPU release](#pin-a-cpu-release-in-fox)
+before starting Bazel. A new runner image can use that release if the
+native inputs match and the host supports it. CI keeps the original
+manifest bytes, including the earlier revision and runner image, in
+`release-manifest.json`. It never saves a download to the source cache.
+A missing or stale pin, a change to native inputs or an unsupported host
+triggers a source build. Download or verification errors fail the job.
+An interrupted build can resume from a separate cache of completed Bazel
+actions.
+
+A clean second job checks the manifest digest and the library. For a
+release, it independently checks the committed pin, ELF metadata and
+ABI without downloading anything. Both paths run the CPU binding,
+bytecode, loader and ownership tests. They also run vector addition and
+matrix multiplication on an emulated Haswell CPU without TSX to exercise
+the adapter and a JIT computation with the baseline ISA.
 
 To repeat the test stage locally, use a trusted `openxla-cpu` CI
-artifact for the exact checkout. Extract it to `openxla/ci-inputs/` and
-check the manifest digest against the producing run. Run these commands
-from the Fox root using the `image` value in the verified manifest.
+artifact for the exact checkout. Extract it into an empty
+`openxla/ci-inputs/` and check the manifest digest against the producing
+run. From the Fox root, verify the package according to its receipt. For a
+source build, set `image` to the runner image version from that run.
 
 ```sh
-python3 openxla/tools/cpu_ci.py check --image "$image"
+set -e
+if test -f openxla/ci-inputs/release-manifest.json; then
+  python3 tools/openxla_cpu.py check-release
+else
+  python3 openxla/tools/cpu_ci.py check --image "$image"
+fi
 OPENXLA_CI_INPUTS=1 dune build @openxla/test/runtest
 ```
 
@@ -77,8 +92,11 @@ python3 openxla/tools/publish_cpu.py "$run_id"
 ```
 
 Only a push to `main` or a manual dispatch on `main` qualifies. The
-`openxla` and `build` jobs must have passed. Use a fresh run if the artifact
-has expired. The tag includes the recipe, CPU baseline, ABI and full Fox commit.
+`openxla` and `build` jobs must have passed. The publisher rejects a
+run that reused a pinned release. To get a publishable package, dispatch
+`build.yml` on `main` with `source=true`. This still permits a verified hit
+in the image-specific source cache. Use a fresh run if the artifact has
+expired. The tag includes the recipe, CPU baseline, ABI and full Fox commit.
 The manifest also records the minimum glibc version and build commit.
 
 Publishing is irreversible. It requires the repository owner to enable

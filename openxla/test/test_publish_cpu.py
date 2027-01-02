@@ -65,13 +65,18 @@ class Publication(unittest.TestCase):
         def download(args, stdout, check):
             self.assertIn(f"repos/{release.REPO}/actions/artifacts/19/zip", args)
             with ZipFile(stdout, "w") as files:
-                files.writestr("manifest.json", "{}")
+                files.writestr(receipt, "{}")
                 files.writestr("libopenxla.so", "library")
 
+        receipt = "manifest.json"
         collect.return_value = ["19"]
         cli.side_effect = download
         release.download_run(7, self.folder)
         self.assertEqual(self.library.read_text(), "library")
+        receipt = "release-manifest.json"
+        with self.assertRaisesRegex(SystemExit, "pinned release"):
+            release.download_run(7, self.folder)
+        self.assertFalse((self.folder / receipt).exists())
 
     @patch.object(release.cpu_ci, "verify")
     def test_package(self, verify):

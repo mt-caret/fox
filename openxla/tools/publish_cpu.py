@@ -12,6 +12,7 @@ import cpu_ci
 
 REPO = "mt-caret/fox"
 WORKFLOW = ".github/workflows/build.yml"
+RELEASE_MANIFEST = "release-manifest.json"
 
 
 def api(path, method="GET", body=None):
@@ -52,6 +53,8 @@ def download_run(run_id, folder):
                         f"repos/{REPO}/actions/artifacts/{matches[0]}/zip"],
                        check=True, stdout=archive)
         with ZipFile(archive) as files:
+            if RELEASE_MANIFEST in files.namelist():
+                raise SystemExit("This run reused a pinned release. Dispatch with source=true to publish.")
             if sorted(files.namelist()) != [cpu_ci.LIBRARY, "manifest.json"]:
                 raise SystemExit("Unexpected CPU artifact contents")
             files.extractall(folder)

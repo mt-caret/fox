@@ -23,6 +23,8 @@ class Package(unittest.TestCase):
         source = self.root / "openxla"
         self.native = source / "native"
         self.native.mkdir(parents=True)
+        (self.native / "pins.json").write_text('{"bazel_version":"8.8.2"}')
+        (self.native / "build-flags.json").write_text('["--opt"]')
         (self.native / "openxla.h").write_text("#define OX_ABI_VERSION 19\n"
                                                "typedef struct { long fields[2]; } ox_api;\n")
         (self.root / ".gitmodules").write_text('[submodule "openxla/vendor/openxla"]\n'
@@ -58,6 +60,8 @@ class Package(unittest.TestCase):
         digest = hashlib.sha256(self.lib.read_bytes()).hexdigest()
         self.info = dict(sha256=digest, size=self.lib.stat().st_size, glibc="2.38.0",
                          platform="ubuntu-24.04", recipe=cpu.cpu_ci.RECIPE, revision=self.rev,
+                         image="earlier-image", clang=["clang version 22"], bazel_version="8.8.2",
+                         pins=dict(bazel_version="8.8.2"), flags=cpu.cpu_ci.flags(),
                          native_inputs=self.inputs, openxla=self.xla, build_revision=self.rev, abi=19)
         self.commit()
         self.release = dict(immutable=True, draft=False, prerelease=True, tag_name=cpu.tag(self.info),
@@ -111,6 +115,43 @@ class Package(unittest.TestCase):
         self.assertEqual(json.loads(cpu.PIN.read_bytes())["revision"], self.rev)
         self.assertTrue(cpu.fetch())
 
+    @patch.object(cpu.cpu_ci, "inspect_elf", return_value=dict(clang=["clang version 22"], glibc="2.38.0"))
+    def test_ci_handoff(self, inspect):
+        self.git("commit", "--allow-empty", "-qm", "Fox change")
+        self.assertTrue(cpu.fetch(ci=True))
+        receipt = cpu.OUTPUT.with_name("release-manifest.json")
+        original = (self.root / "manifest.json").read_bytes()
+        self.assertEqual(receipt.read_bytes(), original)
+        self.assertFalse(cpu.OUTPUT.with_name("build.json").exists())
+        self.assertFalse(cpu.OUTPUT.with_name("manifest.json").exists())
+
+        self.request.reset_mock()
+        cpu.check_release()
+        self.assertEqual(inspect.call_count, 2)
+        receipt.write_bytes(original + b" ")
+        with self.assertRaisesRegex(SystemExit, "SHA-256"):
+            cpu.check_release()
+        receipt.write_bytes(original)
+        self.commit(native_inputs=DIGEST)
+        with self.assertRaisesRegex(SystemExit, "matching CPU release pin"):
+            cpu.check_release()
+        self.commit()
+        # Replace the inode rather than writing to a loaded shared library.
+        damaged = self.root / "damaged"
+        damaged.write_bytes(self.lib.read_bytes()[:-1] + b"x")
+        damaged.replace(cpu.OUTPUT)
+        with self.assertRaisesRegex(SystemExit, "sha256"):
+            cpu.check_release()
+        self.request.assert_not_called()
+
+    def test_ci_rejects_bad_build_metadata(self):
+        self.info["flags"] = ["--other"]
+        self.commit()
+        with self.assertRaisesRegex(SystemExit, "flags"):
+            cpu.fetch(ci=True)
+        self.assertFalse(cpu.OUTPUT.exists())
+        self.assertFalse(cpu.OUTPUT.with_name("release-manifest.json").exists())
+
     def test_reject_unrelated_revision(self):
         self.git("commit", "--allow-empty", "-qm", "not an ancestor")
         other = self.git("rev-parse", "HEAD")
@@ -153,7 +194,7 @@ class Package(unittest.TestCase):
 
     def test_malformed_manifest(self):
         for key, bad in (("sha256", 10**63), ("glibc", 2), ("size", True),
-                         ("size", -1), ("abi", 19.0)):
+                         ("size", -1), ("abi", 19.0), ("image", ""), ("image", 123)):
             with self.subTest(key=key), patch.dict(self.info, {key: bad}):
                 self.commit()
                 with self.assertRaises(SystemExit):
@@ -195,11 +236,11 @@ class Package(unittest.TestCase):
         cpu.OUTPUT.write_bytes(b"old")
         self.commit(manifest_sha256=DIGEST)
         with self.assertRaisesRegex(SystemExit, "manifest.json"):
-            cpu.fetch()
+            cpu.fetch(ci=True)
         self.commit()
         self.lib.write_bytes(b"invalid bytes")
         with self.assertRaisesRegex(SystemExit, "libopenxla.so"):
-            cpu.fetch()
+            cpu.fetch(ci=True)
         self.assertEqual(cpu.OUTPUT.read_bytes(), b"old")
 
     def test_identity(self):

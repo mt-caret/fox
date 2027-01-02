@@ -5,18 +5,24 @@ on:
   push:
     branches: [main, master]
   workflow_dispatch:
+    inputs:
+      source:
+        description: Skip the pinned CPU release to produce a publishable source package
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  # Build and verify the exact native inputs before publishing a CI artifact.
+  # Prefer an exact source cache hit, then a release for the same native inputs.
   # A cold build and the OxCaml switch each need most of a hosted runner's disk.
   openxla:
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     outputs:
-      image: ${{ steps.inputs.outputs.image }}
+      image: ${{ steps.package.outputs.image }}
+      receipt: ${{ steps.package.outputs.receipt }}
       digest: ${{ steps.package.outputs.digest }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -28,30 +34,41 @@ jobs:
           python3 -B openxla/test/test_cpu_ci.py
           python3 -B openxla/test/test_publish_cpu.py
           python3 -B tools/test_openxla_cpu.py
-          echo "key=$(python3 -B openxla/tools/cpu_ci.py key)" >> "$GITHUB_OUTPUT"
-          echo "image=$ImageVersion" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+          key=$(python3 -B openxla/tools/cpu_ci.py key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         id: adapter
         with:
           path: |
             openxla/ci-inputs/libopenxla.so
             openxla/ci-inputs/build.json
           key: adapter-${{ steps.inputs.outputs.key }}
+      - name: Try the pinned CPU release
+        id: pinned
+        if: steps.adapter.outputs.cache-hit != 'true' && inputs.source != true
+        run: |
+          if python3 -B tools/openxla_cpu.py fetch --ci; then
+            echo "used=true" >> "$GITHUB_OUTPUT"
+          else
+            # Only a missing or inapplicable pin allows a source build.
+            status=$?
+            if [[ "$status" != 3 ]]; then exit "$status"; fi
+          fi
       - name: Make room for OpenXLA and LLVM
-        if: steps.adapter.outputs.cache-hit != 'true'
+        if: steps.adapter.outputs.cache-hit != 'true' && steps.pinned.outputs.used != 'true'
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
         with:
           tool-cache: false
           swap-storage: false
       - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        if: steps.adapter.outputs.cache-hit != 'true'
+        if: steps.adapter.outputs.cache-hit != 'true' && steps.pinned.outputs.used != 'true'
         id: partial
         with:
           path: openxla/_bazel
           key: partial-${{ steps.inputs.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: partial-${{ steps.inputs.outputs.key }}-
       - name: Build the pinned adapter
-        if: steps.adapter.outputs.cache-hit != 'true'
+        if: steps.adapter.outputs.cache-hit != 'true' && steps.pinned.outputs.used != 'true'
         id: build
         run: |
           git submodule update --init --depth 1 openxla/vendor/openxla
@@ -62,17 +79,35 @@ jobs:
         with:
           path: openxla/_bazel
           key: ${{ steps.partial.outputs.cache-primary-key }}
-      - name: Verify the build and bind the package to this checkout
+      - name: Preserve the original release receipt or verify and package the source build
         id: package
+        env:
+          PINNED: ${{ steps.pinned.outputs.used }}
         run: |
-          python3 -B openxla/tools/cpu_ci.py package
-          echo "digest=$(sha256sum openxla/ci-inputs/manifest.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          if [[ "$PINNED" == true ]]; then
+            receipt=release-manifest.json
+          else
+            python3 -B openxla/tools/cpu_ci.py package
+            receipt=manifest.json
+            echo "image=$ImageVersion" >> "$GITHUB_OUTPUT"
+          fi
+          digest=$(sha256sum "openxla/ci-inputs/$receipt")
+          echo "receipt=$receipt" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Cache only a verified source build
+        if: steps.build.outcome == 'success'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            openxla/ci-inputs/libopenxla.so
+            openxla/ci-inputs/build.json
+          key: ${{ steps.adapter.outputs.cache-primary-key }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: openxla-cpu
           path: |
             openxla/ci-inputs/libopenxla.so
-            openxla/ci-inputs/manifest.json
+            openxla/ci-inputs/${{ steps.package.outputs.receipt }}
           if-no-files-found: error
           retention-days: 7
 
@@ -96,9 +131,18 @@ jobs:
         env:
           MANIFEST: ${{ needs.openxla.outputs.digest }}
           IMAGE: ${{ needs.openxla.outputs.image }}
+          RECEIPT: ${{ needs.openxla.outputs.receipt }}
         run: |
-          echo "$MANIFEST  openxla/ci-inputs/manifest.json" | sha256sum -c -
-          python3 -B openxla/tools/cpu_ci.py check --image "$IMAGE"
+          case "$RECEIPT" in
+            manifest.json|release-manifest.json) ;;
+            *) exit 1 ;;
+          esac
+          echo "$MANIFEST  openxla/ci-inputs/$RECEIPT" | sha256sum -c -
+          if [[ "$RECEIPT" == release-manifest.json ]]; then
+            python3 -B tools/openxla_cpu.py check-release
+          else
+            python3 -B openxla/tools/cpu_ci.py check --image "$IMAGE"
+          fi
       - name: Make room for the OxCaml switch
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
         with:
