@@ -224,6 +224,41 @@ let broadcasts_and_unary client =
   check32 result.(5) [| Float.tanh 1.; Float.tanh 2.; Float.tanh 4. |]
 ;;
 
+let decode_e4m3fn client =
+  let input =
+    Array.init 256 ~f:Fn.id
+    |> Array1.of_array int8_unsigned c_layout
+    |> genarray_of_array1
+    |> Buffer.of_bigarray client
+  in
+  let x = Op.parameter (Builder.create "decode_e4m3fn") ~index:0 (Buffer.shape input) in
+  let f = Computation.build (Op.decode_f8e4m3fn x) in
+  let values =
+    (Executable.run_iarray (Executable.compile client f) [: input :]).(0) |> host32
+  in
+  for i = 0 to 255 do
+    let exponent = (i lsr 3) land 15 in
+    let fraction = i land 7 in
+    let sign = if i < 128 then 1. else -1. in
+    let expected =
+      match exponent, fraction with
+      | 15, 7 -> Float.nan
+      | 0, _ -> sign *. Float.of_int fraction *. 0x1p-9
+      | _ -> sign *. Float.of_int (8 + fraction) *. Float.ldexp 1. (exponent - 10)
+    in
+    let matches =
+      if Float.is_nan expected
+      then Float.is_nan values.{i}
+      else
+        Int64.equal
+          (Stdlib.Int64.bits_of_float expected)
+          (Stdlib.Int64.bits_of_float values.{i})
+    in
+    if not matches
+    then failwith [%string "Unexpected decoded E4M3FN value at byte %{i#Int}"]
+  done
+;;
+
 let e5m2 client =
   let values = [| 0x1p-17; 0x1p-16; -1.375; 1.125; 500.; -60_000.; Float.infinity |] in
   let input = Buffer.of_bigarray client (f32 values) in
@@ -888,6 +923,7 @@ let () =
       ; ("comparisons, predicates and selection", fun () -> predicates client)
       ; ("signed and unsigned integers", fun () -> narrow_integers client)
       ; ("float16 and bfloat16", fun () -> half_precision client)
+      ; ("E4M3FN byte decoding", fun () -> decode_e4m3fn client)
       ; ("saturating FP8 E5M2", fun () -> e5m2 client)
       ; ("math functions", fun () -> math client)
       ; ("Fox-style graph and HLO", fun () -> fox_graph client)

@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 24
+#define OX_ABI_VERSION 25
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -35,7 +35,7 @@ enum ox_unary {
   OX_NEG, OX_EXP, OX_LOG, OX_TANH, OX_SQRT, OX_ABS,
   OX_SIN, OX_COS, OX_NOT, OX_EXPM1, OX_LOG1P, OX_RSQRT, OX_ERF,
   OX_ZEROS_LIKE, OX_ONES_LIKE, OX_OPTIMIZATION_BARRIER, OX_ALL_REDUCE_SUM,
-  OX_ROUND_F4E2M1FN, OX_ROUND_F8E4M3FN, OX_ROUND_F8E5M2
+  OX_ROUND_F4E2M1FN, OX_ROUND_F8E4M3FN, OX_ROUND_F8E5M2, OX_DECODE_F8E4M3FN
 };
 
 typedef struct {

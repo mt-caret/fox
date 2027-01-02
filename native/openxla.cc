@@ -826,6 +826,13 @@ int Unary(int operation, void* operand, void** out) {
       case OX_ZEROS_LIKE: value = xla::ZerosLike(a.value); break;
       case OX_OPTIMIZATION_BARRIER: value = xla::OptimizationBarrier(a.value); break;
       case OX_ONES_LIKE: value = xla::FullLike(a.value, 1); break;
+      case OX_DECODE_F8E4M3FN: {
+        TRY(shape, a.builder->value.GetShape(a.value));
+        if (shape.element_type() != xla::U8) return Invalid("E4M3FN decoding expects U8");
+        auto encoded = xla::BitcastConvertType(a.value, xla::F8E4M3FN);
+        value = xla::ConvertElementType(encoded, xla::F32);
+        break;
+      }
       case OX_ROUND_F4E2M1FN:
       case OX_ROUND_F8E4M3FN:
       case OX_ROUND_F8E5M2: {
