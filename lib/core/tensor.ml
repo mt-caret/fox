@@ -1030,12 +1030,33 @@ let eval_unchecked (op : t Op.t) =
          | `Max -> F.neg_infinity, F.max
          | `Min -> F.infinity, F.min)
   in
+  let index_add ~base ~updates ~dim ~indices =
+    let out = Op.map op ~f:shape |> Op.infer_shape_exn in
+    let index = clamped_indices indices ~size:out.dims.:(dim) in
+    let module F = (val floating_point updates) in
+    let result =
+      match base with
+      | Some x -> Typed.map F.type_ (to_typed_exn F.type_ x) ~f:Fn.id
+      | None -> Typed.create F.type_ ~dims:out.dims F.zero
+    in
+    let updates =
+      Typed.reshape
+        (to_typed_exn F.type_ updates)
+        ~dims:(Iarray.set out.dims dim (Iarray.length index))
+    in
+    Typed.iteri updates ~f:(fun position x ->
+      let dest = Iarray.update position dim ~f:(Iarray.get index) in
+      Typed.set result dest (F.add (Typed.get result dest) x));
+    T result
+  in
   match op with
   | Axis_index | Group_index _ -> of_lit Int64 0L
-  | Psum x | Pmean x -> x
-  | Grouped { operation = Permute targets; axis = _; value }
-    when Option.is_none targets.:(0) -> zeros_of_shape (shape value)
-  | Grouped { operation = _; axis = _; value }
+  | Psum x | Pmean x | Grouped { operation = Sum | Mean; axis = _; value = x } -> x
+  | Grouped { operation = Permute targets; axis = _; value } ->
+    (match targets.:(0) with
+     | None -> zeros_of_shape (shape value)
+     | Some _ -> value)
+  | Grouped { operation = All_gather _ | Sum_scatter | All_to_all _; axis = _; value }
   | All_gather { value; replicas = _ }
   | Psum_scatter { value; replicas = _ } ->
     let (T t) = value in
@@ -1206,25 +1227,10 @@ let eval_unchecked (op : t Op.t) =
       select_slices t ~dim ~size:(Iarray.length index) ~index:(Iarray.get index)
     in
     T (Typed.reshape flat ~dims:out.dims)
-  | Scatter_add { value; dim; indices; size = _ }
-  | Index_add { base = _; updates = value; dim; indices } ->
-    let out = Op.map op ~f:shape |> Op.infer_shape_exn in
-    let index = clamped_indices indices ~size:out.dims.:(dim) in
-    let module F = (val floating_point value) in
-    let value = to_typed_exn F.type_ value in
-    let result =
-      match op with
-      | Index_add { base; dim = _; indices = _; updates = _ } ->
-        Typed.map F.type_ (to_typed_exn F.type_ base) ~f:Fn.id
-      | _ -> Typed.create F.type_ ~dims:out.dims F.zero
-    in
-    let updates =
-      Typed.reshape value ~dims:(Iarray.set out.dims dim (Iarray.length index))
-    in
-    Typed.iteri updates ~f:(fun position x ->
-      let dest = Iarray.update position dim ~f:(Iarray.get index) in
-      Typed.set result dest (F.add (Typed.get result dest) x));
-    T result
+  | Scatter_add { value; dim; indices; size = _ } ->
+    index_add ~base:None ~updates:value ~dim ~indices
+  | Index_add { base; updates; dim; indices } ->
+    index_add ~base:(Some base) ~updates ~dim ~indices
 ;;
 
 include Op.Make_operators (struct
