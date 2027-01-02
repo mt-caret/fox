@@ -421,7 +421,7 @@ let results client ~device ~transfers ~result ~shapes ~check (buffers @ unique) 
      | exception exn ->
        release_buffers ~transfers buffers;
        raise exn)
-  | _ -> loop 0 [] buffers
+  | None | Some _ -> loop 0 [] buffers
 ;;
 
 let owners inputs ~donors =
@@ -433,9 +433,20 @@ let owners inputs ~donors =
   match donors with
   | [] -> []
   | [ i ] -> [ owner (List.nth_exn inputs i) ]
-  | _ ->
+  | _ :: _ :: _ ->
     let inputs = Iarray.of_list inputs in
     List.map donors ~f:(fun i -> owner inputs.:(i))
+;;
+
+(* Host downloads and device checks both require the result before the call returns. Apply
+   the same rule to local and replicated execution. *)
+let effective_dispatch ~dispatch ~result ~check =
+  match dispatch, result with
+  | `Blocking, (`Host | `Device) | `Async, `Host -> `Blocking
+  | `Async, `Device ->
+    (match check with
+     | None -> `Async
+     | Some _ -> `Blocking)
 ;;
 
 let compile ?client ?(dispatch = `Blocking) ~out_shapes ~check ~donors computation =
@@ -452,15 +463,14 @@ let compile ?client ?(dispatch = `Blocking) ~out_shapes ~check ~donors computati
     (* A failed execution may already have consumed its donors. With explicit donation
        only preparation can be safely retried. *)
     let run (args @ unique) : Openxla.Buffer.t list @ unique =
-      match dispatch, result with
-      | `Async, `Device when Option.is_none check ->
-        Openxla.Executable.run_donating_async executable args
-      | _ -> Openxla.Executable.run_donating executable args
+      match effective_dispatch ~dispatch ~result ~check with
+      | `Async -> Openxla.Executable.run_donating_async executable args
+      | `Blocking -> Openxla.Executable.run_donating executable args
     in
     let buffers =
       match donors with
       | [] -> retry_allocation (fun () -> run (prepare ()))
-      | _ -> run (retry_allocation prepare)
+      | _ :: _ -> run (retry_allocation prepare)
     in
     results client ~device:0 ~transfers ~result ~shapes ~check buffers
 ;;
@@ -534,10 +544,9 @@ let compile_replicated ~client ~dispatch ~out_shapes ~check ~donors computation 
         replicated_arguments client ~transfers ~donors ~inputs ~consts)
     in
     let buffers =
-      match dispatch, result with
-      | `Async, `Device when Option.is_none check ->
-        Openxla.Executable.run_replicated_donating_async executable args
-      | _ -> Openxla.Executable.run_replicated_donating executable args
+      match effective_dispatch ~dispatch ~result ~check with
+      | `Async -> Openxla.Executable.run_replicated_donating_async executable args
+      | `Blocking -> Openxla.Executable.run_replicated_donating executable args
     in
     replicated_results client ~transfers ~result ~shapes ~check buffers
 ;;

@@ -257,29 +257,44 @@ let%expect_test "jit: mixed outputs and a changing boolean constant" =
     |}]
 ;;
 
-let%test_unit "jit donation follows single-use elementwise paths in output order" =
+let%expect_test "jit donation follows single-use elementwise paths in output order" =
   let module Pair = Treeable.Tuple2 (Value) (Value) in
   let x = mat [ [ 1.; 2. ]; [ 3.; 4. ] ] in
   let in_tree_def = Pair.tree_of_t (x, x) |> Value_tree.to_def in
-  let aliases f =
-    build_expr (module Pair) (module Pair) ~in_tree_def ~f
-    |> Fox_jit.donation_aliases
-    |> List.map ~f:(fun { parameter; output } -> parameter, output)
+  let show f =
+    let aliases =
+      build_expr (module Pair) (module Pair) ~in_tree_def ~f
+      |> Expr.inline_consts ~f:Option.some
+      |> Fox_jit.donation_aliases
+      |> List.map ~f:(fun { parameter; output } ->
+        [%message "" (parameter : int) (output : int)])
+    in
+    print_s (Sexp.List aliases)
   in
-  [%test_eq: (int * int) list]
-    (aliases (fun (x, y) -> Value.neg y, Value.O.(x * x)))
-    [ 1, 0; 0, 1 ];
+  show (fun (x, y) -> Value.neg y, Value.O.(x * x));
+  [%expect {|
+    (((parameter 1) (output 0))
+     ((parameter 0) (output 1)))
+    |}];
+  (* A literal on either side leaves the other operand eligible for donation. *)
+  let bias = mat [ [ 2.; 3. ]; [ 4.; 5. ] ] in
+  show (fun (x, y) -> Value.sub x bias, Value.sub bias y);
+  [%expect {|
+    (((parameter 0) (output 0))
+     ((parameter 1) (output 1)))
+    |}];
   (* [x] is shared. The second output can reuse [y]. *)
-  [%test_eq: (int * int) list]
-    (aliases (fun (x, y) -> Value.neg x, Value.O.(x + y)))
-    [ 1, 1 ];
+  show (fun (x, y) -> Value.neg x, Value.O.(x + y));
+  [%expect {|
+    ((
+      (parameter 1)
+      (output    1)))
+    |}];
   (* Square matrices have matching dimensions even across a transpose or dot. *)
-  [%test_eq: (int * int) list]
-    (aliases (fun (x, y) -> Value.transpose x, Value.matmul y y))
-    [];
-  [%test_eq: (int * int) list]
-    (aliases (fun (x, y) -> Value.O.(x > x), Value.reshape y ~dims:[: 4 :]))
-    []
+  show (fun (x, y) -> Value.transpose x, Value.matmul y y);
+  [%expect {| () |}];
+  show (fun (x, y) -> Value.O.(x > x), Value.reshape y ~dims:[: 4 :]);
+  [%expect {| () |}]
 ;;
 
 let%test_unit "jit donation preserves host arguments, constants and earlier results" =

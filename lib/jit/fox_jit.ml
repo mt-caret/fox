@@ -46,9 +46,13 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
   in
   List.iter expr.equations ~f:(fun { op; _ } ->
     match op with
-    | Binary (_, Var x, Var y) when Expr.Var.equal x y ->
-      (* For example, [x * x] reads the same element twice in one operation. *)
-      Hashtbl.incr uses x
+    | Binary (_, lhs, rhs) ->
+      (match lhs, rhs with
+       | Var x, Var y ->
+         (* For example, [x * x] reads the same element twice in one operation. *)
+         Hashtbl.incr uses x;
+         if not (Expr.Var.equal x y) then Hashtbl.incr uses y
+       | Value _, other | other, Value _ -> count other)
     | _ -> List.iter (Op.to_list op) ~f:count);
   List.iter expr.regions ~f:(fun r -> List.iter r.operands ~f:count);
   let outputs = Nonempty_list.to_list expr.return_vals in
@@ -79,7 +83,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     | Unary _ | Binary _ | Select _ ->
       List.find_map (Op.to_list op) ~f:(function
         | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
-        | _ -> None)
+        | Var _ | Value _ -> None)
       |> Option.iter ~f:(offer var)
     | Argsort _
     | Axis_index
@@ -133,7 +137,7 @@ let gather_index_bounds ~replicas (expr : Value.t Expr.t) =
     | Var var ->
       (match Hashtbl.find limits var with
        | Some limit when limit <= size -> bounds
-       | _ ->
+       | Some _ | None ->
          Map.update bounds var ~f:(function
            | None -> size
            | Some n -> Int.min size n))
@@ -150,9 +154,11 @@ let gather_index_bounds ~replicas (expr : Value.t Expr.t) =
        let dims = Expr.Atom.dims value in
        let axis = Op.normalize_dim dims dim |> ok_exn in
        record dims.:(axis)
-     | Slice { value = Var source; dim = _; start = _; stop = _ }
-     | Reshape { value = Var source; dims = _ } ->
-       Option.iter (Hashtbl.find limits source) ~f:record
+     | Slice { value; dim = _; start = _; stop = _ } | Reshape { value; dims = _ } ->
+       (match value with
+        | Var source -> Option.iter (Hashtbl.find limits source) ~f:record
+        | Value _ -> ())
+     (* Unknown producers have no proven range. [Op.index_bound] still checks each use. *)
      | _ -> ());
     match Op.index_bound op ~dims:Expr.Atom.dims with
     | Some (indices, size) -> add bounds indices size
@@ -664,15 +670,23 @@ let rec lower
   let constants = Hash_set.create (module Expr.Var) in
   let divisors = Hash_set.create (module Expr.Var) in
   let permutations = Hash_set.create (module Expr.Var) in
+  let is_permutation = function
+    | Expr.Atom.Var var -> Hash_set.mem permutations var
+    | Value _ -> false
+  in
   List.iter equations ~f:(fun { op; var } ->
     match op with
-    | Binary (Div, _, Var var) -> Hash_set.add divisors var
+    | Binary (Div, _, divisor) ->
+      (match divisor with
+       | Var var -> Hash_set.add divisors var
+       | Value _ -> ())
     (* A rank-one argsort covers the full flattened range. Reshaping preserves that
-       property. A slice or a batched sort need not cover the range. *)
+       property. Slices and batched sorts can miss rows, so they and all other producers
+       stay on the ordinary scatter path. *)
     | Argsort _ when cuda && Iarray.length (Expr.Var.dims var) = 1 ->
       Hash_set.add permutations var
-    | Reshape { value = Var source; dims = _ }
-      when cuda && Hash_set.mem permutations source -> Hash_set.add permutations var
+    | Reshape { value; dims = _ } when cuda && is_permutation value ->
+      Hash_set.add permutations var
     | _ -> ());
   let is_constant (atom : Value.t Expr.Atom.t) =
     match atom with
@@ -776,8 +790,7 @@ let rec lower
       in
       let permutation =
         match op with
-        | Scatter_add { indices = Var indices; value = _; dim = _; size = _ } ->
-          Hash_set.mem permutations indices
+        | Scatter_add { indices; value = _; dim = _; size = _ } -> is_permutation indices
         | _ -> false
       in
       let op = Op.map op ~f:(read_operand ~env var) in
@@ -1132,17 +1145,23 @@ let checks_by_source (expr : Value.t Expr.t) bounds =
         | T Int64 -> Hashtbl.set sources ~key:var ~data
         | T Bool | T Float | T Float32 | T Bfloat16 -> ()
       in
+      let from_same_source first rest =
+        match first with
+        | Expr.Atom.Value _ -> ()
+        | Var v ->
+          let first = source v in
+          if List.for_all rest ~f:(function
+               | Expr.Atom.Var v -> Expr.Var.equal first (source v)
+               | Value _ -> false)
+          then record first
+      in
       match op with
-      | Slice { value = Var v; dim = _; start = _; stop = _ }
-      | Reshape { value = Var v; dims = _ }
-      | Broadcast { value = Var v; dims = _ }
-      | Gather { value = Var v; dim = _; indices = _ } -> record (source v)
-      | Concat { values = Var v :: rest; dim = _ } ->
-        let first = source v in
-        if List.for_all rest ~f:(function
-             | Expr.Atom.Var v -> Expr.Var.equal first (source v)
-             | Value _ -> false)
-        then record first
+      | Slice { value; dim = _; start = _; stop = _ }
+      | Reshape { value; dims = _ }
+      | Broadcast { value; dims = _ }
+      | Gather { value; dim = _; indices = _ } -> from_same_source value []
+      | Concat { values = first :: rest; dim = _ } -> from_same_source first rest
+      (* Without a known source, no upload summary can discharge this check. *)
       | _ -> ());
     Map.fold bounds ~init:Expr.Var.Map.empty ~f:(fun ~key ~data checks ->
       Map.add_multi checks ~key:(source key) ~data:(key, data)))
