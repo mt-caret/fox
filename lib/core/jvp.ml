@@ -268,6 +268,9 @@ let handle_ops t ~regions ~f =
     (* Rotary tables are fixed model constants. A zero tangent constructed by [lift_value]
        for captured tables is safe to ignore. An active tangent is not. *)
     (match op with
+     | Op.Custom { primitive; operands } ->
+       if Iarray.exists operands ~f:(fun value -> Option.is_some (current_dual t value))
+       then raise_s [%message "Missing primitive derivative" (primitive : Primitive.t)]
      | Op.Fused_qkv { qkv = _; cos; sin; eps = _; query_scale = _; pass = _ } ->
        let active value = Option.is_some (current_dual t value) in
        if active cos || active sin
@@ -279,6 +282,10 @@ let handle_ops t ~regions ~f =
     let primal = Op.map op ~f:Dual_number.primal |> Op.eval (module Value) in
     let tangent =
       match op with
+      | Custom _ ->
+        (match Value.type_ primal with
+         | T (Bool | Int64) -> None
+         | T (Float | Float32 | Bfloat16) -> Some (broadcast_zero (Value.shape primal)))
       | Unary (kind, a) ->
         Option.map a.tangent ~f:(unary_tangent kind ~input:a.primal ~primal)
       | Cast (value, T type_) ->

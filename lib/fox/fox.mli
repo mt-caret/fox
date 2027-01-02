@@ -4,7 +4,16 @@ module Dim = Dim
 module Mesh = Mesh
 module Sharding = Sharding
 module Parallel = Value.Parallel
+module Primitive = Primitive
+module Shape = Shape
 module Spec = Spec
+module Tensor = Tensor
+module Type = Type
+module Value = Value
+
+(** Run [f] eagerly on host tensors, including any [Primitive.eager] implementations.
+    Operations on device-backed values first copy their operands to the host. *)
+val eval : f:(unit -> 'a) -> 'a
 
 module Fn : sig
   (** The curried views of a function and its two directional derivatives. [let%fox]

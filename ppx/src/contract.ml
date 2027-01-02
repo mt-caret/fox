@@ -132,7 +132,8 @@ let rec parse ?field ty =
       , dims
       , Ptyp_constr
           ( { txt =
-                Ldot (Lident "Value", "t") | Ldot (Ldot (Lident "Fox_core", "Value"), "t")
+                ( Ldot (Lident "Value", "t")
+                | Ldot (Ldot (Lident ("Fox" | "Fox_core"), "Value"), "t") )
             ; _
             }
           , [] ) ) -> Tensor (Option.map tensor_shape dims)

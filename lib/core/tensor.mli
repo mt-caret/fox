@@ -156,6 +156,8 @@ module For_testing : sig
 end
 
 module Private : sig
+  val primitive_backend : (t iarray -> t) Type_equal.Id.t
+
   (** An independent, bit-preserving snapshot if the tensor fits in [max_bytes]. *)
   val copy_if_small : t -> max_bytes:int -> t option
 

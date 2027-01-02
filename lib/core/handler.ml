@@ -636,6 +636,8 @@ let eval_expr_transposed
               ~window
               ~pass:(`Backward cotangent)
             |> accum_gradient ~ct_env var
+          | Custom { primitive; operands = _ } ->
+            raise_s [%message "Missing primitive transpose" (primitive : Primitive.t)]
           | Quartet_linear
               { input = Value input
               ; weight = Value weight
