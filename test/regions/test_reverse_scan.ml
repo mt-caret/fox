@@ -119,6 +119,7 @@ let%fox checkpointed ~(checkpoint : (bool[@static])) (x : (Value.t[@shape []]))
 ;;
 
 let%expect_test "a checkpoint stores pre-step carries and reuses the input stack" =
+  (* The input sequence is frozen. The reverse scan returns only the carry cotangent. *)
   let show_run ~checkpoint =
     let gradient = Fox.grad (checkpointed ~checkpoint) in
     show (Fox.jit ~result:`Host gradient (scalar 1.));
@@ -147,13 +148,13 @@ let%expect_test "a checkpoint stores pre-step carries and reuses the input stack
      (reverse  false)
      (carry    1)
      (items    1)
-     (results  4)
+     (results  3)
      (barriers 0))
     ((steps    2)
      (reverse  true)
      (carry    1)
-     (items    4)
-     (results  2)
+     (items    3)
+     (results  1)
      (barriers 0))
     |}];
   show_run ~checkpoint:true;
@@ -170,7 +171,7 @@ let%expect_test "a checkpoint stores pre-step carries and reuses the input stack
      (reverse  true)
      (carry    1)
      (items    2)
-     (results  2)
+     (results  1)
      (barriers 1))
     |}]
 ;;
@@ -369,7 +370,7 @@ let%expect_test "a checkpoint inside a scanned pullback survives the next deriva
     ((first   35)
      (second  39)
      (replays 0)
-     (stacks  4))
+     (stacks  1))
     |}];
   run ~checkpoint:true ~scan:true;
   [%expect
@@ -377,7 +378,7 @@ let%expect_test "a checkpoint inside a scanned pullback survives the next deriva
     ((first   35)
      (second  39)
      (replays 1)
-     (stacks  3))
+     (stacks  0))
     |}]
 ;;
 

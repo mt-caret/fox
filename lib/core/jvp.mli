@@ -38,8 +38,27 @@ val dual_number : t -> primal:Value.t -> tangent:Value.t option -> Dual_number.t
     keeps its tangent, anything else gets a zero (or absent, for non-float) tangent. *)
 val lift : t -> Value.t -> Dual_number.t
 
-(** A region passes all primal leaves followed by just the floating tangents. *)
+val differentiable : Value.t -> bool
+
+(** Explicit branch and sequence inputs carry directions only for active leaves. *)
+val split_inputs
+  :  t
+  -> Value.t list
+  -> primals:Value.t list * tangents:Value.t list * active:bool list
+
+val unpack_inputs : t -> active:bool list -> Value.t list -> Value.t list
+
+(** Carries and region outputs keep a slot for every floating leaf. *)
 val pack : t -> Value.t list -> Value.t list
 
-val unpack : t -> count:int -> Value.t list -> Value.t list
+val activity : t -> Value.t list -> bool list
+
+val scan_activity
+  :  t
+  -> steps:int
+  -> init:Value.t list
+  -> outputs:bool list
+  -> carry:bool list * outputs:bool list
+
+val unpack_results : t -> active:bool list -> Value.t list -> Value.t list
 val handle : t -> f:(unit -> 'a) -> 'a
