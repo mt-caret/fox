@@ -4,3 +4,7 @@
  (libraries core fox_core fox_jit openxla)
  (preprocess
   (pps ppx_jane)))
+
+(deprecated_library_name
+ (old_public_name fox.async)
+ (new_public_name fox_async))

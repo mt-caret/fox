@@ -1,0 +1,6 @@
+(library
+ (name fox_quartet)
+ (public_name fox.quartet)
+ (libraries core fox_core fox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

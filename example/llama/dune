@@ -1,0 +1,36 @@
+(library
+ (name llama)
+ (modules config model decoder test_llama)
+ (libraries
+  core
+  expect_test_helpers_core
+  fox
+  fox_core
+  fox_jit
+  fox_nn
+  fox_safetensors
+  openxla
+  ox
+  unboxed.float32
+  yojson)
+ (inline_tests)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(executable
+ (name generate)
+ (modules generate)
+ (libraries
+  core
+  core_unix.command_unix
+  fox_core
+  llama
+  openxla
+  ox
+  unboxed.float32
+  yojson)
+ (preprocess
+  (pps ppx_jane)))
+
+(cram
+ (deps generate.exe))

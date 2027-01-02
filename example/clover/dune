@@ -1,0 +1,6 @@
+(library
+ (name clover_model)
+ (modules clover_model)
+ (libraries core fox fox_core fox_nn fox_random ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

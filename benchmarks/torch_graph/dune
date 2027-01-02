@@ -1,0 +1,26 @@
+(executable
+ (enabled_if
+  (= %{env:FOX_AOTI=false} true))
+ (name export)
+ (modules export)
+ (libraries core fox fox_core ox yojson)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(executable
+ (enabled_if
+  (= %{env:FOX_AOTI=false} true))
+ (name run)
+ (modules run)
+ (libraries core ox torch)
+ (preprocess
+  (pps ppx_jane)))
+
+(executable
+ (enabled_if
+  (= %{env:FOX_AOTI=false} true))
+ (name run_rc)
+ (modules run_rc)
+ (libraries core ox torch.refcounted)
+ (preprocess
+  (pps ppx_jane)))

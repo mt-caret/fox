@@ -19,6 +19,10 @@ The [dataset library](datasets) uses `curl`, `sha256sum`, `gzip` and `tar`.
 It downloads only the selected data, verifies SHA-256 digests and reuses
 the files under `$XDG_CACHE_HOME/fox` (by default `~/.cache/fox`).
 
+The [CloverLM trainer](clover/README.md) supports an offline check, a
+ClimbMix text sample and the full 29-layer architecture. It can split
+each update across microbatches, GPUs and workers.
+
 ## What to expect
 
 The table shows one CPU run with the default settings. Loss is mean
@@ -56,6 +60,13 @@ gradients using eager Fox, Torch, XLA and finite differences. Use
 loss to drop by more than half and accuracy to reach at least 75%.
 Both checks run under `dune runtest` and `dune build @runtest-gpu`.
 
+## DeepSeekMoE
+
+Run `opam exec -- dune exec example/deepseek_moe/train.exe -- -check` for
+an offline CPU training check. The [DeepSeekMoE guide](deepseek_moe/README.md)
+also covers training on Tiny Shakespeare, comparing routed and dense
+models and measuring held-out loss on the full 28-layer network.
+
 ## MNIST with SGD
 
 The [fully connected classifier](mnist.ml) uses float64 and SGD. Run
@@ -63,3 +74,15 @@ The [fully connected classifier](mnist.ml) uses float64 and SGD. Run
 train for one epoch on the same cached MNIST files as ViT. Omit `-download`
 to use the four uncompressed IDX files in `mnist/`, or pass `-check` to compare
 three compiled updates against host updates on synthetic data.
+
+## Byte language models
+
+[Train H-Net](hnet/README.md) to learn chunk boundaries directly from bytes.
+Compare it with a similarly sized byte Transformer on the same held-out
+targets and measure how much time padding and compilation cost.
+
+## Inference from a Hugging Face checkpoint
+
+The [Llama example](llama/README.md) loads named SafeTensors weights, fills
+a grouped-query KV cache with a prompt and generates more token IDs.
+Its optional CPU reference checks every logit through the full context.

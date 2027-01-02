@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Use the trainer's filesystem rendezvous on one host. Keep only rank zero on stdout.
+set -euo pipefail
+count=$1
+directory=$2
+shift 2
+
+declare -A workers=()
+# The pinned trainer parses -pi and -pf. Its usage text lists older spellings.
+# All paths from scaling.py are absolute. Use "." for the fixed-size C path buffer.
+cd "$directory"
+cleanup() {
+  for pid in "${!workers[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  wait || true
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+for ((rank = 0; rank < count; rank++)); do
+  args=(-pn "$count" -pg "$count" -pr "$rank" -pi fs -pf .)
+  if ((rank == 0)); then
+    "$@" "${args[@]}" &
+  else
+    "$@" "${args[@]}" >"worker-$rank.log" 2>&1 &
+  fi
+  workers[$!]=$rank
+done
+while ((${#workers[@]})); do
+  status=0
+  wait -n -p pid "${!workers[@]}" || status=$?
+  rank=${workers[$pid]}
+  unset 'workers[$pid]'
+  if ((status)); then
+    echo "llm.c rank $rank exited with status $status" >&2
+    exit "$status"
+  fi
+done

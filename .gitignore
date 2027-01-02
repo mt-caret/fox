@@ -5,3 +5,5 @@ _opam
 xla_extension
 /mnist
 libtorch
+
+/tools/__pycache__/

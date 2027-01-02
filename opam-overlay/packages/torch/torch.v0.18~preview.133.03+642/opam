@@ -1,8 +1,5 @@
-# Jane Street's ocaml-torch (the only torch that builds under the OxCaml compiler), patched
-# to build CPU-only against libtorch 2.7.x without a CUDA toolkit. This overlay is identical
-# to the `ox` opam-repository's torch package except for `patches:` (see files/torch-cpu.patch
-# and lib/torch/README.md for the rationale). Provide a libtorch 2.7.x at
-# $OPAM_SWITCH_PREFIX/lib/libtorch (or via the LIBTORCH env var) before installing.
+# The first patch selects CPU or CUDA from the libtorch 2.7.x distribution.
+# The second adds a result-returning AOTInductor runner to both bindings.
 opam-version: "2.0"
 maintainer: "Jane Street developers"
 authors: ["Jane Street Group, LLC"]
@@ -44,15 +41,16 @@ conflicts: [
   "libtorch" {< "2.7.0" | >= "2.8.0"}
   "oxcaml-compiler" {< "5.4.0-ox9"}
 ]
-synopsis: "Torch bindings for OCaml (CPU-only patch for libtorch 2.7.x under OxCaml)"
+synopsis: "Torch bindings for OCaml (CPU and CUDA libtorch 2.7.x under OxCaml)"
 description: """
 The ocaml-torch project provides some OCaml bindings for the Torch library.
 This brings to OCaml NumPy-like tensor computations with GPU acceleration and
 tape-based automatic differentiation.
 """
-patches: ["torch-cpu.patch"]
+patches: ["torch-libtorch.patch" "torch-aoti.patch"]
 extra-files: [
-  ["torch-cpu.patch" "sha256=739d4e18cc143b486079822db3c93343d1848bed82f667d52d8d9cca4d6cce35"]
+  ["torch-libtorch.patch" "sha256=beb5bc3c1d6a60073aeb3bcd2875522711758ebf1062773f3be64227a50481d6"]
+  ["torch-aoti.patch" "sha256=588dc788e905c37c1f9d2f496bb38c0a804ca637870f6b53fdb51f94744ecb03"]
 ]
 url {
   src:

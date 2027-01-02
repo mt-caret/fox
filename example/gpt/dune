@@ -1,0 +1,47 @@
+(library
+ (name gpt)
+ (modules model candidate_set corpus device_state gpt_inputs test_gpt)
+ (libraries
+  core
+  expect_test_helpers_core
+  fox
+  fox_core
+  fox_jit
+  fox_nn
+  fox_random
+  fox_datasets
+  openxla
+  ox)
+ (inline_tests)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(executable
+ (name train)
+ (modules train)
+ (libraries
+  gpt
+  core
+  core_unix.command_unix
+  core_unix
+  fox
+  fox_core
+  fox_jit
+  fox_optim
+  fox_loss
+  fox_random
+  fox_checkpoint
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(cram
+ (deps train.exe))
+
+(cram
+ (applies_to :whole_subtree)
+ ; The trainer loads the adapter at runtime. Changing its path can change
+ ; rounding even if the executable and the commands in the test are unchanged.
+ (deps
+  (env_var OPENXLA_LIBRARY)))

@@ -6,8 +6,9 @@ let%fox classify
   ~(hidden_width : (int[@static]))
   ~(classes : (int[@static]))
   (params : (Layers.params[@static]))
-  ((features, edges) :
-    (Value.t[@shape [ nodes; channels ]]) * (Value.t[@shape [ 2; edge_count ]]))
+  ((~features, ~indices:edges) :
+    features:(Value.t[@shape [ nodes; channels ]])
+    * indices:(Value.t[@shape [ 2; edge_count ]]))
   : (Value.t[@shape [ nodes; classes ]])
   =
   let dims = Value.dims features in
@@ -46,13 +47,10 @@ let%fox classify
   let hidden : (Value.t[@shape [ nodes; hidden_width ]]) =
     convolve ~seed:5 ~width:hidden_width features
   in
-  Value.maximum
-    hidden
-    (Value.broadcast (Value.scalar_like hidden 0.) ~dims:(Value.dims hidden))
-  |> convolve ~seed:6 ~width:classes
+  (Fox_nn.relu [@fox]) hidden |> convolve ~seed:6 ~width:classes
 ;;
 
-let forward ~params = classify ~hidden_width:4 ~classes:2 params [@fox]
+let forward ~params = classify ~hidden_width:4 ~classes:2 params
 
 let features =
   Tensor.of_list2_exn
@@ -71,7 +69,7 @@ let edges = Tensor.of_list2_exn Int64 [ [ 0L; 0L; 0L; 2L; 3L ]; [ 1L; 2L; 3L; 3L
 
 let example =
   { Model.summary = "Two-layer graph convolutional network for node classification"
-  ; input = features, Value.of_tensor edges
+  ; input = ~features, ~indices:(Value.of_tensor edges)
   ; forward = forward ~params:Layers.weight
   ; expected =
       (* Float64 PyTorch reference using a dense normalized adjacency matrix. *)
@@ -118,7 +116,8 @@ let neighborhoods ~offset ~signal links =
   let labels =
     Tensor.init Int64 ~dims:[: nodes :] ~f:(fun i -> Int64.of_int (label i.:(0)))
   in
-  (Value.of_tensor features, edges), Training.labels ~classes:2 labels
+  ( ~inputs:(~features:(Value.of_tensor features), ~indices:edges)
+  , ~targets:(Training.labels ~classes:2 labels) )
 ;;
 
 let training =
@@ -158,7 +157,7 @@ module Cora = struct
         Hashtbl.find_or_add topics topic ~default:(fun () -> Hashtbl.length topics))
       |> Array.of_list
     in
-    Value.of_typed_tensor features, ids, labels
+    ~features:(Value.of_typed_tensor features), ~ids, ~labels
   ;;
 
   let citations ids cites =
@@ -191,56 +190,66 @@ module Cora = struct
         if Bool.equal train.(node) training then Int64.of_int labels.(node) else -1L)
       |> Training.labels ~classes
     in
-    labels_for ~training:true, labels_for ~training:false
+    ~train:(labels_for ~training:true), ~validation:(labels_for ~training:false)
   ;;
 end
 
 let dataset () =
-  let content, cites = Datasets.cora () in
-  let features, ids, labels = Cora.papers content in
-  let graph = features, Cora.citations ids cites in
-  let train, validation = Cora.targets labels in
-  let forward ~params = classify ~hidden_width:16 ~classes:Cora.classes params [@fox] in
+  let ~content, ~cites = Datasets.cora () in
+  let ~features, ~ids, ~labels = Cora.papers content in
+  let graph = ~features, ~indices:(Cora.citations ids cites) in
+  let ~train, ~validation = Cora.targets labels in
+  let forward ~params = classify ~hidden_width:16 ~classes:Cora.classes params in
   { Training.forward
-  ; train = (fun _ -> graph, train)
-  ; validation = graph, validation
+  ; train = (fun _ -> ~inputs:graph, ~targets:train)
+  ; validation = ~inputs:graph, ~targets:validation
   ; steps = 50
   ; learning_rate = 0.03
   }
 ;;
 
-let%test_unit "an edgeless graph still propagates each node's own features" =
+let%expect_test "an edgeless graph still propagates each node's own features" =
   let empty = Tensor.indices [::] |> Tensor.reshape ~dims:[: 2; 0 :] |> Value.of_tensor in
   let logits =
-    eval ~f:(fun () -> example.forward (features, empty)) |> Value.to_tensor_exn
+    eval ~f:(fun () -> (example.forward [@fox]) (~features, ~indices:empty))
+    |> Value.to_tensor_exn
   in
-  [%test_eq: int iarray] (Tensor.dims logits) [: 6; 2 :];
   (* Node 5 is also isolated in the reference graph. *)
   let isolated t = Tensor.left_slice t ~indices:[: 5 :] in
-  assert (Tensor.allclose (isolated logits) (isolated example.expected))
+  print_s [%sexp (Tensor.dims logits : int iarray)];
+  [%expect {| (6 2) |}];
+  Expect_test_helpers_core.require
+    (Tensor.allclose (isolated logits) (isolated example.expected))
 ;;
 
-let%test_unit "classify checks the edge layout and requires nonempty features" =
-  let check features edges ~error =
-    match
-      Or_error.try_with (fun () -> eval ~f:(fun () -> example.forward (features, edges)))
-    with
-    | Ok _ -> failwith "accepted an invalid graph"
-    | Error e -> assert (String.is_substring (Error.to_string_hum e) ~substring:error)
+let%expect_test "classify checks the edge layout and requires nonempty features" =
+  let invalid ~features ~edges =
+    Expect_test_helpers_core.require_does_raise (fun () ->
+      eval ~f:(fun () -> (example.forward [@fox]) (~features, ~indices:edges)))
   in
-  check features (Value.of_tensor (Tensor.transpose edges)) ~error:"Fox shape mismatch";
-  List.iter
-    [ [: 0; 3 :]; [: 6; 0 :] ]
-    ~f:(fun dims ->
-      check
-        (Value.of_tensor (Tensor.zeros ~dims))
-        (Value.of_tensor edges)
-        ~error:"nonempty feature matrix")
+  invalid ~features ~edges:(Value.of_tensor (Tensor.transpose edges));
+  [%expect
+    {|
+    (src/exn.ml.Reraised "Fox function classify" (
+      "Fox shape mismatch"
+      (path arg1.indices)
+      (axis 0)
+      (dim (Const 2))
+      (expected 2)
+      (actual   5)))
+    |}];
+  let edges = Value.of_tensor edges in
+  let empty dims = Value.of_tensor (Tensor.zeros ~dims) in
+  invalid ~features:(empty [: 0; 3 :]) ~edges;
+  [%expect {| ("GCN expects a nonempty feature matrix" (dims (0 3))) |}];
+  invalid ~features:(empty [: 6; 0 :]) ~edges;
+  [%expect {| ("GCN expects a nonempty feature matrix" (dims (6 0))) |}]
 ;;
 
 let%test_unit "edge order is immaterial and rewiring only affects connected nodes" =
   let classify edges =
-    eval ~f:(fun () -> example.forward (features, Value.of_tensor edges))
+    eval ~f:(fun () ->
+      (example.forward [@fox]) (~features, ~indices:(Value.of_tensor edges)))
     |> Value.to_tensor_exn
   in
   let logits = classify edges in

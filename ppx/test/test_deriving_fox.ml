@@ -47,11 +47,14 @@ end = struct
       let module T = struct
         type nonrec t = t
 
+        let record = Fox.Spec.record [ "weights"; "bias" ]
+        let _ = record
+
         let tree_of_t (x : t) =
-          Fox.Spec.node
-            [ "weights", Fox.Spec.tree_of_t spec_weights x.weights
-            ; "bias", Fox.Spec.tree_of_t spec_bias x.bias
-            ]
+          record
+            [: Fox.Spec.tree_of_t spec_weights x.weights
+             ; Fox.Spec.tree_of_t spec_bias x.bias
+            :]
         ;;
 
         let _ = tree_of_t

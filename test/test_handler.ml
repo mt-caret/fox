@@ -1,4 +1,5 @@
 open! Core
+open! Expect_test_helpers_core
 open! Fox_core
 
 let foo x = Value.O.(x * (x + Value.of_float 3.))
@@ -20,9 +21,12 @@ let%expect_test "jvp and eval_expr" =
         eval_expr' expr x)
       ~primal:(Value.of_float 2.)
       ~tangent:(Value.of_float 1.))
-  |> [%sexp_of: Value.t * Value.t]
+  |> (fun (~value, ~tangent) -> [%sexp (value : Value.t), (tangent : Value.t)])
   |> print_s;
-  [%expect {| ((Tensor 10 Float) (Tensor 7 Float)) |}]
+  [%expect {|
+    ((Tensor 10 Float)
+     (Tensor 7  Float))
+    |}]
 ;;
 
 let%expect_test "linearize" =
@@ -51,7 +55,7 @@ let%expect_test "linearize" =
   print_s [%message "" (y : Value.t) (y' : Value.t)];
   [%expect
     {|
-    ((y (Tensor 2.7177599838802657 Float))
+    ((y  (Tensor 2.7177599838802657 Float))
      (y' (Tensor 2.9799849932008908 Float)))
     |}];
   let f a =
@@ -71,7 +75,7 @@ let%expect_test "linearize" =
   let expr =
     build_expr
       (module Value.Tuple2)
-      (module Value.Tuple2)
+      (module Value.With_tangent)
       ~f:(fun (a, b) -> jvp' ~f ~primal:a ~tangent:b)
       ~in_tree_def:(Value.Tuple2.tree_def ~dims1:[::] ~dims2:[::])
   in
@@ -122,7 +126,7 @@ let%expect_test "grad" =
   print_s [%message "" (y : Value.t) (y' : Value.t)];
   [%expect
     {|
-    ((y (Tensor 0.14112000805986721 Float))
+    ((y  (Tensor 0.14112000805986721  Float))
      (y' (Tensor -0.98999249660044542 Float)))
     |}];
   eval ~f:(fun () -> grad' ~f:(fun x -> Value.O.(x * x)) ~x:(Value.of_float 3.))
@@ -144,7 +148,14 @@ let%expect_test "grad" =
       ~x:(Value.of_tensor (Tensor.of_list2_exn Float [ [ 1.; 2. ]; [ 3.; 4. ] ])))
   |> [%sexp_of: Value.t]
   |> print_s;
-  [%expect {| (Tensor ((1 1) (1 1)) (dims (2 2)) (type_ Float)) |}];
+  [%expect
+    {|
+    (Tensor
+      ((1 1)
+       (1 1))
+      (dims (2 2))
+      (type_ Float))
+    |}];
   eval ~f:(fun () ->
     grad'
       ~f:(fun x ->
@@ -171,7 +182,7 @@ let%expect_test "gather and scatter transpose with repeated, non-vector indices"
       |> Value.reshape ~dims:[: 1; 3 :]
     in
     let gather x = Value.gather x ~dim:(-1) ~indices:(indices x) in
-    let y, tangent = jvp' ~f:gather ~primal:x ~tangent:dx in
+    let ~value:y, ~tangent = jvp' ~f:gather ~primal:x ~tangent:dx in
     let _, pullback = vjp' ~f:gather ~primal:x in
     let scatter_add y = Value.scatter_add y ~dim:(-1) ~indices:(indices x) ~size:3 in
     let scattered, transpose = vjp' ~f:scatter_add ~primal:dy in
@@ -187,24 +198,27 @@ let%expect_test "gather and scatter transpose with repeated, non-vector indices"
     |}]
 ;;
 
-let%test_unit "non-floating inputs and outputs have no tangents" =
+let%expect_test "non-floating inputs and outputs have no tangents" =
   let x = Value.of_tensor (Tensor.of_list Float [ 1. ]) in
   let _, pullback = eval ~f:(fun () -> vjp' ~f:Fn.id ~primal:x) in
   List.iter
     [ Value.indices [: 0 :]; Value.of_tensor (Tensor.of_list Bool [ true ]) ]
     ~f:(fun discrete ->
-      (match eval ~f:(fun () -> jvp' ~f:Fn.id ~primal:discrete ~tangent:discrete) with
-       | exception Invalid_argument _ -> ()
-       | _ -> failwith "accepted a non-floating tangent");
-      (match eval ~f:(fun () -> pullback discrete) with
-       | exception Invalid_argument _ -> ()
-       | _ -> failwith "accepted a non-floating cotangent");
-      match eval ~f:(fun () -> vjp' ~f:(fun _ -> discrete) ~primal:x) with
-      | exception Invalid_argument _ -> ()
-      | _ -> failwith "accepted a non-floating result")
+      require_does_raise (fun () ->
+        eval ~f:(fun () -> jvp' ~f:Fn.id ~primal:discrete ~tangent:discrete));
+      [%expect {| (Invalid_argument "Fox.jvp: only float inputs have tangents") |}];
+      require_does_raise (fun () -> eval ~f:(fun () -> pullback discrete));
+      [%expect
+        {|
+        (Invalid_argument
+         "Fox.vjp: cotangents must match the output shapes and types")
+        |}];
+      require_does_raise (fun () ->
+        eval ~f:(fun () -> vjp' ~f:(fun _ -> discrete) ~primal:x));
+      [%expect {| (Invalid_argument "Fox.jvp: only float outputs have tangents") |}])
 ;;
 
-let%test_unit "a constant output does not hide an input type mismatch" =
+let%expect_test "a constant output does not hide an input type mismatch" =
   let expr =
     build_expr
       (module Value)
@@ -212,7 +226,7 @@ let%test_unit "a constant output does not hide an input type mismatch" =
       ~in_tree_def:(Value_tree.Def.leaf_of_shape { dims = [: 1 :]; type_ = T Int64 })
       ~f:(fun _ -> Value.of_float 1.)
   in
-  match eval_expr' expr (Value.of_tensor (Tensor.of_list Float [ 0. ])) with
-  | exception Invalid_argument _ -> ()
-  | _ -> failwith "accepted a float in place of an integer parameter"
+  require_does_raise (fun () ->
+    eval_expr' expr (Value.of_tensor (Tensor.of_list Float [ 0. ])));
+  [%expect {| (Invalid_argument "Fox.eval_expr: input shape or type mismatch for v_0") |}]
 ;;

@@ -12,9 +12,17 @@ let token_ids tokens =
   |> Value.of_tensor
 ;;
 
-let forward ~params ~context ~heads (embedding, tokens) =
+let%fox forward
+  ~(params : (Layers.params[@static]))
+  ~(context : (int[@static]))
+  ~(heads : (int[@static]))
+  ((~features:embedding, ~indices:tokens) :
+    features:(Value.t[@shape [ vocabulary; width ]])
+    * indices:(Value.t[@shape [ batch; time ]]))
+  : (Value.t[@shape [ batch; time; vocabulary ]])
+  =
   let time = (Value.dims tokens).:(1) in
-  let words = Value.gather embedding ~dim:0 ~indices:tokens in
+  let words = (Fox_nn.embedding [@fox]) ~weight:embedding tokens in
   let positions =
     params ~seed:2 [: 1; context; (Value.dims embedding).:(1) :]
     |> Value.slice ~dim:1 ~start:0 ~stop:time
@@ -23,10 +31,11 @@ let forward ~params ~context ~heads (embedding, tokens) =
   let hidden =
     Value.add words positions
     |> (Layers.block ~causal:true ~seed:10 ~heads params [@fox])
-    |> Layers.norm ~params ~seed:40
+    |> (Layers.norm ~params ~seed:40 [@fox])
   in
   (* Tying the weights sends gradients through both the lookup and the readout. *)
-  Value.matmul hidden (Value.transpose embedding)
+  (Fox_nn.linear () [@fox]) ~weight:(Value.transpose embedding) hidden
+[@@requires width mod heads = 0]
 ;;
 
 (* PyTorch float64 reference using causal scaled_dot_product_attention, layer_norm and
@@ -66,28 +75,40 @@ let expected =
   |> Tensor.reshape ~dims:[: 1; Iarray.length prompt; vocab_size :]
 ;;
 
-let example : (Value.t * Value.t) Model.t =
+let example : Model.Indexed.t Model.t =
   { summary = "nanoGPT with causal self-attention and tied token embeddings"
-  ; input = Layers.weight ~seed:1 [: vocab_size; width :], token_ids prompt
+  ; input =
+      ( ~features:(Layers.weight ~seed:1 [: vocab_size; width :])
+      , ~indices:(token_ids prompt) )
   ; forward = forward ~params:Layers.weight ~context:8 ~heads:2
   ; expected
   }
 ;;
 
-let predict ~classes ~width ~context ~heads ~params tokens =
+let%fox predict
+  ~(classes : (int[@static]))
+  ~(width : (int[@static]))
+  ~(context : (int[@static]))
+  ~(heads : (int[@static]))
+  ~(params : (Layers.params[@static]))
+  (tokens : (Value.t[@shape [ batch; context ]]))
+  : (Value.t[@shape [ batch; context; classes ]])
+  =
   let embedding = params ~seed:1 [: classes; width :] in
-  forward ~params ~context ~heads (embedding, tokens)
+  (forward ~params ~context ~heads [@fox]) (~features:embedding, ~indices:tokens)
 ;;
 
 let batch ~classes ~context ~size ~prompt_length ~token =
   let dims = [: size; context :] in
-  let tokens = Tensor.init Int64 ~dims ~f:(fun i -> Int64.of_int (token i.:(0) i.:(1))) in
+  let tokens =
+    Tensor.init Int64 ~dims ~f:(fun i -> Int64.of_int (token ~row:i.:(0) ~time:i.:(1)))
+  in
   let targets =
     Tensor.init Int64 ~dims ~f:(fun i ->
       let time = i.:(1) + 1 in
-      if time < prompt_length then -1L else Int64.of_int (token i.:(0) time))
+      if time < prompt_length then -1L else Int64.of_int (token ~row:i.:(0) ~time))
   in
-  Value.of_tensor tokens, Training.labels ~classes targets
+  ~inputs:(Value.of_tensor tokens), ~targets:(Training.labels ~classes targets)
 ;;
 
 let training : Value.t Training.t =
@@ -100,7 +121,7 @@ let training : Value.t Training.t =
       ~context
       ~prompt_length:2
       ~size:(vocab_size * Iarray.length offsets)
-      ~token:(fun row time ->
+      ~token:(fun ~row ~time ->
         let offset = if time % 2 = 0 then 0 else offsets.:(row / vocab_size) in
         (row + offset + (time / 2)) % vocab_size)
   in
@@ -132,7 +153,7 @@ let dataset () : Value.t Training.t =
       ~context
       ~prompt_length:1
       ~size:(Array.length starts)
-      ~token:(fun row time -> Map.find_exn ids text.[starts.(row) + time])
+      ~token:(fun ~row ~time -> Map.find_exn ids text.[starts.(row) + time])
   in
   let train step =
     let rng = Splittable_random.of_int step in
@@ -153,8 +174,9 @@ let dataset () : Value.t Training.t =
 ;;
 
 let logits tokens =
-  let embedding, _ = example.input in
-  eval ~f:(fun () -> example.forward (embedding, token_ids tokens)) |> Value.to_tensor_exn
+  let ~features, ~indices:_ = example.input in
+  eval ~f:(fun () -> (example.forward [@fox]) (~features, ~indices:(token_ids tokens)))
+  |> Value.to_tensor_exn
 ;;
 
 let%test_unit "later tokens leave each prefix's logits unchanged" =
@@ -190,7 +212,9 @@ let%expect_test "greedy decoding appends the most likely token at the final posi
 ;;
 
 let%test_unit "every position matches the PyTorch reference" =
-  let actual = eval ~f:(fun () -> example.forward example.input) |> Value.to_tensor_exn in
+  let actual =
+    eval ~f:(fun () -> (example.forward [@fox]) example.input) |> Value.to_tensor_exn
+  in
   if not (Tensor.allclose actual expected)
   then raise_s [%message (expected : Tensor.t) (actual : Tensor.t)]
 ;;

@@ -1,0 +1,15 @@
+(executable
+ (name products)
+ (libraries core fox fox_core fox_quartet openxla ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(rule
+ (alias runtest)
+ (action
+  (run %{exe:products.exe} cpu)))
+
+(rule
+ (alias runtest-gpu)
+ (action
+  (run %{exe:products.exe} cuda)))

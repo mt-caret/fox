@@ -1,0 +1,7 @@
+(library
+ (name nano_model)
+ (modules network test_network)
+ (libraries core fox fox_core fox_nn fox_random ox)
+ (inline_tests)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

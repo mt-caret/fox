@@ -1,0 +1,14 @@
+(library
+ (name test_fox_data)
+ (inline_tests)
+ (libraries
+  core
+  core_unix
+  core_unix.filename_unix
+  expect_test_helpers_core
+  fox_checkpoint
+  fox_core
+  fox_data
+  ox)
+ (preprocess
+  (pps ppx_jane)))

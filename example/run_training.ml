@@ -2,14 +2,11 @@ open! Core
 open! Fox_core
 open! Fox_models
 
-type t =
-  | Task :
-      (module Treeable.S with type t = 'a) * 'a Training.t * (unit -> 'a Training.t)
-      -> t
+type t = Task : 'a Training.t * (unit -> 'a Training.t) -> t
 
 (* Trace once to discover each parameter's shape without executing the model. A shared
    weight has one entry and receives gradients from all its uses. *)
-let initialize (type a) (module Input : Treeable.S with type t = a) ~forward input =
+let initialize ~forward input =
   let weights = ref Int.Map.empty in
   let params ~seed dims =
     match Map.find !weights seed with
@@ -19,54 +16,20 @@ let initialize (type a) (module Input : Treeable.S with type t = a) ~forward inp
     | None ->
       let w =
         match dims with
-        | [: _ :] -> Tensor.zeros_of_shape { dims; type_ = T Float32 }
+        | [: _ :] -> Tensor.zeros_of_shape { dims; type_ = T Float32 } |> Value.of_tensor
         | _ ->
           let fan_in = dims.:(Iarray.length dims - 2) in
           let std = 1. /. Float.sqrt (Float.of_int fan_in) in
-          Tensor.normal ~type_:Float32 ~std ~dims ~rng:(Splittable_random.of_int seed) ()
+          Fox_random.normal ~type_:Float32 ~std ~dims (Fox_random.key seed)
       in
-      let w = Value.of_tensor w in
       weights := Map.set !weights ~key:seed ~data:w;
       w
   in
-  let (_ : Value.t Expr.t) =
-    build_expr
-      (module Input)
-      (module Value)
-      ~f:(fun input -> forward ~params input)
-      ~in_tree_def:(Input.tree_of_t input |> Value_tree.to_def)
-  in
-  !weights
-;;
-
-let beta1 = 0.9
-let beta2 = 0.999
-
-let adam ~learning_rate (weights, (m, v)) gradients (correct_m, correct_v) =
-  (* Share each scalar across the parameter tree so it is uploaded only once per step. *)
-  let scalar x = Value.of_float ~type_:Float32 x in
-  let moment old beta ~f =
-    let decay = scalar beta in
-    let gain = scalar (1. -. beta) in
-    Map.mapi old ~f:(fun ~key ~data ->
-      let g = Map.find_exn gradients key in
-      let expand = Value.broadcast ~dims:(Value.dims data) in
-      Value.O.((data * expand decay) + (f g * expand gain)))
-  in
-  let m = moment m beta1 ~f:Fn.id in
-  let v = moment v beta2 ~f:(fun g -> Value.mul g g) in
-  let learning_rate = scalar learning_rate in
-  let epsilon = Value.of_f32 #1e-8s in
-  let weights =
-    Map.mapi weights ~f:(fun ~key ~data:w ->
-      let expand = Value.broadcast ~dims:(Value.dims w) in
-      let open Value.O in
-      let m_hat = Map.find_exn m key * expand correct_m in
-      let v_hat = Map.find_exn v key * expand correct_v in
-      let denom = Value.sqrt v_hat + expand epsilon in
-      w - (expand learning_rate * (m_hat / denom)))
-  in
-  weights, (m, v)
+  let forward = forward ~params in
+  let input_spec = Fox.Fn.input forward in
+  let in_tree_def = Fox.Spec.tree_of_t input_spec input |> Value_tree.to_def in
+  let (_ : Value.t Expr.t) = Fox.Fn.trace forward ~in_tree_def in
+  ~params:!weights, ~input_spec
 ;;
 
 type metrics =
@@ -75,23 +38,22 @@ type metrics =
   }
 [@@deriving sexp_of]
 
-let metrics ~targets (loss, logits) =
+let metrics (~loss, ~accuracy) =
   let loss = Value.to_float_exn loss in
   if not (Float.is_finite loss) then raise_s [%message "Non-finite loss" (loss : float)];
-  { loss; accuracy = Training.accuracy logits ~targets }
+  { loss; accuracy = Value.to_float_exn accuracy }
 ;;
 
 let train_model
   (type a)
-  (module Input : Treeable.S with type t = a)
   ~client
   ~steps
   ~check
   ({ forward; train; validation; steps = default_steps; learning_rate } : a Training.t)
   =
   let steps = Option.value steps ~default:default_steps in
-  let first = train 0 in
-  let initial = initialize (module Input) ~forward (fst first) in
+  let ((~inputs, ~targets:_) as first) = train 0 in
+  let ~params:initial, ~input_spec = initialize ~forward inputs in
   let module Params = struct
     type t = Value.t Int.Map.t
 
@@ -108,39 +70,48 @@ let train_model
     ;;
   end
   in
-  let module State = Treeable.Tuple2 (Params) (Treeable.Tuple2 (Params) (Params)) in
+  let module Optim = Fox_optim.Make (Params) in
+  let module State = Optim.State in
   let params_spec = Fox.Spec.tree (module Params) in
   let state_spec = Fox.Spec.tree (module State) in
-  let input_spec = Fox.Spec.tree (module Input) in
-  let predict weights inputs =
+  let predict weights =
     let params ~seed dims =
       let w = Map.find_exn weights seed in
       [%test_eq: int iarray] (Value.dims w) dims;
       w
     in
-    forward ~params inputs
+    forward ~params
   in
   let%fox step
-    ((weights, _) as state : (State.t[@fox.spec state_spec]))
-    ((inputs, targets) : (a[@fox.spec input_spec]) * Value.t)
-    (corrections : (Value.t[@shape []]) * (Value.t[@shape []]))
-    : (State.t[@fox.spec state_spec]) * (Value.t[@shape []])
+    ((~params:weights, ~first_moment:_, ~second_moment:_) as state :
+      (State.t[@fox.spec state_spec]))
+    ((~inputs, ~targets) :
+      inputs:(a[@fox.spec input_spec]) * targets:(Value.t[@shape prefix]))
+    (corrections : first_moment:(Value.t[@shape []]) * second_moment:(Value.t[@shape []]))
+    : state:(State.t[@fox.spec state_spec]) * loss:(Value.t[@shape []])
     =
     let%fox objective (weights : (Params.t[@fox.spec params_spec])) : (Value.t[@shape []])
       =
-      (Training.cross_entropy [@fox]) (predict weights inputs) targets
+      let logits = (predict weights [@fox]) inputs in
+      (Training.sparse_loss [@fox]) ~targets logits
     in
-    let loss, gradients = (Fox.grad_and_value objective [@fox]) weights in
-    adam ~learning_rate state gradients corrections, loss
+    let ~value:loss, ~gradient:gradients =
+      (Fox.grad_and_value objective [@fox]) weights
+    in
+    let learning_rate = Value.of_float ~type_:Float32 learning_rate in
+    let state = (Optim.adam () [@fox]) ~learning_rate ~gradients ~corrections state in
+    ~state, ~loss
   in
   let%fox evaluate
     (weights : (Params.t[@fox.spec params_spec]))
-    ((inputs, targets) :
-      (a[@fox.spec input_spec]) * (Value.t[@shape prefix @ [ classes ]]))
-    : (Value.t[@shape []]) * (Value.t[@shape prefix @ [ classes ]])
+    ((~inputs, ~targets) :
+      inputs:(a[@fox.spec input_spec]) * targets:(Value.t[@shape prefix]))
+    : loss:(Value.t[@shape []]) * accuracy:(Value.t[@shape []])
     =
-    let logits = predict weights inputs in
-    (Training.cross_entropy [@fox]) logits targets, logits
+    let logits = (predict weights [@fox]) inputs in
+    let loss = (Training.sparse_loss [@fox]) ~targets logits in
+    let accuracy = (Training.sparse_accuracy [@fox]) ~targets logits in
+    ~loss, ~accuracy
   in
   let buffers state = State.tree_of_t state |> Value_tree.flatten in
   let update = Fox.jit ~client ~donate:(fun (state, _, _) -> buffers state) step in
@@ -151,18 +122,20 @@ let train_model
     uploaded := device :: !uploaded;
     device
   in
-  let zeros () =
-    Map.map initial ~f:(fun w ->
-      Tensor.zeros_of_shape (Value.shape w) |> Value.of_tensor |> upload)
-  in
   let state =
-    match Map.map initial ~f:upload, (zeros (), zeros ()) with
+    let ~params, ~first_moment, ~second_moment = Optim.init initial in
+    let upload = Map.map ~f:upload in
+    match
+      ( ~params:(upload params)
+      , ~first_moment:(upload first_moment)
+      , ~second_moment:(upload second_moment) )
+    with
     | state -> ref state
     | exception exn ->
       List.iter !uploaded ~f:Fox_jit.release;
       raise exn
   in
-  let measure ((_, targets) as batch) = metrics ~targets (evaluate (fst !state) batch) in
+  let measure batch = metrics (evaluate (State.params !state) batch) in
   Exn.protect
     ~finally:(fun () -> List.iter (buffers !state) ~f:Fox_jit.release)
     ~f:(fun () ->
@@ -179,11 +152,9 @@ let train_model
             (learning_rate : float)
             (before : metrics)];
       for i = 1 to steps do
-        let correct beta =
-          Value.of_float ~type_:Float32 (1. /. (1. -. (beta ** Float.of_int i)))
-        in
+        let corrections = Optim.corrections ~type_:Float32 ~step:i () in
         let batch = if i = 1 then first else train (i - 1) in
-        let next, loss = update !state batch (correct beta1, correct beta2) in
+        let ~state:next, ~loss = update !state batch corrections in
         state := next;
         Exn.protect
           ~finally:(fun () -> Fox_jit.release loss)
@@ -208,11 +179,11 @@ let train_model
               (held_out : metrics)])
 ;;
 
-let run (Task (input, toy, dataset)) ~client ~steps ~check =
+let run (Task (toy, dataset)) ~client ~steps ~check =
   let task =
     match check with
     | true -> toy
     | false -> dataset ()
   in
-  train_model input ~client ~steps ~check task
+  train_model ~client ~steps ~check task
 ;;

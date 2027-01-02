@@ -1,4 +1,5 @@
 open! Core
+open! Ox_kernel
 open! Fox_core
 
 let tensor_of_buffer (buffer @ local) ~shape =
@@ -6,6 +7,10 @@ let tensor_of_buffer (buffer @ local) ~shape =
   | T Float ->
     Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.float64
     |> Tensor.Private.of_float_bigarray
+    |> Tensor.of_typed
+  | T Bfloat16 ->
+    Openxla.Buffer.to_bf16_bits buffer
+    |> Tensor.Private.of_bfloat16_bigarray
     |> Tensor.of_typed
   | T Float32 ->
     Openxla.Buffer.to_bigarray buffer ~kind:Bigarray.float32
@@ -21,13 +26,14 @@ let tensor_of_buffer (buffer @ local) ~shape =
     |> Tensor.of_typed
 ;;
 
-let buffer_of_tensor client (Tensor.T tensor) : Openxla.Buffer.t @ unique =
+let buffer_of_tensor client ~device (Tensor.T tensor) : Openxla.Buffer.t @ unique =
+  let module B = Openxla.Buffer in
   match Tensor.Typed.type_ tensor with
-  | Float -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_bigarray tensor)
-  | Float32 ->
-    Openxla.Buffer.of_bigarray client (Tensor.Private.to_float32_bigarray tensor)
-  | Bool -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_char_bigarray tensor)
-  | Int64 -> Openxla.Buffer.of_bigarray client (Tensor.Private.to_int64_bigarray tensor)
+  | Float -> B.of_bigarray ~device client (Tensor.Private.to_bigarray tensor)
+  | Bfloat16 -> B.of_bf16_bits ~device client (Tensor.Private.to_bfloat16_bigarray tensor)
+  | Float32 -> B.of_bigarray ~device client (Tensor.Private.to_float32_bigarray tensor)
+  | Bool -> B.of_bigarray ~device client (Tensor.Private.to_char_bigarray tensor)
+  | Int64 -> B.of_bigarray ~device client (Tensor.Private.to_int64_bigarray tensor)
 ;;
 
 module Transfers = struct
@@ -37,15 +43,17 @@ module Transfers = struct
     ; mutable uploaded_elements : int
     ; mutable downloaded_elements : int
     ; mutable donations : int
+    ; mutable last_upload : Time_ns.Span.t option [@sexp.option]
     }
   [@@deriving fields ~getters, sexp_of]
 
-  let create () =
+  let create ?(measure_uploads = false) () =
     { uploads = 0
     ; downloads = 0
     ; uploaded_elements = 0
     ; downloaded_elements = 0
     ; donations = 0
+    ; last_upload = Option.some_if measure_uploads Time_ns.Span.zero
     }
   ;;
 
@@ -56,10 +64,19 @@ module Transfers = struct
     t.uploaded_elements <- t.uploaded_elements + elements shape
   ;;
 
+  let record_download (t @ local) ~shape =
+    t.downloads <- t.downloads + 1;
+    t.downloaded_elements <- t.downloaded_elements + elements shape
+  ;;
+
+  let record_donation (t @ local) (buffer @ local) =
+    if Option.is_some (Openxla.Buffer.donated_parameter buffer)
+    then t.donations <- t.donations + 1
+  ;;
+
   let download (t @ local) ~shape (buffer @ local) =
     let tensor = tensor_of_buffer buffer ~shape in
-    t.downloads <- t.downloads + 1;
-    t.downloaded_elements <- t.downloaded_elements + elements shape;
+    record_download t ~shape;
     tensor
   ;;
 end
@@ -72,9 +89,11 @@ module Device = struct
 
   type t =
     { client : Openxla.Client.t
+    ; device : int
     ; state : state Unique.Ref.t
     ; shape : Shape.t @@ global
     ; transfers : Transfers.t
+    ; mutable max_index : int option
     }
 
   let unavailable = function
@@ -106,7 +125,9 @@ module Device = struct
       | false -> Released
     in
     match Unique.Ref.exchange t.state state with
-    | Live b -> Openxla.Buffer.release b
+    | Live b ->
+      t.max_index <- None;
+      Openxla.Buffer.release b
     | Donated ->
       Unique.Ref.set t.state Donated;
       if donate then unavailable Donated
@@ -126,9 +147,9 @@ module Device = struct
 
   let get = Value.Private.buffer backend
 
-  let create client ~shape ~transfers (buffer @ unique) =
+  let create ?max_index client ~device ~shape ~transfers (buffer @ unique) =
     let state = Unique.Ref.make (Live buffer) in
-    Value.Private.of_buffer backend { client; state; shape; transfers }
+    Value.Private.of_buffer backend { client; device; state; shape; transfers; max_index }
   ;;
 end
 
@@ -145,6 +166,90 @@ let client_or_default = function
 let release value = Option.iter (Device.get value) ~f:(Device.consume ~donate:false)
 let is_device value = Option.is_some (Device.get value)
 
+let with_buffer value ~(f @ local once) =
+  match Device.get value with
+  | None ->
+    Value.Private.check_concrete value;
+    None
+  | Some ({ transfers; shape; _ } as device) ->
+    let record_download () = Transfers.record_download transfers ~shape in
+    Some
+      (Openxla.Buffer.with_release (Device.retain device) (fun buffer ->
+         f buffer ~record_download))
+;;
+
+(* The worker owns a separate handle and separate mutable counters for every device leaf.
+   The scheduler folds the counts back once the worker has stopped reading. *)
+let snapshot tree =
+  let cleanups = ref [] in
+  let finish_all () =
+    let jobs = !cleanups in
+    cleanups := [];
+    List.iter jobs ~f:(fun finish -> finish ())
+  in
+  let capture value =
+    match Device.get value with
+    | None ->
+      Value.to_tensor_exn value
+      |> Tensor.Private.copy_if_small ~max_bytes:Int.max_value
+      |> Option.value_exn
+      |> Value.of_tensor
+    | Some original ->
+      let counts = Transfers.create () in
+      let copy =
+        Device.create
+          original.client
+          ~device:original.device
+          ~shape:original.shape
+          ~transfers:counts
+          (Device.retain original)
+      in
+      let totals = original.transfers in
+      let finish () =
+        release copy;
+        totals.downloads <- totals.downloads + counts.downloads;
+        totals.downloaded_elements
+        <- totals.downloaded_elements + counts.downloaded_elements
+      in
+      cleanups := finish :: !cleanups;
+      copy
+  in
+  match Value_tree.map tree ~f:capture with
+  | tree -> ~tree, ~release:finish_all
+  | exception exn ->
+    finish_all ();
+    raise exn
+;;
+
+let indices_in_bounds value ~size =
+  Option.exists (Device.get value) ~f:(fun owner ->
+    Option.exists owner.max_index ~f:(fun maximum -> maximum < size))
+;;
+
+let blit_to_tensor value ~dst:(Tensor.T tensor) =
+  let owner =
+    match Device.get value with
+    | Some owner -> owner
+    | None -> invalid_arg "Fox: blit_to_tensor requires a device value"
+  in
+  Openxla.Buffer.with_release (Device.retain owner) (fun buffer ->
+    let module B = Openxla.Buffer in
+    match Tensor.Typed.type_ tensor with
+    | Float -> B.blit_to_bigarray buffer ~dst:(Tensor.Private.to_bigarray tensor)
+    | Bfloat16 ->
+      B.blit_to_bf16_bits buffer ~dst:(Tensor.Private.to_bfloat16_bigarray tensor)
+    | Float32 ->
+      B.blit_to_bigarray buffer ~dst:(Tensor.Private.to_float32_bigarray tensor)
+    | Bool -> B.blit_to_bigarray buffer ~dst:(Tensor.Private.to_char_bigarray tensor)
+    | Int64 -> B.blit_to_bigarray buffer ~dst:(Tensor.Private.to_int64_bigarray tensor));
+  Transfers.record_download owner.transfers ~shape:owner.shape
+;;
+
+let block_until_ready value =
+  Option.iter (Device.get value) ~f:(fun device ->
+    Openxla.Buffer.with_release (Device.retain device) Openxla.Buffer.await_ready)
+;;
+
 (* The bindings report buffer sizes to the GC. Reserve a forced collection for resource
    exhaustion, and only retry operations that can safely be repeated. *)
 let retry_allocation (f : unit -> 'a @ unique) : 'a @ unique =
@@ -156,53 +261,128 @@ let retry_allocation (f : unit -> 'a @ unique) : 'a @ unique =
   | x -> x
 ;;
 
-let prepare client ~transfers value : Openxla.Buffer.t @ unique =
+let local_owner ~client ~device value =
   match Device.get value with
-  | Some device ->
-    if not (phys_equal client device.client)
+  | None -> None
+  | Some owner as found ->
+    if not (phys_equal client owner.client)
     then invalid_arg "Fox: device value belongs to a different OpenXLA client";
-    Device.retain device
+    if device <> owner.device
+    then
+      invalid_arg
+        [%string "Fox: expected local device %{device#Int}, got %{owner.device#Int}"];
+    found
+;;
+
+let check_placement ~client ~device value =
+  ignore (local_owner ~client ~device value : Device.t option)
+;;
+
+let prepare client ~device ~transfers value : Openxla.Buffer.t @ unique =
+  match local_owner ~client ~device value with
+  | Some owner -> Device.retain owner
   | None ->
     let tensor = Value.to_tensor_exn value in
-    let buffer = buffer_of_tensor client tensor in
+    let buffer = buffer_of_tensor client ~device tensor in
     Transfers.upload transfers (Value.shape value);
     buffer
 ;;
 
-let device_put ?client ?(transfers = Transfers.create ()) value =
-  let client = client_or_default client in
-  let buffer = retry_allocation (fun () -> prepare client ~transfers value) in
-  Device.create client ~shape:(Value.shape value) ~transfers buffer
+(* A maximum proves an index bound only when every entry is nonnegative. Check the
+   full-width value before narrowing, so even Int64.min_value cannot wrap to zero. The
+   empty tensor satisfies every bound, including zero. *)
+let max_index tensor =
+  let maximum = ref (-1) in
+  let limit = I64.of_int Int.max_value in
+  Tensor.Typed.I64.iter (Tensor.to_typed_exn Int64 tensor) ~f:(fun i ->
+    if I64.O.(i < #0L || i >= limit)
+    then maximum := Int.max_value
+    else maximum := Int.max !maximum (I64.to_int_trunc i));
+  Option.some_if (!maximum < Int.max_value) !maximum
 ;;
+
+let snapshot_indices value =
+  match Device.get value, Value.type_ value with
+  | Some owner, _ -> value, owner.max_index
+  | None, T Int64 ->
+    (* Bound the copying and scanning cost for large uploads. The private snapshot gives
+       the summary and every upload attempt the same bytes. *)
+    (match
+       Tensor.Private.copy_if_small (Value.to_tensor_exn value) ~max_bytes:1_048_576
+     with
+     | Some tensor -> Value.of_tensor tensor, max_index tensor
+     | None -> value, None)
+  | None, _ -> value, None
+;;
+
+let device_put ?client ?(device = 0) ?(transfers = Transfers.create ()) value =
+  let client = client_or_default client in
+  let value, max_index = snapshot_indices value in
+  let buffer = retry_allocation (fun () -> prepare client ~device ~transfers value) in
+  Device.create ?max_index client ~device ~shape:(Value.shape value) ~transfers buffer
+;;
+
+let upload_time () = Or_error.ok_exn Core_unix.Clock.gettime Monotonic
 
 (* Prepare every argument before relinquishing any owner. Retaining an input keeps
    ordinary values live. For donated values the remaining handle belongs to the execution,
    so PJRT can reuse storage unless another owner still needs it. *)
-let arguments client ~transfers values ~donors =
-  let rec loop = function
+let arguments client ~device ~(transfers : Transfers.t) values =
+  let start = Option.map transfers.last_upload ~f:(fun _ -> upload_time ()) in
+  let rec loop (wait @ local) = function
     | [] ->
-      List.iter donors ~f:(Device.consume ~donate:true);
+      (match start with
+       | None -> ()
+       | Some start ->
+         wait ();
+         let elapsed = Int63.(upload_time () - start) in
+         transfers.last_upload <- Some (Time_ns.Span.of_int63_ns elapsed));
       ([] : Openxla.Executable.argument list @ unique)
     | value :: rest ->
-      let buffer = prepare client ~transfers value in
-      (match loop rest with
+      let buffer = prepare client ~device ~transfers value in
+      (* In profiling mode, submit every copy before waiting on the new buffers. A failed
+         wait follows the same cleanup path as a failed upload. *)
+      (match
+         if Option.is_some start && not (is_device value)
+         then (
+           let b = borrow_ buffer in
+           loop
+             (fun () ->
+               Openxla.Buffer.await_ready b;
+               wait ())
+             rest)
+         else loop wait rest
+       with
        | tail -> Openxla.Executable.Donate buffer :: tail
        | exception exn ->
          Openxla.Buffer.release buffer;
          raise exn)
   in
-  loop values
+  loop ignore values
 ;;
 
-let rec release_buffers (buffers @ unique) =
+(* A device check can reject an entire batch after PJRT consumed its donors. Record the
+   same aliases when discarding the results as when handing them to the caller. *)
+let rec release_buffers ~transfers (buffers @ unique) =
   match buffers with
   | [] -> ()
   | b :: rest ->
+    Transfers.record_donation transfers (borrow_ b);
     Openxla.Buffer.release b;
-    release_buffers rest
+    release_buffers ~transfers rest
 ;;
 
-let results client ~transfers ~result ~shapes ~checked (buffers @ unique) =
+(* Borrow the last buffer before creating device owners or downloading any results. Its
+   position in the tuple keeps the output indices used by donation unchanged. *)
+let rec validate_last ~transfers ~shape ~kind (buffers @ local) =
+  match buffers with
+  | [] -> invalid_arg "Fox: missing device check"
+  | [ flag ] -> Device_check.validate_exn kind (Transfers.download transfers ~shape flag)
+  | _ :: rest -> validate_last ~transfers ~shape ~kind rest
+;;
+
+let results client ~device ~transfers ~result ~shapes ~check (buffers @ unique) =
+  let check_index = if Option.is_some check then Iarray.length shapes - 1 else -1 in
   let download shape (buffer @ unique) =
     Openxla.Buffer.with_release buffer (Transfers.download transfers ~shape) [@nontail]
   in
@@ -212,52 +392,152 @@ let results client ~transfers ~result ~shapes ~checked (buffers @ unique) =
     | b :: rest ->
       let shape = Iarray.get shapes i in
       (match
-         if checked && i = Iarray.length shapes - 1
+         if i = check_index
          then (
-           if not (Tensor.item_exn Bool (download shape b))
-           then invalid_arg "Fox: index out of bounds";
+           Openxla.Buffer.release b;
            acc)
          else (
-           if Option.is_some (Openxla.Buffer.donated_parameter (borrow_ b))
-           then transfers.donations <- transfers.donations + 1;
+           Transfers.record_donation transfers (borrow_ b);
            let value =
              match result with
              | `Host -> Value.of_tensor (download shape b)
-             | `Device -> Device.create client ~shape ~transfers b
+             | `Device -> Device.create client ~device ~shape ~transfers b
            in
            value :: acc)
        with
        | acc -> loop (i + 1) acc rest
        | exception exn ->
-         release_buffers rest;
+         release_buffers ~transfers rest;
          List.iter acc ~f:release;
+         raise exn)
+  in
+  (* The check covers every replica. Read it once per process. *)
+  match check with
+  | Some kind when device = 0 ->
+    (match
+       validate_last ~transfers ~shape:shapes.:(check_index) ~kind (borrow_ buffers)
+     with
+     | () -> loop 0 [] buffers
+     | exception exn ->
+       release_buffers ~transfers buffers;
+       raise exn)
+  | _ -> loop 0 [] buffers
+;;
+
+let owners inputs ~donors =
+  let owner input =
+    match Device.get input with
+    | Some owner -> owner
+    | None -> invalid_arg "Fox: donation requires a device value"
+  in
+  match donors with
+  | [] -> []
+  | [ i ] -> [ owner (List.nth_exn inputs i) ]
+  | _ ->
+    let inputs = Iarray.of_list inputs in
+    List.map donors ~f:(fun i -> owner inputs.:(i))
+;;
+
+let compile ?client ?(dispatch = `Blocking) ~out_shapes ~check ~donors computation =
+  let client = client_or_default client in
+  let executable = Openxla.Executable.compile client computation in
+  let shapes = Iarray.of_list out_shapes in
+  fun ~transfers ~result inputs consts ->
+    let donors = owners inputs ~donors in
+    let prepare () : Openxla.Executable.argument list @ unique =
+      let args = arguments client ~device:0 ~transfers (inputs @ consts) in
+      List.iter donors ~f:(Device.consume ~donate:true);
+      args
+    in
+    (* A failed execution may already have consumed its donors. With explicit donation
+       only preparation can be safely retried. *)
+    let run (args @ unique) : Openxla.Buffer.t list @ unique =
+      match dispatch, result with
+      | `Async, `Device when Option.is_none check ->
+        Openxla.Executable.run_donating_async executable args
+      | _ -> Openxla.Executable.run_donating executable args
+    in
+    let buffers =
+      match donors with
+      | [] -> retry_allocation (fun () -> run (prepare ()))
+      | _ -> run (retry_allocation prepare)
+    in
+    results client ~device:0 ~transfers ~result ~shapes ~check buffers
+;;
+
+(* The outer list is in local PJRT device order. Prepare all replicas before relinquishing
+   a single owner. A failed upload on the last device must leave the first device's input
+   usable. *)
+let replicated_arguments client ~transfers ~donors ~inputs ~consts =
+  let rec release_arguments (args @ unique) =
+    match args with
+    | [] -> ()
+    | Openxla.Executable.Donate buffer :: tail ->
+      Openxla.Buffer.release buffer;
+      release_arguments tail
+    | Borrow _ :: tail -> release_arguments tail
+  in
+  let start = Option.map (Transfers.last_upload transfers) ~f:(fun _ -> upload_time ()) in
+  let rec loop device =
+    if device = Iarray.length inputs
+    then (
+      Option.iter start ~f:(fun start ->
+        let elapsed = Int63.(upload_time () - start) in
+        transfers.last_upload <- Some (Time_ns.Span.of_int63_ns elapsed));
+      List.iter donors ~f:(Device.consume ~donate:true);
+      ([] : Openxla.Executable.argument list list @ unique))
+    else (
+      let values = inputs.:(device) @ consts.:(device) in
+      let args = arguments client ~device ~transfers values in
+      match loop (device + 1) with
+      | tail -> args :: tail
+      | exception exn ->
+        release_arguments args;
+        raise exn)
+  in
+  loop 0
+;;
+
+let replicated_results client ~transfers ~result ~shapes ~check (buffers @ unique) =
+  let rec release_rows (rows @ unique) =
+    match rows with
+    | [] -> ()
+    | row :: rest ->
+      release_buffers ~transfers row;
+      release_rows rest
+  in
+  let rec loop device acc (rows @ unique) =
+    match rows with
+    | [] -> Iarray.of_list_rev acc
+    | row :: rest ->
+      (match results client ~device ~transfers ~result ~shapes ~check row with
+       | values -> loop (device + 1) (values :: acc) rest
+       | exception exn ->
+         release_rows rest;
+         List.iter acc ~f:(List.iter ~f:release);
          raise exn)
   in
   loop 0 [] buffers
 ;;
 
-let compile ?client ~out_shapes ~checked ~donors computation =
-  let client = client_or_default client in
-  let executable = Openxla.Executable.compile client computation in
+let compile_replicated ~client ~dispatch ~out_shapes ~check ~donors computation =
+  let executable = Openxla.Executable.compile_replicated client computation in
   let shapes = Iarray.of_list out_shapes in
-  fun ~transfers ~result inputs consts ->
+  fun ~transfers ~result ~inputs ~consts ->
     let donors =
-      List.map donors ~f:(fun i ->
-        match Device.get (List.nth_exn inputs i) with
-        | Some d -> d
-        | None -> invalid_arg "Fox: donation requires a device value")
+      Iarray.to_list inputs |> List.concat_map ~f:(fun row -> owners row ~donors)
     in
-    let prepare () : Openxla.Executable.argument list @ unique =
-      arguments client ~transfers (inputs @ consts) ~donors
+    (* Retrying an execution on just one process could issue a collective that its peers
+       will never reach. Only allocation during preparation may retry. *)
+    let args =
+      retry_allocation (fun () ->
+        replicated_arguments client ~transfers ~donors ~inputs ~consts)
     in
-    (* A failed execution may already have consumed its donors. With explicit donation
-       only preparation can be safely retried. *)
     let buffers =
-      match donors with
-      | [] ->
-        retry_allocation (fun () ->
-          Openxla.Executable.run_donating executable (prepare ()))
-      | _ -> Openxla.Executable.run_donating executable (retry_allocation prepare)
+      match dispatch, result with
+      | `Async, `Device when Option.is_none check ->
+        Openxla.Executable.run_replicated_donating_async executable args
+      | _ -> Openxla.Executable.run_replicated_donating executable args
     in
-    results client ~transfers ~result ~shapes ~checked buffers
+    replicated_results client ~transfers ~result ~shapes ~check buffers
 ;;

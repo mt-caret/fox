@@ -1,0 +1,77 @@
+(library
+ (name speed_model)
+ (foreign_stubs
+  (language c)
+  (names host_rows_stubs))
+ (modules
+  batch_schedule
+  ngram
+  packed_decoder
+  prediction
+  copy_head
+  suffix
+  overlap
+  model
+  step
+  tail_average
+  test_model)
+ (libraries
+  core
+  expect_test_helpers_core
+  fox
+  fox_core
+  fox_jit
+  openxla
+  fox_nn
+  fox_optim
+  fox_random
+  fox_loss
+  ox
+  gpt)
+ (inline_tests)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(executable
+ (name train)
+ (modules train)
+ (libraries
+  core
+  core_unix
+  core_unix.command_unix
+  fox
+  fox_core
+  fox_jit
+  nano_data
+  openxla
+  ox
+  speed_model)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(executable
+ (name train_documents)
+ (modules train_documents)
+ (libraries core fox fox_core fox_jit fox_optim openxla ox speed_model)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(cram
+ (applies_to train)
+ (deps train.exe))
+
+(test
+ (name check_rows)
+ (modules check_rows)
+ (libraries core fox_core openxla ox speed_model)
+ (preprocess
+  (pps ppx_jane)))
+
+(rule
+ (alias runtest-gpu)
+ (action
+  (run %{exe:check_rows.exe} -cuda)))
+
+(cram
+ (applies_to train_documents)
+ (deps train_documents.exe))

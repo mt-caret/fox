@@ -1,0 +1,22 @@
+(test
+ (name stream)
+ (build_if %{lib-available:fox_async})
+ (deps
+  (sandbox always))
+ (action
+  (run sh %{dep:resume.sh} %{exe:stream.exe}))
+ (libraries
+  async
+  core
+  core_unix.command_unix
+  fox.async
+  fox_core
+  fox_checkpoint
+  fox_data
+  fox_jit
+  nano_model
+  nano_step
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane)))

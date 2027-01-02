@@ -1,0 +1,40 @@
+(library
+ (name nano_step)
+ (modules nano_step muon_model)
+ (libraries
+  core
+  expect_test_helpers_core
+  fox
+  fox_core
+  fox_jit
+  openxla
+  fox_random
+  fox_optim
+  fox_loss
+  gpt
+  nano_model
+  ox)
+ (inline_tests)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(executable
+ (name train)
+ (modules train)
+ (libraries
+  core
+  core_unix
+  core_unix.command_unix
+  fox
+  fox_core
+  fox_jit
+  nano_step
+  fox_checkpoint
+  gpt
+  nano_model
+  nano_data
+  openxla
+  ox
+  training_launch)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

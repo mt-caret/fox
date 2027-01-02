@@ -1,0 +1,30 @@
+(executable
+ (name check)
+ (libraries core expect_test_helpers_core fox fox_core fox_jit openxla)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+; Keep the transcripts local to each test. Declaring the CUDA transcript as
+; a build target would cause @default to run it on machines without a GPU.
+
+(rule
+ (alias runtest)
+ (deps expected check.exe)
+ (action
+  (no-infer
+   (progn
+    (with-stdout-to
+     actual-cpu
+     (run %{exe:check.exe} cpu))
+    (diff expected actual-cpu)))))
+
+(rule
+ (alias runtest-gpu)
+ (deps expected check.exe)
+ (action
+  (no-infer
+   (progn
+    (with-stdout-to
+     actual-cuda
+     (run %{exe:check.exe} cuda))
+    (diff expected actual-cuda)))))

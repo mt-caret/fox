@@ -1,0 +1,20 @@
+(library
+ (name test_pmap)
+ (inline_tests
+  (deps
+   (env_var OPENXLA_LIBRARY)
+   (env_var OPENXLA_GPU_PLUGIN)
+   (env_var CUDA_VISIBLE_DEVICES)
+   (env_var FOX_TEST_MULTI_GPU)))
+ (libraries
+  core
+  expect_test_helpers_core
+  fox
+  fox_core
+  fox_jit
+  fox_nn
+  fox_optim
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

@@ -15,8 +15,43 @@ val intern_value : t -> Value.t -> Value.t Expr.Atom.t
 
 val handle : t -> f:(unit -> 'a) -> 'a
 
-(** The recorded equations, in evaluation order. *)
-val equations : t -> Value.t Expr.Eq.t list
+(** Whether an operation here would be traced into a program. *)
+val is_active : unit -> bool
 
-(** The hoisted constants, as a map from each const-var to its value. *)
-val consts_map : t -> Value.t Expr.Var.Map.t
+(** Create once per invocation of a checkpointed function's linear map or pullback. When
+    staging, [f]'s equations join [block] in the active trace. *)
+val replayer : unit -> block:int -> f:(unit -> 'a) -> 'a
+
+(** In a checkpointed forward pass, group a block's inputs if it contains a parameter
+    gather that opted into replay. Keep any existing nested derivative barriers intact. *)
+val with_gather_barrier : f:(unit -> 'a) -> 'a
+
+val finish
+  :  t
+  -> parameters:Expr.Var.t list
+  -> outputs:Value.t list
+  -> out_tree_def:Value_tree.Def.t
+  -> Value.t Expr.t
+
+val flat_def : Value.t list -> Value_tree.Def.t
+
+(** A temporary program records both which operations belong to the current pullback and
+    which checkpoints the next derivative should re-establish. *)
+type marks =
+  { replays : int Expr.Var.Map.t
+  ; checkpoints : Remat_scope.label Expr.Var.Map.t
+  }
+
+module Derivative : sig
+  type t = (Value.t, Value.t list -> Value.t list) Expr.program * marks
+
+  val trace
+    :  evaluate:(t -> Value.t list -> Value.t list)
+    -> primal:(Value.t Expr.t -> Value.t list -> Value.t list)
+    -> shapes:Shape.t list
+    -> f:(Value.t list -> Value.t list)
+    -> t
+end
+
+val trace_scan : Control_flow.Scan.t -> Value.t Expr.t
+val trace_cond : Control_flow.Cond.t -> on_true:Value.t Expr.t * on_false:Value.t Expr.t

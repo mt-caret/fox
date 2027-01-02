@@ -5,6 +5,7 @@ module Typed = struct
   type ('physical_type, 'physical_layout, 'logical_type) mapping =
     | Float : (float, Bigarray.float64_elt, float) mapping
     | Float32 : (float, Bigarray.float32_elt, float32) mapping
+    | Bfloat16 : (int, Bigarray.int16_unsigned_elt, Bfloat16.t) mapping
     | Bool : (char, Bigarray.int8_unsigned_elt, bool) mapping
     | Int64 : (int64, Bigarray.int64_elt, int64) mapping
 
@@ -24,6 +25,7 @@ module Typed = struct
     match mapping with
     | Float -> Float
     | Float32 -> Float32
+    | Bfloat16 -> Bfloat16
     | Bool -> Bool
     | Int64 -> Int64
   ;;
@@ -67,6 +69,7 @@ module Typed = struct
     match type_ with
     | Float -> of_bigarray Float (create Bigarray.float64)
     | Float32 -> of_bigarray Float32 (create Bigarray.float32)
+    | Bfloat16 -> of_bigarray Bfloat16 (create Bigarray.int16_unsigned)
     | Int64 -> of_bigarray Int64 (create Bigarray.int64)
     | Bool -> of_bigarray Bool (create Bigarray.char)
   ;;
@@ -201,11 +204,27 @@ module Typed = struct
 
     let of_lit x = create ~dims:[::] x
 
-    let init_flat ~dims ~f =
+    let init_flat ~dims ~(f @ local) =
       let t = create_uninitialized S.type_ (Iarray.to_array dims) in
       let flat = S.flat t in
       for i = 0 to Bigarray.Array1.dim flat - 1 do
         S.set flat i (f i)
+      done;
+      t
+    ;;
+
+    let[@inline always] init_rows
+      ~rows
+      ~columns
+      ~(f : (row:int -> (column:int -> elt) @ local) @ local)
+      =
+      let t = create_uninitialized S.type_ [| rows; columns |] in
+      let flat = S.flat t in
+      for row = 0 to rows - 1 do
+        let at = f ~row in
+        for column = 0 to columns - 1 do
+          S.set flat ((row * columns) + column) (at ~column)
+        done
       done;
       t
     ;;
@@ -255,17 +274,18 @@ module Typed = struct
     ;;
   end
 
-  module F32 = Unboxed [@kind float32]
-  module F64 = Unboxed [@kind float64]
-  module I64 = Unboxed [@kind bits64]]
+  module F32_tensor = Unboxed [@kind float32]
+  module F64_tensor = Unboxed [@kind float64]
+  module I64_tensor = Unboxed [@kind bits64]]
 
-  let to_int64_flat = I64.S.flat
+  let to_int64_flat = I64_tensor.S.flat
 
   let get (type a) (T { dims = _; bigarray = _; mapping; flat } as t : a t) index : a =
     match mapping with
-    | Float -> F64.get t index |> Ox_kernel.F64.box
-    | Float32 -> F32.get t index |> Ox_kernel.F32.box
-    | Int64 -> I64.get t index |> Ox_kernel.I64.box
+    | Float -> F64_tensor.get t index |> F64.box
+    | Float32 -> F32_tensor.get t index |> F32.box
+    | Int64 -> I64_tensor.get t index |> I64.box
+    | Bfloat16 -> Bfloat16.of_bits_exn flat.{offset t index}
     | Bool -> char_to_bool flat.{offset t index}
   ;;
 
@@ -281,17 +301,23 @@ module Typed = struct
     (value : a)
     =
     match mapping with
-    | Float -> F64.set t index (Ox_kernel.F64.unbox value)
-    | Float32 -> F32.set t index (Ox_kernel.F32.unbox value)
-    | Int64 -> I64.set t index (Ox_kernel.I64.unbox value)
+    | Float -> F64_tensor.set t index (F64.unbox value)
+    | Float32 -> F32_tensor.set t index (F32.unbox value)
+    | Int64 -> I64_tensor.set t index (I64.unbox value)
+    | Bfloat16 -> flat.{offset t index} <- Bfloat16.to_bits value
     | Bool -> flat.{offset t index} <- char_of_bool value
   ;;
 
   let init (type a) (type_ : a Type.t) ~dims ~(f : int iarray -> a) : a t =
     match type_ with
-    | Float -> F64.init ~dims ~f:(fun index -> Ox_kernel.F64.unbox (f index))
-    | Float32 -> F32.init ~dims ~f:(fun index -> Ox_kernel.F32.unbox (f index))
-    | Int64 -> I64.init ~dims ~f:(fun index -> Ox_kernel.I64.unbox (f index))
+    | Float -> F64_tensor.init ~dims ~f:(fun index -> F64.unbox (f index))
+    | Float32 -> F32_tensor.init ~dims ~f:(fun index -> F32.unbox (f index))
+    | Int64 -> I64_tensor.init ~dims ~f:(fun index -> I64.unbox (f index))
+    | Bfloat16 ->
+      let t = create_uninitialized Bfloat16 (Iarray.to_array dims) in
+      let (T { dims = _; bigarray = _; mapping = Bfloat16; flat }) = t in
+      iter_indices dims ~f:(fun i index -> flat.{i} <- Bfloat16.to_bits (f index));
+      t
     | Bool ->
       let t = create_uninitialized Bool (Iarray.to_array dims) in
       let (T { dims = _; bigarray = _; mapping = Bool; flat }) = t in
@@ -304,6 +330,7 @@ module Typed = struct
     | Float -> Bigarray.Genarray.fill bigarray value
     | Float32 -> Bigarray.Genarray.fill bigarray (Float32.to_float value)
     | Int64 -> Bigarray.Genarray.fill bigarray value
+    | Bfloat16 -> Bigarray.Genarray.fill bigarray (Bfloat16.to_bits value)
     | Bool -> Bigarray.Genarray.fill bigarray (char_of_bool value)
   ;;
 
@@ -317,6 +344,7 @@ module Typed = struct
     match type_ t with
     | Float -> [%sexp_of: float]
     | Float32 -> [%sexp_of: Float32.t]
+    | Bfloat16 -> [%sexp_of: Bfloat16.t]
     | Bool -> [%sexp_of: bool]
     | Int64 -> [%sexp_of: int64]
   ;;
@@ -434,7 +462,7 @@ module Typed = struct
 
   let zeros ~dims = create Float ~dims 0.
   let ones ~dims = create Float ~dims 1.
-  let arange n = F64.init_flat ~dims:[: n :] ~f:Ox_kernel.F64.of_int
+  let arange n = F64_tensor.init_flat ~dims:[: n :] ~f:F64.of_int
 
   let%expect_test "arange" =
     arange 12 |> [%sexp_of: float t] |> print_s;
@@ -450,8 +478,10 @@ module Typed = struct
 
   let map2 out_type t1 t2 ~f =
     (match Type.Packed.T (type_ t1), Type.Packed.T (type_ t2) with
-     | T Float, T Float32 | T Float32, T Float ->
-       invalid_arg "Tensor.map2: precision mismatch"
+     | T (Float | Float32), T Bfloat16
+     | T Bfloat16, T (Float | Float32)
+     | T Float, T Float32
+     | T Float32, T Float -> invalid_arg "Tensor.map2: precision mismatch"
      | _ -> ());
     check_same_dims t1 t2;
     init out_type ~dims:(dims t1) ~f:(fun index -> f (get t1 index) (get t2 index))
@@ -483,6 +513,10 @@ module Typed = struct
                && Float32.(
                     abs (value1 - value2)
                     <= 1e-6s + (1e-5s * max (abs value1) (abs value2))))
+         | Bfloat16 ->
+           let a = Bfloat16.to_float32 value1
+           and b = Bfloat16.to_float32 value2 in
+           Float32.(a = b || (equal_nan && is_nan a && is_nan b))
          | Bool -> Bool.equal value1 value2
          | Int64 -> Int64.equal value1 value2);
     !is_equal
@@ -536,6 +570,18 @@ module Typed = struct
     match lhs, rhs with
     | Float, Float -> (matmul_arrays [@kind float64]) a b
     | Float32, Float32 -> (matmul_arrays [@kind float32]) a b
+    | Bfloat16, Bfloat16 ->
+      let promote data
+        : (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
+        =
+        let t = of_bigarray Bfloat16 data in
+        let (T { bigarray; mapping = Float32; dims = _; flat = _ }) =
+          map Float32 t ~f:Bfloat16.to_float32
+        in
+        bigarray
+      in
+      (matmul_arrays [@kind float32]) (promote a) (promote b)
+      |> map Bfloat16 ~f:Bfloat16.of_float32
     | Bool, Bool | Int64, Int64 ->
       invalid_arg "Tensor.matmul: expected floating-point inputs"
   ;;
@@ -591,6 +637,11 @@ module Typed = struct
     sum_single_axis t ~axis:1 ~keep_dim:true |> [%sexp_of: float t] |> print_s;
     [%expect {| ((3) (7)) |}]
   ;;
+
+  (* Export the short names after using the scalar modules opened above. *)
+  module F32 = F32_tensor
+  module F64 = F64_tensor
+  module I64 = I64_tensor
 end
 
 type t = T : 'a Typed.t -> t
@@ -618,6 +669,41 @@ let type_ (T t) : Type.Packed.t = T (Typed.type_ t)
 let shape (T t) = Typed.shape t
 let num_dims (T t) = Typed.num_dims t
 let length (T t) = Typed.length t
+
+let storage
+  (type a b c)
+  (expected : (a, b, c) Typed.mapping)
+  (T (T { bigarray; mapping; flat = _; dims = _ }))
+  : (a, b, Bigarray.c_layout) Bigarray.Genarray.t
+  =
+  match expected, mapping with
+  | Float, Float -> bigarray
+  | Float32, Float32 -> bigarray
+  | Bfloat16, Bfloat16 -> bigarray
+  | Bool, Bool -> bigarray
+  | Int64, Int64 -> bigarray
+  | _ -> invalid_arg "Tensor.stack: tensor types must agree"
+;;
+
+let stack xs =
+  let module B = Bigarray.Genarray in
+  let n = Iarray.length xs in
+  if n = 0 then invalid_arg "Tensor.stack: expected at least one tensor";
+  let (T (T { mapping; bigarray; flat = _; dims = inner })) = xs.:(0) in
+  let sources =
+    Iarray.map xs ~f:(fun x ->
+      if not ([%equal: int iarray] (dims x) inner)
+      then invalid_arg "Tensor.stack: tensor dimensions must agree";
+      storage mapping x)
+  in
+  let sizes = Iarray.append [: n :] inner |> Iarray.to_array in
+  let out = B.create (B.kind bigarray) Bigarray.c_layout sizes in
+  (* [slice_left] requires an addressable element at each slice offset. *)
+  if B.size_in_bytes bigarray > 0
+  then Iarray.iteri sources ~f:(fun i x -> B.blit x (B.slice_left out [| i |]));
+  T (Typed.of_bigarray mapping out)
+;;
+
 let item_exn type_ t = Typed.item (to_typed_exn type_ t)
 let get_exn type_ t index = Typed.get (to_typed_exn type_ t) index
 let left_slice (T t) ~indices = T (Typed.left_slice t ~indices)
@@ -635,6 +721,7 @@ let of_float ?(type_ : Type.Precision.t = Float) x =
   match type_ with
   | Float -> of_lit Float x
   | Float32 -> of_lit Float32 (Float32.of_float x)
+  | Bfloat16 -> of_lit Bfloat16 (Bfloat16.of_float x)
 ;;
 
 let zeros ~dims = T (Typed.zeros ~dims)
@@ -643,6 +730,7 @@ let zeros_of_shape { Shape.dims; type_ } =
   match type_ with
   | T Float -> zeros ~dims
   | T Float32 -> T (Typed.create Float32 ~dims 0.0s)
+  | T Bfloat16 -> T (Typed.create Bfloat16 ~dims (Bfloat16.of_bits_exn 0))
   | T Bool -> T (Typed.create Bool ~dims false)
   | T Int64 -> T (Typed.create Int64 ~dims 0L)
 ;;
@@ -704,6 +792,8 @@ module type Floating_point = sig
   val neg : t -> t
   val sin : t -> t
   val cos : t -> t
+  val tanh : t -> t
+  val erf : t -> t
   val sqrt : t -> t
   val exp : t -> t
   val log : t -> t
@@ -726,6 +816,7 @@ let floating_point t : (module Floating_point) =
 
       let mul = ( *. )
       let div = ( /. )
+      let erf x = Stdlib.Float.erf x
       let type_ = Type.Float
     end)
   | Float32 ->
@@ -735,19 +826,176 @@ let floating_point t : (module Floating_point) =
 
       let type_ = Type.Float32
     end)
+  | Bfloat16 ->
+    (module struct
+      type t = Bfloat16.t
+
+      let type_ = Type.Bfloat16
+      let zero = Bfloat16.of_float32 0.s
+      let one = Bfloat16.of_float32 1.s
+      let infinity = Bfloat16.of_float32 Float32.infinity
+      let neg_infinity = Bfloat16.of_float32 Float32.neg_infinity
+      let to_f = Bfloat16.to_float32
+      let unary f x = Bfloat16.of_float32 (f (to_f x))
+      let binary f x y = Bfloat16.of_float32 (f (to_f x) (to_f y))
+
+      module F = Stdlib_stable.Float32
+
+      let neg = unary F.neg
+      let sin = unary F.sin
+      let cos = unary F.cos
+      let tanh = unary F.tanh
+      let erf = unary F.erf
+      let sqrt = unary F.sqrt
+      let exp = unary F.exp
+      let log = unary F.log
+      let add = binary F.add
+      let sub = binary F.sub
+      let mul = binary F.mul
+      let div = binary F.div
+      let min = binary F.min
+      let max = binary F.max
+      let ( = ) a b = Float32.(to_f a = to_f b)
+      let ( > ) a b = Float32.(to_f a > to_f b)
+      let ( < ) a b = Float32.(to_f a < to_f b)
+    end)
+;;
+
+let cast_float_to_int64 x =
+  if Float.is_nan x
+  then 0L
+  else if Float.(x >= 0x1p63)
+  then Int64.max_value
+  else if Float.(x <= -0x1p63)
+  then Int64.min_value
+  else Int64.of_float x
+;;
+
+let cast_scalar (type a b) (from : a Type.t) (to_ : b Type.t) : a -> b =
+  match from, to_ with
+  | Float, Float -> Fn.id
+  | Float32, Float32 -> Fn.id
+  | Bfloat16, Bfloat16 -> Fn.id
+  | Bfloat16, Float -> Bfloat16.to_float
+  | Bfloat16, Float32 -> Bfloat16.to_float32
+  | Bfloat16, Int64 -> fun x -> cast_float_to_int64 (Bfloat16.to_float x)
+  | Bfloat16, Bool -> fun x -> Float32.(Bfloat16.to_float32 x <> 0.s)
+  | Float, Bfloat16 -> Bfloat16.of_float
+  | Float32, Bfloat16 -> Bfloat16.of_float32
+  | Int64, Bfloat16 -> fun x -> Bfloat16.of_float32 (Float32.of_int64 x)
+  | Bool, Bfloat16 -> fun x -> Bfloat16.of_float32 (if x then 1.s else 0.s)
+  | Int64, Int64 -> Fn.id
+  | Bool, Bool -> Fn.id
+  | Float, Float32 -> fun x -> Float32.of_float x
+  | Float32, Float -> fun x -> Float32.to_float x
+  | Int64, Float -> fun x -> Int64.to_float x
+  | Int64, Float32 -> fun x -> Float32.of_int64 x
+  | Float, Int64 -> cast_float_to_int64
+  | Float32, Int64 -> fun x -> cast_float_to_int64 (Float32.to_float x)
+  | Bool, Float -> fun x -> if x then 1. else 0.
+  | Bool, Float32 -> fun x -> if x then 1.s else 0.s
+  | Bool, Int64 -> fun x -> if x then 1L else 0L
+  | Float, Bool -> fun x -> Float.(x <> 0.)
+  | Float32, Bool -> fun x -> Float32.(x <> 0.s)
+  | Int64, Bool -> fun x -> Int64.(x <> 0L)
+;;
+
+let argmax (T t) ~dim ~keep_dims =
+  let argmax (type a) (t : a Typed.t) ~greater =
+    let dims = Typed.dims t in
+    let n = dims.:(dim) in
+    let dims = Iarray.set dims dim 1 in
+    let result =
+      Typed.init Int64 ~dims ~f:(fun index ->
+        let best = ref 0 in
+        let candidate i = Typed.get t (Iarray.set index dim i) in
+        for i = 1 to n - 1 do
+          if greater (candidate i) (candidate !best) then best := i
+        done;
+        Int64.of_int !best)
+    in
+    if keep_dims
+    then T result
+    else T (Typed.reshape result ~dims:(Op.replace_dims dims ~dim ~length:1 ~with_:[::]))
+  in
+  match Typed.type_ t with
+  | Float -> argmax t ~greater:(fun x y -> Float.(x > y || (is_nan x && not (is_nan y))))
+  | Float32 ->
+    argmax t ~greater:(fun x y -> Float32.(x > y || (is_nan x && not (is_nan y))))
+  | Bfloat16 ->
+    argmax t ~greater:(fun x y ->
+      let x = Bfloat16.to_float32 x
+      and y = Bfloat16.to_float32 y in
+      Float32.(x > y || (is_nan x && not (is_nan y))))
+  | Int64 -> argmax t ~greater:Int64.( > )
+  | Bool -> invalid_arg "argmax: expected a numeric tensor"
+;;
+
+let argsort (T t) ~dim ~descending =
+  let run (type a) (t : a Typed.t) ~compare =
+    let dims = Typed.dims t in
+    let dim = Op.normalize_dim dims dim |> ok_exn in
+    let n = dims.:(dim) in
+    let result = Typed.create Int64 ~dims 0L in
+    if n > 0
+    then
+      Typed.iter_indices (Iarray.set dims dim 1) ~f:(fun _ position ->
+        let index i = Iarray.set position dim i in
+        let row = Array.init n ~f:(fun i -> i, Typed.get t (index i)) in
+        Array.sort row ~compare:(fun (i, x) (j, y) ->
+          let c = if descending then compare y x else compare x y in
+          if c = 0 then Int.compare i j else c);
+        Array.iteri row ~f:(fun i (j, _) -> Typed.set result (index i) (Int64.of_int j)));
+    T result
+  in
+  let nan_last ~is_nan ~compare a b =
+    match is_nan a, is_nan b with
+    | true, true -> 0
+    | true, false -> 1
+    | false, true -> -1
+    | false, false -> compare a b
+  in
+  match Typed.type_ t with
+  | Int64 -> run t ~compare:(fun a b -> Int64.compare a b)
+  | Bfloat16 ->
+    let compare = nan_last ~is_nan:Float.is_nan ~compare:Float.compare in
+    run t ~compare:(fun x y -> compare (Bfloat16.to_float x) (Bfloat16.to_float y))
+  | Float -> run t ~compare:(nan_last ~is_nan:Float.is_nan ~compare:Float.compare)
+  | Float32 ->
+    run
+      t
+      ~compare:
+        (nan_last
+           ~is_nan:(fun x -> Float32.is_nan x)
+           ~compare:(fun x y -> Float32.compare x y))
+  | Bool -> invalid_arg "argsort: expected numeric input"
+;;
+
+let along_axis indices ~dim ~size =
+  let indices = to_typed_exn Int64 indices in
+  let max = Int64.of_int (size - 1) in
+  fun position ->
+    let i = Int64.clamp_exn (Typed.get indices position) ~min:0L ~max in
+    Iarray.set position dim (Int64.to_int_exn i)
+;;
+
+let round_fp8 ~limit ~precision ~min_quantum x =
+  let value = Float32.to_float x in
+  if Float.is_nan value
+  then x
+  else (
+    let value = Float.clamp_exn value ~min:(-.limit) ~max:limit in
+    (* [precision] includes the leading bit. Subnormals keep the spacing of the smallest
+       normal bin. Rounding directly from Float32 avoids double rounding. *)
+    let _, exponent = Float.frexp value in
+    let quantum = Int.max min_quantum (exponent - precision) in
+    let units = Float.round_nearest_half_to_even (Float.ldexp value (-quantum)) in
+    Float32.of_float (Float.ldexp units quantum))
 ;;
 
 let eval_unchecked (op : t Op.t) =
   let reduce value ~kind ~dims ~keep_dims =
-    let module F = (val floating_point value) in
-    let t = to_typed_exn F.type_ value in
-    let identity, combine =
-      match kind with
-      | `Sum -> F.zero, F.add
-      | `Max -> F.neg_infinity, F.max
-      | `Min -> F.infinity, F.min
-    in
-    let rank = Typed.num_dims t in
+    let rank = num_dims value in
     (* Reducing in descending order preserves the remaining axis indices. *)
     let axes =
       match dims with
@@ -757,11 +1005,78 @@ let eval_unchecked (op : t Op.t) =
         |> List.sort ~compare:(Comparable.reverse Int.compare)
       | `All -> List.init rank ~f:(fun i -> rank - 1 - i)
     in
-    T
-      (List.fold axes ~init:t ~f:(fun t axis ->
-         Typed.reduce_single_axis t ~axis ~keep_dim:keep_dims ~identity ~combine))
+    let reduce t (identity, combine) =
+      T
+        (List.fold axes ~init:t ~f:(fun t axis ->
+           Typed.reduce_single_axis t ~axis ~keep_dim:keep_dims ~identity ~combine))
+    in
+    match type_ value with
+    | T Int64 ->
+      reduce
+        (to_typed_exn Int64 value)
+        (match kind with
+         | `Sum -> 0L, fun x y -> Int64.(x + y)
+         | `Max -> Int64.min_value, Int64.max
+         | `Min -> Int64.max_value, Int64.min)
+    | _ ->
+      let module F = (val floating_point value) in
+      reduce
+        (to_typed_exn F.type_ value)
+        (match kind with
+         | `Sum -> F.zero, F.add
+         | `Max -> F.neg_infinity, F.max
+         | `Min -> F.infinity, F.min)
   in
   match op with
+  | Axis_index | Group_index _ -> of_lit Int64 0L
+  | Psum x | Pmean x -> x
+  | Grouped { operation = Permute targets; axis = _; value }
+    when Option.is_none targets.:(0) -> zeros_of_shape (shape value)
+  | Grouped { operation = _; axis = _; value }
+  | All_gather { value; replicas = _ }
+  | Psum_scatter { value; replicas = _ } ->
+    let (T t) = value in
+    let out = Op.map op ~f:shape |> Op.infer_shape_exn in
+    T (Typed.reshape t ~dims:out.dims)
+  | Fp8_pullback _ -> Operators_intf.Fp8.unsupported ()
+  | Soft_cap _ -> invalid_arg "Fox.soft_cap: requires jit"
+  | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
+  | Fused_qkv _ -> invalid_arg "Fox.fused_qkv: requires a CUDA jit"
+  | Fused_attention _ -> invalid_arg "Fox.fused_attention: requires a CUDA jit"
+  | Fused_grouped_attention _ ->
+    invalid_arg "Fox.fused_grouped_attention: requires a CUDA jit"
+  | Ragged_dot _ -> invalid_arg "Fox.ragged_dot: requires a CUDA jit"
+  | Fused_layer_norm { kind; input = _; weight = _; eps = _; pass = _ } ->
+    Operators_intf.Layer_norm.requires_cuda kind
+  | Quartet_linear _ -> invalid_arg "Fox.quartet_linear: use jit on CPU or CUDA"
+  | Random_bits { key; dims } ->
+    let key = Typed.I64.item (to_typed_exn Int64 key) in
+    T
+      (Typed.I64.init_flat ~dims ~f:(fun i ->
+         (Splitmix64.sample [@kind bits64])
+           ~constant:I64.unbox
+           ~add:I64.O.( + )
+           ~mul:I64.O.( * )
+           ~logxor:I64.O.( lxor )
+           ~shift_right_logical:I64.O.( lsr )
+           ~key
+           ~index:(I64.of_int i)))
+  | Argsort { value; dim; descending } -> argsort value ~dim ~descending
+  | Cast (T t, T type_) -> T (Typed.map type_ t ~f:(cast_scalar (Typed.type_ t) type_))
+  | Argmax { value; dim; keep_dims } -> argmax value ~dim ~keep_dims
+  | Take_along_axis { value = T t; dim; indices } ->
+    let locate = along_axis indices ~dim ~size:(Typed.dims t).:(dim) in
+    init (Typed.type_ t) ~dims:(dims indices) ~f:(fun p -> Typed.get t (locate p))
+  | Scatter_add_along_axis { value; dim; indices; size } ->
+    let module F = (val floating_point value) in
+    let locate = along_axis indices ~dim ~size in
+    let result = Typed.create F.type_ ~dims:(Iarray.set (dims indices) dim size) F.zero in
+    Typed.iteri (to_typed_exn F.type_ value) ~f:(fun p x ->
+      let dest = locate p in
+      Typed.set result dest (F.add (Typed.get result dest) x));
+    T result
+  | Unary (Neg, value) when Type.Packed.equal (type_ value) (T Int64) ->
+    T (Typed.I64.map (to_typed_exn Int64 value) ~f:I64.neg)
   | Unary (kind, value) ->
     let module F = (val floating_point value) in
     let t = to_typed_exn F.type_ value in
@@ -770,6 +1085,16 @@ let eval_unchecked (op : t Op.t) =
       | Neg -> F.neg
       | Sin -> F.sin
       | Cos -> F.cos
+      | Tanh -> F.tanh
+      | Erf -> F.erf
+      | Round_e4m3fn ->
+        (match F.type_ with
+         | Float32 -> round_fp8 ~limit:448. ~precision:4 ~min_quantum:(-9)
+         | _ -> assert false)
+      | Round_e5m2 ->
+        (match F.type_ with
+         | Float32 -> round_fp8 ~limit:57_344. ~precision:3 ~min_quantum:(-16)
+         | _ -> assert false)
       | Sqrt -> F.sqrt
       | Exp -> F.exp
       | Log -> F.log
@@ -784,6 +1109,19 @@ let eval_unchecked (op : t Op.t) =
     T (Typed.map (Typed.type_ t) t ~f)
   | Binary (Eq, a, b) when Type.Packed.equal (type_ a) (T Bool) ->
     T (Typed.map2 Bool (to_typed_exn Bool a) (to_typed_exn Bool b) ~f:Bool.equal)
+  | Binary (kind, a, b) when Type.Packed.equal (type_ a) (T Int64) ->
+    let a = to_typed_exn Int64 a in
+    let b = to_typed_exn Int64 b in
+    (match kind with
+     | Add -> T (Typed.I64.map2 a b ~f:I64.O.( + ))
+     | Sub -> T (Typed.I64.map2 a b ~f:I64.O.( - ))
+     | Mul -> T (Typed.I64.map2 a b ~f:I64.O.( * ))
+     | Maximum -> T (Typed.map2 Int64 a b ~f:Int64.max)
+     | Minimum -> T (Typed.map2 Int64 a b ~f:Int64.min)
+     | Eq -> T (Typed.map2 Bool a b ~f:(fun x y -> Int64.equal x y))
+     | Gt -> T (Typed.map2 Bool a b ~f:(fun x y -> Int64.(x > y)))
+     | Lt -> T (Typed.map2 Bool a b ~f:(fun x y -> Int64.(x < y)))
+     | Div -> invalid_arg "Integer division is unsupported")
   | Binary (kind, a, b) ->
     let module F = (val floating_point a) in
     let type_ = F.type_ in
@@ -808,7 +1146,13 @@ let eval_unchecked (op : t Op.t) =
      | _ ->
        init type_ ~dims:(Typed.dims on_true) ~f:(fun index ->
          Typed.get (if Typed.get mask index then on_true else on_false) index))
-  | Matmul (T a, b) -> T (Typed.matmul a (to_typed_exn (Typed.type_ a) b))
+  | Matmul { lhs = T a; rhs = b; precision = _; out_type } ->
+    let b = to_typed_exn (Typed.type_ a) b in
+    (match Typed.type_ a, out_type with
+     | Bfloat16, Some (T Float32) ->
+       let promote x = Typed.map Float32 x ~f:Bfloat16.to_float32 in
+       T (Typed.matmul (promote a) (promote b))
+     | _ -> T (Typed.matmul a b))
   | Transpose (T t) ->
     T (Typed.permute t ~axes:(Op.transpose_axes ~rank:(Typed.num_dims t)))
   | Permute { value = T t; axes } -> T (Typed.permute t ~axes)
@@ -844,6 +1188,15 @@ let eval_unchecked (op : t Op.t) =
         offset + (Typed.dims t).:(dim))
     in
     T result
+  | Update_slice { base = T base; dim; start; update } ->
+    let shape = Op.map op ~f:shape |> Op.infer_shape_exn in
+    let size = shape.dims.:(dim) - (dims update).:(dim) + 1 in
+    let offset = (clamped_indices start ~size).:(0) in
+    let type_ = Typed.type_ base in
+    let result = Typed.map type_ base ~f:Fn.id in
+    Typed.iteri (to_typed_exn type_ update) ~f:(fun index x ->
+      Typed.set result (Iarray.update index dim ~f:(( + ) offset)) x);
+    T result
   | Gather { value = T t; dim; indices } ->
     let out = Op.map op ~f:shape |> Op.infer_shape_exn in
     let index = clamped_indices indices ~size:(Typed.dims t).:(dim) in
@@ -851,12 +1204,18 @@ let eval_unchecked (op : t Op.t) =
       select_slices t ~dim ~size:(Iarray.length index) ~index:(Iarray.get index)
     in
     T (Typed.reshape flat ~dims:out.dims)
-  | Scatter_add { value; dim; indices; size } ->
+  | Scatter_add { value; dim; indices; size = _ }
+  | Index_add { base = _; updates = value; dim; indices } ->
     let out = Op.map op ~f:shape |> Op.infer_shape_exn in
-    let index = clamped_indices indices ~size in
+    let index = clamped_indices indices ~size:out.dims.:(dim) in
     let module F = (val floating_point value) in
     let value = to_typed_exn F.type_ value in
-    let result = Typed.create F.type_ ~dims:out.dims F.zero in
+    let result =
+      match op with
+      | Index_add { base; dim = _; indices = _; updates = _ } ->
+        Typed.map F.type_ (to_typed_exn F.type_ base) ~f:Fn.id
+      | _ -> Typed.create F.type_ ~dims:out.dims F.zero
+    in
     let updates =
       Typed.reshape value ~dims:(Iarray.set out.dims dim (Iarray.length index))
     in
@@ -869,6 +1228,8 @@ let eval_unchecked (op : t Op.t) =
 include Op.Make_operators (struct
     type nonrec t = t [@@deriving sexp_of]
 
+    let axis_size () = 1
+
     let eval op =
       Option.iter (Op.index_bound op ~dims) ~f:(fun (indices, size) ->
         check_indices_exn indices ~size);
@@ -876,6 +1237,7 @@ include Op.Make_operators (struct
     ;;
 
     let of_float ~type_ x = of_float ~type_ x
+    let indices = indices
     let shape t : Shape.t = { dims = dims t; type_ = type_ t }
   end)
 
@@ -939,32 +1301,33 @@ let%expect_test "broadcast" =
   [%expect {| ((t (((1 2) (3 4)) ((1 2) (3 4)))) (dims (2 2 2))) |}]
 ;;
 
-(* Box-Muller transform *)
+(* Polar Box-Muller produces two independent draws. Keep the second in an unboxed slot and
+   fill Float and Float32 arrays linearly, without building a tensor index for every
+   parameter. *)
 let normal ?(type_ : Type.Precision.t = Float) ?(mean = 0.) ?(std = 1.) ~dims ~rng () =
-  let rec rejection_sample_unit_normal rng =
-    let x1 = Splittable_random.float rng ~lo:(-1.) ~hi:1. in
-    let x2 = Splittable_random.float rng ~lo:(-1.) ~hi:1. in
-    let r2 = (x1 *. x1) +. (x2 *. x2) in
-    match Float.O.(r2 >= 1. || r2 = 0.) with
-    | true -> rejection_sample_unit_normal rng
+  let spare = F64.Ref.create_zero () in
+  let has_spare = ref false in
+  let rec sample () =
+    match !has_spare with
+    | true ->
+      has_spare := false;
+      F64.Ref.get spare
     | false ->
-      let f = Float.sqrt (-2. *. Float.log r2 /. r2) *. std in
-      (f *. x1) +. mean, (f *. x2) +. mean
-  in
-  let next = ref None in
-  let sample () =
-    match !next with
-    | Some value ->
-      next := None;
-      value
-    | None ->
-      let value1, value2 = rejection_sample_unit_normal rng in
-      next := Some value2;
-      value1
+      let x1 = Splittable_random.float rng ~lo:(-1.) ~hi:1. in
+      let x2 = Splittable_random.float rng ~lo:(-1.) ~hi:1. in
+      let r2 = (x1 *. x1) +. (x2 *. x2) in
+      if Float.(r2 >= 1. || r2 = 0.)
+      then sample ()
+      else (
+        let f = Float.sqrt (-2. *. Float.log r2 /. r2) *. std in
+        F64.Ref.set spare (F64.unbox ((f *. x2) +. mean));
+        has_spare := true;
+        F64.unbox ((f *. x1) +. mean))
   in
   match type_ with
-  | Float -> init Float ~dims ~f:(fun _ -> sample ())
-  | Float32 -> init Float32 ~dims ~f:(fun _ -> Float32.of_float (sample ()))
+  | Float -> T (Typed.F64.init_flat ~dims ~f:(fun _ -> sample ()))
+  | Float32 -> T (Typed.F32.init_flat ~dims ~f:(fun _ -> F32.of_f64 (sample ())))
+  | Bfloat16 -> init Bfloat16 ~dims ~f:(fun _ -> Bfloat16.of_float (F64.box (sample ())))
 ;;
 
 let%expect_test "normal" =
@@ -980,6 +1343,25 @@ let%expect_test "normal" =
   let std = std t |> item_exn Float in
   print_s [%message "" (mean : float) (std : float)];
   [%expect {| ((mean 0.0026463860836857694) (std 0.98795664491502377)) |}]
+;;
+
+let%expect_test "normal keeps the draw order and consumes whole pairs for odd sizes" =
+  let show type_ =
+    let rng = Splittable_random.of_int 42 in
+    let values = normal ~type_ ~dims:[: 1; 3 :] ~mean:1. ~std:0.02 ~rng () in
+    let after = Splittable_random.int rng ~lo:0 ~hi:65_535 in
+    print_s [%message (values : t) (after : int)]
+  in
+  show Float;
+  [%expect
+    {|
+    ((values ((0.99974318072790769 1.0038442523559437 1.0182836662444827)))
+     (after 617))
+    |}];
+  show Float32;
+  [%expect {| ((values ((0.999743164 1.00384426 1.01828372))) (after 617)) |}];
+  show Bfloat16;
+  [%expect {| ((values ((1 1 1.015625))) (after 617)) |}]
 ;;
 
 module With_shape = struct
@@ -999,6 +1381,16 @@ module For_testing = struct
 end
 
 module Private = struct
+  let copy_if_small (T (T { bigarray; mapping; dims = _; flat = _ })) ~max_bytes =
+    let module B = Bigarray.Genarray in
+    if B.size_in_bytes bigarray > max_bytes
+    then None
+    else (
+      let copy = B.create (B.kind bigarray) Bigarray.c_layout (B.dims bigarray) in
+      B.blit bigarray copy;
+      Some (T (Typed.of_bigarray mapping copy)))
+  ;;
+
   let to_bigarray (T { dims = _; bigarray; flat = _; mapping = Float } : float Typed.t)
     : (float, Bigarray.float64_elt, _) Bigarray.Genarray.t
     =
@@ -1011,6 +1403,15 @@ module Private = struct
     =
     bigarray
   ;;
+
+  let to_bfloat16_bigarray
+    (T { dims = _; bigarray; flat = _; mapping = Bfloat16 } : Bfloat16.t Typed.t)
+    : (int, Bigarray.int16_unsigned_elt, _) Bigarray.Genarray.t
+    =
+    bigarray
+  ;;
+
+  let of_bfloat16_bigarray bigarray = Typed.of_bigarray Bfloat16 bigarray
 
   let to_char_bigarray (T { dims = _; bigarray; flat = _; mapping = Bool } : bool Typed.t)
     : (char, Bigarray.int8_unsigned_elt, _) Bigarray.Genarray.t

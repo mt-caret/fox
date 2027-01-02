@@ -42,31 +42,228 @@ let dx = run x (Value.indices [: 2; 0; 2 :])
 `Value.indices` creates an Int64 vector. An index tensor of any rank replaces
 the selected axis with its own dimensions. For example, gathering rows of an
 embedding table with `[batch; time]` token IDs produces `[batch; time; width]`.
-Changing only the IDs reuses the compiled program. Invalid indices raise
-by default. The underlying gather and scatter-add both clamp to the
-nearest endpoint, so the operations remain transposes.
+Invalid indices raise by default. The underlying gather and scatter-add
+both clamp to the nearest endpoint, so the operations remain transposes.
 
-Fox supports `Float` (float64), `Float32`, `Bool` and `Int64`. Only floating-point
+`Value.update_slice base ~dim ~start ~update` overwrites a contiguous
+interval in a copy of `base`. The start is a scalar Int64 tensor, so the
+same compiled program can write different positions. The whole interval
+must fit. With index checks disabled, Fox moves the start to the closest
+position where the full update fits.
+
+For Int64 uploads up to 1 MiB, Fox can record the maximum when every
+index is nonnegative. This works for direct JIT inputs and explicit
+`Fox_jit.device_put` calls. `Fox.jit` can use this bound even after
+slicing and reshaping a batch. When the bound proves every index valid,
+the index check needs no download. Otherwise Fox checks the actual device
+indices. Changing only the IDs selects between at most two executables.
+All batches needing device index checks share one fallback. For trusted
+inputs, `~check_indices:false` skips index validation. Invalid indices
+still clamp and shape checks still run.
+
+Packed attention with fewer document slots than tokens per row always
+checks document capacity, even with `~check_indices:false`. Either check
+reads one Boolean from the device. When both are needed, Fox transfers the
+two Booleans together. The call waits for that result even with
+``~dispatch:`Async``.
+
+Fox supports `Float` (float64), `Float32`, `Bfloat16`, `Bool` and `Int64`. Only floating-point
 values have tangents. Typed `Float32` tensors use OxCaml's native `float32` scalars.
 For example, `Tensor.of_list Float32 [ 1.0s; 2.0s ]` builds a vector and
 `Value.of_float32 1.0s` builds a scalar. Use `Value.scalar_like x 1.` to match
 the precision of `x`. Mixing precisions raises an error.
 
+Use `Value.cast x Bfloat16` to store weights in two bytes per element on the
+host and device. With two Bfloat16 inputs, `Value.matmul` accumulates in
+Float32 and returns Bfloat16 by default. Request a Float32 result explicitly
+to keep the extra precision. `Fox_nn.linear` also accepts `~out_type`, and
+its bias must match the output type.
+
+```ocaml
+Value.matmul ~out_type:(T Float32) (Value.cast x Bfloat16) (Value.cast w Bfloat16)
+```
+
+Keep master weights and optimizer state in Float32. For this mixed product,
+XLA receives a Bfloat16 dot with a Float32 result. The derivative uses Float32
+products to retain the precision of the incoming cotangent. Gradients round
+to Bfloat16 at the operands, then widen back to Float32 through the explicit
+casts. The pinned OpenXLA build preserves that intermediate rounding on
+CPU and CUDA. Use Float32 inputs throughout to avoid Bfloat16 rounding
+on every backend.
+
 `Tensor.Typed.F32`, `F64` and `I64` operate on the same tensors with unboxed
 scalars. For example, `Tensor.Typed.F32.of_iarray [: #1.0s; #2.0s :]` builds
 a vector and `Value.of_f32 #1.0s` builds a scalar.
+
+When one matrix is shared across every batch, reverse mode computes its
+gradient in one matrix product over the batch and row axes. This avoids a
+gradient buffer per batch element. The order of floating-point sums can
+change. For Bfloat16 inputs the shared gradient now rounds once, after
+accumulating all the rows. To round each batch gradient separately before
+summing, apply `Value.broadcast` to the shared matrix before `Value.matmul`.
+
+Matrix products accept an optional XLA precision request. Use
+``Value.matmul ~precision:`Highest x w`` for the highest available operand
+precision in the forward and backward passes. The default lets XLA choose
+and can use TF32 on NVIDIA GPUs. The setting leaves tensor types unchanged.
+The [GPT benchmark](benchmarks/gpt/README.md) requests the highest precision
+on every backend.
+
+### Grouped queries and packed documents
+
+The [attention functions](lib/nn/fox_nn.mli) take separate queries, keys
+and values with shape `[batch; time; heads; depth]`. For example, with
+eight query heads and two key/value heads, each group of four queries
+shares one key/value head. Use one key/value head for multi-query attention.
+
+Use `Fox_nn.grouped_causal_attention` for a single sequence per row or
+`Fox_nn.document_attention` for several. A Boolean `document_starts`
+marks where each new document begins. Reset other history such as n-grams
+separately and exclude next-token targets across boundaries. The
+[packed training example](example/gpt/speedrun/README.md#training-on-packed-documents)
+shows this on CPU. The throughput benchmark still permits attention across
+document boundaries.
+
+For BF16 on CUDA, `fused_grouped_causal_attention` and
+`fused_document_attention` use cuDNN and support an optional sliding
+window. The latter reserves `batch * slots_per_row` document slots across
+the batch. Overflow raises even if index checks are disabled. Use the
+dense functions for forward-mode or higher derivatives. For deterministic
+packed-document gradients on SM8x and SM12x GPUs, use the portable path.
 
 ## JIT tracing
 
 Fox traces the OCaml function once per input tree structure, shape and
 element type. Later calls reuse that trace and its captured values, so
-side effects in the function run only when Fox traces it.
+side effects in the function run only when Fox traces it. Fox embeds host
+captures of up to 1,024 bytes as literals. It uploads larger captures once
+per trace. Keep captured device values live while the trace needs them.
 
 Pass changing weights, learning rates and random keys as inputs.
 If your function needs to read a reference on every call, use
 `~retrace:true`. Fox can still reuse compiled code for equivalent traces.
 
+### Inspecting the CUDA classifier loss
+
+Pass `~print_hlo:true` to see the HLO on stdout. For CUDA, Fox also writes
+loss kernel decisions to stderr when lowering a recognized normalizer.
+Each decision includes the kernel name and the common CUDA capability
+(`()` if unknown or mixed). It applies to the trace and its compiled uses.
+
+A selected `sparse_loss` combines target selection with the pullback.
+The diagnostic reports the rows, classes per row, block size, number of
+targets per row, class offset layout, cap and whether the gradient may
+reuse the logits buffer. A `separate` decision gives the first failed
+condition. For example, above 65,536 classes the sparse rewrite declines
+and an explicit `online_log_softmax` still computes the row statistics.
+The ordinary sparse gather must select one to four classes on the last
+axis. Multiple targets or class offsets require a matching capped pullback.
+Graphs without a recognized normalizer emit no loss diagnostics.
+
+### Compiled loops and branches
+
+`Fox.scan` compiles a `let%fox` step into a single XLA loop over the leading
+axis. Each step receives the current `~carry` and one `~input` slice and
+returns the next `~carry` and one `~output`. The loop returns the final
+`~carry` and the stacked `~outputs`.
+
+```ocaml
+open! Core
+open! Fox_core
+
+let%fox prefix ~(carry : (Value.t[@shape []])) ~(input : (Value.t[@shape []]))
+  : carry:(Value.t[@shape []]) * output:(Value.t[@shape []])
+  =
+  let carry = Value.add carry input in
+  ~carry, ~output:carry
+;;
+
+let run = Fox.scan prefix
+let xs = Value.of_tensor (Tensor.of_list Float [ 1.; 3.; 2. ])
+let ~carry:total, ~outputs:sums = run ~init:(Value.of_float 0.) xs
+(* total is 6 and sums contains [1; 4; 6]. *)
+```
+
+The step's `~carry` contract checks the initial state when Fox traces the
+loop. The state can be a tree. Its structure, shapes and element types stay
+fixed throughout the loop. An empty input returns the initial state and an
+empty stack of outputs.
+
+`Fox.cond ~on_true ~on_false ()` accepts two `let%fox` functions with the
+same arguments and output structure. Pass the resulting function a scalar
+Bool via `~predicate` followed by the branch arguments. Fox traces both
+branches and checks their output shapes and types. Only the selected
+branch contributes runtime bounds checks, including for captured indices.
+
+Both `Fox.cond` and `Fox.scan` check indices by default. A scan combines the
+checks from all executed iterations into one host read. Pass
+`~check_indices:false` to skip only the index check. Out-of-range indices
+still clamp to the nearest endpoint. Packed document capacity checks,
+shape checks and type checks remain active.
+
+Use `Fox.scan` and `Fox.cond` as the outermost compilation step. You can
+compute a gradient inside a step or branch. Differentiating the compiled
+call and nesting it inside `jit` are unsupported.
+
+Inside a Fox function use `Fox.Control.scan`. It stages the step once and
+lowers to a loop inside the surrounding executable. The input and output
+can be trees of stacked tensors. Return `~output:()` to store no outputs.
+For example, use the same `prefix` step to differentiate a running total.
+
+```ocaml
+let%fox total (xs : (Value.t[@shape [n]])) : (Value.t[@shape []]) =
+  let ~carry, ~outputs:_ =
+    Fox.Control.scan prefix ~init:(Value.scalar_like xs 0.) xs
+  in
+  carry
+;;
+
+let push = Fox.jit (Fox.jvp total)
+let gradient = Fox.jit (Fox.grad total)
+```
+
+A step may capture tensors from the enclosing function. Fox passes these
+values to each iteration as loop invariants. Tangents follow floating-point
+leaves, including initially constant state that can acquire a tangent later.
+Boolean and integer leaves travel only in the primal.
+
+Reverse mode runs a second loop backwards. It reads cotangents of the final
+carry and the stacked outputs, writes each input gradient at its original
+position, and sums contributions to shared weights. To trade computation
+for memory, use `Fox.Control.scan (Fox.remat step) ~init inputs`. Each step
+can then recompute its intermediate values from the pre-step carry and its
+slice of the original inputs. This includes custom VJP residuals computed
+from those values. Fox retains required collective results. Returned
+output stacks still take space.
+
+Use `Fox.Control.cond ~predicate ~on_true ~on_false` inside the function
+for a scalar Boolean decision. Pass the arguments just as you would to
+either branch. Both branches trace with the same inputs and must return
+matching trees, shapes and types. Only the selected branch runs. Its index
+checks and pullback follow the same predicate. In replicated computations,
+keep collectives outside these branches so replicas stay in sync.
+
+On CUDA, Fox can fuse online sparse cross entropy with its pullback
+within a sequence of primitive operations. A scan, conditional or replay
+boundary between them prevents that fusion. A loop body or branch can
+also fuse its own loss and pullback.
+
 ## Examples
+
+The [training libraries](lib/README.md) provide neural network layers, optimizers,
+losses, random keys and checkpoints. The [six-layer GPT](example/gpt/README.md)
+trains 10.7 million parameters and can resume training or generate text from
+a saved checkpoint.
+
+The [nanoGPT trainer](example/gpt/nanogpt/README.md) follows the original
+Shakespeare and 124M GPT-2 recipes. See the [B300 comparison](benchmarks/nanogpt/throughput.md)
+for training throughput, validation curves and commands to run both Fox
+and the compiled PyTorch reference.
+
+The [DeepSeekMoE example](example/deepseek_moe/README.md) trains a mixture
+of experts from scratch. Try the small decoder on CPU, or run the
+[28-layer model](example/deepseek_moe/README.md#exercise-all-28-layers)
+on a large CUDA GPU with the original tokenizer and all 16.38B parameters.
 
 After [building](#building), train a small model from scratch. The first run
 downloads and verifies the selected dataset. Append `-cuda` to run on the GPU.
@@ -135,7 +332,7 @@ let%fox train_step
   (model : Model.t)
   (x : Value.t [@shape [batch; features]])
   (y : Value.t [@shape [batch]])
-  : (Value.t [@shape []]) * Model.t
+  : value:(Value.t [@shape []]) * gradient:Model.t
   =
   let%fox objective (params : Model.t) : Value.t =
     (loss [@fox]) params x y
@@ -146,10 +343,10 @@ let%fox train_step
 let run_step = Fox.jit train_step
 ```
 
-Call `run_step model x y` to obtain the loss and a gradient of type
-`Model.t`. The local `objective` takes the model as its only argument and
-captures `x` and `y`. Both remain runtime inputs to `train_step`, so you can
-reuse the same jitted function across batches.
+Bind `let ~value:loss, ~gradient = run_step model x y in …` to obtain the loss
+and a gradient of type `Model.t`. The local `objective` takes the model as
+its only argument and captures `x` and `y`. Both remain runtime inputs to
+`train_step`, so you can reuse the same jitted function across batches.
 [MNIST](example/mnist.ml) uses this pattern with six parameter tensors.
 Its `linear` function checks that the input width matches the weight matrix
 and the bias matches the output width at each of the three layers.
@@ -163,10 +360,14 @@ and the bias matches the output width at each of the three layers.
 - `Fox.grad` and `Fox.grad_and_value` require a float scalar result. Both
   differentiate every explicit input. The gradient has the same structure
   and shape contract as the input. `Fox.grad_and_value` returns the pair
-  `(value, gradient)`.
-- `Fox.jvp` takes a primal and an input tangent. `Fox.vjp` takes a primal
-  and an output cotangent.
-  Both return a Fox function that produces the value and derivative.
+  `(~value, ~gradient)`.
+- `Fox.jvp` takes a primal and an input tangent and returns
+  `(~value, ~tangent)`. Both components have the output structure.
+- `Fox.vjp` takes a primal and an output cotangent and returns
+  `(~value, ~cotangent)`. The cotangent has the input structure.
+
+The lower-level `Fox_core.jvp` and `Fox_core.grad_and_value` functions and
+their single-tensor variants use the same result labels as the Fox transforms.
 
 ### Calling conventions
 
@@ -217,7 +418,9 @@ labels and partial application. The gradient itself has the input structure.
 | --- | --- |
 | `Fox.jit (Fox.grad loss) model x y` | `(dmodel, dx, dy)` |
 | `Fox.jit (Fox.grad affine) ~scale x ~bias` | `(~scale:ds, dx, ~bias:db)` |
-| `Fox.jit (Fox.grad_and_value affine) ~scale x ~bias` | `(value, (~scale:ds, dx, ~bias:db))` |
+| `Fox.jit (Fox.grad_and_value affine) ~scale x ~bias` | `(~value, ~gradient:(~scale:ds, dx, ~bias:db))` |
+| `Fox.jit (Fox.jvp affine) ~scale x ~bias ~tangents` | `(~value, ~tangent)` |
+| `Fox.jit (Fox.vjp affine) ~scale x ~bias ~cotangents` | `(~value, ~cotangent:(~scale:ds, dx, ~bias:db))` |
 
 The same calls work under a Fox handler, e.g. `(Fox.grad loss [@fox]) model x y`.
 For a directional derivative, pass the direction as one extra labelled argument.
@@ -277,6 +480,152 @@ which is 3. A capture is fixed for the inner derivative. If the captured
 value is an input of an enclosing Fox function, differentiating that
 outer function can still propagate gradients through the capture.
 
+### Custom derivatives
+
+`Fox.custom_jvp` attaches a linear tangent rule to a descriptor. For example, the
+following straight-through estimator clamps negative inputs in the forward pass
+and propagates the entire incoming tangent through the clamp.
+
+```ocaml
+let%fox clamp (x : (Value.t[@shape [n]])) : (Value.t[@shape [n]]) =
+  Value.maximum x (Value.broadcast (Value.scalar_like x 0.) ~dims:(Value.dims x))
+;;
+
+let%fox straight_through
+  ~(input : (Value.t[@shape [n]]))
+  ~(primal : (Value.t[@shape [n]]))
+  ~(tangent : (Value.t[@shape [n]]))
+  : (Value.t[@shape [n]])
+  =
+  let _ = input, primal in
+  tangent
+;;
+
+let clamp_st = Fox.custom_jvp clamp ~tangent:straight_through
+```
+
+The rule receives the packed inputs, the result of the primal, and the input
+tangents. It must return the output's tree, shapes and floating-point types.
+`Fox.grad` and `Fox.vjp` transpose this map. Coefficients and selection
+predicates may depend on primal values. Fox checks linearity conservatively,
+rejecting products of two tangents and comparisons on tangents. Pass traced
+tensors explicitly to the descriptor. Static configuration can stay in a
+closure. The usual `Fox.jit` purity and retracing rules apply.
+
+Use `Fox.custom_vjp` when you have an explicit pullback. The forward rule
+computes the same output as the original function and returns the residual
+tree needed by the backward rule.
+
+```ocaml
+let%fox cube (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+  Value.O.(x * x * x)
+;;
+
+let%fox save (x : (Value.t[@shape []]))
+  : value:(Value.t[@shape []]) * residuals:(Value.t[@shape []])
+  =
+  let square = Value.mul x x in
+  ~value:(Value.mul square x), ~residuals:square
+;;
+
+let%fox pull
+  ~(residuals : (Value.t[@shape []]))
+  ~(cotangents : (Value.t[@shape []]))
+  : (Value.t[@shape []])
+  =
+  Value.scale (Value.mul residuals cotangents) 3.
+;;
+
+let custom_cube =
+  Fox.custom_vjp cube ~residuals:Fox.Spec.scalar ~forward:save ~backward:pull
+;;
+```
+
+Every live call accumulates all its output cotangents before applying the
+pullback once, passing zero for each unused output. Inside `Fox.remat`, a
+pullback recomputes residuals made from replayable operations. It keeps
+values such as collective results that cannot be replayed. Higher derivatives
+preserve the dependence on the primal. Calling `Fox.jvp` or
+`Fox_core.linearize` directly on a VJP-only rule raises an error.
+
+### Replica collectives
+
+[Data-parallel training](lib/jit/parallel.md) uses `Fox.pmap ~client step`
+to run one copy of a function per device. Pass an immutable array with one
+packed input per local device. The result has the same outer structure.
+For equal-sized batches, average gradients across replicas before clipping
+and updating the replicated weights. [The regression example](example/data_parallel)
+runs on two CPU devices, two GPUs in one process, or several GPU workers
+with `openxla-run`. [The nanoGPT trainer](example/gpt/nanogpt/README.md#train-on-several-gpus)
+also supports both GPU modes with local accumulation, global gradient averaging
+and one checkpoint shared by all workers.
+
+Use `Fox.Parallel.psum x` to sum corresponding elements across replicas or
+`Fox.Parallel.pmean x` to average floating-point values, for example a
+gradient leaf from equal-sized local batches. Each replica gets the same
+result, with the original shape and type. A Bfloat16 reduction computes
+the sum and any division in Float32 before rounding once. Both reductions
+are their own transposes.
+
+`Fox.Parallel.axis_index ()` gives the zero-based global replica number as
+an Int64 scalar. Each replica must participate in the same collectives in
+the same order. Ordinary `Fox.jit`, eager evaluation and Torch have one
+replica, so the index is zero and the reductions are identities.
+
+### Activation checkpointing
+
+Use `Fox.remat` on each block of a deep model so the backward pass can
+recompute and release one block at a time. A single checkpoint around the
+whole loss can leave peak memory unchanged or even increase it, since
+replay can keep all the intermediate tensors live together.
+
+```ocaml
+let%fox block
+  ~(weight : (Value.t[@shape [width; width]]))
+  (x : (Value.t[@shape [batch; width]]))
+  : (Value.t[@shape [batch; width]])
+  =
+  Value.add x (Value.tanh (Value.matmul x weight))
+;;
+
+let checkpointed = Fox.remat block
+
+let%fox forward
+  ~(first : (Value.t[@shape [width; width]]))
+  ~(second : (Value.t[@shape [width; width]]))
+  (x : (Value.t[@shape [batch; width]]))
+  : (Value.t[@shape [batch; width]])
+  =
+  let apply = checkpointed [@fox] in
+  x |> apply ~weight:first |> apply ~weight:second
+;;
+```
+
+For a plain OCaml function, use `Fox_core.remat ~f:block x`. Only the
+innermost reverse pass drops intermediate results. When differentiating
+a gradient, checkpoint the gradient function as well to save memory.
+
+Use ``Fox.remat ~policy:`Save_products block`` to retain dense and grouped
+matrix products and fused attention. This trades more memory for less
+recomputation. For instance, a routed feed-forward layer can rebuild its
+input permutation and activations without repeating the matrix products.
+The plain-function equivalent is `Fox_core.remat_with_policy`. An outer
+checkpoint determines the policy for any nested checkpoints.
+
+Fox records tensor operations within the block. Each pullback recomputes
+the intermediate values it needs from the block inputs and captures.
+Fox retains collective outputs by default to avoid repeating communication.
+A sharded layer can [replay a selected gather](lib/jit/parallel.md) by
+passing `~replay_in_remat:true` to `Fox_nn.gather_shards`.
+Keep those values unchanged until the pullback finishes. Nested checkpoints
+share the outer block. During reverse mode, the JIT passes the block's
+external tensor inputs through one barrier. Both recomputation and the
+gradient operations then wait for the incoming gradients. XLA can still
+schedule work early when the gradients are constant or hidden by another
+differentiation pass. When blocks share a weight matrix, XLA can also
+combine several matrix products into one large temporary. Measure peak
+memory on the target device.
+
 ### Shape contracts
 
 Each call binds dimension names from input axes in a fresh environment.
@@ -309,13 +658,17 @@ let%fox chunk
   : (Value.t [@shape [n / size; size]])
   =
   Value.reshape x ~dims:[: -1; size :]
-[@@requires n mod size = 0]
+[@@requires size > 0 && n mod size = 0]
 ;;
 ```
 
 Dimension expressions support nonnegative integers, names, `+`, `-`, `*`,
-integer `/` and `mod`. Requirements are equalities joined with `&&`. Bind
-each variable on at least one bare input axis or supply it as a static
+integer `/` and `mod`. Requirements compare dimensions with `=`, `<>`, `<`,
+`<=`, `>` or `>=`. Join comparisons with `&&`. Fox checks them left to
+right, stopping at the first failure. In `chunk`, `size > 0` guards the
+modulo and division.
+
+Bind each variable on at least one bare input axis or supply it as a static
 integer. Fox evaluates expressions once the variables are known. It cannot
 infer `h` and `w` from a product `h * w` alone.
 
@@ -409,7 +762,7 @@ val%fox chunk
   :  size:(int [@static])
   -> (Value.t [@shape [n]])
   -> (Value.t [@shape [n / size; size]])
-[@@requires n mod size = 0]
+[@@requires size > 0 && n mod size = 0]
 ```
 
 Here `type t [@@deriving fox]` exposes `fox_spec` and the two tree conversions
@@ -436,6 +789,11 @@ diagnostics for this kind of mismatch.
   intermediate bindings and the body's result during evaluation or tracing.
 
 ### Without the PPX
+
+If you build Fox functions by hand, `Fox.Fn.create` and
+`Fox.Fn.signature` now use a record for each requirement.
+Replace each pair `(lhs, rhs)` with ``{ lhs; relation = `Equal; rhs }``.
+The PPX continues to accept existing equality expressions.
 
 ```ocaml
 let norm_squared =
@@ -464,19 +822,23 @@ the signature and implementation generated by `[@@deriving fox]`.
 Fox uses [OxCaml](https://oxcaml.org/) 5.4.0+ox on Linux x86-64. Its JIT uses
 [ocaml-openxla](https://github.com/mt-caret/ocaml-openxla). The
 [opam overlay](opam-overlay) supplies the pinned OCaml bindings and a
-[Torch package](lib/torch/README.md) patched for CPU libtorch 2.7.1.
+[Torch package](lib/torch/README.md) for CPU or CUDA libtorch 2.7.1.
 
 ### Install Fox
 
 From the checkout, create the switch and install the libraries. This
-installs `fox`, `fox.core`, `fox.jit` and `fox.ppx` without requiring libtorch.
+installs `fox`, `fox.core`, `fox.jit` and `fox.ppx`. Async and libtorch are optional.
 
 ```bash
 opam switch create . 5.4.0+ox \
   --repos fox-overlay=$PWD/opam-overlay,ox-b55228f98b66=git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529,default \
-  --deps-only --locked
-opam install . --locked
+  --no-install
+opam install ./fox.opam --locked
 ```
+
+For nonblocking device waits and downloads, install the [Async package](async/README.md)
+with `opam install ./fox.opam ./fox_async.opam --locked` and link `fox.async`.
+For the multi-process examples install the launcher with `opam install openxla_run`.
 
 In another Dune project using that switch, use the
 [function API](#first-class-fox-functions). Add `fox.jit` to the libraries
@@ -494,7 +856,22 @@ GB of temporary disk space. Adjust the job count for your machine.
 tools/build-openxla --jobs 4
 ```
 
-If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/4827b2b7bf803f683f1ba5678bf5c1b4a45cb3aa)
+Use `tools/build-openxla --prebuilt --jobs 4` to try the immutable CPU
+release first. CI also takes this path before consulting its source build
+cache. A missing pin, an older glibc or a host without Linux x86-64-v3
+support selects the source build. Once Fox selects a release, a failed
+download, a stale pin, a bad digest or an ABI mismatch stops the build.
+The binary must pass both the ABI and table size checks. This option
+does not fetch a CUDA plugin.
+
+When updating the OpenXLA source pin to a released revision, run
+`python3 tools/openxla_cpu.py pin` on Linux x86-64 with a C compiler.
+It checks the source archive against the opam checksum, reads the ABI
+from the pinned header and checks that GitHub marked the release
+immutable. Review and commit `opam-overlay/openxla-cpu.json` alongside
+the overlay. Remove that file when moving to an unreleased revision.
+
+If you already built the [pinned revision](https://github.com/mt-caret/ocaml-openxla/tree/f318eb402437eb4f78b64940494311d244953ad8)
 with Dune, skip this step and set `OPENXLA_LIBRARY` to that build's
 `libopenxla.so`. The loader rejects an ABI mismatch immediately. After changing
 the pin, reinstall the locked bindings, rebuild the runtime and check that
@@ -510,8 +887,9 @@ export OPENXLA_LIBRARY="${OPENXLA_LIBRARY:-$PWD/_openxla/libopenxla.so}"
 
 ### Optional Torch backend and test suite
 
-The full tests compare Fox with Torch. Install CPU libtorch before the
-test dependencies. Keep the unpacked directory in place because the
+The full tests compare Fox with Torch. For GPU execution, follow the
+[CUDA libtorch setup](lib/torch/README.md#cuda). For CPU execution, install
+CPU libtorch before the test dependencies. Keep the unpacked directory in place because the
 Torch bindings record its path at build time.
 
 ```bash
@@ -539,6 +917,20 @@ on the host even when the JIT targets CUDA. Use ``~result:`Host`` to request hos
 results directly. To track copies, create a counter with `Fox_jit.Transfers.create ()`
 and pass it as `~transfers`.
 
+For repeated reads, allocate a host tensor once with
+`let dst = Tensor.zeros_of_shape (Value.shape result)`. Each call to
+`Fox_jit.blit_to_tensor result ~dst` waits for the result and fills that storage.
+The shape and element type must match. Slices share the underlying storage, so
+keep all aliases idle during the copy.
+
+Dispatch waits for completion by default. With ``Fox.jit ~dispatch:`Async``
+you can pass a pending result directly to the next call. Reading it on
+the host or calling `Fox_jit.block_until_ready` waits and reports any
+execution errors. Donation still invalidates the old owner at submission.
+Host results and checks that need a device result still wait inside
+the call. Keep the number of pending steps bounded, as in the
+[GPT training loop](example/gpt/train.ml).
+
 For training loops, donate the old weights and optimizer state when the next
 step replaces them. OpenXLA can reuse their allocations, which reduces both
 peak memory and GC work. Call `Fox_jit.release` for immediate cleanup of other
@@ -561,10 +953,22 @@ Reading `dx` after this step raises, even if a device-side check fails.
 Host inputs remain usable. To upload weights once before training, use
 `Fox_jit.device_put`.
 
-Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/4827b2b7bf803f683f1ba5678bf5c1b4a45cb3aa/docs/building.md#cuda)
-at the pinned revision. With the toolkit on the runtime search paths,
-set `OPENXLA_GPU_PLUGIN` to the resulting `pjrt_c_api_gpu_plugin.so` and run
-`opam exec -- dune build @runtest-gpu --force`.
+Follow the [CUDA build guide](https://github.com/mt-caret/ocaml-openxla/blob/f318eb402437eb4f78b64940494311d244953ad8/docs/building.md#cuda)
+at the pinned revision. The CPU helper above builds only the adapter. To use
+the adapter and plugin from a CUDA Dune build, set both paths from the Fox
+root. Here `ox` points to the separate ocaml-openxla checkout and `cuda_work`
+is the directory retained by its CUDA preparation step.
+
+```bash
+ox=/absolute/path/to/ocaml-openxla
+cuda_work="$HOME/.cache/ocaml-openxla/cuda-work"
+export OPENXLA_LIBRARY="$ox/_build/default/native/libopenxla.so"
+export OPENXLA_GPU_PLUGIN="$ox/_build/default/native/pjrt_c_api_gpu_plugin.so"
+"$ox/tools/with-cuda" "$cuda_work" opam exec -- dune build @runtest-gpu --force
+```
+
+Use the same `tools/with-cuda` prefix to run an example if the toolkit and
+cuDNN are outside the runtime search paths.
 
 ### Regenerating the lockfile
 
@@ -572,7 +976,7 @@ Keep the OxCaml repository revision in sync with `.github/workflows/build.yml`.
 The lockfile pins `oxcaml {= "latest"}`, which changes with each compiler release.
 
 After changing dependencies (or bumping the pinned OxCaml repository commit and
-recreating the switch without `--locked`), refresh `fox.opam.locked`.
+recreating the switch without `--locked`), refresh `fox.opam.locked` and `fox_async.opam.locked`.
 `ocamlformat` is installed explicitly so it lands in the lockfile for CI's
 `@fmt` check; `--with-dev-setup` would also pull in `odoc` and `utop`, which the
 OxCaml repository does not yet provide for 5.4.0+ox:

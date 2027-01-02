@@ -1,0 +1,12 @@
+(library
+ (name fox_data)
+ (public_name fox.data)
+ (libraries
+  core
+  core_unix
+  core_unix.bigstring_unix
+  fox_core
+  ox.kernel
+  splittable_random)
+ (preprocess
+  (pps ppx_jane)))

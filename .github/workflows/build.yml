@@ -3,8 +3,8 @@ name: Build and Test
 on:
   push:
     branches: [main, master]
-  pull_request:
-    branches: [main, master]
+  # A stacked PR can change the OpenXLA pin before its parent reaches main.
+  pull_request: {}
 
 jobs:
   openxla:
@@ -13,14 +13,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Try the immutable CPU release before using Bazel
+        id: prebuilt
+        run: |
+          python3 -B tools/test_openxla_cpu.py
+          if python3 -B tools/openxla_cpu.py fetch; then
+            echo 'used=true' >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [ "$status" != 3 ]; then exit "$status"; fi
+          fi
       - uses: actions/cache@v5
+        if: steps.prebuilt.outputs.used != 'true'
         id: backend
         with:
           path: _openxla/libopenxla.so
-          key: openxla-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla') }}
+          key: openxla-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla', 'tools/openxla_cpu.py') }}
 
       - name: Make room for OpenXLA and LLVM
-        if: steps.backend.outputs.cache-hit != 'true'
+        if: steps.prebuilt.outputs.used != 'true' && steps.backend.outputs.cache-hit != 'true'
         uses: jlumbroso/free-disk-space@v1.3.1
         with:
           tool-cache: false
@@ -30,17 +41,17 @@ jobs:
       # actions on failure so rerunning the job can resume the build.
       - name: Restore partial Bazel build
         id: partial
-        if: steps.backend.outputs.cache-hit != 'true'
+        if: steps.prebuilt.outputs.used != 'true' && steps.backend.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v5
         with:
           path: _openxla/bazel
-          key: bazel-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: bazel-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla', 'tools/openxla_cpu.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            bazel-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla') }}-
+            bazel-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla', 'tools/openxla_cpu.py') }}-
 
       - name: Build CPU backend from source
         id: compile
-        if: steps.backend.outputs.cache-hit != 'true'
+        if: steps.prebuilt.outputs.used != 'true' && steps.backend.outputs.cache-hit != 'true'
         env:
           OPENXLA_BAZEL_CACHE: ${{ github.workspace }}/_openxla/bazel
         run: timeout --signal=INT --kill-after=1m 5h tools/build-openxla --jobs 4
@@ -134,7 +145,7 @@ jobs:
           path: |
             ~/.opam
             _opam
-          key: fox-opam-openxla-${{ hashFiles('fox.opam.locked', 'opam-overlay/**') }}
+          key: fox-opam-openxla-${{ hashFiles('*.opam.locked', 'opam-overlay/repo', 'opam-overlay/packages/**') }}
 
       # The overlay provides the OpenXLA bindings and torch patched for CPU libtorch 2.7.x
       # (CUDA pieces stubbed; see lib/torch/README.md). It must out-rank the `oxcaml` repo so
@@ -168,6 +179,11 @@ jobs:
         env:
           OPAMJOBS: 2
         run: opam install . --deps-only --with-test --locked
+
+      - name: Load installed Fox libraries in the bytecode toplevel
+        run: |
+          opam exec -- env OCAMLPATH="$RUNNER_TEMP/fox/lib" \
+            ocaml-expect -diff-cmd 'diff -u' test/installed/load.mlt
 
       - name: Build
         run: opam exec -- dune build @default

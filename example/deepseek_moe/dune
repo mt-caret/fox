@@ -1,0 +1,117 @@
+(library
+ (name deepseek_moe)
+ (modules baseline corpus model test_model)
+ (inline_tests)
+ (libraries
+  core
+  fox
+  fox_core
+  fox_jit
+  fox_nn
+  fox_random
+  fox_loss
+  fox_optim
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(library
+ (name deepseek_reference_test)
+ (modules deepseek_reference_test)
+ (optional)
+ (inline_tests)
+ (libraries core deepseek_moe fox fox_core fox_torch torch)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(executable
+ (name train)
+ (modules train)
+ (libraries
+  core
+  core_unix
+  core_unix.command_unix
+  deepseek_moe
+  fox
+  fox_core
+  fox_jit
+  fox_optim
+  gpt
+  nano_data
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(rule
+ (alias runtest)
+ (action
+  (run %{exe:train.exe} -steps 64 -eval-iters 2 -check)))
+
+(executable
+ (name full)
+ (modules full)
+ (libraries
+  core
+  core_unix
+  core_unix.command_unix
+  deepseek_moe
+  fox
+  fox_core
+  fox_jit
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(rule
+ (alias runtest-gpu)
+ (action
+  (progn
+   (run %{exe:train.exe} -cuda -bf16 -steps 64 -eval-iters 2 -check)
+   (run
+    %{exe:train.exe}
+    -cuda
+    -bf16
+    -ragged
+    -fused-attention
+    -steps
+    64
+    -eval-iters
+    2
+    -check))))
+
+(executable
+ (name benchmark)
+ (modules benchmark)
+ (libraries
+  core
+  core_unix
+  core_unix.command_unix
+  deepseek_moe
+  fox
+  fox_core
+  fox_jit
+  fox_nn
+  fox_random
+  gpt
+  openxla
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(rule
+ (alias runtest)
+ (action
+  (run
+   %{exe:benchmark.exe}
+   -skewed
+   -batch-size
+   2
+   -time
+   5
+   -block-size
+   3
+   -iterations
+   1)))

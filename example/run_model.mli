@@ -6,6 +6,6 @@ open! Fox_models
 
 val command : training:Run_training.t -> Value.t Model.t -> Command.t
 
-(** Both tensors are runtime inputs. Only the first, floating-point tensor is
+(** Both tensors are runtime inputs. Only the floating-point [features] tensor is
     differentiated. *)
-val indexed_command : training:Run_training.t -> (Value.t * Value.t) Model.t -> Command.t
+val indexed_command : training:Run_training.t -> Model.Indexed.t Model.t -> Command.t
