@@ -71,7 +71,10 @@ let%fox fused_qkv
   (qkv : (Value.t[@shape [ batch; time; 3; heads; depth ]]))
   : (Value.t[@shape [ batch; time; 3; heads; depth ]])
   =
-  Value.For_backend.fused_qkv qkv ~cos ~sin ~eps ~query_scale ~pass:`Forward
+  Primitive.call
+    Qkv_kernel.forward
+    ~static:{ eps; query_scale }
+    ~operands:[: qkv; cos; sin :]
 ;;
 
 let%fox apply_at

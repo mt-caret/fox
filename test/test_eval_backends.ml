@@ -246,23 +246,6 @@ module Op = struct
         ; key : 'value
         ; pass : 'value Operators_intf.Quartet.pass
         } [@quickcheck.do_not_generate]
-    | Fused_qkv of
-        { qkv : 'value
-        ; cos : 'value
-        ; sin : 'value
-        ; eps : float
-        ; query_scale : float
-        ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
-        } [@quickcheck.do_not_generate]
-    | Fused_attention of
-        { qkv : 'value
-        ; seed : 'value
-        ; rate : float
-        ; window : int option
-        ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
-        } [@quickcheck.do_not_generate]
-    | Fused_grouped_attention of 'value Operators_intf.Grouped_attention.t
-    [@quickcheck.do_not_generate]
     | Fused_layer_norm of
         { input : 'value
         ; weight : 'value
@@ -535,9 +518,6 @@ let op_generator ~values_by_shape =
     | Psum_scatter _
     | Soft_cap _
     | Online_log_softmax _
-    | Fused_qkv _
-    | Fused_attention _
-    | Fused_grouped_attention _
     | Fused_layer_norm _
     | Ragged_dot _
     | Custom _

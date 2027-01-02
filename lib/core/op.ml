@@ -129,22 +129,6 @@ type 'value t =
       ; key : 'value
       ; pass : 'value Operators_intf.Quartet.pass
       }
-  | Fused_qkv of
-      { qkv : 'value
-      ; cos : 'value
-      ; sin : 'value
-      ; eps : float
-      ; query_scale : float
-      ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
-      }
-  | Fused_attention of
-      { qkv : 'value
-      ; seed : 'value
-      ; rate : float
-      ; window : int option
-      ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
-      }
-  | Fused_grouped_attention of 'value Operators_intf.Grouped_attention.t
   | Fused_layer_norm of
       { input : 'value
       ; weight : 'value
@@ -275,23 +259,6 @@ let map t ~f =
       ; key = f key
       ; pass = Operators_intf.Quartet.map pass ~f
       }
-  | Fused_qkv { qkv; cos; sin; eps; query_scale; pass } ->
-    let pass =
-      match pass with
-      | `Forward -> `Forward
-      | `Tangent x -> `Tangent (f x)
-      | `Backward x -> `Backward (f x)
-    in
-    Fused_qkv { qkv = f qkv; cos = f cos; sin = f sin; eps; query_scale; pass }
-  | Fused_grouped_attention op -> Fused_grouped_attention (Grouped_attention.map op ~f)
-  | Fused_attention { qkv; seed; rate; window; pass } ->
-    let pass =
-      match pass with
-      | `Forward -> `Forward
-      | `Tangent x -> `Tangent (f x)
-      | `Backward x -> `Backward (f x)
-    in
-    Fused_attention { qkv = f qkv; seed = f seed; rate; window; pass }
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     Fused_layer_norm
       { input = f input
@@ -346,9 +313,6 @@ let as_custom = function
   | Online_log_softmax _
   | Ragged_dot _
   | Quartet_linear _
-  | Fused_qkv _
-  | Fused_attention _
-  | Fused_grouped_attention _
   | Fused_layer_norm _
   | Random_bits _
   | Argsort _
@@ -389,15 +353,6 @@ let to_list = function
       | Backward { cotangent; wrt = _ } -> [ cotangent ]
     in
     input :: weight :: key :: rest
-  | Fused_qkv { qkv; cos; sin; eps = _; query_scale = _; pass } ->
-    (match pass with
-     | `Forward -> [ qkv; cos; sin ]
-     | `Tangent x | `Backward x -> [ qkv; cos; sin; x ])
-  | Fused_attention { qkv; seed; rate = _; window = _; pass } ->
-    (match pass with
-     | `Forward -> [ qkv; seed ]
-     | `Tangent x | `Backward x -> [ qkv; seed; x ])
-  | Fused_grouped_attention op -> Grouped_attention.operands op
   | Fused_layer_norm { input; weight; eps = _; kind = _; pass } ->
     let rest =
       match pass with
@@ -448,7 +403,6 @@ let replay_kind = function
      | Sum | Mean | Sum_scatter | Permute _ | All_to_all _ -> `Collective)
   | Psum _ | Pmean _ | All_gather _ | Psum_scatter _ -> `Collective
   | Matmul _ | Ragged_dot _ | Quartet_linear _ -> `Product
-  | Fused_attention _ | Fused_grouped_attention _ -> `Shared_product
   | Unary _
   | Binary _
   | Cast _
@@ -456,7 +410,6 @@ let replay_kind = function
   | Group_index _
   | Soft_cap _
   | Online_log_softmax _
-  | Fused_qkv _
   | Fused_layer_norm _
   | Random_bits _
   | Argsort _
@@ -565,11 +518,6 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Lt -> M.lt
     in
     f a b
-  | Fused_grouped_attention op -> M.For_backend.fused_grouped_attention op
-  | Fused_qkv { qkv; cos; sin; eps; query_scale; pass } ->
-    M.For_backend.fused_qkv qkv ~cos ~sin ~eps ~query_scale ~pass
-  | Fused_attention { qkv; seed; rate; window; pass } ->
-    M.For_backend.fused_attention qkv ~seed ~rate ~window ~pass
   | Quartet_linear { input; weight; key; pass } ->
     M.For_backend.quartet_linear ~key ~weight ~pass input
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
@@ -619,33 +567,6 @@ let to_string t ~f =
       | `Outer_sum -> "outer_sum"
     in
     [%string "ragged_%{pass} %{f lhs} %{f rhs} ids=%{f ids} groups=%{groups#Int}"]
-  | Fused_qkv { qkv; cos; sin; eps; query_scale; pass } ->
-    let pass =
-      match pass with
-      | `Forward -> ""
-      | `Tangent x -> [%string " tangent=%{f x}"]
-      | `Backward x -> [%string " cotangent=%{f x}"]
-    in
-    [%string
-      "fused_qkv %{f qkv} cos=%{f cos} sin=%{f sin} eps=%{eps#Float} \
-       query_scale=%{query_scale#Float}%{pass}"]
-  | Fused_grouped_attention op ->
-    let op = Grouped_attention.map op ~f in
-    "fused_grouped_attention "
-    ^ Sexp.to_string_hum ([%sexp_of: string Grouped_attention.t] op)
-  | Fused_attention { qkv; seed; rate; window; pass } ->
-    let pass =
-      match pass with
-      | `Forward -> ""
-      | `Tangent x -> [%string " tangent=%{f x}"]
-      | `Backward x -> [%string " cotangent=%{f x}"]
-    in
-    let limit =
-      match window with
-      | None -> ""
-      | Some n -> [%string " window=%{n#Int}"]
-    in
-    [%string "fused_attention %{f qkv} seed=%{f seed} rate=%{rate#Float}%{limit}%{pass}"]
   | Quartet_linear { input; weight; key; pass } ->
     let detail =
       match pass with
@@ -810,9 +731,6 @@ let index_bound t ~dims =
   | Psum_scatter _
   | Soft_cap _
   | Online_log_softmax _
-  | Fused_qkv _
-  | Fused_attention _
-  | Fused_grouped_attention _
   | Fused_layer_norm _
   | Custom _
   | Quartet_linear _
@@ -1012,61 +930,6 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
        invalid
          "expected BF16 [m,k] and [n,k] with positive multiples of 128 and a scalar \
           Int64 key")
-  | Fused_qkv { qkv; cos; sin; eps; query_scale; pass } ->
-    let invalid message =
-      Or_error.error_s [%message [%string "fused_qkv: %{message}"] ~op:(t : Shape.t t)]
-    in
-    (* The kernel uses signed 32-bit offsets. No masked lanes or padding. *)
-    let elements =
-      Iarray.fold qkv.dims ~init:1 ~f:(fun n dim ->
-        if dim <= 0 || n > 0x7fff_ffff / dim then 0 else n * dim)
-    in
-    let f32 x = Float32.to_float (Float32.of_float x) in
-    (match qkv.type_, qkv.dims with
-     | T Bfloat16, [: _; time; 3; _; depth :]
-       when elements > 0 && depth >= 8 && depth <= 256 && Int.is_pow2 depth ->
-       let table = { Shape.dims = [: time; depth / 2 :]; type_ = T Float32 } in
-       if not (Shape.equal cos table && Shape.equal sin table)
-       then invalid "expected Float32 sine and cosine tables of shape [time, depth / 2]"
-       else if not (Float.is_finite (f32 eps) && Float.(f32 eps > 0.))
-       then invalid "eps must be finite and positive in Float32"
-       else if not (Float.is_finite (f32 query_scale))
-       then invalid "query_scale must be finite in Float32"
-       else (
-         match pass with
-         | `Forward -> Ok qkv
-         | (`Tangent dx | `Backward dx) when Shape.equal dx qkv -> Ok qkv
-         | `Tangent _ | `Backward _ -> invalid "direction shape or type mismatch")
-     | _ ->
-       invalid
-         "expected nonempty BF16 [batch, time, 3, heads, depth] with at most 2^31 - 1 \
-          elements and power-of-two depth from 8 through 256")
-  | Fused_attention { qkv; seed; rate; window; pass } ->
-    let invalid message =
-      Or_error.error_s
-        [%message [%string "fused_attention: %{message}"] ~op:(t : Shape.t t)]
-    in
-    (match qkv.type_, qkv.dims, seed.type_, seed.dims with
-     | T Bfloat16, [: batch; time; 3; heads; depth :], T Int64, [::]
-       when batch > 0 && time > 0 && heads > 0 && depth > 0 && depth % 8 = 0 ->
-       let output =
-         { Shape.dims = [: batch; time; heads; depth :]; type_ = T Bfloat16 }
-       in
-       if Option.exists window ~f:(fun w -> w <= 0)
-       then invalid "expected a positive number of visible keys"
-       else if not Float.(rate >= 0. && rate < 1.)
-       then invalid "expected a dropout rate in [0, 1)"
-       else (
-         match pass with
-         | `Forward -> Ok output
-         | `Tangent dx when Shape.equal dx qkv -> Ok output
-         | `Backward dy when Shape.equal dy output -> Ok qkv
-         | `Tangent _ | `Backward _ -> invalid "direction shape or type mismatch")
-     | _ ->
-       invalid
-         "expected nonempty BF16 [batch, time, 3, heads, depth] with depth a multiple of \
-          8 and a scalar Int64 key")
-  | Fused_grouped_attention op -> Grouped_attention.infer_shape op
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     let invalid reason =
       Or_error.error_s
@@ -1644,16 +1507,6 @@ module Make_operators (M : sig
     let quartet_linear ~key ~weight ~pass input =
       eval (Quartet_linear { input; weight; key; pass })
     ;;
-
-    let fused_qkv qkv ~cos ~sin ~eps ~query_scale ~pass =
-      eval (Fused_qkv { qkv; cos; sin; eps; query_scale; pass })
-    ;;
-
-    let fused_attention qkv ~seed ~rate ~window ~pass =
-      eval (Fused_attention { qkv; seed; rate; window; pass })
-    ;;
-
-    let fused_grouped_attention op = eval (Fused_grouped_attention op)
 
     let fused_layer_norm input ~kind ~weight ~eps ~pass =
       eval (Fused_layer_norm { input; weight; eps; kind; pass })

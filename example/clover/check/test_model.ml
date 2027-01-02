@@ -106,30 +106,21 @@ let%expect_test "fused attention keeps KV heads grouped through backpropagation"
   in
   let expr = trace { config with layers = 1; depth = 8 } in
   List.iter expr.equations ~f:(fun { var; op } ->
-    match op with
-    | Fused_grouped_attention
-        { inputs = { query; key; value }
-        ; pass = Forward
-        ; documents = None
-        ; window = None
-        } ->
-      let dims = Expr.Atom.dims in
-      print_s
-        [%message
-          ""
-            ~query:(dims query : int iarray)
-            ~key:(dims key : int iarray)
-            ~value:(dims value : int iarray)]
-    | Fused_grouped_attention
-        { pass = Backward { wrt; cotangent = _ }
-        ; inputs = _
-        ; documents = None
-        ; window = None
-        } ->
-      print_s
-        [%message
-          (wrt : [ `Query | `Key | `Value ]) ~gradient:(Expr.Var.dims var : int iarray)]
-    | _ -> ());
+    Option.iter (Op.as_custom op) ~f:(fun (~primitive, ~operands) ->
+      match Fox_nn.For_testing.grouped_attention primitive with
+      | None -> ()
+      | Some `Forward ->
+        let dims i = Expr.Atom.dims operands.:(i) in
+        print_s
+          [%message
+            ""
+              ~query:(dims 0 : int iarray)
+              ~key:(dims 1 : int iarray)
+              ~value:(dims 2 : int iarray)]
+      | Some (`Backward wrt) ->
+        print_s
+          [%message
+            (wrt : [ `Query | `Key | `Value ]) ~gradient:(Expr.Var.dims var : int iarray)]));
   [%expect
     {|
     ((query (2 5 4 8))

@@ -94,22 +94,6 @@ type 'value t =
       ; key : 'value
       ; pass : 'value Operators_intf.Quartet.pass
       }
-  | Fused_qkv of
-      { qkv : 'value
-      ; cos : 'value
-      ; sin : 'value
-      ; eps : float
-      ; query_scale : float
-      ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
-      }
-  | Fused_attention of
-      { qkv : 'value
-      ; seed : 'value
-      ; rate : float
-      ; window : int option
-      ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
-      }
-  | Fused_grouped_attention of 'value Operators_intf.Grouped_attention.t
   | Fused_layer_norm of
       { input : 'value
       ; weight : 'value

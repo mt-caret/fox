@@ -53,9 +53,6 @@ let donation_source (op : _ Expr.Atom.t Op.t) =
   | Psum_scatter _
   | Soft_cap _
   | Online_log_softmax _
-  | Fused_qkv _
-  | Fused_attention _
-  | Fused_grouped_attention _
   | Fused_layer_norm _
   | Ragged_dot _
   | Custom _
@@ -523,47 +520,6 @@ let target ~print_hlo = function
   | Some _ | None -> { device = `Cpu; quartet = lazy None; report = None }
 ;;
 
-let fused_attention qkv ~seed ~rate ~window ~pass =
-  let module A = Openxla.Op.Cudnn_attention in
-  let dropout = Option.some_if Float.(rate > 0.) (~rate, ~seed) in
-  let call = A.forward ?window ?dropout qkv in
-  match pass with
-  | `Forward -> A.output call
-  | `Tangent _ ->
-    invalid_arg
-      "Fox.fused_attention: use unfused attention for forward-mode differentiation"
-  | `Backward (cotangent, _) ->
-    (* XLA shares the forward call and its statistics with the primal unless a checkpoint
-       explicitly requests a new evaluation. *)
-    A.backward call ~cotangent
-;;
-
-let fused_grouped_attention op ~time ~checks =
-  let module A = Openxla.Op.Cudnn_attention in
-  let open Operators_intf.Grouped_attention in
-  let { inputs = { query; key; value }; documents; window; pass } = map op ~f:fst in
-  let segments =
-    Option.map documents ~f:(fun { starts; slots_per_row } ->
-      let segments = A.Segments.create ~slots_per_row starts in
-      if slots_per_row < time
-      then
-        checks
-        := Device_check.capacity ~overflow:(A.Segments.overflow segments) :: !checks;
-      segments)
-  in
-  let state = A.Separate.forward ?segments ?window ~query ~key ~value () in
-  match pass with
-  | Forward -> A.Separate.output state
-  | Tangent _ ->
-    invalid_arg "Fox.fused_grouped_attention: use unfused attention for forward mode"
-  | Backward { cotangent; wrt } ->
-    let ~query, ~key, ~value = A.Separate.backward state ~cotangent in
-    (match wrt with
-     | `Query -> query
-     | `Key -> key
-     | `Value -> value)
-;;
-
 let control_parameter builder ~index shape =
   fst (parameter builder ~index ~name:("arg" ^ Int.to_string index) shape)
 ;;
@@ -600,7 +556,6 @@ let rec lower
     |> Map.merge_disjoint_exn const_ops
   in
   let unique_producer = Primitive.unique_producer expr in
-  let reusable_qkv = lazy (Qkv_kernel.reusable expr) in
   let literals = ref Value.On_id.Map.empty in
   let read_atom (atom : Value.t Expr.Atom.t) ~env =
     match atom with
@@ -913,27 +868,6 @@ let rec lower
         | Online_log_softmax (input, _) ->
           if not cuda then invalid_arg "Fox.online_log_softmax: requires a CUDA jit";
           Online_log_softmax.lower ?report input
-        | Fused_qkv { qkv = qkv, _; cos = cos, _; sin = sin, _; eps; query_scale; pass }
-          ->
-          if not cuda then invalid_arg "Fox.fused_qkv: requires a CUDA jit";
-          let pass =
-            match pass with
-            | `Forward -> `Forward
-            | `Tangent (dx, _) -> `Tangent dx
-            | `Backward (dy, _) -> `Backward dy
-          in
-          let reuse =
-            match pass with
-            | `Backward _ -> Set.mem (Lazy.force reusable_qkv) var
-            | `Forward | `Tangent _ -> false
-          in
-          Qkv_kernel.lower qkv ~reuse ~cos ~sin ~eps ~query_scale ~pass
-        | Fused_attention { qkv = qkv, _; seed = seed, _; rate; window; pass } ->
-          if not cuda then invalid_arg "Fox.fused_attention: requires a CUDA jit";
-          fused_attention qkv ~seed ~rate ~window ~pass
-        | Fused_grouped_attention op ->
-          if not cuda then invalid_arg "Fox.fused_grouped_attention: requires a CUDA jit";
-          fused_grouped_attention op ~time:(Expr.Var.dims var).:(1) ~checks
         | Fused_layer_norm { input = input, _; weight = weight, _; eps; kind; pass } ->
           if not cuda then Operators_intf.Layer_norm.requires_cuda kind;
           Layer_norm_kernel.lower
@@ -1125,6 +1059,28 @@ let xla_subcomp ~target ~replicas ~aliases expr arguments ~const_ops ~builder ~b
   in
   ~computation, ~out_shapes, ~check
 ;;
+
+module For_testing = struct
+  let lower_cuda ?capability (expr : Value.t Expr.t) =
+    let builder = Openxla.Builder.create "test_cuda" in
+    let arguments =
+      List.mapi expr.parameters ~f:(fun index var ->
+        parameter builder ~index ~name:var.name var.shape)
+    in
+    let ~computation, ~out_shapes, ~check =
+      xla_subcomp
+        ~target:(cuda_target ~print_hlo:false ~capability:(lazy capability))
+        ~replicas:1
+        ~aliases:[]
+        (Expr.inline_consts expr ~f:Option.some)
+        arguments
+        ~const_ops:Expr.Var.Map.empty
+        ~builder
+        ~bounds:Bounds.empty
+    in
+    ~computation, ~out_shapes, ~checked:(Option.is_some check)
+  ;;
+end
 
 let donation_aliases expr = infer_aliases ~donate_captures:true expr
 
@@ -2257,87 +2213,6 @@ let%expect_test "explicit retracing feeds each call's own constants in order" =
   let r2 = jitted (Value.of_float 2.) in
   print_s [%message (r1 : Value.t) (r2 : Value.t)];
   [%expect {| ((r1 (Tensor 11 Float)) (r2 (Tensor 120 Float))) |}]
-;;
-
-let%expect_test "frozen attention needs no cuDNN tangent or pullback" =
-  (* Build CUDA HLO on the CPU. Only the head is differentiated, even when the encoder
-     uses the same initial data. *)
-  let show ~mode ~time ~encode =
-    let shape : Shape.t = { dims = [: 1; time; 1; 64 :]; type_ = T Bfloat16 } in
-    let expr =
-      build_expr
-        (module Value)
-        (module Value)
-        ~in_tree_def:(Value_tree.Def.leaf_of_shape shape)
-        ~f:(fun x ->
-          let f head = Value.mul head (encode ~features:x ~head) in
-          match mode with
-          | `Reverse -> grad' ~x ~f:(fun head -> Value.sum (f head))
-          | `Linearize ->
-            let _, push = linearize' ~primals:x ~f in
-            push x)
-      |> Expr.inline_consts ~f:Option.some
-    in
-    let builder = Openxla.Builder.create "head_gradient" in
-    let input = parameter builder ~index:0 ~name:"x" shape in
-    let ~computation:_, ~out_shapes, ~check =
-      xla_subcomp
-        ~target:(cuda_target ~print_hlo:false ~capability:(lazy None))
-        ~replicas:1
-        ~aliases:[]
-        expr
-        [ input ]
-        ~const_ops:Expr.Var.Map.empty
-        ~builder
-        ~bounds:Bounds.empty
-    in
-    let calls =
-      List.count expr.equations ~f:(fun { op; var = _ } ->
-        match op with
-        | Fused_attention _ | Fused_grouped_attention _ -> true
-        | _ -> false)
-    in
-    let head = (List.hd_exn out_shapes).dims in
-    let capacity = Option.is_some check in
-    print_s [%message (calls : int) (head : int iarray) (capacity : bool)]
-  in
-  let group ?documents ~key features =
-    Value.For_backend.fused_grouped_attention
-      { inputs = { query = features; key; value = features }
-      ; documents
-      ; window = None
-      ; pass = Forward
-      }
-  in
-  let group_frozen ~features ~head:_ = group ~key:features features in
-  let packed ~features ~head:_ =
-    let qkv =
-      Value.reshape features ~dims:[: 1; 4; 1; 1; 64 :]
-      |> Value.broadcast ~dims:[: 1; 4; 3; 1; 64 :]
-    in
-    Value.For_backend.fused_attention
-      qkv
-      ~seed:(Value.of_i64 #0L)
-      ~rate:0.
-      ~window:None
-      ~pass:`Forward
-  in
-  show ~mode:`Reverse ~time:1 ~encode:group_frozen;
-  [%expect {| ((calls 1) (head (1 1 1 64)) (capacity false)) |}];
-  show ~mode:`Linearize ~time:1 ~encode:group_frozen;
-  [%expect {| ((calls 1) (head (1 1 1 64)) (capacity false)) |}];
-  show ~mode:`Reverse ~time:4 ~encode:packed;
-  [%expect {| ((calls 1) (head (1 4 1 64)) (capacity false)) |}];
-  show ~mode:`Linearize ~time:4 ~encode:packed;
-  [%expect {| ((calls 1) (head (1 4 1 64)) (capacity false)) |}];
-  show ~mode:`Reverse ~time:4 ~encode:(fun ~features ~head:_ ->
-    let starts =
-      Value.of_tensor (Tensor.of_lit Bool false) |> Value.broadcast ~dims:[: 1; 4 :]
-    in
-    group ~documents:{ starts; slots_per_row = 2 } ~key:(Value.neg features) features);
-  [%expect {| ((calls 1) (head (1 4 1 64)) (capacity true)) |}];
-  show ~mode:`Reverse ~time:4 ~encode:(fun ~features ~head -> group ~key:head features);
-  [%expect {| ((calls 2) (head (1 4 1 64)) (capacity false)) |}]
 ;;
 
 let%expect_test "device checks follow the chosen branch, every iteration and every \
