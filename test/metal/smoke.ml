@@ -176,5 +176,61 @@ let () =
     print_s [%message "donated" (t1_f : float) (t2_f : float)];
     Fox_jit.release t1;
     Fox_jit.release t2;
-    Fox_jit.release s2)
+    Fox_jit.release s2);
+  run_test "nan_extrema_and_bf16_f32_accum" (fun () ->
+    let%fox extrema (a : (Value.t[@shape [ n ]])) (b : (Value.t[@shape [ n ]]))
+      : rmax:(Value.t[@shape []])
+        * rmin:(Value.t[@shape []])
+        * bmax:(Value.t[@shape [ n ]])
+        * bmin:(Value.t[@shape [ n ]])
+      =
+      ( ~rmax:(Value.max a)
+      , ~rmin:(Value.min a)
+      , ~bmax:(Value.maximum a b)
+      , ~bmin:(Value.minimum a b) )
+    in
+    let extrema_jit = Fox.jit ~client ~result:`Host extrema in
+    let a =
+      Tensor.of_list Float32 [ 1.0s; Float32.nan; 3.0s; Float32.nan ] |> Value.of_tensor
+    in
+    let b =
+      Tensor.of_list Float32 [ Float32.nan; 2.0s; 1.0s; Float32.nan ] |> Value.of_tensor
+    in
+    List.iter [ Type.Packed.T Float32; T Bfloat16 ] ~f:(fun (T type_) ->
+      let a = eval ~f:(fun () -> Value.cast a type_) in
+      let b = eval ~f:(fun () -> Value.cast b type_) in
+      let ~rmax:er_max, ~rmin:er_min, ~bmax:eb_max, ~bmin:eb_min =
+        eval ~f:(fun () -> (extrema [@fox]) a b)
+      in
+      let ~rmax, ~rmin, ~bmax, ~bmin = extrema_jit a b in
+      List.iter
+        [ "rmax", er_max, rmax
+        ; "rmin", er_min, rmin
+        ; "bmax", eb_max, bmax
+        ; "bmin", eb_min, bmin
+        ]
+        ~f:(fun (label, expected, actual) ->
+          let expected = Value.to_tensor_exn expected in
+          let actual = Value.to_tensor_exn actual in
+          if not (Tensor.allclose ~equal_nan:true expected actual)
+          then
+            raise_s
+              [%message
+                "Metal NaN extrema mismatch"
+                  (label : string)
+                  (expected : Tensor.t)
+                  (actual : Tensor.t)]));
+    (* 4096 Bfloat16 ones exceed BF16's 256 exact-integer ceiling, verifying Float32
+       accumulation inside native BF16 matrix products. *)
+    let ones =
+      Tensor.init Float32 ~dims:[: 64; 4096 :] ~f:(fun _ -> 1.0s) |> Value.of_tensor
+    in
+    let ones_t =
+      Tensor.init Float32 ~dims:[: 4096; 64 :] ~f:(fun _ -> 1.0s) |> Value.of_tensor
+    in
+    let f = Fox.jit ~client ~result:`Host matmul_bf16 in
+    let actual = f ones ones_t |> Value.to_typed_tensor_exn Float32 in
+    let got = Tensor.Typed.get actual [: 0; 0 :] |> Float32.to_float in
+    if Float.(abs (got -. 4096.) > 1e-3)
+    then raise_s [%message "Metal BF16 matmul did not accumulate in F32" (got : float)])
 ;;
