@@ -13,7 +13,8 @@ let replace ~in_dir ~path ~f =
     match Core_unix.stat path with
     | { st_kind = S_DIR; _ } ->
       raise_s [%message "Output path is a directory" (path : string)]
-    | { st_perm; _ } -> Some (st_perm land 0o777)
+    | { st_kind = S_REG | S_CHR | S_BLK | S_LNK | S_FIFO | S_SOCK; st_perm; _ } ->
+      Some (st_perm land 0o777)
     | exception Core_unix.Unix_error (ENOENT, _, _) -> None
   in
   let tmp, out =

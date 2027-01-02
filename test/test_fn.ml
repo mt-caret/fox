@@ -440,7 +440,13 @@ let%expect_test "optional shapes and scalar results for gradients" =
   let v = vector [ 1.; 2. ] in
   require_does_raise (fun () -> Fox.jit (Fox.grad multiply) v v);
   [%expect
-    {| ("Fox gradient requires a float scalar" (shape ((dims (2)) (type_ Float)))) |}]
+    {| ("Fox gradient requires a float scalar" (shape ((dims (2)) (type_ Float)))) |}];
+  let%fox positive (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    Value.gt x (Value.of_float 0.)
+  in
+  require_does_raise (fun () -> Fox.jit (Fox.grad positive) x);
+  [%expect
+    {| ("Fox gradient requires a float scalar" (shape ((dims ()) (type_ Bool)))) |}]
 ;;
 
 let%fox affine (x : Value.t) ((scale, bias) : Value.t * Value.t) : Value.t =

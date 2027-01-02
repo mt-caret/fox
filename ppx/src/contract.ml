@@ -219,9 +219,9 @@ let encode ~loc ~bind statics =
       Option.iter (register prefixes "P") prefix;
       List.iter
         (function
-          | Var { txt; _ } when not (List.mem_assoc txt statics) ->
-            register variables "V" txt
-          | _ -> ())
+          | Var { txt; _ } ->
+            if not (List.mem_assoc txt statics) then register variables "V" txt
+          | Const _ | Binary _ -> ())
         suffix
     | Option t -> bind_input t
     | Product fields -> List.iter (fun (_, field) -> bind_input field) fields

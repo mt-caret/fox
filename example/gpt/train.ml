@@ -183,13 +183,14 @@ let check_checkpoint_path_exn path =
   (try
      match (Core_unix.stat directory).st_kind with
      | S_DIR -> Core_unix.access_exn directory [ `Write; `Exec ]
-     | _ -> invalid_arg "Not a directory"
+     | S_REG | S_CHR | S_BLK | S_LNK | S_FIFO | S_SOCK -> invalid_arg "Not a directory"
    with
    | exn -> Exn.reraise exn (sprintf "Cannot write -checkpoint in %S" directory));
   match (Core_unix.stat path).st_kind with
   | S_REG -> ()
   | exception Core_unix.Unix_error (ENOENT, _, _) -> ()
-  | _ -> invalid_arg (sprintf "-checkpoint %S is not a regular file" path)
+  | S_DIR | S_CHR | S_BLK | S_LNK | S_FIFO | S_SOCK ->
+    invalid_arg (sprintf "-checkpoint %S is not a regular file" path)
 ;;
 
 module Pending = struct

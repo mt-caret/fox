@@ -390,10 +390,9 @@ let differentiate
       let ~value, ~gradient =
         Fox_core.grad_and_value (Spec.treeable fn.input) ~x ~f:(fun x ->
           let y = Fn.call t x in
-          (match Value.shape y with
-           | { dims = [::]; type_ = T Float | T Float32 | T Bfloat16 } -> ()
-           | shape ->
-             raise_s [%message "Fox gradient requires a float scalar" (shape : Shape.t)]);
+          let shape = Value.shape y in
+          if not (Iarray.is_empty shape.dims && Type.Packed.is_float shape.type_)
+          then raise_s [%message "Fox gradient requires a float scalar" (shape : Shape.t)];
           y)
       in
       result value gradient)

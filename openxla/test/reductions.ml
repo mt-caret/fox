@@ -8,19 +8,10 @@ let reject f =
   | exception Invalid_argument _ -> ()
 ;;
 
-let check : type a b. Buffer.t -> (a, b) kind -> int array -> a array -> unit =
-  fun buffer kind dims expected ->
+let check (type a b) (kind : (a, b) kind) ~(show : a -> string) buffer dims expected =
   let data = Buffer.to_bigarray buffer ~kind in
   [%test_eq: int array] (Genarray.dims data) dims;
   let values = reshape_1 data (Array.length expected) in
-  let show (x : a) =
-    match kind with
-    | Float32 -> Float.to_string x
-    | Float16 -> Float.to_string x
-    | Int32 -> Int32.to_string x
-    | Char -> Int.to_string (Char.to_int x)
-    | _ -> assert false
-  in
   Array.iteri expected ~f:(fun i v ->
     let actual = values.{i} in
     if Poly.(actual <> v)
@@ -30,6 +21,9 @@ let check : type a b. Buffer.t -> (a, b) kind -> int array -> a array -> unit =
           "%{Buffer.shape buffer#Shape} element %{i#Int} expected %{show v}, got %{show \
            actual}"])
 ;;
+
+let check_f32 = check float32 ~show:Float.to_string
+let check_bytes = check char ~show:(fun x -> Int.to_string (Char.to_int x))
 
 let close a b =
   if not Float.(abs (a -. b) < 1e-5)
@@ -76,20 +70,20 @@ let run client =
       (Executable.compile client program)
       [| Buffer.of_bigarray client (genarray_of_array2 data) |]
   in
-  check results.(0) float32 [| 2 |] [| -3.; 4. |];
-  check results.(1) float32 [| 1; 3 |] [| 4.; 5.; 6. |];
-  check results.(2) int32 [| 2 |] [| -6l; 120l |];
-  check results.(3) float32 [| 1; 1 |] [| 1.5 |];
-  check results.(4) char [| 2 |] [| '\000'; '\001' |];
-  check results.(5) char [| 3 |] [| '\001'; '\001'; '\001' |];
-  check results.(6) float32 [| 2 |] [| 1.; 1. |];
-  check results.(7) float32 [| 2 |] [| Float.infinity; Float.infinity |];
-  check results.(8) float32 [| 2 |] [| Float.neg_infinity; Float.neg_infinity |];
-  check results.(9) char [| 2 |] [| '\001'; '\001' |];
-  check results.(10) char [| 2 |] [| '\000'; '\000' |];
+  check_f32 results.(0) [| 2 |] [| -3.; 4. |];
+  check_f32 results.(1) [| 1; 3 |] [| 4.; 5.; 6. |];
+  check int32 ~show:Int32.to_string results.(2) [| 2 |] [| -6l; 120l |];
+  check_f32 results.(3) [| 1; 1 |] [| 1.5 |];
+  check_bytes results.(4) [| 2 |] [| '\000'; '\001' |];
+  check_bytes results.(5) [| 3 |] [| '\001'; '\001'; '\001' |];
+  check_f32 results.(6) [| 2 |] [| 1.; 1. |];
+  check_f32 results.(7) [| 2 |] [| Float.infinity; Float.infinity |];
+  check_f32 results.(8) [| 2 |] [| Float.neg_infinity; Float.neg_infinity |];
+  check_bytes results.(9) [| 2 |] [| '\001'; '\001' |];
+  check_bytes results.(10) [| 2 |] [| '\000'; '\000' |];
   let means = array1_of_genarray (Buffer.to_bigarray results.(11) ~kind:float32) in
   assert (Float.is_nan means.{0} && Float.is_nan means.{1});
-  check results.(12) float32 [| 2; 3 |] [| -3.; -2.; -1.; 4.; 5.; 6. |];
+  check_f32 results.(12) [| 2; 3 |] [| -3.; -2.; -1.; 4.; 5.; 6. |];
   let builder = Builder.create "normalization" in
   let x = Op.parameter builder ~index:0 (Shape.create F32 [| 2; 2 |]) in
   let fp16 = Op.parameter builder ~index:1 (Shape.create F16 [| 2; 2 |]) in
@@ -131,7 +125,7 @@ let run client =
   close logs.{1, 0} (-39000.);
   close logs.{1, 1} (-38999.);
   (* The first row overflows if the sum is accumulated in F16. *)
-  check results.(2) float16 [| 2 |] [| 40000.; 1000.5 |];
+  check float16 ~show:Float.to_string results.(2) [| 2 |] [| 40000.; 1000.5 |];
   let probs = array2_of_genarray (Buffer.to_bf16_bits results.(3)) in
   assert (probs.{0, 0} = 0x3f00 && probs.{0, 1} = 0x3f00);
   assert (probs.{1, 0} = 0x3f80 && probs.{1, 1} = 0)

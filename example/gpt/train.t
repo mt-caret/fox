@@ -20,6 +20,12 @@ would fall outside the generation context.
   (src/exn.ml.Reraised "Cannot write -checkpoint in \"missing\""
    (Unix.Unix_error "No such file or directory" stat "((filename missing))"))
 
+  $ reject -checkpoint .
+  (Invalid_argument "-checkpoint \".\" is not a regular file")
+  $ reject -checkpoint corpus.txt/gpt.bin
+  (src/exn.ml.Reraised "Cannot write -checkpoint in \"corpus.txt\""
+   (Invalid_argument "Not a directory"))
+
 On CPU the optimizer moments and weights must match byte-for-byte after resume.
 
   $ train -checkpoint continuous.bin > /dev/null
