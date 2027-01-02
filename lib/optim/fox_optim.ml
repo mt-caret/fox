@@ -788,9 +788,8 @@ module Muon = struct
   ;;
 
   let require_float32 x =
-    match Value.type_ x with
-    | T Float32 -> ()
-    | _ -> invalid_arg "Fox_optim.Muon: expected Float32 inputs"
+    if not (Type.Packed.equal (Value.type_ x) (T Float32))
+    then invalid_arg "Fox_optim.Muon: expected Float32 inputs"
   ;;
 
   let%fox direction

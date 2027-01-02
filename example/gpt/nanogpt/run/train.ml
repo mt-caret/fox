@@ -108,7 +108,7 @@ let train
   in
   let preset =
     match preset, schedule_steps, warmup_steps, peak_lr with
-    | _, None, None, None -> preset
+    | (Shakespeare | Gpt2 | Gpt2_short _), None, None, None -> preset
     | Gpt2, Some steps, warmup, peak ->
       let warmup_steps = Option.value warmup ~default:(steps / 50) in
       let peak = Option.value peak ~default:(Preset.peak Gpt2) in
@@ -119,7 +119,8 @@ let train
       if not (Float.is_finite peak && Float.(peak > 0.))
       then invalid_arg "Expected a finite positive -peak-lr";
       Gpt2_short { steps; warmup_steps; peak }
-    | _ -> invalid_arg "Schedule overrides require GPT-2 tokens and -schedule-steps"
+    | Gpt2, None, _, _ | (Shakespeare | Gpt2_short _), _, _, _ ->
+      invalid_arg "Schedule overrides require GPT-2 tokens and -schedule-steps"
   in
   let choose override ~shakespeare ~gpt2 =
     let default =

@@ -691,7 +691,9 @@ let update_table batch ~step ~rate ~f =
          | Device table, None -> t.store <- Device (apply table)
          | Host table, Some current ->
            Host_table.accept table ~rows:batch.layout.rows (apply current)
-         | _ -> assert false);
+         | Closed, _ -> invalid_arg "This n-gram table has been released"
+         | Device _, Some _ | Host _, None ->
+           failwith "N-gram lookup and table use different storage");
         t.last_step <- step))
 ;;
 

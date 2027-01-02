@@ -161,10 +161,15 @@ module Bf16 : Projection = struct
     (x : (Value.t[@shape [ tokens; input ]]))
     : (Value.t[@shape [ tokens; output ]])
     =
-    match Value.type_ key, Value.type_ weight, Value.type_ x with
-    | T Int64, T Bfloat16, T Bfloat16 ->
-      Value.matmul ~precision:`Highest x (Value.transpose weight)
-    | types -> raise_s [%message (types : Type.Packed.t * Type.Packed.t * Type.Packed.t)]
+    let has_type value type_ = Type.Packed.equal (Value.type_ value) type_ in
+    if not
+         (has_type key (T Int64)
+          && has_type weight (T Bfloat16)
+          && has_type x (T Bfloat16))
+    then (
+      let types = Value.type_ key, Value.type_ weight, Value.type_ x in
+      raise_s [%message (types : Type.Packed.t * Type.Packed.t * Type.Packed.t)]);
+    Value.matmul ~precision:`Highest x (Value.transpose weight)
   ;;
 end
 

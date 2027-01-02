@@ -334,7 +334,7 @@ module Oracle = struct
     let height =
       match format, (operand : B.operand) with
       | Blockwise, Weight -> 128
-      | _ -> 1
+      | Blockwise, Activation | Mxfp8, (Activation | Weight) -> 1
     in
     let maxima =
       Array.make_matrix

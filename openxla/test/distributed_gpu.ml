@@ -20,7 +20,7 @@ let results =
   let lines = In_channel.input_lines input in
   match Process.close_process_in input with
   | WEXITED 0 -> List.sort lines ~compare:String.compare |> List.map ~f:Sexp.of_string
-  | _ -> failwith "Distributed GPU worker failed"
+  | WEXITED _ | WSTOPPED _ | WSIGNALED _ -> failwith "Distributed GPU worker failed"
 ;;
 
 let%expect_test "reversed replica groups, sums and peer values across two processes" =

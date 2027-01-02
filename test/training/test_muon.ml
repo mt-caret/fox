@@ -44,6 +44,22 @@ let%expect_test "Muon treats each matrix independently and corrects for fan-out"
     |}]
 ;;
 
+let%expect_test "Muon requires the learning rate to match its Float32 state" =
+  let update = Fox_optim.Muon.update ~momentum:0.5 ~weight_decay:0. in
+  let zeros =
+    Tensor.init Float32 ~dims:[: 1; 1; 1 :] ~f:(fun _ -> 0.s) |> Value.of_tensor
+  in
+  Expect_test_helpers_core.require_does_raise (fun () ->
+    Fox.jit
+      ~result:`Host
+      update
+      ~learning_rate:(Value.of_float 0.25)
+      ~weights:zeros
+      ~velocity:zeros
+      ~gradients:zeros);
+  [%expect {| (Invalid_argument "Fox_optim.Muon: expected Float32 inputs") |}]
+;;
+
 let%expect_test "NorMuon keeps zero gradients finite and adjusts the long dimension" =
   let show ~orthogonalization ~rows ~columns =
     let update =

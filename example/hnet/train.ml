@@ -361,26 +361,30 @@ let command =
       | _ -> invalid_arg "Unknown -model"
     in
     let products : Layers.products =
-      match bf16, bf16_products, bf16_ssd, config.architecture with
-      | _, true, true, Hnet -> Bfloat16_mixed_ssd
-      | _, _, true, _ -> invalid_arg "-bf16-ssd requires -model hnet and -bf16-products"
-      | _, true, false, _ -> Bfloat16_products
-      | true, false, false, _ -> Bfloat16_inputs
-      | false, false, false, _ -> Float32
+      if bf16_ssd
+      then (
+        match config.architecture with
+        | Hnet when bf16_products -> Bfloat16_mixed_ssd
+        | Hnet | Transformer_outer | Flat ->
+          invalid_arg "-bf16-ssd requires -model hnet and -bf16-products")
+      else if bf16_products
+      then Bfloat16_products
+      else if bf16
+      then Bfloat16_inputs
+      else Float32
     in
     if fused_attention && not (cuda && (bf16 || bf16_products))
     then invalid_arg "-fused-attention requires -cuda and either -bf16 or -bf16-products";
-    (match config.architecture with
-     | Flat when bucket <> 0 || capacity <> 0 ->
-       invalid_arg "A flat model has no chunk buckets"
-     | _ -> ());
     let layers = Option.value layers ~default:config.layers in
     let ~outer_width, ~outer_layers =
-      match config.architecture, outer_width, outer_layers with
-      | Flat, None, None ->
+      match config.architecture with
+      | Flat ->
+        if bucket <> 0 || capacity <> 0
+        then invalid_arg "A flat model has no chunk buckets";
+        if Option.is_some outer_width || Option.is_some outer_layers
+        then invalid_arg "A flat model has no outer layers";
         ~outer_width:config.outer_width, ~outer_layers:config.outer_layers
-      | Flat, _, _ -> invalid_arg "A flat model has no outer layers"
-      | (Hnet | Transformer_outer), _, _ ->
+      | Hnet | Transformer_outer ->
         ( ~outer_width:(Option.value outer_width ~default:config.outer_width)
         , ~outer_layers:(Option.value outer_layers ~default:config.outer_layers) )
     in

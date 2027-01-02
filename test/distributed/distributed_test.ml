@@ -19,7 +19,7 @@ let run ?(args = [||]) ~devices_per_process () =
   let lines = In_channel.input_lines input in
   (match Process.close_process_in input with
    | WEXITED 0 -> ()
-   | _ -> failwith "Distributed worker failed");
+   | WEXITED _ | WSIGNALED _ | WSTOPPED _ -> failwith "Distributed worker failed");
   List.sort lines ~compare:String.compare
   |> List.iter ~f:(fun line -> print_s (Sexp.of_string line))
 ;;

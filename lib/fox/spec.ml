@@ -147,7 +147,8 @@ let check t x ~bindings ~input ~check_requirements =
       match dim with
       | Dim.Var name when input && not (Hashtbl.mem bindings.dims name) ->
         Hashtbl.set bindings.dims ~key:name ~data:actual
-      | _ -> pending := (path, axis, dim, actual) :: !pending)
+      | Var _ | Const _ | Add _ | Sub _ | Mul _ | Div _ | Mod _ ->
+        pending := (path, axis, dim, actual) :: !pending)
   in
   let rec visit ~prefix path (schema : Schema.t) tree =
     match schema with
@@ -167,8 +168,8 @@ let check t x ~bindings ~input ~check_requirements =
   in
   (match t.schema with
    | Any | Tensor None -> ()
-   | schema ->
-     visit ~prefix:"" (if input then "input" else "output") schema (tree_of_t t x));
+   | Tensor (Some _) | Prefixed _ | Optional _ | Node _ | Named _ ->
+     visit ~prefix:"" (if input then "input" else "output") t.schema (tree_of_t t x));
   (* Bind every axis before testing requirements. Requirements such as [width > 0] guard
      arithmetic in an input or the cotangents of a VJP. *)
   check_requirements bindings;

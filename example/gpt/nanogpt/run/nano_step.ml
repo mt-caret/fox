@@ -349,7 +349,8 @@ let%fox apply
       | Gpt2 | Gpt2_short _ -> Gpt2_muon.update
     in
     State.Muon ((update [@fox]) ~matrix_rate ~learning_rate ~corrections ~gradients state)
-  | _ -> invalid_arg "nanoGPT: the optimizer and schedule must both use the same -muon-lr"
+  | State.Adamw _, Some _ | State.Muon _, None ->
+    invalid_arg "nanoGPT: the optimizer and schedule must both use the same -muon-lr"
 ;;
 
 let%fox update
