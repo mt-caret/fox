@@ -1,0 +1,426 @@
+diff --git a/src/bindings/torch_bindings.ml b/src/bindings/torch_bindings.ml
+index 85e6451..7c70517 100644
+--- a/src/bindings/torch_bindings.ml
++++ b/src/bindings/torch_bindings.ml
+@@ -283,6 +283,11 @@ module C (F : Cstubs.FOREIGN) = struct
+     let set_benchmark_cudnn = foreign "atc_set_benchmark_cudnn" (int @-> returning void)
+   end
+ 
++  module Mps = struct
++    let is_available = foreign "at_mps_is_available" (void @-> returning int)
++    let synchronize = foreign "at_mps_synchronize" (void @-> returning void)
++  end
++
+   module Ivalue = struct
+     let to_int64 = foreign "ati_to_int" (ivalue @-> returning int64_t)
+     let to_bool = foreign "ati_to_bool" (ivalue @-> returning int)
+diff --git a/src/torch/device.ml b/src/torch/device.ml
+index 73f98d4..8de9370 100644
+--- a/src/torch/device.ml
++++ b/src/torch/device.ml
+@@ -4,6 +4,7 @@ module T = struct
+   type t = Torch_core.Device.t =
+     | Cpu
+     | Cuda of int
++    | Mps
+   [@@deriving bin_io, sexp, compare ~localize, hash]
+ 
+   include (val Core.Core_stable.Comparator.V1.make ~compare ~sexp_of_t)
+@@ -17,16 +18,23 @@ let of_string device =
+   match String.split device ~on:':' with
+   | [ "cpu" ] -> Cpu
+   | [ "cuda"; x ] -> Cuda (Int.of_string x)
++  | [ "mps" ] | [ "mps"; "0" ] -> Mps
+   | _ -> raise_s [%message "cannot parse device" (device : string)]
+ ;;
+ 
+ let cuda_if_available () = if Cuda.is_available () then Cuda 0 else Cpu
++let mps_if_available () = if Torch_core.Wrapper.Mps.is_available () then Mps else Cpu
+ 
+ let is_cuda = function
+-  | Cpu -> false
++  | Cpu | Mps -> false
+   | Cuda _ -> true
+ ;;
+ 
++let is_mps = function
++  | Mps -> true
++  | Cpu | Cuda _ -> false
++;;
++
+ let get_num_threads = Torch_core.Wrapper.get_num_threads
+ let set_num_threads = Torch_core.Wrapper.set_num_threads
+ 
+diff --git a/src/torch/device.mli b/src/torch/device.mli
+index 185d7fe..b83e813 100644
+--- a/src/torch/device.mli
++++ b/src/torch/device.mli
+@@ -1,6 +1,7 @@
+ type t = Torch_core.Device.t =
+   | Cpu
+   | Cuda of int
++  | Mps
+ [@@deriving bin_io, sexp]
+ 
+ include Core.Comparable.S_binable with type t := t
+@@ -8,7 +9,9 @@ include Core.Hashable.S_binable with type t := t
+ 
+ val of_string : string -> t
+ val cuda_if_available : unit -> t
++val mps_if_available : unit -> t
+ val is_cuda : t -> bool
++val is_mps : t -> bool
+ val get_num_threads : unit -> int
+ val set_num_threads : int -> unit
+ 
+diff --git a/src/torch/torch.ml b/src/torch/torch.ml
+index eaa7f6e..f07da86 100644
+--- a/src/torch/torch.ml
++++ b/src/torch/torch.ml
+@@ -1,6 +1,7 @@
+ module Checkpointing = Checkpointing
+ module Cifar_helper = Cifar_helper
+ module Cuda = Cuda
++module Mps = Torch_core.Wrapper.Mps
+ module Dataset_helper = Dataset_helper
+ module Device = Device
+ module Ivalue = Ivalue
+diff --git a/src/torch_refcounted/device.ml b/src/torch_refcounted/device.ml
+index 02b061e..30e5c45 100644
+--- a/src/torch_refcounted/device.ml
++++ b/src/torch_refcounted/device.ml
+@@ -4,6 +4,7 @@ module T = struct
+   type t = Torch_refcounted_core.Device.t =
+     | Cpu
+     | Cuda of int
++    | Mps
+   [@@deriving bin_io, sexp, compare ~localize, hash]
+ 
+   include (val Core.Core_stable.Comparator.V1.make ~compare ~sexp_of_t)
+@@ -17,6 +18,7 @@ let of_string device =
+   match String.split device ~on:':' with
+   | [ "cpu" ] -> Cpu
+   | [ "cuda"; x ] -> Cuda (Int.of_string x)
++  | [ "mps" ] | [ "mps"; "0" ] -> Mps
+   | _ -> raise_s [%message "cannot parse device" (device : string)]
+ ;;
+ 
+@@ -24,11 +26,20 @@ let cuda_if_available () =
+   if Torch_refcounted_core.Wrapper.Cuda.is_available () then Cuda 0 else Cpu
+ ;;
+ 
++let mps_if_available () =
++  if Torch_refcounted_core.Wrapper.Mps.is_available () then Mps else Cpu
++;;
++
+ let is_cuda = function
+-  | Cpu -> false
++  | Cpu | Mps -> false
+   | Cuda _ -> true
+ ;;
+ 
++let is_mps = function
++  | Mps -> true
++  | Cpu | Cuda _ -> false
++;;
++
+ let get_num_threads = Torch_refcounted_core.Wrapper.get_num_threads
+ let set_num_threads = Torch_refcounted_core.Wrapper.set_num_threads
+ 
+diff --git a/src/torch_refcounted/device.mli b/src/torch_refcounted/device.mli
+index f3c3f8c..8404d3b 100644
+--- a/src/torch_refcounted/device.mli
++++ b/src/torch_refcounted/device.mli
+@@ -1,6 +1,7 @@
+ type t = Torch_refcounted_core.Device.t =
+   | Cpu
+   | Cuda of int
++  | Mps
+ [@@deriving bin_io, sexp]
+ 
+ include Core.Comparable.S_binable with type t := t
+@@ -8,7 +9,9 @@ include Core.Hashable.S_binable with type t := t
+ 
+ val of_string : string -> t
+ val cuda_if_available : unit -> t
++val mps_if_available : unit -> t
+ val is_cuda : t -> bool
++val is_mps : t -> bool
+ val get_num_threads : unit -> int
+ val set_num_threads : int -> unit
+ 
+diff --git a/src/torch_refcounted/tensor.ml b/src/torch_refcounted/tensor.ml
+index 8c45b0f..e9255a3 100644
+--- a/src/torch_refcounted/tensor.ml
++++ b/src/torch_refcounted/tensor.ml
+@@ -84,7 +84,7 @@ let gen
+       | None ->
+         (match device with
+          | Cpu -> ()
+-         | Cuda _ -> invalid_arg "pinned_memory requires a CPU device");
++         | Cuda _ | Mps -> invalid_arg "pinned_memory requires a CPU device");
+         pinned_f ?kind:(Some kind) size)
+     else (
+       let t = f ~size ~options:(kind, device) in
+diff --git a/src/torch_refcounted/torch_refcounted.ml b/src/torch_refcounted/torch_refcounted.ml
+index ed46cb4..40c6e99 100644
+--- a/src/torch_refcounted/torch_refcounted.ml
++++ b/src/torch_refcounted/torch_refcounted.ml
+@@ -1,6 +1,7 @@
+ module Aoti_runner = Aoti_runner
+ module Checkpointing = Checkpointing
+ module Cuda = Torch_refcounted_core.Wrapper.Cuda
++module Mps = Torch_refcounted_core.Wrapper.Mps
+ module Device = Device
+ module Layer = Layer
+ module Optimizer = Optimizer
+diff --git a/src/wrapper/torch_api.cpp b/src/wrapper/torch_api.cpp
+index 6c29998..4fd5cde 100644
+--- a/src/wrapper/torch_api.cpp
++++ b/src/wrapper/torch_api.cpp
+@@ -2,6 +2,9 @@
+ #include <torch/torch.h>
+ #include <ATen/autocast_mode.h>
+ #include <torch/script.h>
++#ifdef __APPLE__
++#include <torch/mps.h>
++#endif
+ #ifdef OCAML_TORCH_CUDA
+ #include <torch/csrc/inductor/aoti_runner/model_container_runner_cuda.h>
+ #include <torch/csrc/cuda/memory_snapshot.h>
+@@ -140,6 +143,8 @@ c10::optional<at::Device> optional_device_of_int(int d) {
+     return c10::optional<at::Device>();
+   else if (d == -1)
+     return c10::optional<at::Device>(at::Device(at::kCPU));
++  else if (d == -3)
++    return c10::optional<at::Device>(at::Device(at::kMPS));
+   else if (d >= 0)
+     return c10::optional<at::Device>(at::Device(at::kCUDA, /*index=*/d));
+   else
+@@ -310,7 +315,9 @@ int at_autocast_set_enabled(int b) {
+ }
+ 
+ int at_device(gc_tensor t) {
+-  PROTECT(auto device = tensor_from_ocaml(t).device(); if (device.is_cpu()) return -1;
++  PROTECT(auto device = tensor_from_ocaml(t).device();
++          if (device.is_cpu()) return -1;
++          if (device.is_mps()) return -3;
+           return device.index();)
+ }
+ 
+@@ -718,6 +725,25 @@ int atc_cudnn_is_available() {
+ 
+ void atc_set_benchmark_cudnn(int b) { at::globalContext().setBenchmarkCuDNN(b); }
+ 
++int at_mps_is_available() {
++#ifdef __APPLE__
++  PROTECT(return torch::mps::is_available();)
++#endif
++  return 0;
++}
++
++void at_mps_synchronize() {
++#ifdef __APPLE__
++  PROTECT({
++    caml_release_runtime_system();
++    struct Reacquire {
++      ~Reacquire() { caml_acquire_runtime_system(); }
++    } guard;
++    torch::mps::synchronize();
++  })
++#endif
++}
++
+ module atm_load(char *filename, int device) {
+   PROTECT(return new torch::jit::script::Module(
+                      torch::jit::load(filename, optional_device_of_int(device)));)
+diff --git a/src/wrapper/torch_api.h b/src/wrapper/torch_api.h
+index f3686ab..2c2b84f 100644
+--- a/src/wrapper/torch_api.h
++++ b/src/wrapper/torch_api.h
+@@ -124,6 +124,8 @@ int atc_cuda_device_count();
+ int atc_cuda_is_available();
+ int atc_cudnn_is_available();
+ void atc_set_benchmark_cudnn(int b);
++int at_mps_is_available();
++void at_mps_synchronize();
+ 
+ module atm_load(char *, int);
+ module atm_load_str(char *, size_t, int);
+diff --git a/src/wrapper/wrapper.ml b/src/wrapper/wrapper.ml
+index 4cd6714..6bbc65b 100644
+--- a/src/wrapper/wrapper.ml
++++ b/src/wrapper/wrapper.ml
+@@ -391,6 +391,11 @@ module Cuda = struct
+   let set_benchmark_cudnn b = set_benchmark_cudnn (if b then 1 else 0)
+ end
+ 
++module Mps = struct
++  let is_available () = C.Mps.is_available () <> 0
++  let synchronize = C.Mps.synchronize
++end
++
+ module Ivalue = struct
+   module Tag = struct
+     type t =
+diff --git a/src/wrapper/wrapper.mli b/src/wrapper/wrapper.mli
+index a1e7cc4..d814b86 100644
+--- a/src/wrapper/wrapper.mli
++++ b/src/wrapper/wrapper.mli
+@@ -158,6 +158,11 @@ module Cuda : sig
+   val set_benchmark_cudnn : bool -> unit
+ end
+ 
++module Mps : sig
++  val is_available : unit -> bool
++  val synchronize : unit -> unit
++end
++
+ module Ivalue : sig
+   module Tag : sig
+     type t =
+diff --git a/src/wrapper_refcounted/torch_api.cpp b/src/wrapper_refcounted/torch_api.cpp
+index c41736a..8401479 100644
+--- a/src/wrapper_refcounted/torch_api.cpp
++++ b/src/wrapper_refcounted/torch_api.cpp
+@@ -3,6 +3,9 @@
+ #include <ATen/autocast_mode.h>
+ #include <ATen/ExpandUtils.h>
+ #include <torch/script.h>
++#ifdef __APPLE__
++#include <torch/mps.h>
++#endif
+ #ifdef OCAML_TORCH_CUDA
+ #include <torch/csrc/inductor/aoti_runner/model_container_runner_cuda.h>
+ #include <torch/csrc/cuda/memory_snapshot.h>
+@@ -249,6 +252,8 @@ c10::optional<at::Device> optional_device_of_int(int d) {
+     return c10::optional<at::Device>();
+   else if (d == -1)
+     return c10::optional<at::Device>(at::Device(at::kCPU));
++  else if (d == -3)
++    return c10::optional<at::Device>(at::Device(at::kMPS));
+   else if (d >= 0)
+     return c10::optional<at::Device>(at::Device(at::kCUDA, /*index=*/d));
+   else
+@@ -493,9 +498,8 @@ int at_autocast_set_enabled(int b) {
+ int at_device(value t) {
+   CAMLparam1(t);
+   PROTECT(auto device = rc_tensor_from_ocaml(t).device();
+-
+-          if (device.is_cpu()) return -1;
+-
++          if (device.is_cpu()) CAMLreturnT(int, -1);
++          if (device.is_mps()) CAMLreturnT(int, -3);
+           CAMLreturnT(int, device.index());)
+ }
+ 
+@@ -1025,6 +1029,22 @@ int atc_cudnn_is_available() { PROTECT(return torch::cuda::cudnn_is_available();
+ 
+ void atc_set_benchmark_cudnn(int b) { at::globalContext().setBenchmarkCuDNN(b); }
+ 
++int at_mps_is_available() {
++#ifdef __APPLE__
++  PROTECT(return torch::mps::is_available();)
++#endif
++  return 0;
++}
++
++void at_mps_synchronize() {
++#ifdef __APPLE__
++  PROTECT({
++    no_runtime_system nosys;
++    torch::mps::synchronize();
++  })
++#endif
++}
++
+ #ifdef OCAML_TORCH_CUDA
+ value aoti_runner_cuda_load(const char *filename_cstr, int num_concurrent_executions,
+                             int device, const char *cubin_dir_cstr) {
+diff --git a/src/wrapper_refcounted/torch_api.h b/src/wrapper_refcounted/torch_api.h
+index 4f2c944..82fc8e2 100644
+--- a/src/wrapper_refcounted/torch_api.h
++++ b/src/wrapper_refcounted/torch_api.h
+@@ -123,6 +123,8 @@ int atc_cuda_device_count();
+ int atc_cuda_is_available();
+ int atc_cudnn_is_available();
+ void atc_set_benchmark_cudnn(int b);
++int at_mps_is_available();
++void at_mps_synchronize();
+ 
+ value aoti_runner_cuda_load(const char *filename, int num_concurrent_executions,
+                             int device, const char *cubin_dir);
+diff --git a/src/wrapper_refcounted/wrapper.ml b/src/wrapper_refcounted/wrapper.ml
+index 5eda40e..ce0573c 100644
+--- a/src/wrapper_refcounted/wrapper.ml
++++ b/src/wrapper_refcounted/wrapper.ml
+@@ -633,6 +633,14 @@ module Cuda = struct
+   ;;
+ end
+ 
++module Mps = struct
++  let is_available () =
++    [%c.alloc ({|CAMLreturnT(int, at_mps_is_available());|} : int)] <> 0
++  ;;
++
++  let synchronize () = [%c.alloc {|at_mps_synchronize();|}]
++end
++
+ module Aoti_runner_cuda = struct
+   type t
+ 
+diff --git a/src/wrapper_refcounted/wrapper.mli b/src/wrapper_refcounted/wrapper.mli
+index 5774155..a07c0e6 100644
+--- a/src/wrapper_refcounted/wrapper.mli
++++ b/src/wrapper_refcounted/wrapper.mli
+@@ -228,6 +228,11 @@ module Cuda : sig
+   val set_benchmark_cudnn : bool -> unit
+ end
+ 
++module Mps : sig
++  val is_available : unit -> bool
++  val synchronize : unit -> unit
++end
++
+ module Aoti_runner_cuda : sig
+   type t
+ 
+diff --git a/src/wrapper_types/device.ml b/src/wrapper_types/device.ml
+index d842c42..47319c9 100644
+--- a/src/wrapper_types/device.ml
++++ b/src/wrapper_types/device.ml
+@@ -1,15 +1,21 @@
+ type t =
+   | Cpu
+   | Cuda of int
++  | Mps
+ 
+ (* Hardcoded, should match torch_api.cpp *)
+ let option_to_int = function
+   | None -> -2
+   | Some Cpu -> -1
++  | Some Mps -> -3
+   | Some (Cuda i) ->
+     if i < 0 then Printf.sprintf "negative index for cuda device" |> failwith;
+     i
+ ;;
+ 
+ let to_int t = option_to_int (Some t)
+-let of_int i = if i < 0 then Cpu else Cuda i
++let of_int = function
++  | -3 -> Mps
++  | i when i < 0 -> Cpu
++  | i -> Cuda i
++;;
+diff --git a/src/wrapper_types/device.mli b/src/wrapper_types/device.mli
+index 4798802..cc8040f 100644
+--- a/src/wrapper_types/device.mli
++++ b/src/wrapper_types/device.mli
+@@ -2,6 +2,7 @@ type t =
+   | Cpu
+   (* The int is the gpu device id, it must be non-negative and usually starts from 0. *)
+   | Cuda of int
++  | Mps
+ 
+ val to_int : t -> int
+ val of_int : int -> t

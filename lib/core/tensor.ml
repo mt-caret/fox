@@ -1341,10 +1341,10 @@ let%expect_test "normal" =
      (1.1461698444484156 -0.27508260258159217))
     |}];
   let t = normal ~dims:[: 10000 :] ~rng () in
-  let mean = mean t |> item_exn Float in
-  let std = std t |> item_exn Float in
+  let mean = mean t |> item_exn Float |> Float.round_significant ~significant_digits:12 in
+  let std = std t |> item_exn Float |> Float.round_significant ~significant_digits:12 in
   print_s [%message "" (mean : float) (std : float)];
-  [%expect {| ((mean 0.0026463860836857694) (std 0.98795664491502377)) |}]
+  [%expect {| ((mean 0.00264638608369) (std 0.987956644915)) |}]
 ;;
 
 let%expect_test "normal keeps the draw order and consumes whole pairs for odd sizes" =

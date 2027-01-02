@@ -51,6 +51,7 @@ val gpu
   -> distributed:distributed option
   -> client
 
+val plugin : name:string -> path:string -> client
 val shutdown : client -> unit
 val client_info : client -> string * string
 val cuda_capability : client -> string

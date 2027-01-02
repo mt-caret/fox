@@ -100,6 +100,16 @@ module Client : sig @@ portable
     -> unit
     -> t
 
+  (** Open a client backed by an external PJRT C API plugin (such as Apple Metal plugins
+      [jax-graft] / [metal-pjrt-core] with [~name:"mtl"] or [jax-mps] with [~name:"mps"]).
+      Computations are lowered from HLO to StableHLO MLIR before compilation. *)
+  val plugin : name:string -> path:string -> unit -> t
+
+  (** Open a Metal PJRT client on Apple Silicon. The plugin path defaults to
+      [OPENXLA_METAL_PLUGIN]. When [name] is omitted, it is inferred as ["mps"] if the
+      plugin filename contains ["mps"] and ["mtl"] otherwise. *)
+  val metal : ?plugin:string -> ?name:string -> unit -> t
+
   (** Open CUDA devices in strictly increasing ordinal order after CUDA_VISIBLE_DEVICES.
       Buffers use the zero-based position in [devices], so [: 1; 3 :] maps local indices 0
       and 1 to CUDA ordinals 1 and 3. Other options are as for [gpu]. *)

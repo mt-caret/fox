@@ -1,0 +1,12 @@
+(executable
+ (name smoke)
+ (optional)
+ (libraries core fox fox_core fox_nn fox_random fox_torch torch ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(rule
+ (alias runtest-torch-mps)
+ (deps smoke.exe)
+ (action
+  (run %{exe:smoke.exe})))
