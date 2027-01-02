@@ -268,6 +268,54 @@ let%expect_test "unchecked per-row indices clamp within their own row in both di
     |}]
 ;;
 
+let%expect_test "a wide row permutation only replaces a scatter into zeros" =
+  let%fox add
+    ~(keys : (Value.t[@shape [ rows ]]))
+    ~(base : (Value.t[@shape [ rows; width ]]))
+    ~(updates : (Value.t[@shape [ rows; width ]]))
+    : from_zero:(Value.t[@shape [ rows; width ]])
+      * from_base:(Value.t[@shape [ rows; width ]])
+    =
+    let indices = Value.argsort keys ~dim:0 in
+    let size = (Value.dims keys).:(0) in
+    ( ~from_zero:(Value.scatter_add updates ~dim:0 ~indices ~size)
+    , ~from_base:(Value.index_add base ~dim:0 ~indices ~updates) )
+  in
+  (* A full permutation of 256-wide rows qualifies for the JIT's inverse gather. *)
+  let rows scale =
+    Tensor.init Float ~dims:[: 3; 256 :] ~f:(fun i -> scale *. Float.of_int (i.:(0) + 1))
+    |> Value.of_tensor
+  in
+  let keys = Value.indices [: 2; 0; 1 :] in
+  let base = rows 10. in
+  let updates = rows 1. in
+  let run () = (add [@fox]) ~keys ~base ~updates in
+  let show (~from_zero, ~from_base) =
+    let column x =
+      let t = Value.to_tensor_exn x in
+      List.init 3 ~f:(fun i -> Tensor.get_exn Float t [: i; 0 :])
+    in
+    let from_zero = column from_zero in
+    let from_base = column from_base in
+    print_s [%message (from_zero : float list) (from_base : float list)]
+  in
+  show (eval ~f:run);
+  [%expect {|
+    ((from_zero (3  1  2))
+     (from_base (13 21 32)))
+    |}];
+  show (Fox.jit ~result:`Host add ~keys ~base ~updates);
+  [%expect {|
+    ((from_zero (3  1  2))
+     (from_base (13 21 32)))
+    |}];
+  show (Fox_torch.Pytorch.handle ~f:run);
+  [%expect {|
+    ((from_zero (3  1  2))
+     (from_base (13 21 32)))
+    |}]
+;;
+
 let%expect_test "add slices into a nonzero base and differentiate both operands" =
   let indices = ids [ [ 1L; 3L ]; [ 1L; 0L ] ] in
   let apply base =

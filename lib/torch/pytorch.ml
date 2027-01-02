@@ -127,13 +127,34 @@ module Eval = struct
         (Tt.to_device scalar ~device:(Tt.device like))
         ~size:(Iarray.to_list out.dims)
     in
+    let index_add ~base ~updates ~dim ~indices =
+      let out = Op.map op ~f:shape |> Op.infer_shape_exn in
+      let index = clamped_indices indices ~size:out.dims.:(dim) in
+      let update_dims = Iarray.set out.dims dim (List.hd_exn (Tt.shape index)) in
+      let base =
+        match base with
+        | Some x -> x
+        | None ->
+          Tt.zeros
+            ~kind:(Tt.kind updates)
+            ~device:(Tt.device updates)
+            (Iarray.to_list out.dims)
+      in
+      Tt.index_add
+        base
+        ~dim
+        ~index
+        ~source:(Tt.reshape updates ~shape:(Iarray.to_list update_dims))
+    in
     match op with
     (* There is no input tensor from which to infer the device. *)
     | Axis_index | Group_index _ -> Tt.zeros ~device ~kind:Kind.(T Int64) []
-    | Psum x | Pmean x -> x
-    | Grouped { operation = Permute targets; axis = _; value }
-      when Option.is_none targets.:(0) -> Tt.zeros_like value
-    | Grouped { operation = _; axis = _; value }
+    | Psum x | Pmean x | Grouped { operation = Sum | Mean; axis = _; value = x } -> x
+    | Grouped { operation = Permute targets; axis = _; value } ->
+      (match targets.:(0) with
+       | None -> Tt.zeros_like value
+       | Some _ -> value)
+    | Grouped { operation = All_gather _ | Sum_scatter | All_to_all _; axis = _; value }
     | All_gather { value; replicas = _ }
     | Psum_scatter { value; replicas = _ } ->
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
@@ -287,25 +308,10 @@ module Eval = struct
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
       let index = clamped_indices indices ~size:(dims value).:(dim) in
       Tt.index_select value ~dim ~index |> Tt.reshape ~shape:(Iarray.to_list out.dims)
-    | Scatter_add { value; dim; indices; size = _ }
-    | Index_add { base = _; updates = value; dim; indices } ->
-      let out = Op.map op ~f:shape |> Op.infer_shape_exn in
-      let index = clamped_indices indices ~size:out.dims.:(dim) in
-      let update_dims = Iarray.set out.dims dim (List.hd_exn (Tt.shape index)) in
-      let base =
-        match op with
-        | Index_add { base; dim = _; indices = _; updates = _ } -> base
-        | _ ->
-          Tt.zeros
-            ~kind:(Tt.kind value)
-            ~device:(Tt.device value)
-            (Iarray.to_list out.dims)
-      in
-      Tt.index_add
-        base
-        ~dim
-        ~index
-        ~source:(Tt.reshape value ~shape:(Iarray.to_list update_dims))
+    | Scatter_add { value; dim; indices; size = _ } ->
+      index_add ~base:None ~updates:value ~dim ~indices
+    | Index_add { base; updates; dim; indices } ->
+      index_add ~base:(Some base) ~updates ~dim ~indices
   ;;
 
   let eval_on_device ~device op =
