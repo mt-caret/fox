@@ -66,6 +66,14 @@ let to_tensor (t : Torch.Tensor.t) : Tensor.t =
           ~shape:(Torch.Tensor.shape t : int list)]
 ;;
 
+module Primitive = struct
+  let backend
+    : (device:Torch.Device.t -> Torch.Tensor.t iarray -> Torch.Tensor.t) Type_equal.Id.t
+    =
+    Type_equal.Id.create ~name:"torch" sexp_of_opaque
+  ;;
+end
+
 module Eval = struct
   type t = Torch.Tensor.t
 
@@ -169,6 +177,28 @@ module Eval = struct
     | Ragged_dot _ -> invalid_arg "Fox.ragged_dot: requires a CUDA jit"
     | Fused_layer_norm { kind; input = _; weight = _; eps = _; pass = _ } ->
       Operators_intf.Layer_norm.requires_cuda kind
+    | Custom { primitive; operands } ->
+      (* [handle_on_device] enters this interpreter directly. Validate the external
+         implementation even when the call bypasses [Op.Make_operators]. *)
+      let expected = Op.map op ~f:shape |> Op.infer_shape_exn in
+      let result =
+        Fox_core.Primitive.find_exn primitive ~backend:Primitive.backend ~device operands
+      in
+      let actual = shape result in
+      if not (Shape.equal expected actual)
+      then
+        raise_s
+          [%message
+            "Incorrect Torch primitive result"
+              (primitive : Fox_core.Primitive.t)
+              (expected : Shape.t)
+              (actual : Shape.t)];
+      if not (Torch.Device.equal (Tt.device result) device)
+      then
+        raise_s
+          [%message
+            "Incorrect Torch primitive result device" (primitive : Fox_core.Primitive.t)];
+      result
     | Quartet_linear _ -> invalid_arg "Fox.quartet_linear: use jit on CPU or CUDA"
     | Random_bits { key; dims } ->
       let constant x =

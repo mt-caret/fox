@@ -182,21 +182,25 @@ let%expect_test "jit: reshape with -1 resolves (regression: previously aborted t
 
 let%expect_test "jit: a failed compilation does not poison later compilations" =
   Core_unix.putenv ~key:"TF_CPP_MIN_LOG_LEVEL" ~data:"2";
-  (* Shape inference rejects every program that XLA's builder would, so hand-build an
-     ill-typed [Expr]: adding an [f64] to a [pred] makes the builder record an error. A
-     builder shared across compilations would replay that error from every later one. *)
-  let x = { Expr.Var.name = "x"; shape = { dims = [::]; type_ = T Float } } in
-  let b = { Expr.Var.name = "b"; shape = { dims = [::]; type_ = T Bool } } in
-  let y = { Expr.Var.name = "y"; shape = { dims = [::]; type_ = T Float } } in
-  let ill_typed =
-    Expr.create
-      ~parameters:[ x; b ]
-      ~consts:Expr.Var.Map.empty
-      ~equations:[ { var = y; op = Binary (Add, Var x, Var b) } ]
-      ~return_vals:[ Var y ]
-      ~out_tree_def:(Value.tree_def ~dims:[::])
+  (* The Fox call is well typed. Its faulty lowering adds a predicate to a float, leaving
+     the XLA builder in an error state. The next compilation needs a fresh builder. *)
+  let broken =
+    Fox.Primitive.declare
+      ~name:"broken"
+      (module Unit)
+      ~infer:(fun () -> function
+        | [: { Shape.dims = [::]; type_ = T Float } as shape :] -> Ok shape
+        | _ -> Or_error.error_string "Expected a Float scalar")
+      [: Implements
+           ( Fox_jit.Primitive.backend
+           , fun () { builder; operands; _ } ->
+               Openxla.Op.add operands.:(0) (Openxla.Op.scalar_pred builder true) )
+      :]
   in
-  require_does_raise (fun () -> Fox_jit.xla_callable ill_typed);
+  let%fox call (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    Fox.Primitive.call broken ~static:() ~operands:[: x :]
+  in
+  require_does_raise (fun () -> Fox.jit ~result:`Host call (Value.of_float 2.));
   [%expect
     {| ("Openxla.Error(\"INVALID_ARGUMENT: Binary op add with different element types: f64[] and pred[].\")") |}];
   print_s

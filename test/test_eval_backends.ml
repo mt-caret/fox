@@ -122,6 +122,13 @@ module Dtype = struct
 end
 
 module Op = struct
+  module Primitive = struct
+    include Primitive
+
+    let quickcheck_observer = Observer.unmap [%quickcheck.observer: int] ~f:hash
+    let quickcheck_shrinker = Shrinker.atomic
+  end
+
   module Axis = struct
     type t = Mesh.Axis.t
 
@@ -233,6 +240,10 @@ module Op = struct
         ; ids : 'value
         ; groups : int
         ; mode : [ `Matmul | `Matmul_transposed | `Outer_sum ]
+        } [@quickcheck.do_not_generate]
+    | Custom of
+        { primitive : Primitive.t
+        ; operands : 'value iarray
         } [@quickcheck.do_not_generate]
     | Quartet_linear of
         { input : 'value
@@ -535,6 +546,7 @@ let op_generator ~values_by_shape =
     | Fused_grouped_attention _
     | Fused_layer_norm _
     | Ragged_dot _
+    | Custom _
     | Quartet_linear _
     | Random_bits _ -> return None
     | Argsort { value = (); dim = _; descending } ->

@@ -528,10 +528,10 @@ let%expect_test "a block waits for the cotangents of all its outputs" =
      cotangent is a constant. *)
   show ~block:activations ~loss:(fun ~next ~auxiliary ->
     Value.add (Value.sum (Value.exp next)) auxiliary);
-  [%expect {| ((0 (c_0 c_1 c_5 v_0 v_26))) |}];
+  [%expect {| ((0 (c_0 c_1 c_5 v_0 v_25))) |}];
   show ~block:activations ~loss:(fun ~next ~auxiliary ->
     Value.add (Value.sum (Value.exp next)) (Value.exp auxiliary));
-  [%expect {| ((0 (c_0 c_1 v_0 v_27 v_28))) |}];
+  [%expect {| ((0 (c_0 c_1 v_0 v_26 v_27))) |}];
   (* The cotangent of a linear or unchanged state reaches the input without a replay. *)
   show
     ~block:(fun x -> ~next:(Value.scale x 2.), ~auxiliary:(Value.sum (Value.sin x)))

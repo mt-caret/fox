@@ -142,10 +142,7 @@ include Op.Make_operators (struct
     let shape = shape
   end)
 
-let stop_gradient x =
-  Fox_effect.Private.custom_jvp ~primal:Fn.id x ~tangent:(fun ~input:_ ~primal _ ->
-    broadcast (scalar_like primal 0.) ~dims:(dims primal))
-;;
+let stop_gradient = Fox_effect.Private.apply_unary { primal = Fn.id; tangent = Stop }
 
 let normalize ~logarithmic ~dim x =
   let primal =

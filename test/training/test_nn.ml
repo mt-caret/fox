@@ -602,8 +602,7 @@ let%expect_test "packed rotary QKV requires CUDA and matching frequency tables" 
     (Fox_nn.Rotary.fused_qkv ~eps:1e-6 ~query_scale:0.5 table [@fox]) qkv
   in
   let table = Fox_nn.Rotary.create ~time:3 ~depth:8 () in
-  require_does_raise (fun () ->
-    eval ~f:(fun () -> (Fox.jvp from_table [@fox]) table ~tangents:table));
+  require_does_raise (fun () -> Fox.jit (Fox.jvp from_table) table ~tangents:table);
   [%expect {| (Invalid_argument "Fox.fused_qkv: cannot differentiate rotary tables") |}]
 ;;
 

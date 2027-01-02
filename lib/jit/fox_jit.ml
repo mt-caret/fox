@@ -101,6 +101,7 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     | Fused_grouped_attention _
     | Fused_layer_norm _
     | Ragged_dot _
+    | Custom _
     | Quartet_linear _
     | Random_bits _
     | Cast _
@@ -411,8 +412,48 @@ let xla_argmax builder (value, shape) ~dim ~keep_dims =
   |> X.reduce_min_iarray ~axes ~keep_dims
 ;;
 
+module Primitive = struct
+  type target =
+    [ `Cpu
+    | `Cuda of Openxla.Client.Cuda_capability.t option Lazy.t
+    ]
+
+  type context =
+    { builder : Openxla.Builder.t
+    ; operands : Openxla.Op.t iarray
+    ; shape : Shape.t
+    ; target : target
+    ; random_bits : key:Openxla.Op.t -> dims:int iarray -> Openxla.Op.t
+    }
+
+  let backend : (context -> Openxla.Op.t) Type_equal.Id.t =
+    Type_equal.Id.create ~name:"jit" sexp_of_opaque
+  ;;
+
+  let lower primitive ~builder ~operands ~shape ~target =
+    let lower = Fox_core.Primitive.find_exn primitive ~backend in
+    let result =
+      lower { builder; operands; shape; target; random_bits = random_bits builder }
+    in
+    let actual = Openxla.Op.shape result in
+    if not
+         (Openxla.Element_type.equal
+            (Openxla.Shape.element_type actual)
+            (element_type shape.type_)
+          && [%equal: int iarray] (Openxla.Shape.dims_iarray actual) shape.dims)
+    then
+      raise_s
+        [%message
+          "Incorrect JIT primitive result"
+            (primitive : Fox_core.Primitive.t)
+            ~expected:(shape : Shape.t)
+            ~actual:(Openxla.Shape.to_string actual : string)];
+    result
+  ;;
+end
+
 type target =
-  { cuda : bool
+  { device : Primitive.target
   ; quartet : Quartet_linear.kernels option Lazy.t
   ; report : (kernel:string -> Sexp.t -> unit) option
   }
@@ -433,7 +474,7 @@ let cuda_target ~print_hlo ~capability =
     else None
   in
   let quartet = lazy (Some (Quartet_linear.select (Lazy.force capability))) in
-  { cuda = true; quartet; report }
+  { device = `Cuda capability; quartet; report }
 ;;
 
 let target ~print_hlo = function
@@ -441,7 +482,7 @@ let target ~print_hlo = function
     (* Share the capability query across Quartet conversion and optional loss diagnostics.
        Other computations do not need to query the devices. *)
     cuda_target ~print_hlo ~capability:(lazy (Openxla.Client.cuda_capability client))
-  | Some _ | None -> { cuda = false; quartet = lazy None; report = None }
+  | Some _ | None -> { device = `Cpu; quartet = lazy None; report = None }
 ;;
 
 let fused_attention qkv ~seed ~rate ~window ~pass =
@@ -508,7 +549,12 @@ let rec lower
   ~builder
   ~(bounds : Bounds.t)
   =
-  let { cuda; quartet; report } = target in
+  let { device; quartet; report } = target in
+  let cuda =
+    match device with
+    | `Cpu -> false
+    | `Cuda _ -> true
+  in
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -794,8 +840,16 @@ let rec lower
         | _ -> false
       in
       let op = Op.map op ~f:(read_operand ~env var) in
+      let shape = Op.map op ~f:snd |> Op.infer_shape_exn in
       let xla_op =
         match op with
+        | Custom { primitive; operands } ->
+          Primitive.lower
+            primitive
+            ~builder
+            ~operands:(Iarray.map operands ~f:fst)
+            ~shape
+            ~target:device
         | Axis_index ->
           if replicas = 1
           then Openxla.Op.scalar_s64 builder #0L
@@ -1000,7 +1054,6 @@ let rec lower
         | Index_add { base = base, _; updates = updates, _; dim; indices } ->
           index_add var ~base:(Some base) ~updates ~indices ~dim ~permutation:false
       in
-      let shape = Op.map op ~f:snd |> Op.infer_shape_exn in
       Map.add_exn env ~key:var ~data:(xla_op, shape))
   in
   let ops, shapes =

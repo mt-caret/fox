@@ -5,6 +5,28 @@ open! Core
 open! Ox_kernel
 open! Fox_core
 
+(** A lowering builds one result on the supplied XLA builder using only the explicit
+    operands and static parameters. [shape] is the expected Fox result shape. Query
+    [target] only when choosing between device-specific implementations. The capability is
+    shared across the computation and may be unknown for a heterogeneous client.
+    [random_bits] uses Fox's keyed random stream and takes an explicit key operand. *)
+module Primitive : sig
+  type target =
+    [ `Cpu
+    | `Cuda of Openxla.Client.Cuda_capability.t option Lazy.t
+    ]
+
+  type context =
+    { builder : Openxla.Builder.t
+    ; operands : Openxla.Op.t iarray
+    ; shape : Shape.t
+    ; target : target
+    ; random_bits : key:Openxla.Op.t -> dims:int iarray -> Openxla.Op.t
+    }
+
+  val backend : (context -> Openxla.Op.t) Type_equal.Id.t
+end
+
 module Transfers : sig
   (** Optional cumulative counters for calls sharing this tracker. Uploads and downloads
       count physical transfers, including device checks and explicit host reads. Embedded

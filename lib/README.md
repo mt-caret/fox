@@ -33,6 +33,28 @@ Use `[@fox]` when calling a layer inside another Fox function. Eager calls
 and JIT tracing both check the layer's input and output shapes. Host-side
 initializers, schedules and checkpoint operations are ordinary OCaml functions.
 
+## External primitives
+
+Use [Fox.Primitive.declare](core/primitive.mli) for a pure operation that returns
+one tensor. Create the declaration once outside the traced function. Its static
+parameters participate in the JIT cache key. Pass all changing tensors through
+`~operands` and give the public wrapper a `let%fox` shape signature.
+
+The [two-input example](../test/primitives/test_primitive.ml) supplies a shape
+rule and separate eager and OpenXLA implementations. The
+[Torch example](../test/primitives/test_primitive_torch.ml) uses the optional
+Torch backend. A call requires an implementation for the selected backend.
+
+Fox checks operand shapes before dispatch and compares the backend result
+with the inferred shape and dtype. Two declarations with the same name are
+distinct. Use `Primitive.matches` to recover a declaration's static options
+when inspecting a trace. Keep those options immutable and include every
+choice affecting the result in their comparison and hash.
+
+Implementations must be safe to replay. Give keyed randomness an explicit
+key operand. Use Fox's existing control flow and collectives for work that
+depends on regions or other replicas.
+
 ## A classifier with dropout
 
 ```ocaml

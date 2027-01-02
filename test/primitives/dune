@@ -1,0 +1,16 @@
+(library
+ (name primitives)
+ (modules test_primitive)
+ (inline_tests)
+ (libraries core expect_test_helpers_core fox fox_jit openxla)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(library
+ (name primitive_torch)
+ (modules test_primitive_torch)
+ (optional)
+ (inline_tests)
+ (libraries core expect_test_helpers_core fox fox_torch torch)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

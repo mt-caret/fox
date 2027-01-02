@@ -14,6 +14,20 @@ module Treeable_intf = Treeable_intf
 module Type = Type
 module Value = Value
 module Value_tree = Value_tree
+
+module Primitive = struct
+  include Primitive
+
+  (** The eager implementation receives its operands in declaration order. *)
+  let eager = Tensor.Private.primitive_backend
+
+  (** Stage or evaluate one application. Pass every changing value explicitly and wrap
+      this low-level function in a shaped [let%fox] descriptor for callers. *)
+  let call declaration ~static ~operands =
+    Value.For_backend.custom ~primitive:(apply declaration static) ~operands
+  ;;
+end
+
 include Handler
 
 (* Shared with the separately linked JIT and Torch backends. *)

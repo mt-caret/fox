@@ -10,6 +10,13 @@
 open! Core
 open! Fox_core
 
+(** Optional implementation for [Fox.Primitive.declare]. Return a tensor on [device],
+    including for an operation with no operands. Do not mutate or retain inputs. *)
+module Primitive : sig
+  val backend
+    : (device:Torch.Device.t -> Torch.Tensor.t iarray -> Torch.Tensor.t) Type_equal.Id.t
+end
+
 (** The tensor primitives implemented over [Torch.Tensor.t]. Mirrors the eager [Tensor]
     backend op-for-op via [Op.Make_operators]. *)
 module Backend : Operators_intf.S with type t = Torch.Tensor.t

@@ -995,6 +995,10 @@ let round_fp8 ~limit ~precision ~min_quantum x =
     Float32.of_float (Float.ldexp units quantum))
 ;;
 
+let primitive_backend : (t iarray -> t) Type_equal.Id.t =
+  Type_equal.Id.create ~name:"eager" sexp_of_opaque
+;;
+
 let eval_unchecked (op : t Op.t) =
   let reduce value ~kind ~dims ~keep_dims =
     let rank = num_dims value in
@@ -1072,6 +1076,8 @@ let eval_unchecked (op : t Op.t) =
   | Ragged_dot _ -> invalid_arg "Fox.ragged_dot: requires a CUDA jit"
   | Fused_layer_norm { kind; input = _; weight = _; eps = _; pass = _ } ->
     Operators_intf.Layer_norm.requires_cuda kind
+  | Custom { primitive; operands } ->
+    Primitive.find_exn primitive ~backend:primitive_backend operands
   | Quartet_linear _ -> invalid_arg "Fox.quartet_linear: use jit on CPU or CUDA"
   | Random_bits { key; dims } ->
     let key = Typed.I64.item (to_typed_exn Int64 key) in
@@ -1389,6 +1395,8 @@ module For_testing = struct
 end
 
 module Private = struct
+  let primitive_backend = primitive_backend
+
   let copy_if_small (T (T { bigarray; mapping; dims = _; flat = _ })) ~max_bytes =
     let module B = Bigarray.Genarray in
     if B.size_in_bytes bigarray > max_bytes

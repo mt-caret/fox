@@ -89,6 +89,10 @@ type 'value t =
       ; groups : int
       ; mode : [ `Matmul | `Matmul_transposed | `Outer_sum ]
       }
+  | Custom of
+      { primitive : Primitive.t
+      ; operands : 'value iarray
+      }
   | Quartet_linear of
       { input : 'value
       ; weight : 'value

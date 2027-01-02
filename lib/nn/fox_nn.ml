@@ -113,7 +113,8 @@ let%fox round_pullback
     let tangent ~input:_ ~primal:_ dy =
       Value.For_backend.fp8_pullback dy ~format ~scale
     in
-    Fox_effect.Private.forward_jvp { primal; tangent } y |> Option.value ~default:y
+    Fox_effect.Private.forward_jvp { primal; tangent = Pushforward tangent } y
+    |> Option.value ~default:y
 ;;
 
 let%fox project_fp8

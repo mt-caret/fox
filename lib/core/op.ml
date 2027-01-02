@@ -124,6 +124,10 @@ type 'value t =
       ; groups : int
       ; mode : [ `Matmul | `Matmul_transposed | `Outer_sum ]
       }
+  | Custom of
+      { primitive : Primitive.t
+      ; operands : 'value iarray
+      }
   | Quartet_linear of
       { input : 'value
       ; weight : 'value
@@ -254,6 +258,8 @@ type 'value t =
 
 let map t ~f =
   match t with
+  | Custom { primitive; operands } ->
+    Custom { primitive; operands = Iarray.map operands ~f }
   | Axis_index -> Axis_index
   | Group_index axis -> Group_index axis
   | Grouped { operation; axis; value } -> Grouped { operation; axis; value = f value }
@@ -332,6 +338,7 @@ let map t ~f =
 ;;
 
 let to_list = function
+  | Custom { primitive = _; operands } -> Iarray.to_list operands
   | Axis_index | Group_index _ -> []
   | Grouped { operation = _; axis = _; value = a }
   | All_gather { value = a; replicas = _ }
@@ -395,6 +402,10 @@ let to_list = function
 (* Communication, checkpointing and replay barriers must agree. Classify each operation
    once so adding an operation requires choosing its replay behavior. *)
 let replay_kind = function
+  | Custom { primitive; operands = _ } ->
+    (match Primitive.cost primitive with
+     | `Cheap -> `Ordinary
+     | `Product -> `Product)
   | Grouped { operation; axis = _; value = _ } ->
     (match operation with
      | All_gather { replay_in_remat = true } -> `Replayed_gather
@@ -469,6 +480,7 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
         [%message "Unexpected replica count" ~expected:(replicas : int) (actual : int)]
   in
   match t with
+  | Custom { primitive; operands } -> M.For_backend.custom ~primitive ~operands
   | Axis_index -> M.Parallel.axis_index ()
   | Group_index axis -> M.Parallel.Group.axis_index ~axis ()
   | Grouped { operation; axis; value } ->
@@ -563,6 +575,10 @@ let to_string t ~f =
     Iarray.to_list values |> List.map ~f:Int.to_string |> String.concat ~sep:", "
   in
   match t with
+  | Custom { primitive; operands } ->
+    let names = Iarray.to_list operands |> List.map ~f |> String.concat ~sep:", " in
+    let description = Primitive.sexp_of_t primitive |> Sexp.to_string_hum in
+    [%string "%{description}(%{names})"]
   | Ragged_dot { lhs; rhs; ids; groups; mode } ->
     let pass =
       match mode with
@@ -770,6 +786,7 @@ let index_bound t ~dims =
   | Fused_attention _
   | Fused_grouped_attention _
   | Fused_layer_norm _
+  | Custom _
   | Quartet_linear _
   | Random_bits _
   | Argsort _
@@ -858,6 +875,7 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     | (T Bool | T Float | T Float32 | T Bfloat16) as other -> require_float other
   in
   match t with
+  | Custom { primitive; operands } -> Primitive.infer primitive operands
   | Axis_index | Group_index _ -> Ok { Shape.dims = [::]; type_ = T Int64 }
   | Grouped { operation; axis; value } ->
     let size = Mesh.Axis.size axis in
@@ -1408,12 +1426,18 @@ module Make_operators (M : sig
     val shape : t -> Shape.t
   end) : Operators_intf.S with type t := M.t = struct
   let eval t =
-    let inferred_out_shape = map t ~f:M.shape |> infer_shape_exn in
+    let op = map t ~f:M.shape in
+    let expected = infer_shape_exn op in
     let out = M.eval t in
-    [%test_result: Shape.t]
-      (M.shape out)
-      ~expect:inferred_out_shape
-      ~message:"[Op.infer_dims] dims mismatch with actual dims";
+    let actual = M.shape out in
+    if not (Shape.equal expected actual)
+    then
+      raise_s
+        [%message
+          "Incorrect operation result"
+            (op : Shape.t t)
+            (expected : Shape.t)
+            (actual : Shape.t)];
     out
   ;;
 
@@ -1590,6 +1614,8 @@ module Make_operators (M : sig
   ;;
 
   module For_backend = struct
+    let custom ~primitive ~operands = eval (Custom { primitive; operands })
+
     let scaled_fp8 ~round x ~factor =
       (* XLA recognizes the Float32 inverse scale followed by a Bfloat16 cast as
          dequantization. A cast between rounding and scaling prevents fusion. *)

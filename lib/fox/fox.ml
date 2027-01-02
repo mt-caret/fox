@@ -4,7 +4,14 @@ module Dim = Dim
 module Mesh = Mesh
 module Sharding = Sharding
 module Parallel = Value.Parallel
+module Primitive = Primitive
+module Shape = Shape
 module Spec = Spec
+module Tensor = Tensor
+module Type = Type
+module Value = Value
+
+let eval = Fox_core.eval
 
 module Fn = struct
   type relation =

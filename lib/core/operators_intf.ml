@@ -163,6 +163,7 @@ module type S = sig
 
   (** Backend-specific primitives used by higher-level layers and transformations. *)
   module For_backend : sig
+    val custom : primitive:Primitive.t -> operands:t iarray -> t
     val scaled_e4m3fn : t -> factor:float -> t
     val scaled_e5m2 : t -> factor:float -> t
 

@@ -1,3 +1,4 @@
 ((device (Cuda 0)) (value (Tensor 68 Float32))
  (gradient (Tensor ((13 20) (9 14)) (dims (2 2)) (type_ Float32))))
-((index (Tensor 0 Int64)) (row (Tensor (1 2) (dims (2)) (type_ Float32))))
+((index (Tensor 0 Int64)) (row (Tensor (1 2) (dims (2)) (type_ Float32)))
+ (literal (Tensor 3 Float)))

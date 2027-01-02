@@ -25,9 +25,13 @@ module Private = struct
   ;;
 
   module Unary_rule = struct
+    type tangent =
+      | Stop
+      | Pushforward of (input:Value0.t -> primal:Value0.t -> Value0.t -> Value0.t)
+
     type t =
       { primal : Value0.t -> Value0.t
-      ; tangent : input:Value0.t -> primal:Value0.t -> Value0.t -> Value0.t
+      ; tangent : tangent
       }
   end
 
@@ -39,12 +43,14 @@ module Private = struct
     | result -> result
   ;;
 
-  let rec custom_jvp ~primal ~tangent value =
+  let rec apply_unary (rule : Unary_rule.t) value =
     (* An outer JVP must see the same rule when differentiating the primal again. *)
-    match forward_jvp { primal = custom_jvp ~primal ~tangent; tangent } value with
-    | None -> primal value
+    match forward_jvp { rule with primal = apply_unary rule } value with
+    | None -> rule.primal value
     | Some result -> result
   ;;
+
+  let custom_jvp ~primal ~tangent = apply_unary { primal; tangent = Pushforward tangent }
 
   module Rule = struct
     type derivative =

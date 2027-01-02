@@ -480,6 +480,14 @@ which is 3. A capture is fixed for the inner derivative. If the captured
 value is an input of an enclosing Fox function, differentiating that
 outer function can still propagate gradients through the capture.
 
+### Defining an operation
+
+Use [`Fox.Primitive`](lib/README.md#external-primitives) to add a pure operation
+with its own backend implementations. Declare it once at module scope, give
+it a shape rule and pass the tensors as explicit operands. A
+[`let%fox` wrapper](test/primitives/test_primitive.ml) gives callers the same
+checked interface as a built-in layer.
+
 ### Custom derivatives
 
 `Fox.custom_jvp` attaches a linear tangent rule to a descriptor. For example, the
