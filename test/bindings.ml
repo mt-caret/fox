@@ -224,6 +224,15 @@ let broadcasts_and_unary client =
   check32 result.(5) [| Float.tanh 1.; Float.tanh 2.; Float.tanh 4. |]
 ;;
 
+let e5m2 client =
+  let values = [| 0x1p-17; 0x1p-16; -1.375; 1.125; 500.; -60_000.; Float.infinity |] in
+  let input = Buffer.of_bigarray client (f32 values) in
+  let x = Op.parameter (Builder.create "e5m2") ~index:0 (Buffer.shape input) in
+  let executable = Executable.compile client (Computation.build (Op.round_f8e5m2 x)) in
+  let output = Executable.run_iarray executable [: input :] in
+  check32 output.(0) [| 0.; 0x1p-16; -1.5; 1.; 512.; -57_344.; 57_344. |]
+;;
+
 let oxcaml_scalars client =
   let b = Builder.create "oxcaml_scalars" in
   let computation =
@@ -818,6 +827,7 @@ let () =
       ; ("comparisons, predicates and selection", fun () -> predicates client)
       ; ("signed and unsigned integers", fun () -> narrow_integers client)
       ; ("float16 and bfloat16", fun () -> half_precision client)
+      ; ("saturating FP8 E5M2", fun () -> e5m2 client)
       ; ("math functions", fun () -> math client)
       ; ("Fox-style graph and HLO", fun () -> fox_graph client)
       ; "invalid graphs", invalid_graphs
