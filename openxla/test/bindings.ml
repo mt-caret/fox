@@ -855,6 +855,86 @@ let packed_nvfp4 client =
   done
 ;;
 
+let nvfp4_precision client =
+  (* Each row of the left operand sums to +/-257. Multiplying by 513/4096 before rounding
+     gives +/-32.25. Rounding either the scale or the dot to BF16 first would instead give
+     +/-32. *)
+  let rows = 128 in
+  let cols = 64 in
+  let lhs = Array2.create int8_unsigned c_layout rows cols in
+  let rhs = Array2.create int8_unsigned c_layout rows cols in
+  Array2.fill rhs 0x22;
+  for i = 0 to rows - 1 do
+    for j = 0 to cols - 1 do
+      let sign = if i % 2 = 0 then 0 else 0x88 in
+      lhs.{i, j} <- (sign lor if j = 0 then 0x45 else 0x44)
+    done
+  done;
+  let scale = 513. /. 4096. in
+  let run ~keep_f32 =
+    let b = Builder.create "nvfp4_precision" in
+    let matrix index = Op.parameter b ~index (Shape.create_iarray U8 [: rows; cols :]) in
+    let scales =
+      Op.broadcast_in_dim_iarray
+        (Op.scalar_f32 b #1.0s)
+        ~dims:[: rows; cols / 8 :]
+        ~axes:[::]
+    in
+    let dot =
+      Op.packed_nvfp4_dot
+        ~lhs:(matrix 0)
+        ~rhs:(matrix 1)
+        ~lhs_scales:scales
+        ~rhs_scales:scales
+        ~scale:(Op.parameter b ~index:2 (Shape.create_iarray F32 [::]))
+    in
+    let rounded = Op.convert dot BF16 in
+    let computation =
+      match keep_f32 with
+      | true -> Computation.tuple_iarray [: rounded; dot :]
+      | false -> Computation.build rounded
+    in
+    let results =
+      Executable.run_iarray
+        (Executable.compile client computation)
+        [: Buffer.of_bigarray client (genarray_of_array2 lhs)
+         ; Buffer.of_bigarray client (genarray_of_array2 rhs)
+         ; Buffer.of_bigarray
+             client
+             (genarray_of_array0 (Array0.of_value float32 c_layout scale))
+        :]
+    in
+    let bits = array2_of_genarray (Buffer.to_bf16_bits results.(0)) in
+    for i = 0 to rows - 1 do
+      let expected = if i % 2 = 0 then 0x4201 else 0xc201 in
+      for j = 0 to rows - 1 do
+        let actual = bits.{i, j} in
+        if actual <> expected
+        then
+          raise_s
+            [%message
+              "NVFP4 BF16 output mismatch"
+                ~row:(i : int)
+                ~column:(j : int)
+                (expected : int)
+                (actual : int)]
+      done
+    done;
+    match keep_f32 with
+    | false -> ()
+    | true ->
+      let full = array2_of_genarray (Buffer.to_bigarray results.(1) ~kind:float32) in
+      for i = 0 to rows - 1 do
+        let expected = (if i % 2 = 0 then 257. else -257.) *. scale in
+        for j = 0 to rows - 1 do
+          close full.{i, j} expected
+        done
+      done
+  in
+  run ~keep_f32:false;
+  run ~keep_f32:true
+;;
+
 let cross_backend gpu =
   let b = Builder.create "shared_computation" in
   let x = Op.parameter b ~index:0 (Shape.create F32 [| 3 |]) in
@@ -970,6 +1050,7 @@ let () =
         :: ("ragged matrix products and transposes", fun () -> ragged_dot client)
         :: ("NVFP4 block-scaled product", fun () -> nvfp4 client)
         :: ("Packed NVFP4 product", fun () -> packed_nvfp4 client)
+        :: ("NVFP4 output precision", fun () -> nvfp4_precision client)
         :: ("cuDNN causal attention", fun () -> Attention.run client ~deterministic:false)
         :: ("Triton kernel execution", fun () -> triton_run client)
         :: ( "cross-backend compilation and GPU concurrency"

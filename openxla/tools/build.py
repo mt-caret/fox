@@ -40,8 +40,9 @@ def main():
         copy_source(source)
         if cuda:
             overlay_cuda(source)
-            run(["patch", "--batch", "--forward", "-p1", "--fuzz=0",
-                 "-i", str(NATIVE / "packed-attention.patch")], cwd=source)
+            for patch in ("packed-attention.patch", "nvfp4-store.patch"):
+                run(["patch", "--batch", "--forward", "-p1", "--fuzz=0",
+                     "-i", str(NATIVE / patch)], cwd=source)
         else:
             overlay_adapter(source)
         command = [*bazel_command(prepared / "bazel", work, "build", config),

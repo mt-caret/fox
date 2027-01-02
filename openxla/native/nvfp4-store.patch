@@ -1,0 +1,189 @@
+--- a/xla/backends/gpu/hlo/transforms/block_scaling_rewriter.cc
++++ b/xla/backends/gpu/hlo/transforms/block_scaling_rewriter.cc
+@@ -558,7 +558,8 @@
+     const HloInstruction* rhs_input, const HloInstruction* lhs_scale,
+     const HloInstruction* rhs_scale, const HloInstruction* global_scale,
+     const DotDimensionNumbers& dnums, PrimitiveType result_type,
+-    std::optional<int64_t> block_size, se::dnn::VersionInfo cudnn_version) {
++    std::optional<int64_t> block_size, se::dnn::VersionInfo cudnn_version,
++    bool store_bf16) {
+   // Get dot LHS parameter(s).
+   XlaOp lhs_op = Parameter(&builder, 0, lhs_input->shape(), "lhs");
+   XlaOp lhs_scale_op = Parameter(&builder, 2, lhs_scale->shape(), "lhs_scale");
+@@ -582,9 +583,15 @@
+       IsSupportedByCudnn(
+           GetCudnnMxType(lhs_input->shape(), lhs_scale->shape(), block_size),
+           GetCudnnMxType(rhs_input->shape(), rhs_scale->shape(), block_size))) {
+-    return BuildCudnnScaledDot(lhs_op, rhs_op, lhs_scale_op, rhs_scale_op,
+-                               global_scale_op, dnums, result_type, block_size,
+-                               std::move(cudnn_version));
++    ABSL_ASSIGN_OR_RETURN(
++        XlaOp dot,
++        BuildCudnnScaledDot(lhs_op, rhs_op, lhs_scale_op, rhs_scale_op,
++                             global_scale_op, dnums,
++                             store_bf16 ? BF16 : result_type, block_size,
++                             std::move(cudnn_version)));
++    // Keep the replacement's declared result type. The sole consuming
++    // conversion cancels this widening without storing an F32 matrix.
++    return store_bf16 ? ConvertElementType(dot, F32) : dot;
+   }
+
+   // Build general dot op.
+@@ -609,7 +616,8 @@
+
+ // Convert scaled dot custom call to HLO computation.
+ absl::StatusOr<HloInstruction*> ExpandBlockScaledDotCustomCall(
+-    HloInstruction* instruction, se::dnn::VersionInfo cudnn_version) {
++    HloInstruction* instruction, se::dnn::VersionInfo cudnn_version,
++    bool allow_nvfp4_bf16_store) {
+   PrimitiveType result_type = instruction->shape().element_type();
+
+   // Check operand count.
+@@ -660,11 +668,25 @@
+   // Build replacement instruction sequence.
+   XlaBuilder builder(std::string(instruction->name()));
+   auto operands = absl::MakeSpan(instruction->operands());
++  // Folding the final cast must leave the dot and global scale in F32. Only
++  // specialize NVFP4 with a unique BF16 consumer on the tested cuDNN path.
++  const bool store_bf16 =
++      allow_nvfp4_bf16_store && cudnn_version >= se::dnn::VersionInfo(9, 29) &&
++      result_type == F32 && operands.size() == 5 &&
++      lhs_shape.dimensions().size() == 2 && rhs_shape.dimensions().size() == 2 &&
++      lhs_shape.element_type() == F4E2M1FN &&
++      rhs_shape.element_type() == F4E2M1FN &&
++      operands[2]->shape().element_type() == F8E4M3FN &&
++      operands[3]->shape().element_type() == F8E4M3FN &&
++      !instruction->IsRoot() && instruction->user_count() == 1 &&
++      instruction->users().front()->opcode() == HloOpcode::kConvert &&
++      instruction->users().front()->shape().element_type() == BF16;
+   ABSL_RETURN_IF_ERROR(
+       BuildBlockScaledDot(builder, operands[0], operands[1], operands[2],
+                           operands.size() >= 4 ? operands[3] : nullptr,
+                           operands.size() == 5 ? operands[4] : nullptr, dnums,
+-                          result_type, block_size, std::move(cudnn_version))
++                          result_type, block_size, std::move(cudnn_version),
++                          store_bf16)
+           .status());
+   return ExpandInstructionUsingBuilder(builder, instruction);
+ }
+@@ -824,7 +846,8 @@
+     return ExpandDequantizeCustomCall(instruction);
+   }
+   if (instruction->custom_call_target() == kBlockScaledDotCustomCallTarget) {
+-    return ExpandBlockScaledDotCustomCall(instruction, cudnn_version_);
++    return ExpandBlockScaledDotCustomCall(instruction, cudnn_version_,
++                                          allow_nvfp4_bf16_store_);
+   }
+   LOG(FATAL) << "Unexpected custom call target: "
+              << instruction->custom_call_target();
+--- a/xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h
++++ b/xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h
+@@ -79,8 +79,10 @@
+ //    config if the block scaled dimension is padded.
+ class BlockScalingRewriter : public OpExpanderPass {
+  public:
+-  explicit BlockScalingRewriter(se::dnn::VersionInfo cudnn_version)
+-      : cudnn_version_(cudnn_version) {};
++  explicit BlockScalingRewriter(se::dnn::VersionInfo cudnn_version,
++                                bool allow_nvfp4_bf16_store = false)
++      : cudnn_version_(cudnn_version),
++        allow_nvfp4_bf16_store_(allow_nvfp4_bf16_store) {}
+
+   absl::string_view name() const override { return "block-scaling-rewriter"; }
+
+@@ -109,6 +111,7 @@
+
+  private:
+   se::dnn::VersionInfo cudnn_version_;
++  bool allow_nvfp4_bf16_store_;
+ };
+
+ // Helper class for building cuDNN scaled dot operations.
+--- a/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
++++ b/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
+@@ -497,11 +497,18 @@
+                              ? BlockScalingRewriter::kBlockSizeMXFP8
+                              : BlockScalingRewriter::kBlockSizeNVFP4;
+
++  std::optional<DataType> scale_type;
++  if (has_global_scale) {
++    const auto alpha = custom_call->operand(4)->shape().element_type();
++    TF_RET_CHECK(alpha == custom_call->shape().tuple_shapes(0).element_type() ||
++                 (alpha == F32 && result_type == DataType::kBF16));
++    scale_type = alpha == F32 ? DataType::kFloat : result_type;
++  }
+   ABSL_ASSIGN_OR_RETURN(
+       se::gpu::CudnnGraph graph,
+       se::gpu::GetCudnnBlockScaledDotOperationGraph(
+           dnn_support, gpu_device_info, lhs_data, lhs_scale, rhs_data,
+-          rhs_scale, result_type, block_size, has_global_scale));
++          rhs_scale, result_type, block_size, scale_type));
+   return graph;
+ }
+
+--- a/xla/backends/gpu/nvptx_compiler.cc
++++ b/xla/backends/gpu/nvptx_compiler.cc
+@@ -307,7 +307,9 @@
+       cuda_compute_capability->IsAtLeastBlackwell()
+           ? se::dnn::VersionInfo(
+                 gpu_target_config.device_description.dnn_version())
+-          : se::dnn::VersionInfo{});
++          : se::dnn::VersionInfo{},
++      /*allow_nvfp4_bf16_store=*/cuda_compute_capability->major == 10 &&
++          cuda_compute_capability->minor == 3);
+
+   ABSL_RETURN_IF_ERROR(
+       pre_pipeline.Run(hlo_module, {HloInstruction::kMainExecutionThread})
+--- a/xla/stream_executor/cuda/cuda_dnn.cc
++++ b/xla/stream_executor/cuda/cuda_dnn.cc
+@@ -4649,7 +4649,7 @@
+     const dnn::TensorDescriptor& lhs_scale,
+     const dnn::TensorDescriptor& rhs_data,
+     const dnn::TensorDescriptor& rhs_scale, dnn::DataType result_type,
+-    int block_size, bool has_global_scale) {
++    int block_size, std::optional<dnn::DataType> global_scale_type) {
+ #if CUDNN_VERSION >= 90700
+   using cudnn_frontend::graph::Block_scale_dequantize_attributes;
+   using cudnn_frontend::graph::Matmul_attributes;
+@@ -4662,7 +4662,7 @@
+           << "\n rhs_scale: " << rhs_scale.ToString()
+           << "\n result_type: " << dnn::DataType_Name(result_type)
+           << "\n block_size: " << block_size
+-          << "\n global_scale: " << has_global_scale;
++          << "\n global_scale: " << global_scale_type.has_value();
+
+   cudnn_frontend::graph::Graph graph;
+   ABSL_RETURN_IF_ERROR(SetGraphSmVersion(graph, gpu_device_info));
+@@ -4712,8 +4712,10 @@
+
+   auto matmul_attr = Matmul_attributes().set_compute_data_type(compute_type);
+   auto d_tensor = graph.matmul(a_dq, b_dq, matmul_attr);
+-  d_tensor->set_data_type(ToCudnnFrontendDataType(result_type));
+-  if (!has_global_scale) {
++  // The accumulator and alpha share a dtype. Round once at the destination.
++  d_tensor->set_data_type(
++      ToCudnnFrontendDataType(global_scale_type.value_or(result_type)));
++  if (!global_scale_type.has_value()) {
+     d_tensor->set_uid(next_uid());
+     d_tensor->set_is_virtual(false);
+   } else {
+@@ -4729,7 +4731,7 @@
+                         .set_mode(cudnn_frontend::PointwiseMode_t::MUL)
+                         .set_compute_data_type(compute_type);
+     auto result = graph.pointwise(d_tensor, global_scale, mul_attr);
+-    result->set_data_type(d_tensor->get_data_type());
++    result->set_data_type(ToCudnnFrontendDataType(result_type));
+     result->set_uid(next_uid());
+     result->set_is_virtual(false);
+   }
+--- a/xla/stream_executor/cuda/cuda_dnn.h
++++ b/xla/stream_executor/cuda/cuda_dnn.h
+@@ -759,7 +759,7 @@
+     const dnn::TensorDescriptor& lhs_scale,
+     const dnn::TensorDescriptor& rhs_data,
+     const dnn::TensorDescriptor& rhs_scale, dnn::DataType result_type,
+-    int block_size, bool has_global_scale);
++    int block_size, std::optional<dnn::DataType> global_scale_type);
+
+ }  // namespace gpu
+ }  // namespace stream_executor

@@ -196,8 +196,14 @@ during preparation and compilation. The offline CUDA build also applies the
 XLA copy. This adds packed attention with an optional device seed and offset
 for dropout. Use `Op.Cudnn_attention.forward ~window:384 qkv` to restrict
 each query to its own position and the previous 383 keys. The backward pass
-uses the same window. Omit `~window` for full causal attention. These CUDA
-patches leave the CPU build and the Git submodule unchanged.
+uses the same window. Omit `~window` for full causal attention.
+
+The [NVFP4 store patch](../native/nvfp4-store.patch) lets cuDNN write a
+BF16 result directly on SM 10.3 when a conversion to BF16 is the only
+consumer of an NVFP4 matrix product. Accumulation and multiplication by
+the global scale stay in F32. A product with an F32 consumer keeps its
+original output type. Both CUDA patches leave the CPU build and the Git
+submodule unchanged.
 
 ```sh
 cuda_work="$HOME/.cache/ocaml-openxla/cuda-work"
