@@ -31,7 +31,38 @@
  bool IsCustomCallTofMHAF8(const HloInstruction& hlo) {
 --- a/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
 +++ b/xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.cc
-@@ -511,10 +511,98 @@
+@@ -262,8 +262,7 @@
+   ABSL_ASSIGN_OR_RETURN(
+       auto gpu_config,
+       custom_call->backend_config<xla::gpu::GpuBackendConfig>());
+-  xla::gpu::CudnnfMHABackendConfig& config =
+-      *gpu_config.mutable_cudnn_fmha_backend_config();
++  const auto& config = gpu_config.cudnn_fmha_backend_config();
+
+   int input_index = 0;
+   const Shape& q_shape = custom_call->operand(input_index++)->shape();
+@@ -315,11 +314,6 @@
+   }
+   // The last one is the workspace.
+   TF_RET_CHECK(output_index == custom_call->shape().tuple_shapes().size() - 1);
+-
+-  const bool force_deterministic =
+-      RequireDeterminism(custom_call->GetModule()->config());
+-  config.set_force_deterministic(force_deterministic);
+-  ABSL_RETURN_IF_ERROR(custom_call->set_backend_config(gpu_config));
+
+   ABSL_ASSIGN_OR_RETURN(
+       MatmulTensorDescriptor q,
+@@ -392,7 +386,7 @@
+           dnn_support, gpu_device_info, q, k, p, v, d_output, dq, dk, dv, bias,
+           dbias, dropout_rate, config.seed(), config.fmha_scale(),
+           dropout_rate > 0.0, bias.has_value(), dnn_mask_type,
+-          force_deterministic, sliding_window_length, max_seg_per_batch,
++          config.force_deterministic(), sliding_window_length, max_seg_per_batch,
+           score_mod_ptr));
+   return graph;
+ }
+@@ -511,10 +505,98 @@
    return graph;
  }
 
@@ -130,10 +161,14 @@
    if (IsFwdCustomCallTofMHA(*custom_call)) {
      return BuildGraphForCustomCallToForwardFMHA(dnn_support, gpu_device_info,
                                                  custom_call);
-@@ -564,3 +652,11 @@
+@@ -561,6 +643,15 @@
+       return absl::OkStatus();
+     }
+
 +    // Set the deterministic bit before looking up the workspace. A cache
 +    // hit skips graph construction, but the thunk still needs the same key.
-+    if (hlo->custom_call_target() == kCudnnPackedAttentionBackward) {
++    if (hlo->custom_call_target() == kCudnnPackedAttentionBackward ||
++        IsBwdCustomCallTofMHA(*hlo)) {
 +      ABSL_ASSIGN_OR_RETURN(auto config, hlo->backend_config<GpuBackendConfig>());
 +      config.mutable_cudnn_fmha_backend_config()->set_force_deterministic(
 +          RequireDeterminism(hlo->GetModule()->config()));
