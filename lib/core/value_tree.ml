@@ -109,7 +109,7 @@ let unflatten values ~(def : Def.t) =
   in
   (match def, values with
    | Leaf _, _ :: _ :: _ -> expected_singleton values
-   | _ -> ());
+   | Leaf _, ([] | [ _ ]) | Node _, _ -> ());
   let remaining = ref values in
   let rec fill (def : Def.t) : t =
     match def with
