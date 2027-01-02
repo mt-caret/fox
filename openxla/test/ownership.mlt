@@ -1,0 +1,327 @@
+#require "base";;
+#require "ox.kernel";;
+#directory "../lib";;
+#load "../lib/openxla.cma";;
+#reset_line_numbers_after_expect true;;
+open! Base
+open Openxla
+
+(* Borrowing preserves ownership. Retaining creates another owner. *)
+let release_independent_handles client host =
+  let b = Buffer.of_bigarray client host in
+  let other = Buffer.retain (borrow_ b) in
+  Buffer.await_ready (borrow_ b);
+  ignore (Buffer.shape (borrow_ b));
+  Buffer.release b;
+  Buffer.release other
+[%%expect {| |}]
+
+let use_after_release client host =
+  let b = Buffer.of_bigarray client host in
+  Buffer.release b;
+  Buffer.shape b
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it has already been used as unique at:
+Line _, characters _-_:
+|}]
+
+let double_release client host =
+  let b = Buffer.of_bigarray client host in
+  Buffer.release b;
+  Buffer.release b
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it has already been used as unique at:
+Line _, characters _-_:
+|}]
+
+let read_without_borrowing client host =
+  let b = Buffer.of_bigarray client host in
+  ignore (Buffer.shape b);
+  Buffer.release b
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here as unique, but it has already been used at:
+Line _, characters _-_:
+|}]
+
+let release_aliased_handle client host =
+  let b = Buffer.of_bigarray client host in
+  let alias = b in
+  Buffer.release b;
+  Buffer.shape alias
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it has already been used as unique at:
+Line _, characters _-_:
+|}]
+
+let release_borrow client host =
+  let b = Buffer.of_bigarray client host in
+  Buffer.release (borrow_ b)
+[%%expect {|
+Line _, characters _-_:
+Error: This value is aliased because it is borrowed,
+       but it is expected to be unique.
+|}]
+
+let release_during_borrow client host =
+  let b = Buffer.of_bigarray client host in
+  let x = borrow_ b in
+  Buffer.release b;
+  Buffer.shape x
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used as unique here, but it is being borrowed.
+Line _, characters _-_:
+  The value is being borrowed
+Line _, characters _-_:
+  during this borrow context
+|}]
+
+(* The callback borrows the handle. The caller gives up ownership. *)
+let release_callback_argument client host =
+  let b = Buffer.of_bigarray client host in
+  Buffer.with_release b (fun x -> Buffer.release x)
+[%%expect {|
+Line _, characters _-_:
+Error: This value is aliased but is expected to be unique.
+|}]
+
+let return_callback_argument client host =
+  let b = Buffer.of_bigarray client host in
+  Buffer.with_release b (fun x -> x)
+[%%expect {|
+Line _, characters _-_:
+Error: This value is local to the parent region but is expected to be global.
+|}]
+
+let reuse_after_callback client host =
+  let b = Buffer.of_bigarray client host in
+  Buffer.with_release b (fun _ -> ());
+  Buffer.shape b
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it has already been used as unique at:
+Line _, characters _-_:
+|}]
+
+(* A scoped buffer may escape only through an independent owner. *)
+let retain_scoped_buffer client host =
+  Buffer.with_scope (fun scope ->
+    let b = Buffer.of_bigarray_in scope client host in
+    Buffer.retain b [@nontail])
+[%%expect {| |}]
+
+let release_scoped_buffer client host =
+  Buffer.with_scope (fun scope ->
+    let b = Buffer.of_bigarray_in scope client host in
+    Buffer.release b [@nontail])
+[%%expect {|
+Line _, characters _-_:
+Error: This value is aliased but is expected to be unique.
+|}]
+
+let return_scoped_buffer client host =
+  Buffer.with_scope (fun scope ->
+    Buffer.of_bigarray_in scope client host)
+[%%expect {|
+Line _, characters _-_:
+Error: This value is local but is expected to be global.
+|}]
+
+let capture_scoped_buffer client host =
+  Buffer.with_scope (fun scope ->
+    let b = Buffer.of_bigarray_in scope client host in
+    fun () -> Buffer.shape b)
+[%%expect {|
+Line _, characters _-_:
+Error: The value b is local
+       but is expected to be global
+         because it is used inside the function at file "ownership.mlt", line 4, characters 4-28
+         which is expected to be global.
+|}]
+
+let return_scoped_output executable =
+  Buffer.with_scope (fun scope ->
+    let outputs = Executable.run_in scope executable [::] in
+    Iarray.get outputs 0)
+[%%expect {|
+Line _, characters _-_:
+Error: This value is local but is expected to be global.
+|}]
+
+(* run_owned transfers ownership. Array elements and run_map arguments are aliased. *)
+let release_gc_output executable =
+  Buffer.release (Executable.run executable [||]).(0)
+[%%expect {|
+Line _, characters _-_:
+Error: This value is aliased but is expected to be unique.
+|}]
+
+let release_owned_output executable =
+  match Executable.run_owned executable [::] with
+  | [y] -> Buffer.release y
+  | _ -> ()
+[%%expect {| |}]
+
+let release_output_twice executable =
+  match Executable.run_owned executable [::] with
+  | [y] -> Buffer.release y; Buffer.release y
+  | _ -> ()
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it has already been used as unique at:
+Line _, characters _-_:
+|}]
+
+let read_mapped_output executable =
+  Executable.run_map executable ~inputs:(fun _ -> [::])
+    ~f:(fun _ b -> Buffer.shape b [@nontail])
+[%%expect {| |}]
+
+let return_mapped_output executable =
+  Executable.run_map executable ~inputs:(fun _ -> [::]) ~f:(fun _ b -> b)
+[%%expect {|
+Line _, characters _-_:
+Error: This value is local to the parent region but is expected to be global.
+|}]
+
+let release_mapped_output executable =
+  Executable.run_map executable ~inputs:(fun _ -> [::])
+    ~f:(fun _ b -> Buffer.release b)
+[%%expect {|
+Line _, characters _-_:
+Error: This value is aliased but is expected to be unique.
+|}]
+
+(* Donation consumes an owner. A borrowed input remains available. *)
+let mixed_arguments executable input (owner @ unique) =
+  let outputs = Executable.run_donating executable [Borrow input; Donate owner] in
+  ignore (Buffer.shape input);
+  match outputs with
+  | [y] -> Buffer.release y
+  | _ -> ()
+[%%expect {| |}]
+
+let temporarily_borrow_input executable (b @ unique) =
+  let outputs =
+    let input = borrow_ b in
+    Executable.run_donating executable [Borrow input] [@nontail]
+  in
+  Buffer.release b;
+  outputs
+[%%expect {| |}]
+
+let reuse_donated_input executable (b @ unique) =
+  ignore (Executable.run_donating executable [Donate b]);
+  Buffer.shape b
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it has already been used as unique at:
+Line _, characters _-_:
+|}]
+
+let reuse_async_donor executable (b @ unique) =
+  ignore (Executable.run_donating_async executable [Donate b]);
+  Buffer.shape b
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it has already been used as unique at:
+Line _, characters _-_:
+|}]
+
+let donate_twice executable (b @ unique) =
+  Executable.run_donating executable [Donate b; Donate b]
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it is also being used as unique at:
+Line _, characters _-_:
+|}]
+
+let donate_on_two_replicas executable (b @ unique) =
+  Executable.run_replicated_donating executable [[Donate b]; [Donate b]]
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it is also being used as unique at:
+Line _, characters _-_:
+|}]
+
+let use_after_async_donation executable (b @ unique) =
+  ignore (Executable.run_replicated_donating_async executable [[Donate b]]);
+  Buffer.shape b
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here, but it has already been used as unique at:
+Line _, characters _-_:
+|}]
+
+let borrow_and_donate executable (b @ unique) =
+  Executable.run_donating executable [Borrow b; Donate b]
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here as unique, but it is also being used at:
+Line _, characters _-_:
+|}]
+
+let donate_borrowed_input executable (b @ unique) =
+  Buffer.with_release b (fun x ->
+    Executable.run_donating executable [Donate x] [@nontail])
+[%%expect {|
+Line _, characters _-_:
+Error: This value is aliased
+       but is expected to be unique
+         because it is contained (via constructor Donate) in the value at file "ownership.mlt", line 3, characters 40-48
+         which is expected to be unique
+         because it is contained (via constructor ::) in the value at file "ownership.mlt", line 3, characters 39-49
+         which is expected to be unique.
+|}]
+
+let release_borrowed_input (argument : Executable.argument @ unique) =
+  match argument with
+  | Borrow b -> Buffer.release b
+  | Donate b -> Buffer.release b
+[%%expect {|
+Line _, characters _-_:
+Error: This value is aliased
+         because it is contained (via constructor Borrow) (with some modality) in the value at file "ownership.mlt", line 3, characters 4-12.
+       However, the highlighted expression is expected to be unique.
+|}]
+
+let release_after_sharing_input executable (b @ unique) =
+  ignore (Executable.run_donating executable [Borrow b]);
+  Buffer.release b
+[%%expect {|
+Line _, characters _-_:
+Error: This value is used here as unique, but it has already been used at:
+Line _, characters _-_:
+|}]
+
+(* Graph construction stays on the domain that owns the builder. *)
+let send_buffer (b : Buffer.t) =
+  (Domain.Safe.spawn [@alert "-unstable-do_not_spawn_domains"])
+    (fun () -> Buffer.shape b)
+[%%expect {| |}]
+
+let send_builder (b : Builder.t) =
+  (Domain.Safe.spawn [@alert "-unstable-do_not_spawn_domains"])
+    (fun () -> ignore (Op.scalar_f32 b #1.0s))
+[%%expect {|
+Line _, characters _-_:
+Error: The value Op.scalar_f32 is nonportable
+       but is expected to be portable
+         because it is used inside the function at file "ownership.mlt", line 3, characters 4-46
+         which is expected to be portable.
+|}]
+
+let send_op (x : Op.t) =
+  (Domain.Safe.spawn [@alert "-unstable-do_not_spawn_domains"])
+    (fun () -> ignore (Op.shape x))
+[%%expect {|
+Line _, characters _-_:
+Error: The value Op.shape is nonportable
+       but is expected to be portable
+         because it is used inside the function at file "ownership.mlt", line 3, characters 4-35
+         which is expected to be portable.
+|}]

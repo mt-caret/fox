@@ -1,0 +1,28 @@
+(lang dune 3.17)
+
+(name openxla)
+
+(subst disabled)
+
+(generate_opam_files true)
+
+(source
+ (github mt-caret/fox))
+
+(authors "Masayuki Takeda")
+
+(maintainers "Masayuki Takeda")
+
+(license MIT)
+
+(package
+ (name openxla)
+ (synopsis "OCaml bindings for a separately built OpenXLA runtime")
+ (description
+  "Construct and execute tensor computations on CPU or CUDA. Execution\nrequires the matching libopenxla.so from ocaml-openxla. Set OPENXLA_LIBRARY\nto its path. CUDA execution also requires the matching PJRT plugin.")
+ (depends
+  (ocaml
+   (>= 5.4))
+  oxcaml
+  base
+  dune))

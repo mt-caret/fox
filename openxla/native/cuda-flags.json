@@ -1,0 +1,8 @@
+[
+  "--config=cuda_clang",
+  "--repo_env=HERMETIC_CUDA_VERSION=12.9.1",
+  "--repo_env=HERMETIC_CUDNN_VERSION=9.29.0",
+  "--repo_env=HERMETIC_NVSHMEM_VERSION=3.2.5",
+  "--repo_env=HERMETIC_CUDA_COMPUTE_CAPABILITIES=sm_80,compute_89",
+  "--@local_config_cuda//cuda:include_cuda_libs=false"
+]

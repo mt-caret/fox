@@ -1,135 +1,172 @@
 name: Build and Test
 
 on:
+  pull_request:
   push:
     branches: [main, master]
-  # A stacked PR can change the OpenXLA pin before its parent reaches main.
-  pull_request: {}
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Skip the pinned CPU release to produce a publishable source package
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
+  # Prefer an exact source cache hit, then a release for the same native inputs.
+  # A cold build and the OxCaml switch each need most of a hosted runner's disk.
   openxla:
-    # Build the pinned adapter separately so Bazel and the OxCaml switch
-    # don't have to fit on the same disk. Cache the finished shared object.
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    outputs:
+      image: ${{ steps.package.outputs.image }}
+      receipt: ${{ steps.package.outputs.receipt }}
+      digest: ${{ steps.package.outputs.digest }}
     steps:
-      - uses: actions/checkout@v6
-      - name: Try the immutable CPU release before using Bazel
-        id: prebuilt
-        run: |
-          python3 -B tools/test_openxla_cpu.py
-          if python3 -B tools/openxla_cpu.py fetch; then
-            echo 'used=true' >> "$GITHUB_OUTPUT"
-          else
-            status=$?
-            if [ "$status" != 3 ]; then exit "$status"; fi
-          fi
-      - uses: actions/cache@v5
-        if: steps.prebuilt.outputs.used != 'true'
-        id: backend
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          path: _openxla/libopenxla.so
-          key: openxla-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla', 'tools/openxla_cpu.py') }}
-
+          persist-credentials: false
+      - name: Identify all native inputs
+        id: inputs
+        run: |
+          python3 -B openxla/test/test_cpu_ci.py
+          python3 -B openxla/test/test_publish_cpu.py
+          python3 -B tools/test_openxla_cpu.py
+          key=$(python3 -B openxla/tools/cpu_ci.py key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: adapter
+        with:
+          path: |
+            openxla/ci-inputs/libopenxla.so
+            openxla/ci-inputs/build.json
+          key: adapter-${{ steps.inputs.outputs.key }}
+      - name: Try the pinned CPU release
+        id: pinned
+        if: steps.adapter.outputs.cache-hit != 'true' && inputs.source != true
+        run: |
+          if python3 -B tools/openxla_cpu.py fetch --ci; then
+            echo "used=true" >> "$GITHUB_OUTPUT"
+          else
+            # Only a missing or inapplicable pin allows a source build.
+            status=$?
+            if [[ "$status" != 3 ]]; then exit "$status"; fi
+          fi
       - name: Make room for OpenXLA and LLVM
-        if: steps.prebuilt.outputs.used != 'true' && steps.backend.outputs.cache-hit != 'true'
-        uses: jlumbroso/free-disk-space@v1.3.1
+        if: steps.adapter.outputs.cache-hit != 'true' && steps.pinned.outputs.used != 'true'
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
         with:
           tool-cache: false
           swap-storage: false
-
-      # A cold LLVM build can outlast one hosted job. Preserve completed
-      # actions on failure so rerunning the job can resume the build.
-      - name: Restore partial Bazel build
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: steps.adapter.outputs.cache-hit != 'true' && steps.pinned.outputs.used != 'true'
         id: partial
-        if: steps.prebuilt.outputs.used != 'true' && steps.backend.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@v5
         with:
-          path: _openxla/bazel
-          key: bazel-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla', 'tools/openxla_cpu.py') }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            bazel-${{ hashFiles('opam-overlay/packages/openxla/**', 'tools/build-openxla', 'tools/openxla_cpu.py') }}-
-
-      - name: Build CPU backend from source
-        id: compile
-        if: steps.prebuilt.outputs.used != 'true' && steps.backend.outputs.cache-hit != 'true'
-        env:
-          OPENXLA_BAZEL_CACHE: ${{ github.workspace }}/_openxla/bazel
-        run: timeout --signal=INT --kill-after=1m 5h tools/build-openxla --jobs 4
-
-      - name: Save partial Bazel build for a retry
-        if: failure() && steps.compile.outcome == 'failure'
-        uses: actions/cache/save@v5
+          path: openxla/_bazel
+          key: partial-${{ steps.inputs.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: partial-${{ steps.inputs.outputs.key }}-
+      - name: Build the pinned adapter
+        if: steps.adapter.outputs.cache-hit != 'true' && steps.pinned.outputs.used != 'true'
+        id: build
+        run: |
+          git submodule update --init --depth 1 openxla/vendor/openxla
+          timeout --signal=INT --kill-after=1m 5h python3 -B openxla/tools/cpu_ci.py build
+      - name: Preserve completed Bazel actions after an interrupted build
+        if: failure() && steps.build.outcome == 'failure'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: _openxla/bazel
+          path: openxla/_bazel
           key: ${{ steps.partial.outputs.cache-primary-key }}
-
-      - uses: actions/upload-artifact@v7
+      - name: Preserve the original release receipt or verify and package the source build
+        id: package
+        env:
+          PINNED: ${{ steps.pinned.outputs.used }}
+        run: |
+          if [[ "$PINNED" == true ]]; then
+            receipt=release-manifest.json
+          else
+            python3 -B openxla/tools/cpu_ci.py package
+            receipt=manifest.json
+            echo "image=$ImageVersion" >> "$GITHUB_OUTPUT"
+          fi
+          digest=$(sha256sum "openxla/ci-inputs/$receipt")
+          echo "receipt=$receipt" >> "$GITHUB_OUTPUT"
+          echo "digest=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Cache only a verified source build
+        if: steps.build.outcome == 'success'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            openxla/ci-inputs/libopenxla.so
+            openxla/ci-inputs/build.json
+          key: ${{ steps.adapter.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: openxla-cpu
-          path: _openxla/libopenxla.so
+          path: |
+            openxla/ci-inputs/libopenxla.so
+            openxla/ci-inputs/${{ steps.package.outputs.receipt }}
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   build:
     needs: openxla
-    runs-on: ubuntu-latest
-
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
     env:
       TZ: UTC
-      OPENXLA_LIBRARY: ${{ github.workspace }}/_openxla/libopenxla.so
-
+      OPENXLA_CI_INPUTS: '1'
+      OPENXLA_LIBRARY: ${{ github.workspace }}/openxla/ci-inputs/libopenxla.so
     steps:
-      # The OxCaml + Jane Street tree is large and overflows the ~14 GB free on a stock
-      # ubuntu-latest runner; strip preinstalled tooling we don't need to recover ~30 GB.
-      # tool-cache:false keeps the hosted tool cache (used by setup-ocaml).
-      - name: Free up disk space
-        uses: jlumbroso/free-disk-space@v1.3.1
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: openxla-cpu
+          path: openxla/ci-inputs
+      - name: Check the package on a fresh runner
+        env:
+          MANIFEST: ${{ needs.openxla.outputs.digest }}
+          IMAGE: ${{ needs.openxla.outputs.image }}
+          RECEIPT: ${{ needs.openxla.outputs.receipt }}
+        run: |
+          case "$RECEIPT" in
+            manifest.json|release-manifest.json) ;;
+            *) exit 1 ;;
+          esac
+          echo "$MANIFEST  openxla/ci-inputs/$RECEIPT" | sha256sum -c -
+          if [[ "$RECEIPT" == release-manifest.json ]]; then
+            python3 -B tools/openxla_cpu.py check-release
+          else
+            python3 -B openxla/tools/cpu_ci.py check --image "$IMAGE"
+          fi
+      - name: Make room for the OxCaml switch
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
         with:
           tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
-
-      # Building `ox` (a dependency of torch) peaks at ~12 GB in a single compiler process
-      # and ~23 GB at 4 parallel jobs, past the runner's 16 GB of RAM, and the step above
-      # removes the default swap file; the job is then OOM-killed (exit 143). Add swap and
-      # cap opam's parallelism in "Install locked library dependencies" so it builds slowly instead.
-      - name: Add swap
+          swap-storage: false
+      # OxCaml can exceed the runner's RAM when compiling Ox and Torch.
+      - name: Install the minimum CPU probe and compiler swap
         run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user libffi-dev
           sudo fallocate -l 16G /swapfile-ci
           sudo chmod 600 /swapfile-ci
           sudo mkswap /swapfile-ci
           sudo swapon /swapfile-ci
-          free -g
-
-      - name: Checkout code
-        uses: actions/checkout@v6
-
-      - name: Set-up OxCaml
-        uses: ocaml/setup-ocaml@v3
+      - uses: ocaml/setup-ocaml@ff66428f72b64472e749b22e0ad4dded4b2ddca6 # v3
         with:
           ocaml-compiler: ocaml-variants.5.4.0+ox
           dune-cache: true
           opam-pin: false
-          # Pinned because fox.opam.locked pins `oxcaml {= "latest"}`, which the OxCaml
-          # repository repoints at each compiler release. Keep in sync with README.md.
           opam-repositories: |
             oxcaml: "git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529"
             default: "git+https://github.com/ocaml/opam-repository.git"
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: openxla-cpu
-          path: _openxla
-
-      # The torch backend (fox_torch) needs libtorch at *opam install* time (torch's C++
-      # stubs) and at runtime (the test binary's baked rpath). The opam `libtorch` package is
-      # stale (<= 2.2.1); fetch a CPU libtorch 2.7.1 matching opam-overlay/'s patched torch and
-      # export LIBTORCH (discover.ml checks it first). Re-downloaded every run to a stable path
-      # so the rpath stays valid even when the opam switch is restored from cache.
+      # Torch's C++ stubs need this same location at build time and on a
+      # switch cache hit because the compiled libraries record the run path.
       - name: Download libtorch (CPU)
         run: |
           wget -q "https://download.pytorch.org/libtorch/cpu/libtorch-cxx11-abi-shared-with-deps-2.7.1%2Bcpu.zip" -O libtorch.zip
@@ -137,20 +174,13 @@ jobs:
           rm -f libtorch.zip
           echo "LIBTORCH=$PWD/libtorch" >> "$GITHUB_ENV"
 
-      # Restore only an exact switch. After an overlay update the old OpenXLA
-      # version can be missing from the repository, preventing opam from upgrading.
-      - name: Cache opam switch
-        uses: actions/cache@v5
+      - name: Cache the locked local switch
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: |
-            ~/.opam
-            _opam
-          key: fox-opam-openxla-${{ hashFiles('*.opam.locked', 'opam-overlay/repo', 'opam-overlay/packages/**') }}
+          path: _opam
+          key: fox-switch-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('*.opam.locked', 'openxla/*.opam.locked', 'opam-overlay/repo', 'opam-overlay/packages/**', '.github/workflows/build.yml') }}
 
-      # The overlay provides the OpenXLA bindings and torch patched for CPU libtorch 2.7.x
-      # (CUDA pieces stubbed; see lib/torch/README.md). It must out-rank the `oxcaml` repo so
-      # its patched torch wins for that shared version. Re-added each run to be cache-robust.
-      - name: Register the Fox opam overlay
+      - name: Register the CPU Torch overlay
         run: |
           opam repo remove fox-overlay 2>/dev/null || true
           opam repo add fox-overlay "$PWD/opam-overlay" --rank 1
@@ -159,18 +189,14 @@ jobs:
         env:
           OPAMJOBS: 2
         run: |
-          # Disk cleanup can remove libffi even if conf-libffi is cached.
-          sudo apt-get update
-          sudo apt-get install -y libffi-dev
-          # Prefer opam's verified archives when upstream downloads fail checksums.
           opam option --global 'archive-mirrors=["https://opam.ocaml.org/cache"]'
-          opam install . --deps-only --locked
+          opam install . ./openxla --deps-only --locked
 
       - name: Run an independent consumer against installed libraries
         run: |
           prefix="$RUNNER_TEMP/fox"
           opam exec -- dune build @install
-          opam exec -- dune install --prefix "$prefix" fox
+          opam exec -- dune install --prefix "$prefix" openxla fox
           cp -r test/installed "$RUNNER_TEMP/consumer"
           opam exec -- env OCAMLPATH="$prefix/lib" \
             dune exec --root "$RUNNER_TEMP/consumer" ./main.exe
@@ -178,18 +204,25 @@ jobs:
       - name: Install locked test dependencies including Torch
         env:
           OPAMJOBS: 2
-        run: opam install . --deps-only --with-test --locked
+        run: opam install . ./openxla --deps-only --with-test --locked
 
       - name: Load installed Fox libraries in the bytecode toplevel
         run: |
-          opam exec -- env OCAMLPATH="$RUNNER_TEMP/fox/lib" \
-            ocaml-expect -diff-cmd 'diff -u' test/installed/load.mlt
+          opam exec -- bash -ec '
+            export OCAMLPATH="$RUNNER_TEMP/fox/lib"
+            export CAML_LD_LIBRARY_PATH="$OCAMLPATH/stublibs:$CAML_LD_LIBRARY_PATH"
+            exec ocaml-expect -diff-cmd "diff -u" test/installed/load.mlt
+          '
 
-      - name: Build
-        run: opam exec -- dune build @default
+      - name: Build the libraries and examples
+        run: opam exec -- dune build @default openxla/examples/vector_add.exe
 
-      - name: Run tests
-        run: opam exec -- dune runtest
+      - name: Test Fox, the bindings, bytecode and ownership
+        run: opam exec -- dune build @runtest @openxla/test/check-driver
+
+      - name: Execute a computation with the x86-64-v3 instruction set
+        run: |
+          timeout 180 qemu-x86_64 -cpu Haswell-noTSX _build/default/openxla/test/bindings.exe --cpu-baseline
 
       - name: Check formatting
         run: opam exec -- dune build @fmt

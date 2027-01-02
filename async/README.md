@@ -7,7 +7,7 @@ prefetched data.
 Install `fox_async` alongside the matching Fox package and [OpenXLA runtime](../README.md#openxla-runtime).
 
 ```sh
-opam install ./fox.opam ./fox_async.opam --locked
+opam install --locked . ./openxla
 ```
 
 Link `fox.async` alongside `async`, `core`, `fox.core` and `fox.jit`. A logger can schedule a

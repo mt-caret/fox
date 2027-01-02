@@ -1,0 +1,22 @@
+(test
+ (name shutdown)
+ (build_if %{lib-available:openxla_async})
+ (enabled_if false)
+ (modules shutdown)
+ (libraries async core openxla openxla.async ox)
+ (preprocess
+  (pps ppx_jane)))
+
+(library
+ (name test_async)
+ (optional)
+ (modules test_async)
+ (inline_tests
+  (enabled_if
+   (and
+    (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1)
+    %{file-available:../openxla_async.cmxa}))
+  (deps ../../native/libopenxla.so shutdown.exe))
+ (libraries async core openxla openxla.async ox)
+ (preprocess
+  (pps ppx_jane)))

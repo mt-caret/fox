@@ -1,7 +1,6 @@
 """Consume an immutable OCaml OpenXLA CPU release pinned in Fox."""
 import argparse
 import ctypes
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,28 +8,19 @@ import platform
 import re
 import subprocess
 import sys
-import tarfile
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-OVERLAY = ROOT / "opam-overlay"
-OUTPUT = ROOT / "_openxla/libopenxla.so"
-REPO = "mt-caret/ocaml-openxla"
-RECIPE = "cpu-v1-linux-x86_64-v3"
-PIN = OVERLAY / "openxla-cpu.json"
+sys.path.insert(0, str(ROOT / "openxla" / "tools"))
+import cpu_ci
+import publish_cpu
+
+OUTPUT = cpu_ci.PACKAGE / cpu_ci.LIBRARY
+PIN = cpu_ci.ROOT / "cpu-release.json"
 
 
-def source():
-    packages = list((OVERLAY / "packages/openxla").glob("*/opam"))
-    if len(packages) != 1:
-        raise SystemExit("Expected one OpenXLA package in opam-overlay")
-    text = packages[0].read_text()
-    pin = re.search(r'src:\s*"https://codeload\.github\.com/mt-caret/ocaml-openxla/tar\.gz/'
-                    r'([0-9a-f]{40})"', text)
-    digest = re.search(r'checksum:\s*"sha256=([0-9a-f]{64})"', text)
-    if not pin or not digest:
-        raise SystemExit(f"Expected a revision and source checksum in {packages[0]}")
-    return pin[1], digest[1]
+def is_revision(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) is not None
 
 
 def positive(value):
@@ -50,11 +40,7 @@ def download(url, path, expected):
     if not is_digest(expected):
         raise SystemExit(f"Missing SHA-256 for {path.name}")
     request(url, path)
-    with path.open("rb") as f:
-        sha = hashlib.sha256()
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            sha.update(chunk)
-    if sha.hexdigest() != expected:
+    if cpu_ci.common.digest(path) != expected:
         raise SystemExit(f"SHA-256 mismatch for {path.name}")
 
 
@@ -78,23 +64,33 @@ def supported():
 
 
 def tag(pin):
-    return f"{RECIPE}-abi{pin['abi']}-{pin['revision']}"
+    return f"{cpu_ci.RECIPE}-abi{pin['abi']}-{pin['revision']}"
 
 
 def asset(pin, name):
-    return f"https://github.com/{REPO}/releases/download/{tag(pin)}/{name}"
+    return f"https://github.com/{publish_cpu.REPO}/releases/download/{tag(pin)}/{name}"
 
 
 def manifest(work, pin):
     path = work / "manifest.json"
     download(asset(pin, path.name), path, pin["manifest_sha256"])
+    return read_manifest(path, pin)
+
+
+def read_manifest(path, pin):
     result = json.loads(path.read_bytes())
     if not isinstance(result, dict):
         raise SystemExit("Expected a CPU manifest object")
     for field, expected in (("revision", pin["revision"]), ("abi", pin["abi"]),
-                            ("recipe", RECIPE), ("platform", "ubuntu-24.04")):
+                            ("recipe", cpu_ci.RECIPE), ("platform", cpu_ci.PLATFORM),
+                            ("native_inputs", pin["native_inputs"]),
+                            ("openxla", cpu_ci.xla_revision())):
         if type(result.get(field)) is not type(expected) or result[field] != expected:
             raise SystemExit(f"Unexpected CPU package {field}")
+    if not is_revision(result.get("build_revision")):
+        raise SystemExit("Invalid CPU build_revision")
+    if not isinstance(result.get("image"), str) or not result["image"]:
+        raise SystemExit("Invalid CPU build image")
     if not positive(result.get("size")):
         raise SystemExit("Invalid CPU library size")
     if not is_digest(result.get("sha256")):
@@ -113,21 +109,39 @@ def check_abi(library, pin):
         raise SystemExit("OpenXLA backend ABI mismatch")
 
 
-def fetch():
+def compatible_pin():
     if not PIN.exists():
         print("No CPU release pinned for this checkout", file=sys.stderr)
-        return False
+        return None
     pin = json.loads(PIN.read_bytes())
-    revision, digest = source()
     if (not isinstance(pin, dict) or not positive(pin.get("abi")) or pin["abi"] > 2**31 - 1
-            or not positive(pin.get("api_size")) or not is_digest(pin.get("manifest_sha256"))):
+            or not positive(pin.get("api_size")) or not is_digest(pin.get("manifest_sha256"))
+            or not is_digest(pin.get("native_inputs")) or not is_revision(pin.get("revision"))):
         raise SystemExit(f"Invalid CPU pin in {PIN.name}")
-    if pin.get("revision") != revision or pin.get("source_sha256") != digest:
-        raise SystemExit(f"Update or remove stale {PIN.name} after changing the source pin")
+    # Fetching needs only HEAD, including on a shallow CI checkout. Pinning
+    # checks the published ancestor while the full Git history is available.
+    try:
+        inputs = cpu_ci.native_input_id()
+    except cpu_ci.DirtyInputs as exc:
+        print(exc, file=sys.stderr)
+        return None
+    if pin["native_inputs"] != inputs:
+        print(f"Stale {PIN.name} for these native inputs", file=sys.stderr)
+        return None
+    if pin["abi"] != cpu_ci.abi():
+        raise SystemExit("CPU pin ABI does not match the native header")
     glibc = supported()
     if not glibc:
         print("Host does not advertise x86-64-v3 with glibc", file=sys.stderr)
+        return None
+    return pin, glibc
+
+
+def fetch(*, ci=False):
+    candidate = compatible_pin()
+    if candidate is None:
         return False
+    pin, glibc = candidate
     OUTPUT.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=OUTPUT.parent) as tmp:
         work = Path(tmp)
@@ -139,22 +153,43 @@ def fetch():
         download(asset(pin, library.name), library, info["sha256"])
         if library.stat().st_size != info["size"]:
             raise SystemExit("CPU library size mismatch")
+        if ci:
+            cpu_ci.verify(info, library, info["image"])
         check_abi(library, pin)
         library.replace(OUTPUT)
+        if ci:
+            # Preserve the exact published receipt. Only a source build can
+            # produce build.json or be packaged against a new Fox revision.
+            (work / "manifest.json").replace(OUTPUT.with_name(publish_cpu.RELEASE_MANIFEST))
     print(f"Verified {OUTPUT} from {tag(pin)}")
     return True
 
 
-def header_abi(work, revision, digest):
-    # Only the maintainer updating the lock needs a C compiler and source archive.
-    archive = work / "source.tar.gz"
-    download(f"https://codeload.github.com/{REPO}/tar.gz/{revision}", archive, digest)
-    with tarfile.open(archive) as tar:
-        name = f"ocaml-openxla-{revision}/native/openxla.h"
-        (work / "openxla.h").write_bytes(tar.extractfile(name).read())
+def check_release():
+    """Verify a CI handoff against this checkout without network access."""
+    candidate = compatible_pin()
+    if candidate is None:
+        raise SystemExit("Expected a matching CPU release pin on this runner")
+    pin, glibc = candidate
+    receipt = OUTPUT.with_name(publish_cpu.RELEASE_MANIFEST)
+    if any(not p.is_file() or p.is_symlink() for p in (receipt, OUTPUT)):
+        raise SystemExit("Expected two regular files from the CPU job")
+    if cpu_ci.common.digest(receipt) != pin["manifest_sha256"]:
+        raise SystemExit("SHA-256 mismatch for the pinned CPU manifest")
+    info = read_manifest(receipt, pin)
+    if glibc < version(info["glibc"]):
+        raise SystemExit("The release requires a newer glibc")
+    cpu_ci.verify(info, OUTPUT, info["image"])
+    check_abi(OUTPUT, pin)
+    print(f"Verified {tag(pin)} built at {info['build_revision']} on image {info['image']}")
+
+
+def header_abi(work):
+    # Only the maintainer generating the pin needs a C compiler.
     probe = work / "size"
-    subprocess.run(["cc", "-x", "c", "-", "-o", probe], cwd=work, check=True, text=True,
-                   input='#include "openxla.h"\n#include <stdio.h>\n'
+    subprocess.run(["cc", "-I", cpu_ci.common.NATIVE, "-x", "c", "-", "-o", probe],
+                   cwd=work, check=True, text=True,
+                   input='#include <openxla.h>\n#include <stdio.h>\n'
                          'int main(void) { printf("%d %zu", OX_ABI_VERSION, sizeof(ox_api)); }\n')
     return map(int, subprocess.check_output([probe]).split())
 
@@ -174,19 +209,33 @@ def release_asset(release, name):
     return digest.removeprefix("sha256:"), asset["size"]
 
 
-def pin_release(work):
+def pin_release(work, revision="HEAD"):
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         raise SystemExit("Generate CPU pins on Linux x86-64")
-    revision, digest = source()
-    abi, size = header_abi(work, revision, digest)
-    pin = dict(revision=revision, source_sha256=digest, abi=abi, api_size=size)
+    try:
+        revision = cpu_ci.git("rev-parse", "--verify", "--end-of-options", revision + "^{commit}")
+        cpu_ci.git("merge-base", "--is-ancestor", revision, "HEAD")
+    except subprocess.CalledProcessError:
+        raise SystemExit("Expected HEAD or an ancestor of this checkout") from None
+    inputs = cpu_ci.native_input_id()
+    if inputs != cpu_ci.native_input_id(revision):
+        raise SystemExit("The requested revision has different native inputs")
+    abi, size = header_abi(work)
+    pin = dict(revision=revision, native_inputs=inputs, abi=abi, api_size=size)
     path = work / "release.json"
-    request(f"https://api.github.com/repos/{REPO}/releases/tags/{tag(pin)}", path)
+    api = f"https://api.github.com/repos/{publish_cpu.REPO}"
+    request(f"{api}/releases/tags/{tag(pin)}", path)
     release = json.loads(path.read_bytes())
     if (not isinstance(release, dict) or release.get("immutable") is not True
             or release.get("draft") is not False or release.get("tag_name") != tag(pin)
-            or release.get("target_commitish") != revision):
+            or release.get("prerelease") is not True or release.get("target_commitish") != revision):
         raise SystemExit("Expected an immutable CPU release for the pinned revision")
+    ref = work / "ref.json"
+    request(f"{api}/git/ref/tags/{tag(pin)}", ref)
+    target = json.loads(ref.read_bytes())
+    obj = target.get("object") if isinstance(target, dict) else None
+    if not isinstance(obj, dict) or obj.get("type") != "commit" or obj.get("sha") != revision:
+        raise SystemExit("CPU release tag does not name the requested commit")
     pin["manifest_sha256"], manifest_size = release_asset(release, "manifest.json")
     library = release_asset(release, OUTPUT.name)
     info = manifest(work, pin)
@@ -200,9 +249,17 @@ def pin_release(work):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["pin", "fetch"])
-    if parser.parse_args().command == "pin":
+    commands = parser.add_subparsers(dest="command", required=True)
+    pin = commands.add_parser("pin")
+    pin.add_argument("--revision", default="HEAD", help="Published ancestor to pin (default HEAD)")
+    fetch_cmd = commands.add_parser("fetch")
+    fetch_cmd.add_argument("--ci", action="store_true", help="Check the ELF and save the release receipt")
+    commands.add_parser("check-release", help="Verify a release downloaded by the CPU job")
+    args = parser.parse_args()
+    if args.command == "pin":
         with tempfile.TemporaryDirectory() as tmp:
-            pin_release(Path(tmp))
-    elif not fetch():
+            pin_release(Path(tmp), args.revision)
+    elif args.command == "check-release":
+        check_release()
+    elif not fetch(ci=args.ci):
         sys.exit(3)

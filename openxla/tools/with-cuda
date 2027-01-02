@@ -1,0 +1,33 @@
+#!/usr/bin/env python3
+"""Run a command using the CUDA toolkit from a retained preparation directory."""
+import os
+from pathlib import Path
+import sys
+
+if len(sys.argv) < 3:
+    raise SystemExit("Usage: tools/with-cuda CUDA_WORK_DIR COMMAND [ARG ...]")
+
+vendor = Path(sys.argv[1]).resolve() / "vendor"
+prefix = "rules_ml_toolchain++cuda_redist_init_ext+cuda_"
+cuda = vendor / (prefix + "nvcc")
+nccl = vendor / "rules_ml_toolchain++nccl_redist_ext+cuda_nccl/lib"
+for required in (cuda / "bin/ptxas", cuda / "nvvm/libdevice/libdevice.10.bc",
+                 vendor / (prefix + "cudart/lib/libcudart.so.12"),
+                 vendor / (prefix + "cudnn/lib/libcudnn.so.9"), nccl / "libnccl.so.2"):
+    if not required.is_file():
+        raise SystemExit(f"Missing {required}. Run python3 tools/prepare.py --cuda --work-dir {vendor.parent}")
+
+# Only search runtime directories. The driver must come from the host, never
+# the toolkit's link-time lib/stubs directory.
+libs = [str(p) for p in sorted(vendor.glob(prefix + "*/lib"))
+        if p.is_dir() and not any(p.glob("libcuda.so*"))]
+libs.append(str(nccl))
+libs.extend(p for p in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep)
+            if p and Path(p).name != "stubs")
+os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(libs)
+os.environ["CUDA_HOME"] = str(cuda)
+os.environ["PATH"] = str(cuda / "bin") + os.pathsep + os.environ.get("PATH", os.defpath)
+try:
+    os.execvp(sys.argv[2], sys.argv[2:])
+except OSError as error:
+    raise SystemExit(str(error))

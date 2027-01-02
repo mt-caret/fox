@@ -1,0 +1,8 @@
+(data_only_dirs package)
+
+(executable
+ (name expand)
+ (libraries base ppx_openxla ppxlib ppx_jane)
+ (preprocess
+  (pps ppx_jane))
+ (link_flags -linkall))

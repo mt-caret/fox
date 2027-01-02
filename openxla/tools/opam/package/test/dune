@@ -1,0 +1,8 @@
+(test
+ (name smoke)
+ (libraries base openxla)
+ (action
+  (setenv
+   OPENXLA_LIBRARY
+   /missing/libopenxla.so
+   (run %{test}))))

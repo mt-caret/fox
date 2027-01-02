@@ -1,0 +1,6 @@
+(executable
+ (name vector_add)
+ (libraries base openxla bigarray)
+ (preprocess
+  (pps ppx_jane))
+ (link_deps ../native/libopenxla.so))
