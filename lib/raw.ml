@@ -40,6 +40,7 @@ type collective =
   | All_gather
   | Reduce_scatter_sum
   | Replica_rank
+  | All_to_all
 
 type builder
 type op
@@ -697,7 +698,11 @@ let replica_id builder =
      : op value)]
 ;;
 
-let collective operation operand ~axis ~replicas ~members =
+(* Keep the bytecode primitive within its five-argument limit. *)
+type collective_axes = axis:int * concat_axis:int
+
+let collective operation operand ~axis ~concat_axis ~replicas ~members =
+  let axes = stack_ (~axis, ~concat_axis) in
   [%c.alloc
     ({|
     CAMLlocal1(result);
@@ -721,7 +726,9 @@ let collective operation operand ~axis ~replicas ~members =
     }
     ox_replica_groups groups = {.replicas = total, .group_size = size, .members = ids};
     int status = api->collective(Int_val(%{operation:collective value}), input,
-                                 Int_val(%{axis:int value}), &groups, &Handle(result)->pointer);
+                                 Int_val(Field(%{axes:collective_axes local_value}, 0)),
+                                 Int_val(Field(%{axes}, 1)),
+                                 &groups, &Handle(result)->pointer);
     free(ids);
     check(status);
     CAMLreturn(result);

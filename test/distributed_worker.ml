@@ -7,23 +7,25 @@ let read (buffer @ local) = Genarray.get (Buffer.to_bigarray buffer ~kind:int64)
 
 let receive (results @ unique) =
   match results with
-  | [ [ id; sum; incoming; gathered; shard ] ] ->
+  | [ [ id; sum; incoming; gathered; shard; exchanged ] ] ->
     let replica = Buffer.with_release id read in
     let total = Buffer.with_release sum read in
     let peer = Buffer.with_release incoming read in
-    let values =
-      Buffer.with_release gathered (fun b ->
-        let a = array1_of_genarray (Buffer.to_bigarray b ~kind:int64) in
-        Array.init (Array1.dim a) ~f:(fun i -> a.{i}))
+    let read_vector (buffer @ local) =
+      let a = array1_of_genarray (Buffer.to_bigarray buffer ~kind:int64) in
+      Array.init (Array1.dim a) ~f:(fun i -> a.{i})
     in
+    let values = Buffer.with_release gathered read_vector in
+    let exchanged = Buffer.with_release exchanged read_vector in
     let shard = Buffer.with_release shard read in
     [%message
       (replica : int64)
         (total : int64)
         (peer : int64)
         (values : int64 array)
-        (shard : int64)]
-  | _ -> failwith "Expected five results on one local GPU"
+        (shard : int64)
+        (exchanged : int64 array)]
+  | _ -> failwith "Expected six results on one local GPU"
 ;;
 
 let run client =
@@ -40,9 +42,17 @@ let run client =
   let shard =
     Op.reshape_iarray (Op.reduce_scatter_sum ~groups gathered ~axis:0 ~replicas:2) [::]
   in
+  let exchanged =
+    let row =
+      Op.concatenate_iarray
+        [: Op.reshape_iarray input [: 1 :]; Op.reshape_iarray id [: 1 :] :]
+        ~axis:0
+    in
+    Op.all_to_all ~groups row ~split_axis:0 ~concat_axis:0 ~replicas:2
+  in
   let aliases = [: { Computation.parameter = 0; output = 1 } :] in
   let computation =
-    Computation.tuple_iarray ~aliases [: id; sum; incoming; gathered; shard :]
+    Computation.tuple_iarray ~aliases [: id; sum; incoming; gathered; shard; exchanged :]
   in
   let executable = Executable.compile_replicated client computation in
   let host = Genarray.create int64 c_layout [||] in

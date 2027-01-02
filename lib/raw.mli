@@ -31,6 +31,7 @@ type collective =
   | All_gather
   | Reduce_scatter_sum
   | Replica_rank
+  | All_to_all
 
 type builder
 type op
@@ -113,6 +114,7 @@ val collective
   :  collective
   -> op
   -> axis:int
+  -> concat_axis:int
   -> replicas:int
   -> members:int iarray iarray
   -> op

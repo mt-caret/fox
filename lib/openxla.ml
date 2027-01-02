@@ -697,13 +697,13 @@ module Op = struct
       Replica_groups.group_size groups
   ;;
 
-  let collective operation operand ~groups ~axis ~replicas =
+  let collective ?(concat_axis = 0) operation operand ~groups ~axis ~replicas =
     let members =
       match groups with
       | None -> [::]
       | Some groups -> Replica_groups.members groups
     in
-    Raw.collective operation operand ~axis ~replicas ~members
+    Raw.collective operation operand ~axis ~concat_axis ~replicas ~members
   ;;
 
   let replica_rank builder ~groups =
@@ -739,6 +739,20 @@ module Op = struct
     ignore (group_size groups ~replicas : int);
     let axis = normalize_axis (shape operand) axis in
     collective Raw.Reduce_scatter_sum operand ~groups ~axis ~replicas
+  ;;
+
+  let all_to_all ?groups operand ~split_axis ~concat_axis ~replicas =
+    let size = group_size groups ~replicas in
+    let input = shape operand in
+    let split_axis = normalize_axis input split_axis in
+    let concat_axis = normalize_axis input concat_axis in
+    if Shape.dim input split_axis % size <> 0
+    then
+      invalid_arg
+        "Openxla.Op.all_to_all: split dimension must be divisible by the group size";
+    if split_axis <> concat_axis && Shape.dim input concat_axis > Int.max_value / size
+    then invalid_arg "Openxla.Op.all_to_all: output dimension overflows";
+    collective Raw.All_to_all operand ~groups ~axis:split_axis ~concat_axis ~replicas
   ;;
 
   let collective_permute ?groups operand ~(targets @ local) =
