@@ -130,6 +130,7 @@
   triton
   bitcast
   nvfp4
+  plugin
   ragged
   attention_window
   host_blit)

@@ -181,11 +181,17 @@ module Eval = struct
         | T Int64 -> Kind.T Int64
       in
       (match type_, (shape value).type_ with
-       | T Int64, (T Float | T Float32 | T Bfloat16) ->
+       | T Int64, ((T Float | T Float32 | T Bfloat16) as src) ->
          (* Convert only finite, representable inputs. Apply the exact Int64 endpoints
-            after conversion, leaving NaN mapped to zero. *)
-         let low = Tt.le_tensor value (Tt.of_double0 (-0x1p63)) in
-         let high = Tt.ge_tensor value (Tt.of_double0 0x1p63) in
+            after conversion, leaving NaN mapped to zero. Both endpoints are exact powers
+            of two, so Float32 bounds stay exact and avoid Float64 on MPS. *)
+         let bound =
+           match Type.Packed.float_exn src with
+           | Float -> Tt.of_double0
+           | Float32 | Bfloat16 -> Tt.of_float0
+         in
+         let low = Tt.le_tensor value (bound (-0x1p63)) in
+         let high = Tt.ge_tensor value (bound 0x1p63) in
          let invalid = Tt.logical_or (Tt.isnan value) (Tt.logical_or low high) in
          let safe = Tt.where_self ~condition:invalid (Tt.zeros_like value) value in
          let fill x =

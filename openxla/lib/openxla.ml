@@ -271,6 +271,40 @@ module Client = struct
     gpus ?plugin ?memory_fraction ?preallocate ~devices:[: device :] ()
   ;;
 
+  let plugin ~name ~path () =
+    if String.is_empty name then invalid_arg "Openxla: empty PJRT plugin name";
+    if String.is_empty path then invalid_arg "Openxla: empty PJRT plugin path";
+    Raw.plugin ~name ~path
+  ;;
+
+  let metal ?plugin:plugin_path ?name () =
+    let path =
+      match plugin_path with
+      | Some "" -> invalid_arg "Openxla: empty Metal plugin path"
+      | Some path -> path
+      | None ->
+        (match Sys.getenv "OPENXLA_METAL_PLUGIN" with
+         | Some path when not (String.is_empty path) -> path
+         | _ ->
+           invalid_arg
+             "Openxla: pass ~plugin or set OPENXLA_METAL_PLUGIN to a Metal PJRT plugin")
+    in
+    let name =
+      match name with
+      | Some name -> name
+      | None ->
+        let base =
+          match String.rsplit2 path ~on:'/' with
+          | Some (_, base) -> base
+          | None -> path
+        in
+        if String.is_substring (String.lowercase base) ~substring:"mps"
+        then "mps"
+        else "mtl"
+    in
+    plugin ~name ~path ()
+  ;;
+
   let platform_name client = fst (Raw.client_info client)
   let device_kind client = snd (Raw.client_info client)
 

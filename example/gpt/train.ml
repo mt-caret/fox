@@ -371,7 +371,8 @@ let command =
   Command.basic
     ~summary:"Train or resume a six-layer character-level GPT on Tiny Shakespeare"
   @@
-  let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Run on the GPU"
+  let%map_open.Command cuda = flag "-cuda" no_arg ~doc:" Run on a CUDA GPU"
+  and metal = flag "-metal" no_arg ~doc:" Run on a Metal GPU via PJRT plugin"
   and data =
     flag "-data" (optional string) ~doc:"FILE Read local text instead of Tiny Shakespeare"
   and steps =
@@ -413,7 +414,14 @@ let command =
     flag "-prompt" (optional_with_default "ROMEO:\n" string) ~doc:"TEXT Generation prefix"
   in
   fun () ->
-    let client = if cuda then Openxla.Client.gpu () else Openxla.Client.cpu () in
+    if cuda && metal then invalid_arg "Pass at most one of -cuda and -metal";
+    let client =
+      if cuda
+      then Openxla.Client.gpu ()
+      else if metal
+      then Openxla.Client.metal ()
+      else Openxla.Client.cpu ()
+    in
     let precision =
       Option.value precision ~default:(if benchmark then `Highest else `Default)
     in
