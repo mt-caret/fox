@@ -37,7 +37,7 @@ module Dependency = struct
       when (not (Value.Private.is_device value))
            && Iarray.is_empty (Value.dims value)
            && Float.equal (Value.to_float_exn value) 0. -> Zero
-    | _ -> Constant
+    | T (Float | Float32 | Bfloat16 | Int64 | Bool) -> Constant
   ;;
 
   (* Only the data operands contribute to a linear combination. Predicates, indices and
@@ -65,7 +65,11 @@ module Dependency = struct
     | Slice { value = x; dim = _; start = _; stop = _ }
     | Sum { value = x; dims = _; keep_dims = _ }
     | Cast (x, T (Float | Float32 | Bfloat16))
-    | Grouped { operation = _; axis = _; value = x }
+    | Grouped
+        { operation = Sum | Mean | All_gather _ | Sum_scatter | Permute _ | All_to_all _
+        ; axis = _
+        ; value = x
+        }
     | Psum x
     | Pmean x
     | All_gather { value = x; replicas = _ }
@@ -88,10 +92,36 @@ module Dependency = struct
       (match lhs, rhs with
        | Zero, Zero -> Zero
        | Linear, Linear -> reject ()
-       | Linear, _ | _, Linear -> Linear
-       | _ -> Constant)
+       | Linear, (Zero | Constant) | (Zero | Constant), Linear -> Linear
+       | Constant, (Zero | Constant) | Zero, Constant -> Constant)
     | Binary (Div, Linear, (Zero | Constant)) -> Linear
-    | _ -> if List.exists (Op.to_list op) ~f:is_linear then reject () else Constant
+    | Binary (Div, (Zero | Constant), (Zero | Constant)) -> Constant
+    (* Selecting a coefficient, route or destination with a tangent is nonlinear. *)
+    | Binary (Div, _, Linear)
+    | Select { mask = Linear; _ }
+    | Gather { indices = Linear; _ }
+    | Scatter_add { indices = Linear; _ }
+    | Take_along_axis { indices = Linear; _ }
+    | Scatter_add_along_axis { indices = Linear; _ }
+    | Index_add { indices = Linear; _ }
+    | Update_slice { start = Linear; _ }
+    | Ragged_dot { ids = Linear; _ } -> reject ()
+    (* These operations can compute coefficients. A custom call's own derivative handles
+       its input directions before the linear equations reach transposition. *)
+    | Unary
+        ( (Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf | Round_e4m3fn | Round_e5m2)
+        , _ )
+    | Binary ((Maximum | Minimum | Eq | Gt | Lt), _, _)
+    | Cast (_, T (Int64 | Bool))
+    | Custom _
+    | Random_bits _
+    | Argsort _
+    | Argmax _
+    | Max _
+    | Min _
+    | Axis_index
+    | Group_index _ ->
+      if List.exists (Op.to_list op) ~f:is_linear then reject () else Constant
   ;;
 end
 
