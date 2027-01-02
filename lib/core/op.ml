@@ -392,15 +392,72 @@ let to_list = function
   | Concat { values; dim = _ } -> Nonempty_list.to_list values
 ;;
 
-let is_collective = function
-  | Grouped _ | Psum _ | Pmean _ | All_gather _ | Psum_scatter _ -> true
-  | _ -> false
+(* Communication, checkpointing and replay barriers must agree. Classify each operation
+   once so adding an operation requires choosing its replay behavior. *)
+let replay_kind = function
+  | Grouped { operation; axis = _; value = _ } ->
+    (match operation with
+     | All_gather { replay_in_remat = true } -> `Replayed_gather
+     | All_gather { replay_in_remat = false }
+     | Sum | Mean | Sum_scatter | Permute _ | All_to_all _ -> `Collective)
+  | Psum _ | Pmean _ | All_gather _ | Psum_scatter _ -> `Collective
+  | Matmul _ | Ragged_dot _ | Quartet_linear _ -> `Product
+  | Fused_attention _ | Fused_grouped_attention _ -> `Shared_product
+  | Unary _
+  | Binary _
+  | Cast _
+  | Axis_index
+  | Group_index _
+  | Fp8_pullback _
+  | Soft_cap _
+  | Online_log_softmax _
+  | Fused_qkv _
+  | Fused_layer_norm _
+  | Random_bits _
+  | Argsort _
+  | Argmax _
+  | Take_along_axis _
+  | Scatter_add_along_axis _
+  | Select _
+  | Transpose _
+  | Permute _
+  | Sum _
+  | Max _
+  | Min _
+  | Broadcast _
+  | Reshape _
+  | Slice _
+  | Update_slice _
+  | Concat _
+  | Gather _
+  | Index_add _
+  | Scatter_add _ -> `Ordinary
 ;;
 
-let is_replayed_gather = function
-  | Grouped { operation = All_gather { replay_in_remat = true }; axis = _; value = _ } ->
-    true
-  | _ -> false
+let is_collective op =
+  match replay_kind op with
+  | `Collective | `Replayed_gather -> true
+  | `Ordinary | `Product | `Shared_product -> false
+;;
+
+let is_replayed_gather op =
+  match replay_kind op with
+  | `Replayed_gather -> true
+  | `Collective | `Ordinary | `Product | `Shared_product -> false
+;;
+
+let checkpoint op ~policy =
+  match replay_kind op with
+  | `Collective -> `Save
+  | `Replayed_gather | `Ordinary -> `Recompute
+  | `Product ->
+    (match policy with
+     | `Recompute -> `Recompute
+     | `Save_products -> `Save)
+  | `Shared_product ->
+    (match policy with
+     | `Recompute -> `Recompute
+     | `Save_products -> `Share_forward)
 ;;
 
 let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
