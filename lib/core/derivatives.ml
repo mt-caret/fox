@@ -95,7 +95,7 @@ module Dependency = struct
   ;;
 end
 
-let checked ~linear_output ~f =
+let check_rule ~map ~linear_output ~f =
   let type_id = Type_equal.Id.create ~name:"custom derivative" sexp_of_opaque in
   let tag dependency value =
     Value.create ~type_id ~shape:(Value.shape value) ~value:(~dependency, ~value)
@@ -131,9 +131,7 @@ let checked ~linear_output ~f =
     | T (Float | Float32 | Bfloat16) -> tag Linear x
     | T (Int64 | Bool) -> tag Constant x
   in
-  let f () =
-    f ~constant:(Value_tree.map ~f:(tag Constant)) ~linear:(Value_tree.map ~f:linear)
-  in
+  let f () = f ~constant:(tag Constant) ~linear in
   (* A staged body receives its own binders. Preserve the rule's scope for captured
      coefficients as well, without leaking wrappers to the enclosing trace. *)
   let unwrap x =
@@ -153,10 +151,16 @@ let checked ~linear_output ~f =
   in
   let regions = Control_flow.forwarding ~wrap:(tag Constant) ~unwrap ~handle:body in
   Fox_effect.Private.handle_jvp_with regions ~f ~custom ~rule ~handle
-  |> Value_tree.map ~f:(fun x ->
+  |> fun result ->
+  map result ~f:(fun x ->
     let ~dependency, ~value = lift x in
     if linear_output then Dependency.homogeneous dependency;
     value)
+;;
+
+let checked ~linear_output ~f =
+  check_rule ~map:Value_tree.map ~linear_output ~f:(fun ~constant ~linear ->
+    f ~constant:(Value_tree.map ~f:constant) ~linear:(Value_tree.map ~f:linear))
 ;;
 
 let checked_primal primal input =
@@ -187,4 +191,86 @@ let custom_vjp ~primal ~forward ~backward =
   in
   Fox_effect.Private.apply_rule
     { primal = checked_primal primal; derivative = Vjp { forward; backward } }
+;;
+
+let primitive_jvp
+  : (operands:Value.t iarray
+     -> primal:Value.t
+     -> tangents:Value.t option iarray
+     -> Value.t)
+      Type_equal.Id.t
+  =
+  Type_equal.Id.create ~name:"primitive JVP" sexp_of_opaque
+;;
+
+type pullback =
+  { accumulate_into : int option
+  ; apply :
+      operands:Value.t iarray
+      -> active:bool iarray
+      -> cotangent:Value.t
+      -> accumulated:Value.t option
+      -> Value.t option iarray
+  }
+
+let primitive_vjp : pullback Type_equal.Id.t =
+  Type_equal.Id.create ~name:"primitive VJP" sexp_of_opaque
+;;
+
+let check_shape primitive ~expected ~actual =
+  let actual = Value.shape actual in
+  if not (Shape.equal expected actual)
+  then
+    raise_s
+      [%message
+        "Primitive derivative has the wrong shape or type"
+          (primitive : Primitive.t)
+          (expected : Shape.t)
+          (actual : Shape.t)]
+;;
+
+let pushforward primitive ~operands ~primal ~tangents ~transpose =
+  let jvp = Primitive.find_exn primitive ~backend:primitive_jvp in
+  (* An explicit pullback permits a custom kernel in the pushforward. Only a rule Fox will
+     transpose itself must use the checked, homogeneous subset. *)
+  let tangent =
+    check_rule
+      ~map:(fun x ~f -> f x)
+      ~linear_output:transpose
+      ~f:(fun ~constant ~linear ->
+        let direction = if transpose then linear else constant in
+        jvp
+          ~operands:(Iarray.map operands ~f:constant)
+          ~primal:(constant primal)
+          ~tangents:(Iarray.map tangents ~f:(Option.map ~f:direction)))
+  in
+  check_shape primitive ~expected:(Value.shape primal) ~actual:tangent;
+  tangent
+;;
+
+let pullback primitive ~rule ~accumulated ~operands ~active ~cotangent =
+  let gradients =
+    check_rule
+      ~map:(fun gradients ~f -> Iarray.map gradients ~f:(Option.map ~f))
+      ~linear_output:false
+      ~f:(fun ~constant ~linear:_ ->
+        rule.apply
+          ~accumulated:(Option.map accumulated ~f:constant)
+          ~operands:(Iarray.map operands ~f:constant)
+          ~active
+          ~cotangent:(constant cotangent))
+  in
+  let returned = Iarray.map gradients ~f:Option.is_some in
+  if not (Iarray.equal Bool.equal returned active)
+  then
+    raise_s
+      [%message
+        "Primitive pullback must return one gradient per active operand"
+          (primitive : Primitive.t)
+          (active : bool iarray)
+          (returned : bool iarray)];
+  Iarray.iteri gradients ~f:(fun i gradient ->
+    Option.iter gradient ~f:(fun actual ->
+      check_shape primitive ~expected:(Value.shape operands.:(i)) ~actual));
+  Iarray.to_list gradients |> List.filter_opt
 ;;

@@ -21,6 +21,36 @@ module Primitive = struct
   (** The eager implementation receives its operands in declaration order. *)
   let eager = Tensor.Private.primitive_backend
 
+  (** A pushforward receives the primal operands and result. Each tangent is [None] for an
+      inactive or discrete operand. Return one tangent of the result shape and type. With
+      no explicit [vjp], Fox transposes this linear computation. *)
+  let jvp f = Implements (Derivatives.primitive_jvp, f)
+
+  (** A pullback receives one cotangent for the result. Return one entry per operand, with
+      [Some] of the matching shape and type exactly at active positions. This avoids
+      computing gradients of frozen inputs. A primitive with only [vjp] supports reverse
+      mode but neither forward mode nor linearization. *)
+  let vjp f =
+    Implements
+      ( Derivatives.primitive_vjp
+      , fun static ->
+          { accumulate_into = None
+          ; apply =
+              (fun ~operands ~active ~cotangent ~accumulated:_ ->
+                f static ~operands ~active ~cotangent)
+          } )
+  ;;
+
+  (** Like [vjp], but the rule may fuse a residual addition into a kernel. When
+      [accumulated] is [Some prior], add [prior] to the gradient returned for zero-based
+      [operand]. Fox consumes the prior contribution exactly once, even when several
+      operands refer to the same value. *)
+  let accumulating_vjp ~operand f =
+    Implements
+      ( Derivatives.primitive_vjp
+      , fun static -> { accumulate_into = Some operand; apply = f static } )
+  ;;
+
   (** Stage or evaluate one application. Pass every changing value explicitly and wrap
       this low-level function in a shaped [let%fox] descriptor for callers. *)
   let call declaration ~static ~operands =

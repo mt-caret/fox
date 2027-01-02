@@ -1,6 +1,6 @@
 (library
  (name primitives)
- (modules test_primitive)
+ (modules test_primitive test_primitive_ad)
  (inline_tests)
  (libraries core expect_test_helpers_core fox fox_jit openxla)
  (preprocess

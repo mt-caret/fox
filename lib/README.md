@@ -55,6 +55,20 @@ Implementations must be safe to replay. Give keyed randomness an explicit
 key operand. Use Fox's existing control flow and collectives for work that
 depends on regions or other replicas.
 
+For differentiation, provide [a pushforward or a pullback](../test/primitives/test_primitive_ad.ml)
+alongside the backend implementations. A `Primitive.jvp` rule gets the inputs,
+result and one optional direction per operand. Give it a linear expression in
+the directions so Fox can transpose it. With only a `Primitive.vjp` rule the
+operation supports reverse mode. With both rules, reverse mode uses the
+explicit pullback. The pullback receives a mask of active inputs and returns
+one optional gradient per operand, in order. Repeated inputs get a separate
+slot per occurrence. Fox sums their gradients.
+
+A discrete value, a captured constant and a stopped gradient have no active
+direction. Passing a zero tensor as the direction of a floating input still
+asks for its derivative. The tests exercise these cases in nested transforms,
+rematerialization and generated examples with repeated indices.
+
 ## A classifier with dropout
 
 ```ocaml

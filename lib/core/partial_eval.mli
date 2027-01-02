@@ -14,7 +14,12 @@ end
 module Linear_call : sig
   type t = private
     { residuals : Value.t list
-    ; apply : residuals:Value.t list -> Value.t list -> Value.t list
+    ; accumulate_into : int option
+    ; apply :
+        residuals:Value.t list
+        -> accumulated:Value.t option
+        -> Value.t list
+        -> Value.t list
     }
 end
 
@@ -26,6 +31,20 @@ val record_call
   -> output_shapes:Shape.t Nonempty_list.t
   -> apply:(residuals:Value.t list -> Value.t list -> Value.t list)
   -> Value.t list
+
+(** Like [record_call], respecting the primitive's forward sharing policy. *)
+val record_primitive
+  :  primitive:Primitive.t
+  -> operands:Value.t iarray
+  -> tangents:Value.t list
+  -> shape:Shape.t
+  -> accumulate_into:int option
+  -> apply:
+       (residuals:Value.t list
+        -> accumulated:Value.t option
+        -> Value.t list
+        -> Value.t list)
+  -> Value.t
 
 module Linearization : sig
   type t =
