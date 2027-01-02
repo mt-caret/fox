@@ -33,3 +33,32 @@ let%expect_test "bitcast keeps both zero signs, infinities and the NaN payload" 
   [%expect
     {| ("Openxla.Error(\"INVALID_ARGUMENT: Bitcast element widths must match\")") |}]
 ;;
+
+let%expect_test "widening a rounded value keeps ties rounded to even" =
+  Backend.load "../native/libopenxla.so";
+  let client = Client.cpu () in
+  let round kind ~through xs =
+    let a = Array1.of_array kind c_layout xs |> genarray_of_array1 in
+    let builder = Builder.create "round" in
+    Buffer.with_scope (fun scope ->
+      let input = Buffer.of_bigarray_in scope client a in
+      let x = Op.parameter builder ~index:0 (Buffer.shape input) in
+      let program = Computation.build (Op.convert (Op.convert x through) F64) in
+      let outputs =
+        Executable.run_in scope (Executable.compile client program) [: input :]
+      in
+      let values =
+        array1_of_genarray (Buffer.to_bigarray (Iarray.get outputs 0) ~kind:float64)
+      in
+      print_s
+        [%sexp (Array.init (Array1.dim values) ~f:(fun i -> values.{i}) : float array)])
+  in
+  round float32 ~through:BF16 [| 1.00390625; 1.01171875 |];
+  [%expect {| (1 1.015625) |}];
+  round float32 ~through:F16 [| 1.00048828125; 1.00146484375 |];
+  [%expect {| (1 1.001953125) |}];
+  round float64 ~through:F32 [| 16_777_217.; 16_777_219. |];
+  [%expect {| (16777216 16777220) |}];
+  round int64 ~through:F32 [| 16_777_217L; 16_777_219L |];
+  [%expect {| (16777216 16777220) |}]
+;;
