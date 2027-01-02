@@ -330,26 +330,26 @@ let to_list = function
   | Concat { values; dim = _ } -> Nonempty_list.to_list values
 ;;
 
-(* Communication, checkpointing and replay barriers must agree. Classify each operation
-   once so adding an operation requires choosing its replay behavior. *)
-let replay_kind = function
+(* Rank queries depend on the replica even though they need no communication. Keep this
+   distinction and the exact mesh axis when choosing what may be replayed. *)
+let classify = function
   | Custom { primitive; operands = _ } ->
     (match Primitive.cost primitive with
      | `Cheap -> `Ordinary
      | `Product -> `Product
      | `Shared_product -> `Shared_product)
-  | Grouped { operation; axis = _; value = _ } ->
+  | Axis_index -> `Index None
+  | Group_index axis -> `Index (Some axis)
+  | Grouped { operation; axis; value = _ } ->
     (match operation with
-     | All_gather { replay_in_remat = true } -> `Replayed_gather
+     | All_gather { replay_in_remat = true } -> `Replayed_gather axis
      | All_gather { replay_in_remat = false }
-     | Sum | Mean | Sum_scatter | Permute _ | All_to_all _ -> `Collective)
-  | Psum _ | Pmean _ | All_gather _ | Psum_scatter _ -> `Collective
+     | Sum | Mean | Sum_scatter | Permute _ | All_to_all _ -> `Collective (Some axis))
+  | Psum _ | Pmean _ | All_gather _ | Psum_scatter _ -> `Collective None
   | Matmul _ | Ragged_dot _ -> `Product
   | Unary _
   | Binary _
   | Cast _
-  | Axis_index
-  | Group_index _
   | Random_bits _
   | Argsort _
   | Argmax _
@@ -371,22 +371,35 @@ let replay_kind = function
   | Scatter_add _ -> `Ordinary
 ;;
 
-let is_collective op =
-  match replay_kind op with
-  | `Collective | `Replayed_gather -> true
+let mesh_axis op =
+  match classify op with
+  | `Index axis | `Collective axis -> axis
+  | `Replayed_gather axis -> Some axis
+  | `Ordinary | `Product | `Shared_product -> None
+;;
+
+let depends_on_replica op =
+  match classify op with
+  | `Index _ | `Collective _ | `Replayed_gather _ -> true
   | `Ordinary | `Product | `Shared_product -> false
 ;;
 
+let is_collective op =
+  match classify op with
+  | `Collective _ | `Replayed_gather _ -> true
+  | `Index _ | `Ordinary | `Product | `Shared_product -> false
+;;
+
 let is_replayed_gather op =
-  match replay_kind op with
-  | `Replayed_gather -> true
-  | `Collective | `Ordinary | `Product | `Shared_product -> false
+  match classify op with
+  | `Replayed_gather _ -> true
+  | `Collective _ | `Index _ | `Ordinary | `Product | `Shared_product -> false
 ;;
 
 let checkpoint op ~policy =
-  match replay_kind op with
-  | `Collective -> `Save
-  | `Replayed_gather | `Ordinary -> `Recompute
+  match classify op with
+  | `Collective _ -> `Save
+  | `Replayed_gather _ | `Index _ | `Ordinary -> `Recompute
   | `Product ->
     (match policy with
      | `Recompute -> `Recompute

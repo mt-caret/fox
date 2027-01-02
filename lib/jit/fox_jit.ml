@@ -770,9 +770,7 @@ let rec lower
   let env =
     fold ~f:(fun env { var; op } ->
       let constant =
-        match op with
-        | Axis_index | Group_index _ -> false
-        | _ -> (not (Op.is_collective op)) && List.for_all (Op.to_list op) ~f:is_constant
+        (not (Op.depends_on_replica op)) && List.for_all (Op.to_list op) ~f:is_constant
       in
       (* A barrier after a broadcast forces XLA to materialize the expanded tensor.
          Protect the smaller operand and let XLA fuse the broadcast with division. *)
@@ -1536,13 +1534,13 @@ let per_replica
    alone cannot detect another ordering of a mesh used inside a scan or branch. *)
 let rec check_collective_mesh ~mesh (expr : Value.t Expr.t) =
   List.iter expr.equations ~f:(fun { var = _; op } ->
-    match op with
-    | Group_index axis | Grouped { axis; value = _; operation = _ } ->
-      let name = Mesh.Axis.name axis in
+    Option.iter (Op.mesh_axis op) ~f:(fun axis ->
       if not (Iarray.mem (Mesh.axes mesh) axis ~equal:Mesh.Axis.equal)
       then
-        raise_s [%message "Fox.shard_map: collective uses another mesh" (name : string)]
-    | _ -> ());
+        raise_s
+          [%message
+            "Fox.shard_map: collective uses another mesh"
+              ~name:(Mesh.Axis.name axis : string)]));
   List.iter expr.regions ~f:(fun region ->
     match region.body with
     | Scan { body; steps = _; reverse = _; carry = _; items = _ } ->

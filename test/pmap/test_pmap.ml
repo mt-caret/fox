@@ -829,6 +829,46 @@ let reversed =
   Mesh.axis mesh ~name:"pair"
 ;;
 
+let%expect_test "rank queries depend on the replica without communicating" =
+  let gather ~replay_in_remat =
+    Op.Grouped { operation = All_gather { replay_in_remat }; axis = reversed; value = () }
+  in
+  let examples : (string * unit Op.t) list =
+    [ "neg", Unary (Neg, ())
+    ; "global_rank", Axis_index
+    ; "rank", Group_index reversed
+    ; "sum", Psum ()
+    ; "gather", gather ~replay_in_remat:false
+    ; "replayed", gather ~replay_in_remat:true
+    ]
+  in
+  let names ~f =
+    List.filter_map examples ~f:(fun (name, op) -> Option.some_if (f op) name)
+  in
+  let on_axis op = Option.equal Mesh.Axis.equal (Op.mesh_axis op) (Some reversed) in
+  let saved op =
+    match Op.checkpoint op ~policy:`Recompute with
+    | `Save -> true
+    | `Recompute | `Share_forward -> false
+  in
+  print_s
+    [%message
+      ""
+        ~replica:(names ~f:Op.depends_on_replica : string list)
+        ~axis:(names ~f:on_axis : string list)
+        ~communication:(names ~f:Op.is_collective : string list)
+        ~saved:(names ~f:saved : string list)
+        ~replayed_gather:(names ~f:Op.is_replayed_gather : string list)];
+  [%expect
+    {|
+    ((replica (global_rank rank sum gather replayed))
+     (axis          (rank gather replayed))
+     (communication (sum  gather replayed))
+     (saved (sum gather))
+     (replayed_gather (replayed)))
+    |}]
+;;
+
 let%expect_test "send from global 0 to 1, reverse for the cotangent, zero unmatched rows" =
   let%fox send (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
     Group.ppermute ~axis:reversed ~targets:[: None; Some 0 :] x
@@ -1153,6 +1193,12 @@ let%expect_test "validate the output layout before donation" =
       Fox.shard_map ~client ~mesh ~input ~output:input ~donate:(fun x -> [ x ]) fn inputs)
   in
   check scanned;
+  [%expect {| ("Fox.shard_map: collective uses another mesh" (name data)) |}];
+  let%fox replayed (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
+    Group.all_gather ~axis:(Mesh.axis other ~name:"data") ~replay_in_remat:true x
+    |> Value.sum ~dims:(`Just [ 0 ]) ~keep_dims:false
+  in
+  check replayed;
   [%expect {| ("Fox.shard_map: collective uses another mesh" (name data)) |}];
   let%fox guarded (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
     let%fox choose (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =

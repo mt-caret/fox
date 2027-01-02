@@ -188,6 +188,14 @@ val to_list : 'a t -> 'a list
     recover a particular declaration's static parameters. *)
 val as_custom : 'a t -> (primitive:Primitive.t * operands:'a iarray) option
 
+(** The named axis used by a rank query or collective. Global operations have no named
+    axis. *)
+val mesh_axis : _ t -> Mesh.Axis.t option
+
+(** Whether the operation itself needs the replica context, even with constant operands.
+    This includes rank queries and collectives. *)
+val depends_on_replica : _ t -> bool
+
 (** Whether evaluating the operation requires communication between replicas. *)
 val is_collective : _ t -> bool
 
