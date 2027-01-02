@@ -56,6 +56,39 @@ Dune dependency while keeping the development profile and its warnings.
 Dune does not download or authenticate that file. Use the normal
 source build for untrusted or unsupported packages.
 
+## Publish a tested CPU package
+
+A maintainer can turn a successful CPU run on `main` into an
+[immutable prerelease](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
+The workflow has read-only permissions. Use a clean, trusted checkout
+of the exact commit that ran. The following command downloads the
+artifact to a temporary directory, verifies it, and prints the proposed
+tag and SHA-256 digests. It does not create a release.
+
+```sh
+python3 tools/publish_cpu.py "$run_id"
+```
+
+Only a push to `main` or a manual dispatch on `main` qualifies. Both
+CPU jobs must have passed. Use a fresh run if the artifact has expired.
+The tag includes the recipe, CPU baseline, ABI and full binding commit.
+The manifest also records the minimum glibc version and build commit.
+
+Publishing is irreversible. It requires the repository owner to enable
+immutable releases, and an authenticated GitHub CLI with access to read
+the repository setting and the workflow artifacts and write releases.
+To publish the checked run, use the same command with `--publish`.
+
+The publisher requires a single unexpired CPU artifact for the run,
+downloads it by ID and refuses an existing draft for the same tag.
+It creates a new draft, uploads `libopenxla.so` and
+`manifest.json`, and checks the uploaded digests and sizes before
+publishing. It refuses an existing tag. If it stops after creating a
+draft, inspect the draft and the error before retrying. Pin the printed
+manifest digest in the consumer only after the final check confirms
+that the release is immutable and the tag targets the requested commit.
+CUDA plugins are built separately.
+
 ## Native build
 
 Use Linux x86-64, Git, Python 3.9+, tar, curl, GNU patch, a C compiler and Bubblewrap.
