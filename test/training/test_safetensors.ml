@@ -306,6 +306,99 @@ let%expect_test "shape and offset integers cannot wrap into the host range" =
   [%expect {| ((step 46116860184273879044)) |}]
 ;;
 
+module Offset_cases = struct
+  type t =
+    { first : bool list
+    ; second : bool list
+    ; reverse_header : bool
+    }
+  [@@deriving quickcheck, sexp_of]
+
+  let check { first; second; reverse_header } =
+    (* Keep both tensors nonempty as Quickcheck shrinks the lists. All mutations keep
+       these shapes and recompute the eight-byte length prefix. *)
+    let first = false :: first in
+    let second = true :: second in
+    let boundary = List.length first in
+    let length = boundary + List.length second in
+    let payload =
+      String.of_list
+        (List.map (first @ second) ~f:(fun b -> if b then '\001' else '\000'))
+    in
+    (* Multiples of 2^63 can disappear when Yojson 2.2 decodes an unquoted decimal. *)
+    let large n = "4611686018427387904" ^ Int.to_string n in
+    let entry name values ~start ~stop =
+      let count = List.length values in
+      [%string
+        {|"%{name}":{"dtype":"BOOL","shape":[%{count#Int}],"data_offsets":[%{start},%{stop}]}|}]
+    in
+    let a = entry "a" first ~start:"0" ~stop:(Int.to_string boundary) in
+    let header ~start ~stop =
+      let b = entry "b" second ~start ~stop in
+      let entries = if reverse_header then b ^ "," ^ a else a ^ "," ^ b in
+      sprintf {|{"__metadata__":{"step":"%s"},%s}|} (large length) entries
+    in
+    let read ~payload header =
+      with_file (file ~payload header) ~f:(fun path ->
+        let seen = ref [] in
+        let result =
+          Fox_safetensors.fold path ~init:() ~f:(fun () ~name tensor ->
+            let values =
+              List.init
+                (Tensor.dims tensor).:(0)
+                ~f:(fun i -> Tensor.get_exn Bool tensor [: i :])
+            in
+            seen := (name, values) :: !seen)
+        in
+        ~result, ~seen:(List.rev !seen))
+    in
+    let start = Int.to_string boundary in
+    let stop = Int.to_string length in
+    let ~result, ~seen = read ~payload (header ~start ~stop) in
+    let { Fox_safetensors.metadata; tensors = () } = Or_error.ok_exn result in
+    let step = Map.find_exn metadata "step" in
+    if not
+         (String.equal step (large length)
+          && [%equal: (string * bool list) list] seen [ "a", first; "b", second ])
+    then
+      raise_s
+        [%message
+          "Unexpected valid stream" (step : string) (seen : (string * bool list) list)];
+    let reject ~payload header =
+      let ~result, ~seen = read ~payload header in
+      if Result.is_ok result || not (List.is_empty seen)
+      then
+        raise_s
+          [%message
+            "Malformed offsets exposed data"
+              (header : string)
+              (seen : (string * bool list) list)]
+    in
+    reject ~payload (header ~start:(large boundary) ~stop);
+    reject ~payload (header ~start ~stop:(large length));
+    (* Keep each span's width and the final file length consistent so that only the shared
+       boundary can distinguish these files from the valid one. *)
+    let shift delta =
+      header
+        ~start:(Int.to_string (boundary + delta))
+        ~stop:(Int.to_string (length + delta))
+    in
+    reject ~payload:("\000" ^ payload) (shift 1);
+    reject ~payload:(String.drop_prefix payload 1) (shift (-1))
+  ;;
+
+  let%test_unit "offset mutations fail before any tensor reaches the consumer" =
+    Quickcheck.test
+      quickcheck_generator
+      ~seed:(`Deterministic "fox-safetensors-offsets")
+      ~sizes:(Sequence.cycle_list_exn [ 6; 4; 2; 0 ])
+      ~trials:24
+      ~shrinker:quickcheck_shrinker
+      ~sexp_of:sexp_of_t
+      ~f:check
+  ;;
+end
+
 let%expect_test "export in decreasing element width then name order, with no gaps" =
   with_file fixture ~f:(fun path ->
     let weights = Fox_safetensors.load_exn path in
