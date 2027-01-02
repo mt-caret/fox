@@ -32,3 +32,14 @@
   (core :with-test)
   (expect_test_helpers_core :with-test)
   (toplevel_expect_test :with-test)))
+
+(package
+ (name openxla_run)
+ (synopsis "Launch local OpenXLA workers on disjoint sets of GPUs")
+ (depends
+  (ocaml (>= 5.4))
+  oxcaml
+  core
+  core_unix
+  dune
+  ppx_jane))

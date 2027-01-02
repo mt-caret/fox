@@ -1,0 +1,9 @@
+(library
+ (name launcher)
+ (modules launcher)
+ (inline_tests
+  (enabled_if %{file-available:../openxla_run.exe})
+  (deps ../openxla_run.exe))
+ (libraries core unix)
+ (preprocess
+  (pps ppx_jane)))

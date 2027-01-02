@@ -2,8 +2,17 @@
 
 Build the [CUDA plugin with NCCL](building.md#cuda). If your prepared
 CPU bundle predates the distributed runtime, rerun `python3 tools/prepare.py`
-before building the adapter. The bindings-only installation includes
-`openxla-run` and needs a matching external adapter and plugin.
+before building the adapter. A bindings-only installation needs a
+matching external adapter and plugin.
+
+Install the separate launcher with `opam install ./openxla_run.opam --locked`
+in a source checkout. Its Core and Core_unix dependencies are optional for
+applications using the bindings alone. Pass the worker command after `--`.
+The launcher accepts `--devices 0,1` and `--devices=0,1` and leaves every
+argument after the separator unchanged. Unknown, abbreviated or repeated
+flags give a command-line error (exit 1). Invalid GPU assignments give
+exit 2. A worker failure propagates its exit code, a signal gives exit 1
+and a launcher timeout gives exit 124.
 
 ## One machine
 

@@ -1,6 +1,5 @@
-open! Base
-open! Ox
-module Arg = Stdlib.Arg
+module Posix = Unix
+open! Core
 module Atomic = Stdlib.Atomic
 module Signal = Stdlib.Sys
 
@@ -49,36 +48,13 @@ let visible_devices ids =
   ids
 ;;
 
-let parse () =
-  let devices = ref None in
-  let devices_per_process = ref 1 in
-  let port = ref 0 in
-  let timeout = ref 0 in
-  let command = ref [] in
-  let options =
-    [ ( "--devices"
-      , Arg.String (fun s -> devices := Some s)
-      , "Comma-separated visible GPU ordinals" )
-    ; ( "--devices-per-process"
-      , Arg.Set_int devices_per_process
-      , "GPUs per process in the specified order (default: one)" )
-    ; "--port", Arg.Set_int port, "Loopback coordinator port (default: automatic)"
-    ; "--timeout-seconds", Arg.Set_int timeout, "Limit total job time (default: no limit)"
-    ; "--", Arg.Rest (fun s -> command := s :: !command), "Command and arguments"
-    ]
-  in
-  Arg.parse options (fun _ -> raise (Arg.Bad "Place -- before the command")) usage;
-  if !port < 0 || !port > 65535 then invalid_arg "Invalid coordinator port";
-  if !timeout < 0 then invalid_arg "Expected a nonnegative timeout";
+let partition ~devices ~devices_per_process =
   let ordinals =
-    match !devices with
-    | None -> invalid_arg "Specify --devices"
-    | Some s ->
-      String.split s ~on:','
-      |> List.map ~f:(fun s ->
-        match Int.of_string_opt s with
-        | Some n when n >= 0 -> n
-        | _ -> invalid_arg "Expected nonnegative GPU ordinals")
+    String.split devices ~on:','
+    |> List.map ~f:(fun s ->
+      match Int.of_string_opt s with
+      | Some n when n >= 0 -> n
+      | _ -> invalid_arg "Expected nonnegative GPU ordinals")
   in
   let available = Option.map (Sys.getenv "CUDA_VISIBLE_DEVICES") ~f:visible_devices in
   let devices =
@@ -92,30 +68,27 @@ let parse () =
   in
   if List.contains_dup devices ~compare:String.compare
   then invalid_arg "Workers must use distinct GPUs";
-  if !devices_per_process < 1 || List.length devices % !devices_per_process <> 0
+  if devices_per_process < 1 || List.length devices % devices_per_process <> 0
   then invalid_arg "--devices-per-process must be positive and divide the device count";
-  let groups = List.chunks_of devices ~length:!devices_per_process in
-  let command = Array.of_list_rev !command in
-  if Array.is_empty command then invalid_arg "Missing command";
-  ~groups, ~command, ~port:!port, ~timeout:!timeout
+  List.chunks_of devices ~length:devices_per_process
 ;;
 
 let coordinator_port requested =
-  let socket = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  let socket = Posix.socket Posix.PF_INET Posix.SOCK_STREAM 0 in
   Exn.protect
-    ~finally:(fun () -> Unix.close socket)
+    ~finally:(fun () -> Posix.close socket)
     ~f:(fun () ->
       (* Check explicit ports before any worker can contact another job's coordinator. *)
-      (try Unix.bind socket (Unix.ADDR_INET (Unix.inet_addr_loopback, requested)) with
-       | Unix.Unix_error (EADDRINUSE, _, _) ->
+      (try Posix.bind socket (Posix.ADDR_INET (Posix.inet_addr_loopback, requested)) with
+       | Posix.Unix_error (EADDRINUSE, _, _) ->
          invalid_arg "Coordinator port is already in use");
-      match Unix.getsockname socket with
+      match Posix.getsockname socket with
       | ADDR_INET (_, port) -> port
       | ADDR_UNIX _ -> assert false)
 ;;
 
-let environment ~coordinator ~devices ~process_id ~num_processes =
-  let bindings =
+let spawn ~coordinator ~devices ~process_id ~num_processes ~prog ~argv =
+  let env =
     [ "OPENXLA_COORDINATOR_ADDRESS", coordinator
     ; "OPENXLA_PROCESS_ID", Int.to_string process_id
     ; "OPENXLA_NUM_PROCESSES", Int.to_string num_processes
@@ -123,43 +96,27 @@ let environment ~coordinator ~devices ~process_id ~num_processes =
     ; "CUDA_VISIBLE_DEVICES", String.concat devices ~sep:","
     ]
   in
-  let inherited =
-    Array.to_list (Unix.environment ())
-    |> List.filter ~f:(fun entry ->
-      not
-        (List.exists bindings ~f:(fun (name, _) ->
-           String.is_prefix entry ~prefix:(name ^ "="))))
-  in
-  Array.of_list
-    (List.map bindings ~f:(fun (name, value) -> name ^ "=" ^ value) @ inherited)
-;;
-
-let spawn ~env command =
-  match Unix.fork () with
-  | 0 ->
-    (* Keep a shell wrapper and its children in one worker-owned process group. On
-       failure, never unwind through the launcher's cleanup in this child. *)
-    Exn.protect
-      ~finally:(fun () -> Unix._exit 1)
-      ~f:(fun () ->
-        try
-          ignore (Unix.setsid () : int);
-          Unix.execvpe command.(0) command env
-        with
-        | Unix.Unix_error (err, _, arg) ->
-          Stdlib.Printf.eprintf "openxla-run: %s: %s\n%!" arg (Unix.error_message err);
-          1)
-  | pid -> pid
+  (* Start the worker in a new session so a wrapper and its children can be terminated
+     together. The workers inherit the launcher's standard streams. *)
+  Core_unix.fork_exec ~prog ~argv ~env:(`Extend env) ~preexec:[ Setsid () ] ()
 ;;
 
 let kill pid =
-  try Unix.kill pid Signal.sigkill with
-  | Unix.Unix_error (ESRCH, _, _) -> ()
+  try Posix.kill pid Signal.sigkill with
+  | Posix.Unix_error (ESRCH, _, _) -> ()
 ;;
 
-let run (~groups, ~command, ~port, ~timeout) =
+let run ~devices ~devices_per_process ~port ~timeout ~command =
+  if port < 0 || port > 65535 then invalid_arg "Invalid coordinator port";
+  if timeout < 0 then invalid_arg "Expected a nonnegative timeout";
+  let groups = partition ~devices ~devices_per_process in
+  let prog, argv =
+    match command with
+    | Some (prog :: _ as argv) -> prog, argv
+    | None | Some [] -> invalid_arg "Missing command"
+  in
   let coordinator = "127.0.0.1:" ^ Int.to_string (coordinator_port port) in
-  let workers = Hashtbl.create (module Int) in
+  let workers = Hashtbl.create (module Pid) in
   let interrupted = Atomic.make 0 in
   let signals =
     [ Signal.sigint; Signal.sigterm; Signal.sighup; Signal.sigquit; Signal.sigalrm ]
@@ -169,20 +126,16 @@ let run (~groups, ~command, ~port, ~timeout) =
   in
   let cleanup () =
     trap Signal.Signal_ignore;
+    Hashtbl.iter_keys workers ~f:(fun pid -> kill (-Pid.to_int pid));
     Hashtbl.iter_keys workers ~f:(fun pid ->
-      (* The child may still be between fork and setsid. *)
-      kill pid;
-      kill (-pid));
-    Hashtbl.iter_keys workers ~f:(fun pid ->
-      ignore (Unix.waitpid [] pid : int * Unix.process_status))
+      ignore (Core_unix.waitpid pid : Core_unix.Exit_or_signal.t))
   in
   Exn.protect ~finally:cleanup ~f:(fun () ->
     trap (Signal.Signal_handle (fun signal -> Atomic.set interrupted signal));
-    if timeout > 0 then ignore (Unix.alarm timeout : int);
+    if timeout > 0 then ignore (Posix.alarm timeout : int);
     let num_processes = List.length groups in
     List.iteri groups ~f:(fun process_id devices ->
-      let env = environment ~coordinator ~devices ~process_id ~num_processes in
-      let pid = spawn ~env command in
+      let pid = spawn ~coordinator ~devices ~process_id ~num_processes ~prog ~argv in
       Hashtbl.add_exn workers ~key:pid ~data:process_id);
     let rec wait () =
       let signal = Atomic.get interrupted in
@@ -195,24 +148,24 @@ let run (~groups, ~command, ~port, ~timeout) =
       else if Hashtbl.is_empty workers
       then 0
       else (
-        match Unix.waitpid [ WNOHANG ] (-1) with
-        | 0, _ ->
-          Unix.sleepf 0.02;
+        match Core_unix.wait_nohang `Any with
+        | None ->
+          Posix.sleepf 0.02;
           wait ()
-        | exception Unix.Unix_error (EINTR, _, _) -> wait ()
-        | pid, status ->
+        | exception Posix.Unix_error (EINTR, _, _) -> wait ()
+        | Some (pid, status) ->
           let rank = Hashtbl.find_exn workers pid in
           Hashtbl.remove workers pid;
-          kill (-pid);
+          kill (-Pid.to_int pid);
           (match status with
-           | WEXITED 0 -> wait ()
-           | WEXITED code ->
+           | Ok () -> wait ()
+           | Error (`Exit_non_zero code) ->
              Stdlib.Printf.eprintf
                "openxla-run: process %d exited with status %d\n%!"
                rank
                code;
              code
-           | WSIGNALED _ | WSTOPPED _ ->
+           | Error (`Signal _) ->
              Stdlib.Printf.eprintf
                "openxla-run: process %d terminated by a signal\n%!"
                rank;
@@ -221,13 +174,65 @@ let run (~groups, ~command, ~port, ~timeout) =
     wait ())
 ;;
 
+let command =
+  Command.basic
+    ~summary:"Run a local OpenXLA job with disjoint GPU assignments."
+    ~readme:(fun () -> usage)
+    (let open Command.Let_syntax in
+     let full_flag name kind ~doc =
+       Command.Param.flag ~full_flag_required:() name kind ~doc
+     in
+     let%map_open devices =
+       full_flag
+         "--devices"
+         (required string)
+         ~doc:"IDS Visible GPU ordinals, separated by commas"
+     and devices_per_process =
+       full_flag
+         "--devices-per-process"
+         (optional_with_default 1 int)
+         ~doc:"N GPUs per process, in order (default one)"
+     and port =
+       full_flag
+         "--port"
+         (optional_with_default 0 int)
+         ~doc:"PORT Loopback coordinator port (default automatic)"
+     and timeout =
+       full_flag
+         "--timeout-seconds"
+         (optional_with_default 0 int)
+         ~doc:"N Total time limit (default unlimited)"
+     and command =
+       full_flag "--" escape ~doc:"COMMAND [ARG ...] Program to run on every worker"
+     in
+     fun () ->
+       let status =
+         try run ~devices ~devices_per_process ~port ~timeout ~command with
+         | Invalid_argument message ->
+           eprintf "openxla-run: %s\n%s\n%!" message usage;
+           2
+         | Posix.Unix_error (err, _, arg) ->
+           eprintf "openxla-run: %s: %s\n%!" arg (Posix.error_message err);
+           1
+       in
+       Stdlib.exit status)
+;;
+
+(* Support --flag=value on the launcher side only. Everything after the first separator
+   belongs to the child, including any further separators. *)
 let () =
-  Stdlib.exit
-    (try run (parse ()) with
-     | Invalid_argument message ->
-       Stdlib.Printf.eprintf "openxla-run: %s\n%s\n%!" message usage;
-       2
-     | Unix.Unix_error (err, _, arg) ->
-       Stdlib.Printf.eprintf "openxla-run: %s: %s\n%!" arg (Unix.error_message err);
-       1)
+  let argv = Sys.get_argv () |> Array.to_list in
+  let launcher, child =
+    List.tl_exn argv |> List.split_while ~f:(Fn.non (String.equal "--"))
+  in
+  let launcher =
+    List.concat_map launcher ~f:(fun arg ->
+      match String.lsplit2 arg ~on:'=' with
+      | Some
+          ( (("--devices" | "--devices-per-process" | "--port" | "--timeout-seconds") as
+             name)
+          , value ) -> [ name; value ]
+      | None | Some _ -> [ arg ])
+  in
+  Command_unix.run ~argv:(List.hd_exn argv :: (launcher @ child)) command
 ;;
