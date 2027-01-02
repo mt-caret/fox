@@ -6,8 +6,8 @@
 
     // Convert adjacent values to E2M1 with finite saturation, RNE.
     // Hardware takes odd first so the even column occupies the low nibble.
-    %pairs = tt.reshape %fp4_valid : !tile -> tensor<128x8x2xf32>
-    %even, %odd = tt.split %pairs : tensor<128x8x2xf32> -> !value
+    %pairs = tt.reshape %fp4_valid : !tile -> tensor<$BLOCKSx8x2xf32>
+    %even, %odd = tt.split %pairs : tensor<$BLOCKSx8x2xf32> -> !value
     // Widen here so the FP32 inner product below keeps the same scalar
     // FMA chain as software. Separate half casts can trigger packed multiplies.
     %raw_out, %f_l, %f_r = tt.elementwise_inline_asm "{ .reg .b8 v; .reg .b32 pair; .reg .b16 even, odd; cvt.rn.satfinite.e2m1x2.f32 v, $4, $3; mov.b32 $0, {v,0,0,0}; cvt.rn.f16x2.e2m1x2 pair, v; mov.b32 {even,odd}, pair; cvt.f32.f16 $1, even; cvt.f32.f16 $2, odd; }" {constraints = "=r,=f,=f,f,f", packed_element = 1 : i32, pure = true} %even, %odd : !value, !value -> !pos, !value, !value
@@ -18,9 +18,9 @@
     %nonzero = arith.addi %nmag, %seven : !pos
     %sign_mask = arith.ori %nonzero, %seven : !pos
     %clean = arith.andi %raw_out, %sign_mask : !pos
-    %bytes = arith.trunci %clean : !pos to tensor<128x8xi8>
+    %bytes = arith.trunci %clean : !pos to tensor<$BLOCKSx8xi8>
 
     // Unpacking through half is exact for every E2M1 value. Keep EDEN's
     // correction in Float32 and preserve the original even/odd order.
-    %f_both = tt.join %f_l, %f_r : !value -> tensor<128x8x2xf32>
-    %rounded = tt.reshape %f_both : tensor<128x8x2xf32> -> !tile
+    %f_both = tt.join %f_l, %f_r : !value -> tensor<$BLOCKSx8x2xf32>
+    %rounded = tt.reshape %f_both : tensor<$BLOCKSx8x2xf32> -> !tile

@@ -7,13 +7,46 @@ type encoding =
   | Doubled
   | Packed
 
+type rotation =
+  { direct : string
+  ; transposed : string
+  ; saved : string
+  }
+
 type kernels =
   { eden : string
   ; four_six : string
   ; encoding : encoding
+  ; rotation : rotation option
   }
 
-let kernels ~eden ~four_six ~encoding =
+let render_eden ~blocks ~load ~conversion =
+  Quartet_source.eden
+  |> String.substr_replace_all ~pattern:"$LOAD" ~with_:load
+  |> String.substr_replace_all ~pattern:"$E2M1" ~with_:conversion
+  |> String.substr_replace_all ~pattern:"$BLOCKS" ~with_:(Int.to_string blocks)
+;;
+
+let render_rotation ~inputs ~source =
+  let load =
+    Quartet_source.eden_rotate
+    |> String.substr_replace_all ~pattern:"$INPUTS" ~with_:inputs
+    |> String.substr_replace_all ~pattern:"$SOURCE" ~with_:source
+  in
+  render_eden ~blocks:512 ~load ~conversion:Quartet_source.eden_sm103
+;;
+
+let rotate_bf16 ~row_stride ~col_stride =
+  let source =
+    Quartet_source.eden_bf16
+    |> String.substr_replace_all ~pattern:"$ROW_STRIDE" ~with_:row_stride
+    |> String.substr_replace_all ~pattern:"$COL_STRIDE" ~with_:col_stride
+  in
+  let inputs = "      %source: !tt.ptr<bf16> {tt.divisibility = 16 : i32}," in
+  render_rotation ~inputs ~source
+;;
+
+let kernels ~eden ~four_six ~encoding ~rotation =
   let ~load, ~store =
     match encoding with
     | Doubled ->
@@ -21,13 +54,14 @@ let kernels ~eden ~four_six ~encoding =
     | Packed ->
       ~load:Quartet_source.four_six_paired, ~store:Quartet_source.four_six_packed
   in
-  { eden = String.substr_replace_all ~pattern:"$E2M1" ~with_:eden Quartet_source.eden
+  { eden = render_eden ~blocks:128 ~load:Quartet_source.eden_load ~conversion:eden
   ; four_six =
       Quartet_source.four_six
       |> String.substr_replace_all ~pattern:"$LOAD" ~with_:load
       |> String.substr_replace_all ~pattern:"$E2M1" ~with_:four_six
       |> String.substr_replace_all ~pattern:"$STORE" ~with_:store
   ; encoding
+  ; rotation
   }
 ;;
 
@@ -39,13 +73,25 @@ let portable =
     ~encoding:Doubled
     ~eden:(round "!tile" ^ "\n" ^ Quartet_source.pack_e2m1)
     ~four_six:(round "!candidates")
+    ~rotation:None
 ;;
 
 let sm103 =
+  let direct = rotate_bf16 ~row_stride:"%row_major" ~col_stride:"%unit_stride" in
+  let transposed = rotate_bf16 ~row_stride:"%unit_stride" ~col_stride:"%col_major" in
+  let saved =
+    let inputs =
+      {|      %codes_base: !tt.ptr<i8> {tt.divisibility = 16 : i32},
+      %scale_base: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
+      %global_base: !tt.ptr<f32>,|}
+    in
+    render_rotation ~inputs ~source:Quartet_source.eden_saved
+  in
   kernels
     ~encoding:Packed
     ~eden:Quartet_source.eden_sm103
     ~four_six:Quartet_source.four_six_sm103
+    ~rotation:(Some { direct; transposed; saved })
 ;;
 
 (* Use the tested capability explicitly. PJRT reports [None] if the devices disagree or
@@ -272,36 +318,91 @@ let eden_blocks b rotated =
   ~values:(X.reshape_iarray values (dims rotated)), ~corrected
 ;;
 
-(* [rotated] is row-major with a multiple of 128 rows and columns. One program covers 128
-   blocks of 16 elements. Preserve the global reduction and the keyed noise in XLA. *)
-let eden_cuda rotated ~elements ~ir =
-  let shape = dims rotated in
+let eden_cuda ~name ~ir ~grid ~shape operands =
   let scales = [: shape.:(0); shape.:(1) / 16 :] in
   let outputs =
     X.unsafe_triton_call
-      ~name:"eden"
+      ~name
       ~ir
-      ~grid:(~x:(elements / 2048), ~y:1, ~z:1)
+      ~grid
       ~num_warps:4
       ~num_stages:1
       ~results:
         [: Openxla.Shape.create_iarray U8 [: shape.:(0); shape.:(1) / 2 :]
          ; Openxla.Shape.create_iarray BF16 scales
         :]
-      [: rotated :]
+      operands
   in
   match outputs with
   | [: values; corrected :] -> ~values, ~corrected:(X.convert corrected F32)
   | _ -> assert false
 ;;
 
-let eden b ~kernels ~matrix ~noise input : Quantized.t =
-  let rotated = rotate ~matrix input in
-  let elements = Openxla.Shape.num_elements (X.shape rotated) in
+(* E is contiguous. Group 64 adjacent rows of width 128 to avoid strided loads and stores.
+   A transpose needs the original leading dimension. The two-dimensional CUDA grid limits
+   its second axis to 65535 programs. *)
+let rotation_grid ~contiguous shape =
+  let x = shape.:(1) / 128 in
+  let y = shape.:(0) / 64 in
+  if contiguous && x * y <= 65_535
+  then Some (~x:1, ~y:(x * y), ~z:1)
+  else if y <= 65_535
+  then Some (~x, ~y, ~z:1)
+  else None
+;;
+
+type operand =
+  | Direct of X.t
+  | Transposed of X.t
+  | Saved of Quantized.t
+
+let eden b ~kernels ~matrix ~noise operand : Quantized.t =
+  let shape =
+    match operand with
+    | Direct x -> dims x
+    | Transposed x ->
+      let d = dims x in
+      [: d.:(1); d.:(0) :]
+    | Saved q ->
+      let d = dims q.scales in
+      [: d.:(1) * 16; d.:(0) :]
+  in
+  let contiguous =
+    match operand with
+    | Direct _ -> true
+    | Transposed _ | Saved _ -> false
+  in
+  let grid = rotation_grid ~contiguous shape in
   let ~values, ~corrected =
-    match kernels with
-    | Some kernels -> eden_cuda rotated ~elements ~ir:kernels.eden
-    | None -> eden_blocks b rotated
+    match Option.bind kernels ~f:(fun k -> k.rotation), grid with
+    | Some rotation, Some grid ->
+      let ~ir, ~inputs =
+        match operand with
+        | Direct x -> ~ir:rotation.direct, ~inputs:[: x; matrix :]
+        | Transposed x -> ~ir:rotation.transposed, ~inputs:[: x; matrix :]
+        | Saved q ->
+          ( ~ir:rotation.saved
+          , ~inputs:[: q.values; X.convert q.scales BF16; q.scale; matrix :] )
+      in
+      eden_cuda ~name:"rotate_eden" ~ir ~grid ~shape inputs
+    | _ ->
+      let input =
+        match operand with
+        | Direct x -> x
+        | Transposed x -> transpose x
+        | Saved q -> dequantize b q |> transpose
+      in
+      let rotated = rotate ~matrix input in
+      (match kernels with
+       | Some kernels ->
+         let elements = Openxla.Shape.num_elements (X.shape rotated) in
+         eden_cuda
+           ~name:"eden"
+           ~ir:kernels.eden
+           ~grid:(~x:(elements / 2048), ~y:1, ~z:1)
+           ~shape
+           [: rotated :]
+       | None -> eden_blocks b rotated)
   in
   let scale =
     X.mul (X.reduce_max_iarray corrected ~axes:[: 0; 1 :]) (scalar b (1. /. 256.))
@@ -353,26 +454,50 @@ let lower b ~kernels ~random_bits ~key ~weight ~pass input =
     in
     let kernels = Option.filter kernels ~f:(fun _ -> fits cotangent && fits other) in
     let packed = Option.is_some kernels in
-    let quantize stream x = eden b ~kernels ~matrix ~noise:(bits ~stream) x in
-    let requantize stream x =
-      four_over_six x |> dequantize b |> transpose |> quantize stream
-    in
+    let quantize stream = eden b ~kernels ~matrix ~noise:(bits ~stream) in
     (match wrt with
-     | `Input -> dot ~cuda ~packed ~lhs:(quantize 1 cotangent) ~rhs:(requantize 2 weight)
+     | `Input ->
+       dot
+         ~cuda
+         ~packed
+         ~lhs:(quantize 1 (Direct cotangent))
+         ~rhs:(quantize 2 (Saved (four_over_six weight)))
      | `Weight ->
-       dot ~cuda ~packed ~lhs:(quantize 3 (transpose cotangent)) ~rhs:(requantize 4 input))
+       dot
+         ~cuda
+         ~packed
+         ~lhs:(quantize 3 (Transposed cotangent))
+         ~rhs:(quantize 4 (Saved (four_over_six input))))
 ;;
 
 let%expect_test "both Quartet conversions require a common SM 10.3 target" =
   let show capability =
-    let { eden; four_six; encoding } = select capability in
+    let { eden; four_six; encoding; rotation } = select capability in
     let conversion ir =
       let has substring = String.is_substring ir ~substring in
-      if has "$E2M1" || has "$BLOCK" || has "$STORE" || has "$LOAD"
+      if List.exists
+           [ "$E2M1"
+           ; "$BLOCK"
+           ; "$STORE"
+           ; "$LOAD"
+           ; "$INPUTS"
+           ; "$SOURCE"
+           ; "$ROW_STRIDE"
+           ; "$COL_STRIDE"
+           ]
+           ~f:has
       then "unexpanded"
       else if has "cvt.rn.satfinite.e2m1x2.f32"
       then "hardware"
       else "portable"
+    in
+    let rotation =
+      Option.map rotation ~f:(fun { direct; transposed; saved } ->
+        [%message
+          ""
+            ~direct:(conversion direct : string)
+            ~transposed:(conversion transposed : string)
+            ~saved:(conversion saved : string)])
     in
     let packed =
       match encoding with
@@ -384,29 +509,56 @@ let%expect_test "both Quartet conversions require a common SM 10.3 target" =
         (packed : bool)
           (capability : Openxla.Client.Cuda_capability.t option)
           ~eden:(conversion eden : string)
-          ~four_six:(conversion four_six : string)]
+          ~four_six:(conversion four_six : string)
+          (rotation : Sexp.t option)]
   in
   show None;
+  [%expect
+    {|
+    ((packed false) (capability ()) (eden portable) (four_six portable)
+     (rotation ()))
+    |}];
   show (Some { major = 8; minor = 9 });
+  [%expect
+    {|
+    ((packed false) (capability (((major 8) (minor 9)))) (eden portable)
+     (four_six portable) (rotation ()))
+    |}];
   show (Some { major = 10; minor = 0 });
   [%expect
     {|
-    ((packed false) (capability ()) (eden portable) (four_six portable))
-    ((packed false) (capability (((major 8) (minor 9)))) (eden portable)
-     (four_six portable))
     ((packed false) (capability (((major 10) (minor 0)))) (eden portable)
-     (four_six portable))
+     (four_six portable) (rotation ()))
     |}];
   show (Some { major = 10; minor = 3 });
   [%expect
     {|
     ((packed true) (capability (((major 10) (minor 3)))) (eden hardware)
-     (four_six hardware))
+     (four_six hardware)
+     (rotation (((direct hardware) (transposed hardware) (saved hardware)))))
     |}];
   show (Some { major = 12; minor = 0 });
   [%expect
     {|
     ((packed false) (capability (((major 12) (minor 0)))) (eden portable)
-     (four_six portable))
+     (four_six portable) (rotation ()))
     |}]
+;;
+
+let%expect_test "rotation groups contiguous tiles and respects the CUDA Y limit" =
+  let show ~contiguous shape =
+    match rotation_grid ~contiguous shape with
+    | None -> print_endline "split"
+    | Some (~x, ~y, ~z) -> print_s [%message (x : int) (y : int) (z : int)]
+  in
+  show ~contiguous:true [: 32_768; 3_584 :];
+  [%expect {| ((x 1) (y 14336) (z 1)) |}];
+  show ~contiguous:false [: 3_584; 32_768 :];
+  [%expect {| ((x 256) (y 56) (z 1)) |}];
+  show ~contiguous:true [: 32_768; 16_384 :];
+  [%expect {| ((x 128) (y 512) (z 1)) |}];
+  show ~contiguous:false [: 4_194_176; 128 :];
+  [%expect {| ((x 1) (y 65534) (z 1)) |}];
+  show ~contiguous:false [: 4_194_304; 128 :];
+  [%expect {| split |}]
 ;;

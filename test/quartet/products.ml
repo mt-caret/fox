@@ -93,26 +93,43 @@ let () =
   (* A unit impulse produces 128 transformed values with magnitude 181/2048. EDEN maps
      each to 6 and rounds (181/2048)/6 to 241/16384 in Bfloat16. The Bfloat16 result of
      128 * (6 * 241/16384)^2 is 255/256. Omitting the intermediate rounding yields 1
-     instead. *)
-  let impulse ~rows ~cols =
+     instead. Put the second impulse in the opposite corner to exercise the transposed
+     addressing across tile boundaries and both gradient signs. *)
+  let impulses ~rows ~cols ~last =
     Tensor.init Bfloat16 ~dims:[: rows; cols :] ~f:(fun ix ->
-      Bfloat16.of_float (if ix.:(0) = 0 && ix.:(1) = 0 then 1. else 0.))
+      let x =
+        if ix.:(0) = 0 && ix.:(1) = 0
+        then 1.
+        else if ix.:(0) = rows - 1 && ix.:(1) = cols - 1
+        then last
+        else 0.
+      in
+      Bfloat16.of_float x)
     |> Value.of_tensor
   in
   let ~value:_, ~dx, ~dw =
     direct
       ~key
-      ~weight:(impulse ~rows:n ~cols:k)
-      ~cotangent:(impulse ~rows:m ~cols:n)
-      (impulse ~rows:m ~cols:k)
+      ~weight:(impulses ~rows:n ~cols:k ~last:1.)
+      ~cotangent:(impulses ~rows:m ~cols:n ~last:(-1.))
+      (impulses ~rows:m ~cols:k ~last:(-1.))
   in
-  let expected rows =
+  let expected ~rows ~last =
     let result = zeros rows in
     result.(0).(0) <- 255. /. 256.;
+    result.(rows - 1).(k - 1) <- last;
     result
   in
-  check "EDEN input scale" dx ~expected:(expected m) ~tolerance:0.;
-  check "EDEN weight scale" dw ~expected:(expected n) ~tolerance:0.;
+  check
+    "EDEN input scale"
+    dx
+    ~expected:(expected ~rows:m ~last:(-255. /. 256.))
+    ~tolerance:0.;
+  check
+    "EDEN weight scale"
+    dw
+    ~expected:(expected ~rows:n ~last:(255. /. 256.))
+    ~tolerance:0.;
   (* The two saved operands are transposed before the EDEN products. Vary the exponent
      across both rows and 16-column blocks, including zero blocks and E4M3 scales small
      enough to round to zero. *)
