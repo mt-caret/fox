@@ -54,7 +54,12 @@ module Checkpoint = struct
        parameter gather may run again. Its recipe contains the local shard. *)
     let keep_product =
       match t.policy, op with
-      | `Save_products, (Op.Matmul _ | Ragged_dot _ | Fused_attention _) -> true
+      | ( `Save_products
+        , ( Op.Matmul _
+          | Ragged_dot _
+          | Quartet_linear _
+          | Fused_attention _
+          | Fused_grouped_attention _ ) ) -> true
       | _ -> false
     in
     if Op.is_replayed_gather op || not (Op.is_collective op || keep_product)
@@ -287,13 +292,13 @@ module Tracer = struct
           Known result
         | None ->
           let shape = Op.map op ~f:Partial_value.shape |> Op.infer_shape_exn in
-          (* Fused attention reconstructs its forward call from QKV and the dropout seed
-             when lowering the backward call. Replay barriers on those inputs would
-             prevent XLA from sharing the forward result and its statistics. *)
+          (* Both attention backward calls reconstruct the forward call from the original
+             projections and any dropout seed or document boundaries. Replay barriers on
+             those inputs would prevent sharing the forward result and its statistics. *)
           let checkpoint =
             match !(t.checkpoint), op with
-            | Some { policy = `Save_products; id = _; recipes = _ }, Fused_attention _ ->
-              None
+            | ( Some { policy = `Save_products; id = _; recipes = _ }
+              , (Fused_attention _ | Fused_grouped_attention _) ) -> None
             | checkpoint, _ -> checkpoint
           in
           let binder = bind t ~checkpoint ~shape in

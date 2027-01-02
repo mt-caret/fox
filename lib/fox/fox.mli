@@ -122,8 +122,8 @@ end
 (** Checkpoint the function body during reverse-mode differentiation. The default
     [`Recompute] retains collective results unless an individual gather opts into replay
     with [~replay_in_remat:true]. It replays other intermediates. [`Save_products] also
-    saves dense and grouped matrix products and fused attention results. See
-    [Fox_core.remat] for recomputation and lifetime semantics. *)
+    saves dense, grouped and Quartet matrix products and both forms of fused attention.
+    See [Fox_core.remat] for recomputation and lifetime semantics. *)
 val remat
   :  ?policy:[ `Recompute | `Save_products ]
   -> ('a -> 'b, 'calls, 'grad, 'both) Fn.descriptor
