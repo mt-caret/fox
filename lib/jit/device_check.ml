@@ -49,7 +49,9 @@ let union ~left:a ~right:b =
   match a, b with
   | Indices, Indices -> Indices
   | Capacity, Capacity -> Capacity
-  | _ -> Both
+  | Indices, (Capacity | Both)
+  | Capacity, (Indices | Both)
+  | Both, (Indices | Capacity | Both) -> Both
 ;;
 
 let common ~on_true ~on_false =
@@ -76,7 +78,8 @@ let align builder kind check =
      | Indices, Both -> pair ~indices:valid ~capacity:(yes ())
      | Capacity, Both -> pair ~indices:(yes ()) ~capacity:valid
      | Indices, Indices | Capacity, Capacity | Both, Both -> valid
-     | _ -> invalid_arg "Fox: cannot discard a device check")
+     | Indices, Capacity | Capacity, Indices | Both, (Indices | Capacity) ->
+       invalid_arg "Fox: cannot discard a device check")
 ;;
 
 let all builder checks =
