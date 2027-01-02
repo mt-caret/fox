@@ -407,6 +407,8 @@ let xla_argmax builder (value, shape) ~dim ~keep_dims =
 
 type target =
   { cuda : bool
+  ; native_bf16_matmul : bool
+  ; native_nan_extrema : bool
   ; quartet : Quartet_linear.kernels option Lazy.t
   ; report : (kernel:string -> Sexp.t -> unit) option
   }
@@ -427,15 +429,37 @@ let cuda_target ~print_hlo ~capability =
     else None
   in
   let quartet = lazy (Some (Quartet_linear.select (Lazy.force capability))) in
-  { cuda = true; quartet; report }
+  { cuda = true; native_bf16_matmul = true; native_nan_extrema = true; quartet; report }
+;;
+
+let metal_target =
+  { cuda = false
+  ; native_bf16_matmul = true
+  ; native_nan_extrema = true
+  ; quartet = lazy None
+  ; report = None
+  }
+;;
+
+let cpu_target =
+  { cuda = false
+  ; native_bf16_matmul = false
+  ; native_nan_extrema = false
+  ; quartet = lazy None
+  ; report = None
+  }
 ;;
 
 let target ~print_hlo = function
-  | Some client when String.Caseless.equal (Openxla.Client.platform_name client) "cuda" ->
-    (* Share the capability query across Quartet conversion and optional loss diagnostics.
-       Other computations do not need to query the devices. *)
-    cuda_target ~print_hlo ~capability:(lazy (Openxla.Client.cuda_capability client))
-  | Some _ | None -> { cuda = false; quartet = lazy None; report = None }
+  | Some client ->
+    (match String.lowercase (Openxla.Client.platform_name client) with
+     | "cuda" ->
+       (* Share the capability query across Quartet conversion and optional loss
+          diagnostics. Other computations do not need to query the devices. *)
+       cuda_target ~print_hlo ~capability:(lazy (Openxla.Client.cuda_capability client))
+     | "mtl" | "mps" -> metal_target
+     | _ -> cpu_target)
+  | None -> cpu_target
 ;;
 
 let fused_attention qkv ~seed ~rate ~window ~pass =
@@ -502,7 +526,7 @@ let rec lower
   ~builder
   ~(bounds : Bounds.t)
   =
-  let { cuda; quartet; report } = target in
+  let { cuda; native_bf16_matmul; native_nan_extrema; quartet; report } = target in
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -554,8 +578,8 @@ let rec lower
     in
     match Shape.type_ shape with
     | T Int64 -> result
-    (* CUDA extrema propagate NaNs without an extra validity reduction. *)
-    | _ when cuda -> result
+    (* GPU extrema propagate NaNs without an extra validity reduction. *)
+    | _ when native_nan_extrema -> result
     | _ ->
       let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
       propagate_nan var ~valid result
@@ -867,6 +891,7 @@ let rec lower
           let extremum result =
             match (Expr.Var.shape var).type_ with
             | T Int64 -> result
+            | _ when native_nan_extrema -> result
             | _ ->
               propagate_nan var ~valid:(Openxla.Op.bit_and (not_nan a) (not_nan b)) result
           in
@@ -890,11 +915,11 @@ let rec lower
           (match Shape.type_ lhs, out_type with
            | T Bfloat16, Some (T Float32) -> Openxla.Op.matmul_f32 ~precision a b
            | T Bfloat16, _ ->
-             (* CUDA matrix GEMMs accumulate in Float32 and can round directly into the
+             (* GPU matrix GEMMs accumulate in Float32 and can round directly into the
                 destination. A separate convert can materialize an entire Float32
                 activation. Keep the explicit accumulator for vectors and CPU. *)
              let matrix shape = Iarray.length (Shape.dims shape) >= 2 in
-             if cuda && matrix lhs && matrix rhs
+             if native_bf16_matmul && matrix lhs && matrix rhs
              then Openxla.Op.matmul ~precision a b
              else Openxla.Op.convert (Openxla.Op.matmul_f32 ~precision a b) BF16
            | _ -> Openxla.Op.matmul ~precision a b)
@@ -2442,4 +2467,49 @@ let%expect_test "device checks require scalar predicate inputs" =
     (Error
      ("Device_check requires a scalar predicate" (name capacity) (shape s64[])))
     |}]
+;;
+
+let%expect_test "metal targets use native BF16 matmul and NaN-propagating extrema" =
+  let show ~label target =
+    let mat : Shape.t = { dims = [: 4; 4 :]; type_ = T Bfloat16 } in
+    let in_tree_def =
+      Value_tree.Def.pair
+        (Value_tree.Def.leaf_of_shape mat)
+        (Value_tree.Def.leaf_of_shape mat)
+    in
+    let expr =
+      build_expr (module Value.Tuple2) (module Value) ~in_tree_def ~f:(fun (a, b) ->
+        let c = Value.matmul a b in
+        Value.max (Value.maximum c (Value.neg c)))
+    in
+    let builder = Openxla.Builder.create label in
+    let arguments =
+      List.mapi expr.parameters ~f:(fun index var ->
+        let shape = Expr.Var.shape var in
+        parameter builder ~index ~name:(sprintf "p%d" index) shape)
+    in
+    let ~computation, .. =
+      xla_subcomp
+        ~target
+        ~replicas:1
+        ~aliases:[]
+        expr
+        arguments
+        ~const_ops:Expr.Var.Map.empty
+        ~builder
+        ~bounds:(index_bounds ~replicas:1 ~check_indices:false expr)
+    in
+    let hlo = Openxla.Computation.to_hlo_text computation in
+    let has sub = String.is_substring hlo ~substring:sub in
+    print_s
+      [%message
+        (label : string)
+          ~bf16_dot:(has "bf16[4,4]{1,0} dot(" : bool)
+          ~f32_dot:(has "f32[4,4]{1,0} dot(" : bool)
+          ~nan_select:(has "constant(nan)" : bool)]
+  in
+  show ~label:"cpu" cpu_target;
+  [%expect {| ((label cpu) (bf16_dot false) (f32_dot true) (nan_select true)) |}];
+  show ~label:"metal" metal_target;
+  [%expect {| ((label metal) (bf16_dot true) (f32_dot false) (nan_select false)) |}]
 ;;
