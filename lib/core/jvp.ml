@@ -256,9 +256,9 @@ let reverse_only_tangent t ~primal ~directions ~f =
 (* A custom derivative sees an absent direction for a captured operand. In particular, do
    not allocate a full-sized zero for an inactive weight or a discrete key. *)
 let lift_op t (op : Value.t Op.t) : Dual_number.t Op.t =
-  let lift () = Op.map op ~f:(lift_value t ~operand:true) in
-  match op with
-  | Custom { primitive; operands } ->
+  match Op.as_custom op with
+  | None -> Op.map op ~f:(lift_value t ~operand:true)
+  | Some (~primitive, ~operands) ->
     let operands =
       Iarray.map operands ~f:(fun value ->
         match current_dual t value with
@@ -266,48 +266,6 @@ let lift_op t (op : Value.t Op.t) : Dual_number.t Op.t =
         | None -> dual_number t ~primal:value ~tangent:None)
     in
     Custom { primitive; operands }
-  | Fused_qkv { qkv = _; cos; sin; eps = _; query_scale = _; pass = _ } ->
-    let active value = Option.is_some (current_dual t value) in
-    if active cos || active sin
-    then invalid_arg "Fox.fused_qkv: cannot differentiate rotary tables";
-    lift ()
-  | Unary _
-  | Binary _
-  | Cast _
-  | Axis_index
-  | Group_index _
-  | Grouped _
-  | Psum _
-  | Pmean _
-  | All_gather _
-  | Psum_scatter _
-  | Soft_cap _
-  | Online_log_softmax _
-  | Ragged_dot _
-  | Quartet_linear _
-  | Fused_attention _
-  | Fused_grouped_attention _
-  | Fused_layer_norm _
-  | Random_bits _
-  | Argsort _
-  | Argmax _
-  | Take_along_axis _
-  | Scatter_add_along_axis _
-  | Select _
-  | Matmul _
-  | Transpose _
-  | Permute _
-  | Sum _
-  | Max _
-  | Min _
-  | Broadcast _
-  | Reshape _
-  | Slice _
-  | Update_slice _
-  | Concat _
-  | Gather _
-  | Index_add _
-  | Scatter_add _ -> lift ()
 ;;
 
 let primitive_tangent t primitive ~operands ~primal =
@@ -462,42 +420,6 @@ let handle_ops t ~regions ~f =
               input.primal))
       | Quartet_linear _ ->
         invalid_arg "Fox.quartet_linear: higher derivatives are unavailable"
-      | Fused_qkv { qkv; cos; sin; eps; query_scale; pass = `Forward } ->
-        Option.map qkv.tangent ~f:(fun dx ->
-          Value.For_backend.fused_qkv
-            qkv.primal
-            ~cos:cos.primal
-            ~sin:sin.primal
-            ~eps
-            ~query_scale
-            ~pass:(`Tangent dx))
-      | Fused_qkv _ ->
-        invalid_arg "Fox.fused_qkv: use rms_norm and Rotary.apply for higher derivatives"
-      | Fused_attention { qkv; seed; rate; window; pass = `Forward } ->
-        Option.map qkv.tangent ~f:(fun dx ->
-          reverse_only_tangent t ~primal ~directions:[ dx ] ~f:(fun () ->
-            Value.For_backend.fused_attention
-              qkv.primal
-              ~seed:seed.primal
-              ~rate
-              ~window
-              ~pass:(`Tangent dx)))
-      | Fused_attention _ ->
-        invalid_arg "Fox.fused_attention: higher derivatives require unfused attention"
-      | Fused_grouped_attention
-          ({ inputs = { query; key; value }; pass = Forward; documents = _; window = _ }
-           as op) ->
-        let open Option.Let_syntax in
-        let%map query = query.tangent
-        and key = key.tangent
-        and value = value.tangent in
-        reverse_only_tangent t ~primal ~directions:[ query; key; value ] ~f:(fun () ->
-          let op = Grouped_attention.map op ~f:Dual_number.primal in
-          Value.For_backend.fused_grouped_attention
-            { op with pass = Tangent { query; key; value } })
-      | Fused_grouped_attention _ ->
-        invalid_arg
-          "Fox.fused_grouped_attention: use unfused attention for higher derivatives"
       | Fused_layer_norm { input; weight; eps; kind; pass = Forward } ->
         (* Keep both directions in one linear equation. Its transpose computes both
            gradients with a single CUDA kernel. *)

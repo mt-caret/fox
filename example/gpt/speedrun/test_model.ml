@@ -470,6 +470,11 @@ let training_expr config =
     (Fox.grad objective [@fox]) params)
 ;;
 
+let packed_attention op =
+  Option.bind (Op.as_custom op) ~f:(fun (~primitive, ~operands:_) ->
+    Fox_nn.For_testing.packed_attention primitive)
+;;
+
 let%expect_test "only narrow layers restrict their attention in both passes" =
   let config =
     Model.Config.mixed { config with width = 32; depth = 16; bf16 = true; fused = true }
@@ -479,17 +484,14 @@ let%expect_test "only narrow layers restrict their attention in both passes" =
       List.filter_map
         (training_expr { config with narrow_window }).equations
         ~f:(fun { var; op } ->
-          match op with
-          | Fused_attention { qkv = _; seed = _; rate = _; window; pass } ->
+          Option.map (packed_attention op) ~f:(fun (~direction, ~window) ->
             let depth = Iarray.last_exn (Expr.Var.dims var) in
             let direction =
-              match pass with
+              match direction with
               | `Forward -> "forward"
-              | `Backward _ -> "backward"
-              | `Tangent _ -> "tangent"
+              | `Backward -> "backward"
             in
-            Some [%sexp (direction : string), (depth : int), (window : int option)]
-          | _ -> None)
+            [%sexp (direction : string), (depth : int), (window : int option)]))
     in
     print_s [%sexp (layers : Sexp.t list)]
   in
@@ -563,13 +565,7 @@ let%expect_test "training keeps QKV packed around CUDA attention when the depth 
       }
     in
     let expr = training_expr config in
-    let stage name pass var =
-      let direction =
-        match pass with
-        | `Forward -> `Forward
-        | `Tangent _ -> `Tangent
-        | `Backward _ -> `Backward
-      in
+    let stage name direction var =
       [%sexp
         (name : string)
         , (direction : [ `Forward | `Tangent | `Backward ])
@@ -577,12 +573,14 @@ let%expect_test "training keeps QKV packed around CUDA attention when the depth 
     in
     let stages =
       List.filter_map expr.equations ~f:(fun { var; op } ->
-        match op with
-        | Fused_qkv { qkv = _; cos = _; sin = _; eps = _; query_scale = _; pass } ->
-          Some (stage "Rotary" pass var)
-        | Fused_attention { qkv = _; seed = _; rate = _; window = _; pass } ->
-          Some (stage "Attention" pass var)
-        | _ -> None)
+        Option.bind (Op.as_custom op) ~f:(fun (~primitive, ~operands:_) ->
+          match Fox_nn.For_testing.packed_attention primitive with
+          | Some (~direction, ~window:_) ->
+            Some
+              (stage "Attention" (direction :> [ `Forward | `Tangent | `Backward ]) var)
+          | None ->
+            Option.map (Fox_nn.For_testing.packed_rotary primitive) ~f:(fun direction ->
+              stage "Rotary" direction var)))
     in
     print_s [%sexp (stages : Sexp.t list)]
   in

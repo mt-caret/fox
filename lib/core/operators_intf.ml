@@ -1,5 +1,4 @@
 open! Core
-module Grouped_attention = Grouped_attention
 
 module Layer_norm = struct
   type kind =
@@ -154,25 +153,6 @@ module type S = sig
       -> groups:int
       -> mode:[ `Matmul | `Matmul_transposed | `Outer_sum ]
       -> t
-
-    val fused_qkv
-      :  t
-      -> cos:t
-      -> sin:t
-      -> eps:float
-      -> query_scale:float
-      -> pass:[ `Forward | `Tangent of t | `Backward of t ]
-      -> t
-
-    val fused_attention
-      :  t
-      -> seed:t
-      -> rate:float
-      -> window:int option
-      -> pass:[ `Forward | `Tangent of t | `Backward of t ]
-      -> t
-
-    val fused_grouped_attention : t Grouped_attention.t -> t
 
     val fused_layer_norm
       :  t

@@ -620,36 +620,6 @@ let eval_expr_transposed
                  ~ct_env
                  var
                  (Value.select ~mask ~on_true:zero ~on_false:cotangent))
-          | Fused_qkv
-              { qkv = Value qkv
-              ; cos = Value cos
-              ; sin = Value sin
-              ; eps
-              ; query_scale
-              ; pass = `Tangent (Var var)
-              } ->
-            Value.For_backend.fused_qkv
-              (materialize qkv)
-              ~cos:(materialize cos)
-              ~sin:(materialize sin)
-              ~eps
-              ~query_scale
-              ~pass:(`Backward cotangent)
-            |> accum_gradient ~ct_env var
-          | Fused_attention
-              { qkv = Value qkv
-              ; seed = Value seed
-              ; rate
-              ; window
-              ; pass = `Tangent (Var var)
-              } ->
-            Value.For_backend.fused_attention
-              (materialize qkv)
-              ~seed:(materialize seed)
-              ~rate
-              ~window
-              ~pass:(`Backward cotangent)
-            |> accum_gradient ~ct_env var
           | Custom { primitive; operands = _ } ->
             raise_s [%message "Missing primitive transpose" (primitive : Primitive.t)]
           | Quartet_linear
@@ -672,39 +642,6 @@ let eval_expr_transposed
                 |> accum_gradient ~ct_env var
             in
             add (add ct_env ~wrt:`Input dx) ~wrt:`Weight dw
-          | Fused_grouped_attention
-              { inputs = { query = Value query; key = Value key; value = Value value }
-              ; documents
-              ; window
-              ; pass = Tangent directions
-              } ->
-            let inputs : _ Grouped_attention.projections =
-              { query = materialize query
-              ; key = materialize key
-              ; value = materialize value
-              }
-            in
-            let documents =
-              Option.map
-                documents
-                ~f:(fun ({ starts; slots_per_row } : _ Grouped_attention.documents) ->
-                  match starts with
-                  | Value starts ->
-                    { Grouped_attention.starts = materialize starts; slots_per_row }
-                  | Var _ ->
-                    invalid_arg
-                      "Fox.fused_grouped_attention: document starts cannot have tangents")
-            in
-            let add ct_env ~wrt = function
-              | Expr.Atom.Value _ -> ct_env
-              | Var var ->
-                Value.For_backend.fused_grouped_attention
-                  { inputs; documents; window; pass = Backward { cotangent; wrt } }
-                |> accum_gradient ~ct_env var
-            in
-            let ct_env = add ct_env ~wrt:`Query directions.query in
-            let ct_env = add ct_env ~wrt:`Key directions.key in
-            add ct_env ~wrt:`Value directions.value
           | Fused_layer_norm
               { input = Value input
               ; weight = Value weight
@@ -931,9 +868,6 @@ let eval_expr_transposed
           | Psum_scatter _
           | Soft_cap _
           | Online_log_softmax _
-          | Fused_qkv _
-          | Fused_attention _
-          | Fused_grouped_attention _
           | Fused_layer_norm _
           | Ragged_dot _
           | Quartet_linear _

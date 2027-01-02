@@ -675,8 +675,7 @@ let%fox fused_grouped_causal_attention
   ~(value : (Value.t[@shape [ batch; time; kv_heads; depth ]]))
   : (Value.t[@shape [ batch; time; q_heads; depth ]])
   =
-  Value.For_backend.fused_grouped_attention
-    { inputs = { query; key; value }; documents = None; window; pass = Forward }
+  Grouped_attention.apply ~window ~documents:None ~query ~key ~value
 [@@requires
   batch > 0
   && time > 0
@@ -698,12 +697,12 @@ let%fox fused_document_attention
   ~(value : (Value.t[@shape [ batch; time; kv_heads; depth ]]))
   : (Value.t[@shape [ batch; time; q_heads; depth ]])
   =
-  Value.For_backend.fused_grouped_attention
-    { inputs = { query; key; value }
-    ; documents = Some { starts = document_starts; slots_per_row }
-    ; window
-    ; pass = Forward
-    }
+  Grouped_attention.apply
+    ~window
+    ~documents:(Some (~starts:document_starts, ~slots_per_row))
+    ~query
+    ~key
+    ~value
 [@@requires
   batch > 0
   && time >= 2
@@ -727,7 +726,7 @@ let%fox packed_attention
     | None -> ~seed:(Value.of_i64 #0L), ~rate:0.
     | Some seed -> ~seed, ~rate:dropout
   in
-  Value.For_backend.fused_attention ~seed ~rate ~window ~pass:`Forward qkv
+  Fused_attention.packed ~seed ~rate ~window qkv
 ;;
 
 let%fox fused_causal_attention
@@ -870,3 +869,9 @@ let%fox swiglu ~(gate : (Value.t[@shape dims])) ~(up : (Value.t[@shape dims]))
   =
   Value.mul (Value.silu gate) up
 ;;
+
+module For_testing = struct
+  let packed_attention = Fused_attention.describe
+  let grouped_attention = Grouped_attention.describe
+  let packed_rotary = Qkv_kernel.describe
+end

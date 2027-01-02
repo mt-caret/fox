@@ -1,6 +1,27 @@
 (library
  (name fox_nn)
  (public_name fox.nn)
- (libraries core fox_core fox ox.kernel unboxed.float32)
+ (private_modules fused_attention grouped_attention qkv_kernel qkv_sources)
+ (libraries core fox_core fox fox_jit openxla ox.kernel unboxed.float32)
  (preprocess
   (pps ppx_jane ppx_fox)))
+
+(rule
+ (target qkv_sources.ml)
+ (action
+  (with-stdout-to
+   %{target}
+   (progn
+    (echo "let template = {ttir|")
+    (cat %{dep:kernels/qkv.mlir})
+    (echo "|ttir}\nlet rotate = {ttir|")
+    (cat %{dep:kernels/qkv_rotate.mlir})
+    (echo "|ttir}\nlet copy = {ttir|")
+    (cat %{dep:kernels/qkv_copy.mlir})
+    (echo "|ttir}\nlet direction = {ttir|")
+    (cat %{dep:kernels/qkv_direction.mlir})
+    (echo "|ttir}\nlet tangent = {ttir|")
+    (cat %{dep:kernels/qkv_tangent.mlir})
+    (echo "|ttir}\nlet backward = {ttir|")
+    (cat %{dep:kernels/qkv_backward.mlir})
+    (echo "|ttir}")))))

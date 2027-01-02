@@ -492,14 +492,16 @@ let%expect_test "linearize a nonlinear head over frozen attention" =
   in
   (* With one key the attention probability is exactly one. Interpret only this forward
      operation on the CPU. Any attention tangent would still be rejected. *)
-  let handle = function
-    | Op.Fused_grouped_attention
-        { inputs = { query = _; key = _; value }
-        ; documents = None
-        ; window = None
-        ; pass = Forward
-        } -> value
-    | op -> eval ~f:(fun () -> Op.eval (module Value) op)
+  let handle op =
+    let single_value =
+      let open Option.Let_syntax in
+      let%bind ~primitive, ~operands = Op.as_custom op in
+      match Fox_nn.For_testing.grouped_attention primitive with
+      | Some `Forward -> Some operands.:(2)
+      | Some (`Backward _) | None -> None
+    in
+    Option.value_or_thunk single_value ~default:(fun () ->
+      eval ~f:(fun () -> Op.eval (module Value) op))
   in
   let head x =
     let encoded =
@@ -524,7 +526,7 @@ let%expect_test "linearize a nonlinear head over frozen attention" =
   [%expect {| (Tensor -96 Float) |}]
 ;;
 
-let%expect_test "a linearization through an active attention input keeps the tangent" =
+let%expect_test "active fused attention rejects forward differentiation during tracing" =
   let shape : Shape.t = { dims = [: 1; 2; 1; 8 :]; type_ = T Bfloat16 } in
   let trace ~f =
     build_expr
@@ -540,22 +542,26 @@ let%expect_test "a linearization through an active attention input keeps the tan
     let _, push = linearize' ~primals:x ~f in
     push x
   in
-  let expr = trace ~f:directional in
-  let tangents =
-    List.count expr.equations ~f:(fun { op; var = _ } ->
-      match op with
-      | Fused_grouped_attention
-          { pass = Tangent _; inputs = _; documents = _; window = _ } -> true
-      | _ -> false)
-  in
-  print_s [%message (tangents : int)];
-  [%expect {| (tangents 1) |}];
+  require_does_raise (fun () -> trace ~f:directional);
+  [%expect
+    {|
+    ("Missing primitive implementation"
+      (primitive (
+        Fox_nn.fused_grouped_attention (
+          (window        ())
+          (slots_per_row ()))))
+      (backend "primitive JVP"))
+    |}];
   require_does_raise (fun () ->
     trace ~f:(fun x -> grad' ~x ~f:(fun y -> Value.sum (directional y))));
   [%expect
     {|
-    (Invalid_argument
-     "Fox.fused_grouped_attention: use unfused attention for higher derivatives")
+    ("Missing primitive implementation"
+      (primitive (
+        Fox_nn.fused_grouped_attention (
+          (window        ())
+          (slots_per_row ()))))
+      (backend "primitive JVP"))
     |}]
 ;;
 
@@ -588,22 +594,60 @@ let%expect_test "packed rotary QKV requires CUDA and matching frequency tables" 
   require_does_raise (fun () -> Fox.jit (layer ~time:2) qkv);
   [%expect
     {|
-    ("fused_qkv: expected Float32 sine and cosine tables of shape [time, depth / 2]"
-     (op (
-       Fused_qkv
-       (qkv ((dims (1 3 3 2 8)) (type_ Bfloat16)))
-       (cos ((dims (2 4)) (type_ Float32)))
-       (sin ((dims (2 4)) (type_ Float32)))
-       (eps         1E-06)
-       (query_scale 0.5)
-       (pass        Forward))))
+    (("Invalid primitive operands" (
+       primitive (
+         Fox_nn.fused_qkv (
+           (eps         1E-06)
+           (query_scale 0.5)))))
+     ((message
+       "Expected Float32 sine and cosine tables of shape [time, depth / 2]")
+      (operands (
+        ((dims (1 3 3 2 8)) (type_ Bfloat16))
+        ((dims (2 4)) (type_ Float32))
+        ((dims (2 4)) (type_ Float32))))))
     |}];
   let%fox from_table (table : Fox_nn.Rotary.t) : (Value.t[@shape [ 1; 3; 3; 2; 8 ]]) =
     (Fox_nn.Rotary.fused_qkv ~eps:1e-6 ~query_scale:0.5 table [@fox]) qkv
   in
   let table = Fox_nn.Rotary.create ~time:3 ~depth:8 () in
   require_does_raise (fun () -> Fox.jit (Fox.jvp from_table) table ~tangents:table);
-  [%expect {| (Invalid_argument "Fox.fused_qkv: cannot differentiate rotary tables") |}]
+  [%expect {| (Invalid_argument "Fox.fused_qkv: cannot differentiate rotary tables") |}];
+  require_does_raise (fun () -> Fox.jit (Fox.vjp from_table) table ~cotangents:qkv);
+  [%expect
+    {|
+    (src/exn.ml.Reraised
+     "((exn (Invalid_argument \"Fox.fused_qkv: cannot differentiate rotary tables\"))\n (expr\n   \"a_0[3,4]: float32 a_1[3,4]: float32 ->\\\n  \\np_0 = call(a_0, a_1);\\\n  \\n( p_0 )\"))"
+     (Invalid_argument "Fox.fused_qkv: cannot differentiate rotary tables"))
+    |}];
+  let layer = layer ~time:3 in
+  let%fox tangent (x : (Value.t[@shape [ 1; 3; 3; 2; 8 ]]))
+    : (Value.t[@shape [ 1; 3; 3; 2; 8 ]])
+    =
+    let ~value:_, ~tangent = (Fox.jvp layer [@fox]) x ~tangents:qkv in
+    tangent
+  in
+  require_does_raise (fun () -> Fox.jit (Fox.vjp tangent) qkv ~cotangents:qkv);
+  [%expect
+    {|
+    (src/exn.ml.Reraised
+     "((exn\n  (Invalid_argument\n   \"Fox.fused_qkv: use rms_norm and Rotary.apply for higher derivatives\"))\n (expr\n   \"a_0[1,3,3,2,8]: bfloat16 ->\\\n  \\np_0 = call(a_0);\\\n  \\np_1 = call(a_0);\\\n  \\n( p_1 )\"))"
+     (Invalid_argument
+      "Fox.fused_qkv: use rms_norm and Rotary.apply for higher derivatives"))
+    |}];
+  let%fox pullback (x : (Value.t[@shape [ 1; 3; 3; 2; 8 ]]))
+    : (Value.t[@shape [ 1; 3; 3; 2; 8 ]])
+    =
+    let ~value:_, ~cotangent = (Fox.vjp layer [@fox]) x ~cotangents:qkv in
+    cotangent
+  in
+  require_does_raise (fun () -> Fox.jit (Fox.jvp pullback) qkv ~tangents:qkv);
+  [%expect
+    {|
+    (src/exn.ml.Reraised
+     "((exn\n  (Invalid_argument\n   \"Fox.fused_qkv: use rms_norm and Rotary.apply for higher derivatives\"))\n (expr  \"a_0[1,3,3,2,8]: bfloat16 ->\\\n       \\np_0 = call(a_0);\\\n       \\n( p_0 )\"))"
+     (Invalid_argument
+      "Fox.fused_qkv: use rms_norm and Rotary.apply for higher derivatives"))
+    |}]
 ;;
 
 let%expect_test "fused layer normalization rejects unsupported backends and types" =

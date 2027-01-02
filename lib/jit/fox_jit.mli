@@ -229,6 +229,16 @@ val xla_callable
   -> Value.t Expr.t
   -> (Tensor.t list -> Tensor.t list -> Tensor.t Nonempty_list.t) Staged.t
 
+module For_testing : sig
+  (** Build CUDA HLO for one replica, inlining captured constants. This checks lowering
+      without compiling or executing the computation on a GPU. [checked] reports whether
+      the computation returns an extra device check. *)
+  val lower_cuda
+    :  ?capability:Openxla.Client.Cuda_capability.t
+    -> Value.t Expr.t
+    -> computation:Openxla.Computation.t * out_shapes:Shape.t list * checked:bool
+end
+
 val donation_aliases : 'a Expr.t -> Openxla.Computation.alias list
 
 (** Trace both branches once per typed input tree, then run only the selected branch on

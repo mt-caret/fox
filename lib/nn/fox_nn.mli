@@ -432,3 +432,16 @@ val%fox swiglu
   :  gate:(Value.t[@shape dims])
   -> up:(Value.t[@shape dims])
   -> (Value.t[@shape dims])
+
+(** Inspect traced attention and rotary calls by declaration identity. *)
+module For_testing : sig
+  val packed_attention
+    :  Primitive.t
+    -> (direction:[ `Forward | `Backward ] * window:int option) option
+
+  val grouped_attention
+    :  Primitive.t
+    -> [ `Forward | `Backward of [ `Query | `Key | `Value ] ] option
+
+  val packed_rotary : Primitive.t -> [ `Forward | `Tangent | `Backward ] option
+end

@@ -1,7 +1,6 @@
 (library
  (name fox_jit)
  (public_name fox.jit)
- (private_modules qkv_kernel qkv_sources)
  (inline_tests)
  (libraries core core_unix fox_core openxla ox.kernel unique)
  (preprocess
@@ -37,26 +36,6 @@
     (cat %{dep:kernels/fused_sparse_loss.mlir})
     (echo "|ttir}\nlet bounded = {ttir|")
     (cat %{dep:kernels/bounded_loss.mlir})
-    (echo "|ttir}")))))
-
-(rule
- (target qkv_sources.ml)
- (action
-  (with-stdout-to
-   %{target}
-   (progn
-    (echo "let template = {ttir|")
-    (cat %{dep:kernels/qkv.mlir})
-    (echo "|ttir}\nlet rotate = {ttir|")
-    (cat %{dep:kernels/qkv_rotate.mlir})
-    (echo "|ttir}\nlet copy = {ttir|")
-    (cat %{dep:kernels/qkv_copy.mlir})
-    (echo "|ttir}\nlet direction = {ttir|")
-    (cat %{dep:kernels/qkv_direction.mlir})
-    (echo "|ttir}\nlet tangent = {ttir|")
-    (cat %{dep:kernels/qkv_tangent.mlir})
-    (echo "|ttir}\nlet backward = {ttir|")
-    (cat %{dep:kernels/qkv_backward.mlir})
     (echo "|ttir}")))))
 
 (rule
