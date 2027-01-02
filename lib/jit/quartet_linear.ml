@@ -3,17 +3,60 @@ open! Ox_kernel
 open! Fox_core
 module X = Openxla.Op
 
+type encoding =
+  | Doubled
+  | Packed
+
+type rotation =
+  { direct : string
+  ; transposed : string
+  ; saved : string
+  }
+
 type kernels =
   { eden : string
   ; four_six : string
+  ; encoding : encoding
+  ; rotation : rotation option
   }
 
-let kernels ~eden ~four_six =
-  let insert template ~conversion =
-    String.substr_replace_all template ~pattern:"$E2M1" ~with_:conversion
+let render_eden ~blocks ~load ~conversion =
+  Quartet_source.eden
+  |> String.substr_replace_all ~pattern:"$LOAD" ~with_:load
+  |> String.substr_replace_all ~pattern:"$E2M1" ~with_:conversion
+  |> String.substr_replace_all ~pattern:"$BLOCKS" ~with_:(Int.to_string blocks)
+;;
+
+let render_rotation ~inputs ~source =
+  let load =
+    Quartet_source.eden_rotate
+    |> String.substr_replace_all ~pattern:"$INPUTS" ~with_:inputs
+    |> String.substr_replace_all ~pattern:"$SOURCE" ~with_:source
   in
-  { eden = insert Quartet_source.eden ~conversion:eden
-  ; four_six = insert Quartet_source.four_six ~conversion:four_six
+  render_eden ~blocks:512 ~load ~conversion:Quartet_source.eden_sm103
+;;
+
+let rotate_bf16 source =
+  let inputs = "      %source: !tt.ptr<bf16> {tt.divisibility = 16 : i32}," in
+  render_rotation ~inputs ~source
+;;
+
+let kernels ~eden ~four_six ~encoding ~rotation =
+  let ~load, ~store =
+    match encoding with
+    | Doubled ->
+      ~load:Quartet_source.four_six_load, ~store:Quartet_source.four_six_doubled
+    | Packed ->
+      ~load:Quartet_source.four_six_paired, ~store:Quartet_source.four_six_packed
+  in
+  { eden = render_eden ~blocks:128 ~load:Quartet_source.eden_load ~conversion:eden
+  ; four_six =
+      Quartet_source.four_six
+      |> String.substr_replace_all ~pattern:"$LOAD" ~with_:load
+      |> String.substr_replace_all ~pattern:"$E2M1" ~with_:four_six
+      |> String.substr_replace_all ~pattern:"$STORE" ~with_:store
+  ; encoding
+  ; rotation
   }
 ;;
 
@@ -22,12 +65,32 @@ let portable =
     String.substr_replace_all Quartet_source.round_e2m1 ~pattern:"$BLOCK" ~with_:block
   in
   kernels
+    ~encoding:Doubled
     ~eden:(round "!tile" ^ "\n" ^ Quartet_source.pack_e2m1)
     ~four_six:(round "!candidates")
+    ~rotation:None
 ;;
 
 let sm103 =
-  kernels ~eden:Quartet_source.eden_sm103 ~four_six:Quartet_source.four_six_sm103
+  let direct = rotate_bf16 Quartet_source.eden_direct in
+  let transposed =
+    rotate_bf16 (Quartet_source.eden_transpose ^ Quartet_source.eden_bf16)
+  in
+  let saved =
+    let inputs =
+      {|      %codes_base: !tt.ptr<i8> {tt.divisibility = 16 : i32},
+      %scale_base: !tt.ptr<bf16> {tt.divisibility = 16 : i32},
+      %global_base: !tt.ptr<f32>,|}
+    in
+    render_rotation
+      ~inputs
+      ~source:(Quartet_source.eden_transpose ^ Quartet_source.eden_saved)
+  in
+  kernels
+    ~encoding:Packed
+    ~eden:Quartet_source.eden_sm103
+    ~four_six:Quartet_source.four_six_sm103
+    ~rotation:(Some { direct; transposed; saved })
 ;;
 
 (* Use the tested capability explicitly. PJRT reports [None] if the devices disagree or
@@ -91,30 +154,34 @@ let four_over_six_xla b input : Quantized.t =
   }
 ;;
 
-let four_over_six_cuda b input ~elements ~ir : Quantized.t =
+let four_over_six_cuda b input ~elements ~kernels : Quantized.t =
   let shape = dims input in
   let peak = X.reduce_max_iarray (X.abs (X.convert input F32)) ~axes:[: 0; 1 :] in
   let scale = nonzero (X.mul peak (scalar b (1. /. (6. *. 256.)))) in
   let scales = [: shape.:(0); shape.:(1) / 16 :] in
+  let values =
+    match kernels.encoding with
+    | Doubled -> Openxla.Shape.create_iarray S8 shape
+    | Packed -> Openxla.Shape.create_iarray U8 [: shape.:(0); shape.:(1) / 2 :]
+  in
   let outputs =
     X.unsafe_triton_call
       ~name:"four_six"
-      ~ir
+      ~ir:kernels.four_six
       ~grid:(~x:(elements / 2048), ~y:1, ~z:1)
       ~num_warps:4
       ~num_stages:1
-      ~results:
-        [: Openxla.Shape.create_iarray S8 shape
-         ; Openxla.Shape.create_iarray BF16 scales
-        :]
+      ~results:[: values; Openxla.Shape.create_iarray BF16 scales :]
       [: input; scale :]
   in
   match outputs with
-  | [: doubled; scales :] ->
-    { values = X.mul (X.convert doubled F32) (scalar b 0.5)
-    ; scales = X.convert scales F32
-    ; scale
-    }
+  | [: codes; scales :] ->
+    let values =
+      match kernels.encoding with
+      | Doubled -> X.mul (X.convert codes F32) (scalar b 0.5)
+      | Packed -> codes
+    in
+    { values; scales = X.convert scales F32; scale }
   | _ -> assert false
 ;;
 
@@ -122,7 +189,7 @@ let four_over_six b ~kernels input =
   let elements = Openxla.Shape.num_elements (X.shape input) in
   match kernels with
   | Some kernels when elements <= Int32.to_int_exn Int32.max_value ->
-    four_over_six_cuda b input ~elements ~ir:kernels.four_six
+    four_over_six_cuda b input ~elements ~kernels
   | Some _ | None -> four_over_six_xla b input
 ;;
 
@@ -131,7 +198,39 @@ let unscaled (q : Quantized.t) =
   X.mul x (spread ~like:x q.scales) |> fun x -> X.reshape_iarray x (dims q.values)
 ;;
 
-let dequantize (q : Quantized.t) = X.convert (X.mul (unscaled q) q.scale) BF16
+let packed_values (q : Quantized.t) =
+  match Openxla.Shape.element_type (X.shape q.values) with
+  | U8 -> true
+  | _ -> false
+;;
+
+(* A packed operand that the backwards pass needs can be decoded two columns at a time.
+   Keep the Float32 block and tensor multiplications separate. *)
+let e2m1_pairs =
+  let open Stdlib.Bigarray in
+  let levels = [: 0.; 0.5; 1.; 1.5; 2.; 3.; 4.; 6. :] in
+  Array2.init float32 c_layout 256 2 (fun byte column ->
+    let code = byte lsr (4 * column) in
+    let value = levels.:(code land 7) in
+    if code land 8 = 0 then value else -.value)
+  |> genarray_of_array2
+;;
+
+let unpack b (q : Quantized.t) =
+  if packed_values q
+  then (
+    let shape = dims q.values in
+    let rows = shape.:(0) in
+    let bytes = shape.:(1) in
+    let indices = X.reshape_iarray (X.convert q.values S32) [: rows * bytes :] in
+    let pairs = X.index_select (X.constant b e2m1_pairs) ~axis:0 ~indices in
+    { q with values = X.reshape_iarray pairs [: rows; 2 * bytes :] })
+  else q
+;;
+
+let dequantize b (q : Quantized.t) =
+  X.convert (X.mul (unscaled (unpack b q)) q.scale) BF16
+;;
 
 let dot ~cuda ~packed ~(lhs : Quantized.t) ~(rhs : Quantized.t) =
   let scale = X.mul lhs.scale rhs.scale in
@@ -193,7 +292,6 @@ let stochastic_scale b ~noise x =
       ~on_false:(X.bit_and bits (word b (lnot 0xfffff)))
   in
   X.select ~mask:(X.lt x (scalar b 0.015625)) ~on_true:x ~on_false:(X.bitcast rounded F32)
-  |> X.round_f8e4m3fn
 ;;
 
 let eden_blocks b rotated =
@@ -219,36 +317,90 @@ let eden_blocks b rotated =
   ~values:(X.reshape_iarray values (dims rotated)), ~corrected
 ;;
 
-(* [rotated] is row-major with a multiple of 128 rows and columns. One program covers 128
-   blocks of 16 elements. Preserve the global reduction and the keyed noise in XLA. *)
-let eden_cuda rotated ~elements ~ir =
-  let shape = dims rotated in
+let eden_cuda ~name ~ir ~grid ~shape operands =
   let scales = [: shape.:(0); shape.:(1) / 16 :] in
   let outputs =
     X.unsafe_triton_call
-      ~name:"eden"
+      ~name
       ~ir
-      ~grid:(~x:(elements / 2048), ~y:1, ~z:1)
+      ~grid
       ~num_warps:4
       ~num_stages:1
       ~results:
         [: Openxla.Shape.create_iarray U8 [: shape.:(0); shape.:(1) / 2 :]
          ; Openxla.Shape.create_iarray BF16 scales
         :]
-      [: rotated :]
+      operands
   in
   match outputs with
   | [: values; corrected :] -> ~values, ~corrected:(X.convert corrected F32)
   | _ -> assert false
 ;;
 
-let eden b ~kernels ~matrix ~noise input : Quantized.t =
-  let rotated = rotate ~matrix input in
-  let elements = Openxla.Shape.num_elements (X.shape rotated) in
+(* Direct tiles are contiguous, so the whole input fits along X. Transposed operands need
+   the original leading dimension and CUDA limits the grid's Y extent to 65535. *)
+let rotation_grid ~contiguous shape =
+  let x = shape.:(1) / 128 in
+  let y = shape.:(0) / 64 in
+  if contiguous
+  then Some (~x:(x * y), ~y:1, ~z:1)
+  else if y <= 65_535
+  then Some (~x, ~y, ~z:1)
+  else None
+;;
+
+type operand =
+  | Direct of X.t
+  | Transposed of X.t
+  | Saved of Quantized.t
+
+let eden b ~kernels ~matrix ~noise operand : Quantized.t =
+  let shape =
+    match operand with
+    | Direct x -> dims x
+    | Transposed x ->
+      let d = dims x in
+      [: d.:(1); d.:(0) :]
+    | Saved q ->
+      let d = dims q.scales in
+      [: d.:(1) * 16; d.:(0) :]
+  in
+  let contiguous =
+    match operand with
+    | Direct _ -> true
+    | Transposed _ | Saved _ -> false
+  in
+  let grid = rotation_grid ~contiguous shape in
   let ~values, ~corrected =
-    match kernels with
-    | Some kernels -> eden_cuda rotated ~elements ~ir:kernels.eden
-    | None -> eden_blocks b rotated
+    match Option.bind kernels ~f:(fun k -> k.rotation), grid with
+    | Some rotation, Some grid ->
+      let ~ir, ~inputs =
+        match operand with
+        | Direct x -> ~ir:rotation.direct, ~inputs:[: x; matrix :]
+        | Transposed x -> ~ir:rotation.transposed, ~inputs:[: x; matrix :]
+        | Saved q ->
+          ( ~ir:rotation.saved
+          , ~inputs:[: q.values; X.convert q.scales BF16; q.scale; matrix :] )
+      in
+      eden_cuda ~name:"rotate_eden" ~ir ~grid ~shape inputs
+    | _ ->
+      let input =
+        match operand with
+        | Direct x -> x
+        | Transposed x -> transpose x
+        | Saved q -> dequantize b q |> transpose
+      in
+      let rotated = rotate ~matrix input in
+      (match kernels with
+       | Some kernels ->
+         let elements = Openxla.Shape.num_elements (X.shape rotated) in
+         eden_cuda
+           ~name:"eden"
+           ~ir:kernels.eden
+           ~grid:(~x:(elements / 2048), ~y:1, ~z:1)
+           ~shape
+           [: rotated :]
+       | None -> eden_blocks b rotated)
   in
   let scale =
     X.mul (X.reduce_max_iarray corrected ~axes:[: 0; 1 :]) (scalar b (1. /. 256.))
@@ -259,6 +411,13 @@ let eden b ~kernels ~matrix ~noise input : Quantized.t =
       ~noise:(noise ~dims:(dims corrected))
       (X.div corrected (nonzero scale))
   in
+  (* The CUDA scaled dot rounds each adjusted scale to E4M3. The portable implementation
+     also serves the CPU dot and needs explicit rounding. *)
+  let scales =
+    match kernels with
+    | Some _ -> scales
+    | None -> X.round_f8e4m3fn scales
+  in
   { values; scales; scale }
 ;;
 
@@ -267,7 +426,12 @@ let lower b ~kernels ~random_bits ~key ~weight ~pass input =
   let four_over_six = four_over_six b ~kernels in
   match (pass : X.t Operators_intf.Quartet.pass) with
   | Forward ->
-    dot ~cuda ~packed:false ~lhs:(four_over_six input) ~rhs:(four_over_six weight)
+    let lhs = four_over_six input in
+    let rhs = four_over_six weight in
+    (* An operand beyond the signed indexing limit uses the XLA fallback. *)
+    if packed_values lhs && packed_values rhs
+    then dot ~cuda ~packed:true ~lhs ~rhs
+    else dot ~cuda ~packed:false ~lhs:(unpack b lhs) ~rhs:(unpack b rhs)
   | Tangent _ ->
     invalid_arg "Fox.quartet_linear: use vjp or grad for the stochastic pullback"
   | Backward { cotangent; wrt } ->
@@ -288,46 +452,103 @@ let lower b ~kernels ~random_bits ~key ~weight ~pass input =
     in
     let kernels = Option.filter kernels ~f:(fun _ -> fits cotangent && fits other) in
     let packed = Option.is_some kernels in
-    let quantize stream x = eden b ~kernels ~matrix ~noise:(bits ~stream) x in
-    let requantize stream x =
-      four_over_six x |> dequantize |> transpose |> quantize stream
-    in
+    let quantize stream = eden b ~kernels ~matrix ~noise:(bits ~stream) in
     (match wrt with
-     | `Input -> dot ~cuda ~packed ~lhs:(quantize 1 cotangent) ~rhs:(requantize 2 weight)
+     | `Input ->
+       dot
+         ~cuda
+         ~packed
+         ~lhs:(quantize 1 (Direct cotangent))
+         ~rhs:(quantize 2 (Saved (four_over_six weight)))
      | `Weight ->
-       dot ~cuda ~packed ~lhs:(quantize 3 (transpose cotangent)) ~rhs:(requantize 4 input))
+       dot
+         ~cuda
+         ~packed
+         ~lhs:(quantize 3 (Transposed cotangent))
+         ~rhs:(quantize 4 (Saved (four_over_six input))))
 ;;
 
 let%expect_test "both Quartet conversions require a common SM 10.3 target" =
   let show capability =
-    let { eden; four_six } = select capability in
+    let { eden; four_six; encoding; rotation } = select capability in
     let conversion ir =
       let has substring = String.is_substring ir ~substring in
-      if has "$E2M1" || has "$BLOCK"
+      if List.exists [ "$E2M1"; "$BLOCK"; "$STORE"; "$LOAD"; "$INPUTS"; "$SOURCE" ] ~f:has
       then "unexpanded"
       else if has "cvt.rn.satfinite.e2m1x2.f32"
       then "hardware"
       else "portable"
     in
+    let rotation =
+      Option.map rotation ~f:(fun { direct; transposed; saved } ->
+        [%message
+          ""
+            ~direct:(conversion direct : string)
+            ~transposed:(conversion transposed : string)
+            ~saved:(conversion saved : string)])
+    in
+    let packed =
+      match encoding with
+      | Packed -> true
+      | Doubled -> false
+    in
     print_s
       [%message
-        (capability : Openxla.Client.Cuda_capability.t option)
+        (packed : bool)
+          (capability : Openxla.Client.Cuda_capability.t option)
           ~eden:(conversion eden : string)
-          ~four_six:(conversion four_six : string)]
+          ~four_six:(conversion four_six : string)
+          (rotation : Sexp.t option)]
   in
   show None;
+  [%expect
+    {|
+    ((packed false) (capability ()) (eden portable) (four_six portable)
+     (rotation ()))
+    |}];
   show (Some { major = 8; minor = 9 });
+  [%expect
+    {|
+    ((packed false) (capability (((major 8) (minor 9)))) (eden portable)
+     (four_six portable) (rotation ()))
+    |}];
   show (Some { major = 10; minor = 0 });
   [%expect
     {|
-    ((capability ()) (eden portable) (four_six portable))
-    ((capability (((major 8) (minor 9)))) (eden portable) (four_six portable))
-    ((capability (((major 10) (minor 0)))) (eden portable) (four_six portable))
+    ((packed false) (capability (((major 10) (minor 0)))) (eden portable)
+     (four_six portable) (rotation ()))
     |}];
   show (Some { major = 10; minor = 3 });
   [%expect
-    {| ((capability (((major 10) (minor 3)))) (eden hardware) (four_six hardware)) |}];
+    {|
+    ((packed true) (capability (((major 10) (minor 3)))) (eden hardware)
+     (four_six hardware)
+     (rotation (((direct hardware) (transposed hardware) (saved hardware)))))
+    |}];
   show (Some { major = 12; minor = 0 });
   [%expect
-    {| ((capability (((major 12) (minor 0)))) (eden portable) (four_six portable)) |}]
+    {|
+    ((packed false) (capability (((major 12) (minor 0)))) (eden portable)
+     (four_six portable) (rotation ()))
+    |}]
+;;
+
+let%expect_test "rotation groups contiguous tiles and respects the CUDA Y limit" =
+  let show ~contiguous shape =
+    match rotation_grid ~contiguous shape with
+    | None -> print_endline "split"
+    | Some (~x, ~y, ~z) -> print_s [%message (x : int) (y : int) (z : int)]
+  in
+  show ~contiguous:true [: 32_768; 3_584 :];
+  [%expect {| ((x 14336) (y 1) (z 1)) |}];
+  show ~contiguous:false [: 3_584; 32_768 :];
+  [%expect {| ((x 256) (y 56) (z 1)) |}];
+  show ~contiguous:true [: 32_768; 16_384 :];
+  [%expect {| ((x 65536) (y 1) (z 1)) |}];
+  show ~contiguous:true [: 128; 16_777_088 :];
+  [%expect {| ((x 262142) (y 1) (z 1)) |}];
+  show ~contiguous:false [: 4_194_176; 128 :];
+  [%expect {| ((x 1) (y 65534) (z 1)) |}];
+  show ~contiguous:false [: 4_194_304; 128 :];
+  [%expect {| split |}]
 ;;

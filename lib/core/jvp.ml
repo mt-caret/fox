@@ -243,11 +243,11 @@ let rule t (rule : Fox_effect.Private.Rule.t) inputs =
     apply_rule t rule ~input ~tangents)
 ;;
 
-(* [linearize] and reverse mode give each differentiated input an unknown direction. When
-   none of the attention directions depends on these inputs, the linear map is zero, even
-   for a captured tensor transformed inside the function. cuDNN has no tangent operation,
-   so avoid emitting one for this case. *)
-let attention_tangent t ~primal ~directions ~f =
+(* [linearize] and reverse mode give each differentiated input an unknown direction. If
+   all directions are known, the linear map is zero, even for a captured tensor
+   transformed inside the function. For primitives with only a pullback, emitting a
+   tangent in this case would put an unsupported operation in the primal graph. *)
+let reverse_only_tangent t ~primal ~directions ~f =
   match t.mode with
   | `Forward -> f ()
   | `Linearize _ | `Reverse _ ->
@@ -335,11 +335,12 @@ let handle_ops t ~regions ~f =
         (* Preserve the two directions until the reverse pass can request the stochastic
            pullback. The estimator is not a forward derivative. *)
         Option.map2 input.tangent weight.tangent ~f:(fun dx dw ->
-          Value.For_backend.quartet_linear
-            ~key:key.primal
-            ~weight:weight.primal
-            ~pass:(Tangent { input = dx; weight = dw })
-            input.primal)
+          reverse_only_tangent t ~primal ~directions:[ dx; dw ] ~f:(fun () ->
+            Value.For_backend.quartet_linear
+              ~key:key.primal
+              ~weight:weight.primal
+              ~pass:(Tangent { input = dx; weight = dw })
+              input.primal))
       | Quartet_linear _ ->
         invalid_arg "Fox.quartet_linear: higher derivatives are unavailable"
       | Fused_qkv { qkv; cos; sin; eps; query_scale; pass = `Forward } ->
@@ -355,7 +356,7 @@ let handle_ops t ~regions ~f =
         invalid_arg "Fox.fused_qkv: use rms_norm and Rotary.apply for higher derivatives"
       | Fused_attention { qkv; seed; rate; window; pass = `Forward } ->
         Option.map qkv.tangent ~f:(fun dx ->
-          attention_tangent t ~primal ~directions:[ dx ] ~f:(fun () ->
+          reverse_only_tangent t ~primal ~directions:[ dx ] ~f:(fun () ->
             Value.For_backend.fused_attention
               qkv.primal
               ~seed:seed.primal
@@ -371,7 +372,7 @@ let handle_ops t ~regions ~f =
         let%map query = query.tangent
         and key = key.tangent
         and value = value.tangent in
-        attention_tangent t ~primal ~directions:[ query; key; value ] ~f:(fun () ->
+        reverse_only_tangent t ~primal ~directions:[ query; key; value ] ~f:(fun () ->
           let op = Grouped_attention.map op ~f:Dual_number.primal in
           Value.For_backend.fused_grouped_attention
             { op with pass = Tangent { query; key; value } })

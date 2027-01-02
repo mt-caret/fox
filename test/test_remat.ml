@@ -389,6 +389,85 @@ let%expect_test "save products retains the matrix result and replays the pointwi
     |}]
 ;;
 
+let%expect_test "Save_products retains Quartet and grouped attention across the pullback" =
+  let%fox projection (x : (Value.t[@shape [ n; n ]])) : (Value.t[@shape []]) =
+    let key = Value.of_i64 #42L in
+    let y = Value.For_backend.quartet_linear ~key ~weight:x ~pass:Forward x in
+    Value.sum (Value.mul y y)
+  in
+  let%fox attention (x : (Value.t[@shape [ batch; time; heads; depth ]]))
+    : (Value.t[@shape []])
+    =
+    let kv = Value.slice x ~dim:2 ~start:0 ~stop:1 in
+    (* Build the document mask inside the checkpoint. Replay would give the backward calls
+       a distinct operand for segment construction and the capacity check. *)
+    let scores = Value.sum x ~dims:(`Just [ 2; 3 ]) in
+    let starts = Value.gt scores (Value.neg scores) in
+    let y =
+      Value.For_backend.fused_grouped_attention
+        { inputs = { query = x; key = kv; value = kv }
+        ; documents = Some { starts; slots_per_row = 2 }
+        ; window = None
+        ; pass = Forward
+        }
+    in
+    Value.sum (Value.mul y y)
+  in
+  let show policy =
+    let trace f ~dims =
+      let in_tree_def = Value_tree.Def.leaf_of_shape { dims; type_ = T Bfloat16 } in
+      Fox.Fn.trace (Fox.grad_and_value (Fox.remat ~policy f)) ~in_tree_def
+    in
+    let quartet = trace projection ~dims:[: 128; 128 :] in
+    let grouped = trace attention ~dims:[: 1; 8; 2; 8 :] in
+    let projections =
+      List.count quartet.equations ~f:(fun eq ->
+        match eq.op with
+        | Quartet_linear { pass = Forward; input = _; weight = _; key = _ } -> true
+        | _ -> false)
+    in
+    let forwards =
+      List.count grouped.equations ~f:(fun eq ->
+        match eq.op with
+        | Fused_grouped_attention
+            { pass = Forward; inputs = _; documents = _; window = _ } -> true
+        | _ -> false)
+    in
+    let masks =
+      List.count grouped.equations ~f:(fun eq ->
+        match eq.op with
+        | Binary (Gt, _, _) -> true
+        | _ -> false)
+    in
+    let barriers =
+      List.filter_map grouped.equations ~f:(fun eq ->
+        match eq.op with
+        | Fused_grouped_attention
+            { pass = Backward _; inputs = _; documents = _; window = _ } ->
+          Some (Map.mem grouped.replay_blocks eq.var)
+        | _ -> None)
+    in
+    print_s
+      [%message (projections : int) (forwards : int) (masks : int) (barriers : bool list)]
+  in
+  show `Recompute;
+  [%expect
+    {|
+    ((projections 2)
+     (forwards    2)
+     (masks       2)
+     (barriers (true true true)))
+    |}];
+  show `Save_products;
+  [%expect
+    {|
+    ((projections 1)
+     (forwards    1)
+     (masks       1)
+     (barriers (false false false)))
+    |}]
+;;
+
 let print_replay_inputs trace =
   Expr.replay_inputs trace
   |> Map.map ~f:(fun inputs -> Set.to_list inputs |> List.map ~f:Expr.Var.name)

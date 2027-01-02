@@ -1,5 +1,6 @@
 (executable
  (name products)
+ (modules products reference)
  (libraries core fox fox_core fox_quartet openxla ox)
  (preprocess
   (pps ppx_jane ppx_fox)))
@@ -13,3 +14,11 @@
  (alias runtest-gpu)
  (action
   (run %{exe:products.exe} cuda)))
+
+(library
+ (name quartet_test)
+ (modules test_frozen)
+ (inline_tests)
+ (libraries core fox fox_core fox_quartet ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

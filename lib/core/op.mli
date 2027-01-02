@@ -224,6 +224,15 @@ val to_list : 'a t -> 'a list
 val is_collective : _ t -> bool
 
 val is_replayed_gather : _ t -> bool
+
+(** Replaying a collective adds a rendezvous. Only an explicitly requested gather may run
+    again. [`Share_forward] also keeps replay barriers off the inputs to a backward call
+    that reconstructs the forward operation and shares its results. *)
+val checkpoint
+  :  _ t
+  -> policy:[ `Recompute | `Save_products ]
+  -> [ `Recompute | `Save | `Share_forward ]
+
 val eval : (module Operators_intf.S with type t = 'a) -> 'a t -> 'a
 val to_string : 'a t -> f:('a -> string) -> string
 val transpose_axes : rank:int -> int iarray

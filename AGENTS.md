@@ -21,6 +21,20 @@
   management. Keep the primitive implementation in `fox.core` independent of
   the higher-level `fox` library.
 
+## Pattern matching
+
+- Enumerate the constructors of closed variants, including those that currently
+  share a result. A new constructor should prompt a decision at each match.
+  Group cases with or-patterns. Use `_` for an unused payload, as in
+  `Matmul _`. A catch-all variable or a wildcard for a whole variant hides
+  new cases, including inside tuples.
+- When several decisions use the same classification, define one exhaustive
+  helper and match on its result. For example, `Op.checkpoint` determines
+  whether to save a product and whether the backward pass shares its forward
+  computation.
+- Keep fallbacks where the set is genuinely open, such as unhandled effects,
+  or where the remaining cases are values such as unrecognized input strings.
+
 ## Tests
 
 - Prefer `let%expect_test` for examples with deterministic results. Show what

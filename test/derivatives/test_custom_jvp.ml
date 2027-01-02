@@ -391,3 +391,130 @@ let%expect_test "products of two zero constants are homogeneous" =
     Value.matmul matrix matrix |> Value.reshape ~dims:[::]);
   [%expect {| 1 |}]
 ;;
+
+let%expect_test "index additions and slice updates transpose both tangent inputs" =
+  let vector xs = Value.of_tensor (Tensor.of_list Float xs) in
+  let check write =
+    let%fox apply ~(base : (Value.t[@shape [ 3 ]])) ~(updates : (Value.t[@shape [ 2 ]]))
+      : (Value.t[@shape [ 3 ]])
+      =
+      write ~base ~updates
+    in
+    let%fox push
+      ~(input : base:(Value.t[@shape [ 3 ]]) * updates:(Value.t[@shape [ 2 ]]))
+      ~(primal : (Value.t[@shape [ 3 ]]))
+      ~(tangent : base:(Value.t[@shape [ 3 ]]) * updates:(Value.t[@shape [ 2 ]]))
+      : (Value.t[@shape [ 3 ]])
+      =
+      let _ = input, primal in
+      let ~base, ~updates = tangent in
+      (apply [@fox]) ~base ~updates
+    in
+    let f = Fox.custom_jvp apply ~tangent:push in
+    let base = vector [ 10.; 20.; 30. ] in
+    let updates = vector [ 4.; 6. ] in
+    let ~value:_, ~tangent =
+      eval ~f:(fun () ->
+        (Fox.jvp f [@fox])
+          ~base
+          ~updates
+          ~tangents:(~base:(vector [ 1.; 2.; 3. ]), ~updates:(vector [ 5.; 7. ])))
+    in
+    let ~value:_, ~cotangent:(~base, ~updates) =
+      Fox.jit
+        ~result:`Host
+        (Fox.vjp f)
+        ~base
+        ~updates
+        ~cotangents:(vector [ 11.; 13.; 17. ])
+    in
+    print_s [%message (tangent : Value.t) (base : Value.t) (updates : Value.t)]
+  in
+  check (fun ~base ~updates ->
+    Value.index_add base ~dim:0 ~indices:(Value.indices [: 0; 0 :]) ~updates);
+  [%expect
+    {|
+    ((tangent (Tensor (13 2 3) (dims (3)) (type_ Float)))
+     (base (Tensor (11 13 17) (dims (3)) (type_ Float)))
+     (updates (Tensor (11 11) (dims (2)) (type_ Float))))
+    |}];
+  check (fun ~base ~updates ->
+    Value.update_slice base ~dim:0 ~start:(Value.of_i64 #1L) ~update:updates);
+  [%expect
+    {|
+    ((tangent (Tensor (1 5 7) (dims (3)) (type_ Float)))
+     (base (Tensor (11 0 0) (dims (3)) (type_ Float)))
+     (updates (Tensor (13 17) (dims (2)) (type_ Float))))
+    |}]
+;;
+
+let%fox ragged_product ~(x : (Value.t[@shape []])) ~(weight : (Value.t[@shape []]))
+  : (Value.t[@shape []])
+  =
+  let product =
+    Value.For_backend.ragged_dot
+      ~lhs:(Value.broadcast (Value.cast x Float32) ~dims:[: 1; 1 :])
+      ~rhs:(Value.broadcast (Value.cast weight Float32) ~dims:[: 1; 1; 1 :])
+      ~ids:(Value.indices [: 0 :])
+      ~groups:1
+      ~mode:`Matmul
+  in
+  Value.cast (Value.sum product) Float
+;;
+
+let%expect_test "both terms of a custom ragged product rule transpose" =
+  let f =
+    make ~f:(fun ~primal ~tangent ->
+      Value.add
+        ((ragged_product [@fox]) ~x:tangent ~weight:primal)
+        ((ragged_product [@fox]) ~x:primal ~weight:tangent))
+  in
+  (* Execution needs CUDA. The CPU can stage both transposed operations. *)
+  let expr = build_expr' ~f:(Fox.grad f [@fox]) ~in_dims:[::] in
+  List.iter expr.equations ~f:(fun eq ->
+    match eq.op with
+    | Ragged_dot { lhs = _; rhs = _; ids = _; groups = _; mode } ->
+      print_s [%sexp (mode : [ `Matmul | `Matmul_transposed | `Outer_sum ])]
+    | _ -> ());
+  [%expect {|
+    Matmul_transposed
+    Outer_sum
+    |}]
+;;
+
+let%expect_test "reject affine updates and products of two tangents" =
+  let check f =
+    require_does_raise (fun () ->
+      eval ~f:(fun () -> (Fox.grad (make ~f) [@fox]) (scalar 3.)))
+  in
+  check (fun ~primal ~tangent ->
+    Value.index_add
+      (Value.broadcast primal ~dims:[: 2 :])
+      ~dim:0
+      ~indices:(Value.indices [: 0 :])
+      ~updates:(Value.broadcast tangent ~dims:[: 1 :])
+    |> Value.sum);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.custom_jvp: the tangent rule must be linear in its tangent argument")
+    |}];
+  check (fun ~primal ~tangent ->
+    Value.update_slice
+      (Value.broadcast tangent ~dims:[: 2 :])
+      ~dim:0
+      ~start:(Value.of_i64 #1L)
+      ~update:(Value.broadcast primal ~dims:[: 1 :])
+    |> Value.sum);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.custom_jvp: the tangent rule must be linear in its tangent argument")
+    |}];
+  check (fun ~primal:_ ~tangent -> (ragged_product [@fox]) ~x:tangent ~weight:tangent);
+  [%expect
+    {|
+    (Invalid_argument
+     "Fox.custom_jvp: the tangent rule must be linear in its tangent argument")
+    |}]
+;;

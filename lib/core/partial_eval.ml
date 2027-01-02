@@ -50,15 +50,18 @@ module Checkpoint = struct
   ;;
 
   let record t op result =
-    (* Replaying a collective introduces an extra rendezvous. Only an explicitly requested
-       parameter gather may run again. Its recipe contains the local shard. *)
-    let keep_product =
-      match t.policy, op with
-      | `Save_products, (Op.Matmul _ | Ragged_dot _ | Fused_attention _) -> true
-      | _ -> false
-    in
-    if Op.is_replayed_gather op || not (Op.is_collective op || keep_product)
-    then save t result (Primitive (Op.map op ~f:(residual t)))
+    match Op.checkpoint op ~policy:t.policy with
+    | `Save | `Share_forward -> ()
+    | `Recompute -> save t result (Primitive (Op.map op ~f:(residual t)))
+  ;;
+
+  let for_equation checkpoint op =
+    match checkpoint with
+    | None -> None
+    | Some t ->
+      (match Op.checkpoint op ~policy:t.policy with
+       | `Share_forward -> None
+       | `Recompute | `Save -> checkpoint)
   ;;
 
   let record_custom t rule ~input ~result =
@@ -162,7 +165,7 @@ module Tracer = struct
   let local t value =
     (match t.parent, value with
      | Some _, Partial_value.Known x -> t.locals <- Set.add t.locals x
-     | _ -> ());
+     | None, (Known _ | Unknown _) | Some _, Unknown _ -> ());
     to_value t value
   ;;
 
@@ -287,15 +290,7 @@ module Tracer = struct
           Known result
         | None ->
           let shape = Op.map op ~f:Partial_value.shape |> Op.infer_shape_exn in
-          (* Fused attention reconstructs its forward call from QKV and the dropout seed
-             when lowering the backward call. Replay barriers on those inputs would
-             prevent XLA from sharing the forward result and its statistics. *)
-          let checkpoint =
-            match !(t.checkpoint), op with
-            | Some { policy = `Save_products; id = _; recipes = _ }, Fused_attention _ ->
-              None
-            | checkpoint, _ -> checkpoint
-          in
+          let checkpoint = Checkpoint.for_equation !(t.checkpoint) op in
           let binder = bind t ~checkpoint ~shape in
           t.primitive_count <- t.primitive_count + 1;
           t.equations
