@@ -40,6 +40,7 @@ module Element_type : sig
     | U16
     | F16
     | BF16
+  [@@deriving equal]
 
   (** [Bigarray.char] represents [Pred] with bytes 0 and 1. Signed and unsigned 8- and
       16-bit kinds map to their corresponding integers. [Bigarray.float16] represents

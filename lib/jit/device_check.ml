@@ -15,9 +15,10 @@ type t =
 
 let check_predicate name op =
   let shape = X.shape op in
-  match Openxla.Shape.element_type shape with
-  | Pred when Openxla.Shape.rank shape = 0 -> ()
-  | _ ->
+  if not
+       (Openxla.Element_type.equal (Openxla.Shape.element_type shape) Pred
+        && Openxla.Shape.rank shape = 0)
+  then
     raise_s
       [%message
         "Device_check requires a scalar predicate"

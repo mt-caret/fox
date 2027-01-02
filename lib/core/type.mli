@@ -23,6 +23,22 @@ module Packed : sig
   type 'a typed := 'a t
   type t = T : 'a typed -> t [@@deriving enumerate, equal, compare, hash, sexp]
 
+  val is_float : t -> bool
+
   (** The floating-point precision of [t]. Raises for booleans and integers. *)
   val float_exn : t -> Precision.t
+
+  (** [`Native] covers Float and Float32 products. A Bfloat16 product may return Bfloat16
+      or widen its result to Float32. Both operands must have the same [input] type. *)
+  type matmul_result =
+    [ `Native
+    | `Bfloat16
+    | `Bfloat16_to_float32
+    ]
+
+  (** [None] means the input or requested result type is unsupported. *)
+  val matmul_result : input:t -> out_type:t option -> matmul_result option
+
+  (** For use after shape checking. *)
+  val matmul_result_exn : input:t -> out_type:t option -> matmul_result
 end

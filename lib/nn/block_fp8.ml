@@ -80,7 +80,8 @@ let%fox quantize
     match Value.type_ x with
     | T Float32 -> x
     | T Bfloat16 -> Value.cast x Float32
-    | _ -> invalid_arg "Block_fp8.quantize: expected Float32 or Bfloat16"
+    | T (Float | Int64 | Bool) ->
+      invalid_arg "Block_fp8.quantize: expected Float32 or Bfloat16"
   in
   let ~height, ~width = tile ~format ~operand in
   let padding size ~block = (block - (size % block)) % block in
@@ -146,9 +147,10 @@ let%fox dequantize
   ~(scales : (Value.t[@fox.spec grid_spec ~format ~operand]))
   : (Value.t[@shape [ rows; columns ]])
   =
-  (match Value.type_ values, Value.type_ scales with
-   | T Float32, T Float32 -> ()
-   | _ -> invalid_arg "Block_fp8.dequantize: expected Float32 values and scales");
+  if not
+       (Type.Packed.equal (Value.type_ values) (T Float32)
+        && Type.Packed.equal (Value.type_ scales) (T Float32))
+  then invalid_arg "Block_fp8.dequantize: expected Float32 values and scales";
   Value.mul values ((expand ~format ~operand [@fox]) ~scales ~like:values)
 ;;
 
@@ -176,7 +178,9 @@ let%fox product
   let product = Value.matmul ~precision:`Highest a (Value.transpose b) in
   match Value.type_ left with
   | T Bfloat16 -> Value.cast product Bfloat16
-  | _ -> product
+  | T Float32 -> product
+  | T (Float | Int64 | Bool) ->
+    invalid_arg "Block_fp8.product: expected Float32 or Bfloat16"
 ;;
 
 let make_projection format =
@@ -240,9 +244,11 @@ let%fox linear
   let outputs = Iarray.last_exn (Value.dims weight) in
   let rows = Iarray.fold prefix ~init:1 ~f:( * ) in
   let x = Value.reshape x ~dims:[: rows; inputs :] in
-  (match Value.type_ x, Value.type_ weight with
-   | T Float32, T Float32 | T Bfloat16, T Bfloat16 -> ()
-   | _ -> invalid_arg "Block_fp8.linear: expected matching Float32 or Bfloat16 operands");
+  let type_ = Value.type_ x in
+  if not
+       (Type.Packed.equal type_ (Value.type_ weight)
+        && (Type.Packed.equal type_ (T Float32) || Type.Packed.equal type_ (T Bfloat16)))
+  then invalid_arg "Block_fp8.linear: expected matching Float32 or Bfloat16 operands";
   Option.iter bias ~f:(fun bias ->
     if not (Type.Packed.equal (Value.type_ x) (Value.type_ bias))
     then invalid_arg "Block_fp8.linear: bias must have the input type");

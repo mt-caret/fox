@@ -389,13 +389,13 @@ let xla_argmax builder (value, shape) ~dim ~keep_dims =
   let peak = X.reduce_max_iarray value ~axes ~keep_dims:true |> expand in
   let maxima = X.eq value peak in
   let mask =
-    match Shape.type_ shape with
-    | T Int64 -> maxima
-    | _ ->
+    if Type.Packed.is_float (Shape.type_ shape)
+    then (
       (* A NaN anywhere on the axis takes precedence over finite maxima. *)
       let nan = X.ne value value in
       let any_nan = X.reduce_any_iarray nan ~axes ~keep_dims:true |> expand in
-      X.select ~mask:any_nan ~on_true:nan ~on_false:maxima
+      X.select ~mask:any_nan ~on_true:nan ~on_false:maxima)
+    else maxima
   in
   let sentinel =
     X.scalar_s64 builder (I64.of_int dims.:(dim))
@@ -552,13 +552,12 @@ let rec lower
       | `Max -> Openxla.Op.reduce_max_iarray value ~axes ~keep_dims
       | `Min -> Openxla.Op.reduce_min_iarray value ~axes ~keep_dims
     in
-    match Shape.type_ shape with
-    | T Int64 -> result
     (* CUDA extrema propagate NaNs without an extra validity reduction. *)
-    | _ when cuda -> result
-    | _ ->
+    if cuda || not (Type.Packed.is_float (Shape.type_ shape))
+    then result
+    else (
       let valid = Openxla.Op.reduce_all_iarray (not_nan value) ~axes ~keep_dims in
-      propagate_nan var ~valid result
+      propagate_nan var ~valid result)
   in
   (* One barrier per block delays both recomputation and transposed operations until all
      their external inputs are available. Operators inside the block can still fuse. *)
@@ -766,10 +765,6 @@ let rec lower
         | Psum_scatter { value; replicas } ->
           check_replicas replicas;
           collective var Sum_scatter value
-        | Cast ((value, shape), T Int64) ->
-          (match Shape.type_ shape with
-           | T Bool | T Int64 -> Openxla.Op.convert value S64
-           | _ -> saturated_int64 builder value shape)
         | Fp8_pullback _ -> Operators_intf.Fp8.unsupported ()
         | Soft_cap { input = value, _; limit; part } ->
           soft_cap builder ~dims:(Expr.Var.dims var) ~limit ~part value
@@ -828,7 +823,10 @@ let rec lower
                R.outer_sum (partition ()) ~lhs ~rhs))
         | Argsort { value = value, _; dim; descending } ->
           Openxla.Op.argsort value ~axis:dim ~descending
-        | Cast ((value, _), type_) -> Openxla.Op.convert value (element_type type_)
+        | Cast ((value, shape), type_) ->
+          if Type.Packed.equal type_ (T Int64) && Type.Packed.is_float (Shape.type_ shape)
+          then saturated_int64 builder value shape
+          else Openxla.Op.convert value (element_type type_)
         | Argmax { value; dim; keep_dims } -> xla_argmax builder value ~dim ~keep_dims
         | Take_along_axis { value = value, shape; dim; indices } ->
           let offsets =
@@ -865,10 +863,10 @@ let rec lower
           f a
         | Binary (kind, (a, _), (b, _)) ->
           let extremum result =
-            match (Expr.Var.shape var).type_ with
-            | T Int64 -> result
-            | _ ->
+            if Type.Packed.is_float (Expr.Var.shape var).type_
+            then
               propagate_nan var ~valid:(Openxla.Op.bit_and (not_nan a) (not_nan b)) result
+            else result
           in
           (match kind with
            | Add -> Openxla.Op.add a b
@@ -887,9 +885,9 @@ let rec lower
         | Select { mask = mask, _; on_true = on_true, _; on_false = on_false, _ } ->
           Openxla.Op.select ~mask ~on_true ~on_false
         | Matmul { lhs = a, lhs; rhs = b, rhs; precision; out_type } ->
-          (match Shape.type_ lhs, out_type with
-           | T Bfloat16, Some (T Float32) -> Openxla.Op.matmul_f32 ~precision a b
-           | T Bfloat16, _ ->
+          (match Type.Packed.matmul_result_exn ~input:(Shape.type_ lhs) ~out_type with
+           | `Bfloat16_to_float32 -> Openxla.Op.matmul_f32 ~precision a b
+           | `Bfloat16 ->
              (* CUDA matrix GEMMs accumulate in Float32 and can round directly into the
                 destination. A separate convert can materialize an entire Float32
                 activation. Keep the explicit accumulator for vectors and CPU. *)
@@ -897,7 +895,7 @@ let rec lower
              if cuda && matrix lhs && matrix rhs
              then Openxla.Op.matmul ~precision a b
              else Openxla.Op.convert (Openxla.Op.matmul_f32 ~precision a b) BF16
-           | _ -> Openxla.Op.matmul ~precision a b)
+           | `Native -> Openxla.Op.matmul ~precision a b)
         | Transpose (a, shape) ->
           let rank = Iarray.length (Shape.dims shape) in
           Openxla.Op.transpose_iarray a (Op.transpose_axes ~rank)

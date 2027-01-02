@@ -53,12 +53,14 @@ let sizes builder ~ids ~rows =
 ;;
 
 let lower ~builder ~groups ~ids ~lhs ~rhs ~fallback =
-  let shape op =
+  let dims type_ op =
     let shape = X.shape op in
-    Shape.element_type shape, Shape.dims_iarray shape
+    if Openxla.Element_type.equal (Shape.element_type shape) type_
+    then Some (Shape.dims_iarray shape)
+    else None
   in
-  match shape ids, shape lhs, shape rhs with
-  | (S64, [: rows :]), (BF16, [: l; inputs :]), (BF16, [: r; outputs :])
+  match dims S64 ids, dims BF16 lhs, dims BF16 rhs with
+  | Some [: rows :], Some [: l; inputs :], Some [: r; outputs :]
     when rows = l && rows = r && supports ~groups ~rows ~inputs ~outputs ->
     let name = sprintf "grouped_outer_%d_%d" inputs outputs in
     X.unsafe_triton_call

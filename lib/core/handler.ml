@@ -452,10 +452,10 @@ let transpose_matmul ~precision ~(out_type : Type.Packed.t option) ~side var v c
   let transpose = transpose_matmul_same_type ~precision ~side var in
   (* A custom tangent can contain a widening product directly. Keep the upstream Float32
      cotangent through the product and any reduction of broadcast axes. *)
-  match out_type, Value.type_ v with
-  | Some (T Float32), T Bfloat16 ->
+  match Type.Packed.matmul_result_exn ~input:(Value.type_ v) ~out_type with
+  | `Bfloat16_to_float32 ->
     Value.cast (transpose (Value.cast v Float32) cotangent) Bfloat16
-  | _ -> transpose v cotangent
+  | `Native | `Bfloat16 -> transpose v cotangent
 ;;
 
 (* The transpose visits the slices of a split projection from right to left. Join adjacent
