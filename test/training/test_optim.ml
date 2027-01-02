@@ -168,6 +168,7 @@ let%test_unit "global clipping agrees with a Float64 norm across Float32 exponen
   in
   Quickcheck.test
     (Generator.list_with_length coordinate ~length:5)
+    ~seed:(`Deterministic "fox-global-clipping")
     ~trials:128
     ~shrinker
     ~sexp_of:[%sexp_of: Float32.t list]
