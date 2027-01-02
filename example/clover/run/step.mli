@@ -26,9 +26,10 @@ type initialization =
   | On_device of { scan : bool }
 
 (** Initialize on each replica with the same key at step zero, or upload a host state
-    once. Keep weights, moments and accumulated gradients on the devices until [f]
-    returns. [start] counts completed updates. Checkpoints include the optimizer state,
-    seed and step. Use the same data and replica layout when resuming. *)
+    once. Each compiled update accumulates gradients and applies Adam. Only weights and
+    moments persist between updates. [start] counts completed updates. Checkpoints include
+    the optimizer state, seed and step. Use the same data and replica layout when
+    resuming. *)
 val with_trainer
   :  client:Openxla.Client.t
   -> recipe:Recipe.t

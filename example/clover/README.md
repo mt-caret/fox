@@ -76,7 +76,8 @@ have the same shapes in both cases.
 
 The trainer averages gradients across microbatches and replicas. It uses Adam
 with betas 0.9 and 0.95, epsilon 0.000001, zero weight decay and no clipping.
-The weights, gradients and moments stay on the devices. Validation scores
+Each device accumulates gradients and applies Adam in one compiled update.
+Weights and moments stay on the devices between updates. Validation scores
 one fixed global batch in microbatches of the same size as training. At a
 fixed `-batch-size`, changing `-micro-batch-size` or the replica count
 preserves the validation windows. Losses can still differ due to reduction
@@ -126,8 +127,8 @@ replica layout. `-steps` includes completed updates.
 With `-scan`, each block field gets a leading layer axis. The host initializer
 stacks these fields once. Add `-device-init` to build them directly on each
 replica. A loop initializes one layer at a time with the same six projection
-keys used by the unrolled device initializer. Adam, its moments and the
-gradients keep that layout between steps.
+keys used by the unrolled device initializer. The weights and Adam moments keep
+that layout between updates.
 The layer loop carries the evolving hidden state. Each iteration reads its own
 weights and six projection keys. Add `-remat` to replay a block from its input
 during backpropagation. The input stack already contains the layer weights.

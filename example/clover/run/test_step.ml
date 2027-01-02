@@ -202,3 +202,110 @@ let%expect_test "stacked weights from either initializer resume with sharded Ada
         ((step 8) (expected 3.5756) (resumed 3.5756))
         |}]))
 ;;
+
+let%expect_test "compiled updates agree with eager Adam on the global batch" =
+  let module Adam =
+    Fox_optim.Make_with_betas
+      (Clover_model)
+      (struct
+        let beta1 = 0.9
+        let beta2 = 0.95
+      end)
+  in
+  let recipe = Recipe.create ~micro_batch_size:2 Tiny in
+  let config = recipe.config in
+  let execution = Clover_model.Execution.float32 in
+  let seed = 42 in
+  let data = Climbmix.synthetic ~vocabulary:config.vocabulary in
+  let initial = Step.initial ~recipe ~seed ~scan:false in
+  let samples =
+    Nonempty_list.map [ 0; 1 ] ~f:(fun replica ->
+      Climbmix.sampler
+        data
+        ~split:`Train
+        ~context:config.context
+        ~replica
+        ~seed:654356
+        ~skip:0)
+  in
+  let eager ~step state =
+    let windows =
+      Nonempty_list.map samples ~f:(fun draw -> draw ~batch_size:(recipe.batch_size / 2))
+      |> Value.concat ~dim:0
+    in
+    let ~ids, ~targets = (Gpt.Gpt_inputs.tokens [@fox]) windows in
+    let key = Fox_random.device_key (Fox_random.key seed) in
+    let%fox loss (params : Clover_model.t) : (Value.t[@shape []]) =
+      let logits = (Clover_model.forward ~config ~execution [@fox]) ~key params ids in
+      (Fox_loss.Sparse.cross_entropy () [@fox]) ~targets logits
+    in
+    let ~value, ~gradient = (Fox.grad_and_value loss [@fox]) (Adam.State.params state) in
+    let learning_rate =
+      Value.of_float ~type_:Float32 (Recipe.learning_rate recipe ~step)
+    in
+    let corrections = Adam.corrections ~type_:Float32 ~step () in
+    let update = Adam.adamw ~eps:1e-6 ~weight_decay:0. () in
+    let next = (update [@fox]) ~learning_rate ~corrections ~gradients:gradient state in
+    ~next, ~loss:(rounded (Value.to_float_exn value))
+  in
+  with_cpus ~count:2 ~f:(fun client ->
+    Step.with_trainer
+      ~client
+      ~recipe
+      ~execution
+      ~shard_optimizer:true
+      ~online_loss:false
+      ~data
+      ~seed
+      ~start:0
+      (Step.Host initial)
+      ~f:(fun trainer ->
+        let check ~step state =
+          let ~next, ~loss = eval ~f:(fun () -> eager ~step state) in
+          let compiled = rounded (trainer.train_step ()) in
+          print_s [%message (step : int) ~eager:(loss : float) (compiled : float)];
+          next
+        in
+        let initial = Step.State.tree_of_t initial |> Adam.State.t_of_tree in
+        let next = check ~step:1 initial in
+        [%expect {| ((step 1) (eager 4.1633) (compiled 4.1633)) |}];
+        let next = check ~step:2 next in
+        [%expect {| ((step 2) (eager 4.1723) (compiled 4.1723)) |}];
+        with_checkpoint ~f:(fun path ->
+          trainer.save ~path;
+          let ~step:_, ~seed:_, ~state = Step.load_exn ~recipe ~scan:false ~path in
+          let weights_and_moments_match =
+            List.for_all2_exn
+              (Value_tree.flatten (Adam.State.tree_of_t next))
+              (Value_tree.flatten (Step.State.tree_of_t state))
+              ~f:(fun x y ->
+                Tensor.allclose (Value.to_tensor_exn x) (Value.to_tensor_exn y))
+          in
+          print_s [%message (weights_and_moments_match : bool)];
+          [%expect {| (weights_and_moments_match true) |}])))
+;;
+
+let%expect_test "an early exit releases the updated state" =
+  let open Expect_test_helpers_core in
+  with_cpus ~count:2 ~f:(fun client ->
+    let recipe = Recipe.create ~micro_batch_size:2 Tiny in
+    let data = Climbmix.synthetic ~vocabulary:recipe.config.vocabulary in
+    let trainer =
+      With_return.with_return (fun exit ->
+        Step.with_trainer
+          ~client
+          ~recipe
+          ~execution:Clover_model.Execution.float32
+          ~shard_optimizer:true
+          ~online_loss:false
+          ~data
+          ~seed:42
+          ~start:0
+          (Step.On_device { scan = true })
+          ~f:(fun trainer ->
+            ignore (trainer.train_step () : float);
+            exit.return trainer))
+    in
+    require_does_raise (fun () -> ignore (trainer.validation_loss () : float));
+    [%expect {| (Invalid_argument "Fox: device value has been released") |}])
+;;

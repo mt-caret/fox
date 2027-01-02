@@ -64,8 +64,6 @@ module Accumulator = struct
     }
   [@@deriving fox]
 
-  let leaves t = tree_of_t t |> Value_tree.flatten
-
   let%fox reset (state : (State.t[@fox.spec state_spec])) : t =
     let zero = Value.of_float ~type_:Float32 0. in
     let gradients =
@@ -125,12 +123,24 @@ let%fox accumulate
   ~carry, ~output:()
 ;;
 
-let%fox apply
+let%fox update
+  ~(config : (Clover_model.Config.t[@static]))
+  ~(execution : (Clover_model.Execution.t[@static]))
+  ~(online_loss : (bool[@static]))
   ~(shard_optimizer : (bool[@static]))
-  ({ state; gradients; loss } : Accumulator.t)
+  ~(state : (State.t[@fox.spec state_spec]))
+  ~(windows : (Value.t[@shape [ steps; batch; window ]]))
+  ~(keys : (Value.t[@shape [ steps ]]))
   ({ learning_rate; first_moment; second_moment } : Schedule.t)
-  : next:Accumulator.t * loss:(Value.t[@shape []])
+  : next:(State.t[@fox.spec state_spec]) * loss:(Value.t[@shape []])
   =
+  let microbatches = (Value.dims keys).:(0) in
+  let step = accumulate ~config ~execution ~online_loss ~microbatches in
+  let init = (Accumulator.reset [@fox]) state in
+  let input : Batch.t = { windows; key = keys } in
+  let ~carry:{ state; gradients; loss }, ~outputs:() =
+    Fox.Control.scan step ~init input
+  in
   let loss = Fox.Parallel.pmean loss in
   let corrections = ~first_moment, ~second_moment in
   let update ~gradients fn = (fn [@fox]) ~learning_rate ~corrections ~gradients state in
@@ -147,7 +157,7 @@ let%fox apply
       in
       update ~gradients (Adam.adamw ~eps:1e-6 ~weight_decay:0. ())
   in
-  ~next:((Accumulator.reset [@fox]) state), ~loss
+  ~next:state, ~loss
 ;;
 
 let%fox evaluate
@@ -174,28 +184,20 @@ let read_loss x =
   loss
 ;;
 
+let leaves state = State.tree_of_t state |> Value_tree.flatten
+
 let upload ~client ~shard_optimizer state =
-  let replicas = Openxla.Client.device_count client in
-  let leaves state = State.tree_of_t state |> Value_tree.flatten in
-  let reset = Fox.pmap ~client ~donate:leaves Accumulator.reset in
-  let uploaded =
-    match shard_optimizer with
-    | true ->
-      Fox_jit.device_put_sharded (module State) ~client (fun ~replica ->
-        Adam.Sharded.of_state state ~replica ~replicas)
-    | false -> Fox_jit.device_put_replicated (module State) ~client state
-  in
-  Exn.protect
-    ~f:(fun () -> reset uploaded)
-    ~finally:(fun () ->
-      Iarray.iter uploaded ~f:(fun state -> List.iter (leaves state) ~f:Fox_jit.release))
+  match shard_optimizer with
+  | true ->
+    let replicas = Openxla.Client.device_count client in
+    Fox_jit.device_put_sharded (module State) ~client (fun ~replica ->
+      Adam.Sharded.of_state state ~replica ~replicas)
+  | false -> Fox_jit.device_put_replicated (module State) ~client state
 ;;
 
 type initialization =
   | Host of State.t
   | On_device of { scan : bool }
-
-let fresh_spec = Fox.Spec.tree (module Accumulator)
 
 (* Only a scalar key is available to bind dimensions during initialization. *)
 let fresh_state_spec ~config ~scan =
@@ -214,17 +216,6 @@ let%fox create_state
   match shard_optimizer with
   | true -> (Adam.Sharded.init_on_device [@fox]) params
   | false -> (Adam.init_on_device [@fox]) params
-;;
-
-let%fox create_accumulator
-  ~(scan : (bool[@static]))
-  ~(config : (Clover_model.Config.t[@static]))
-  ~(shard_optimizer : (bool[@static]))
-  (key : (Value.t[@shape []]))
-  : (Accumulator.t[@fox.spec fresh_spec])
-  =
-  let state = (create_state ~scan ~config ~shard_optimizer [@fox]) key in
-  (Accumulator.reset [@fox]) state
 ;;
 
 let checkpoint_def ~(recipe : Recipe.t) ~scan =
@@ -321,15 +312,12 @@ let with_trainer
   in
   let fixed = validation_batches ~recipe ~data ~seed ~replica_ids ~microbatches in
   (* The sampler has checked every ID, including the final target of each window. *)
-  let scan =
-    Fox.pmap_scan
+  let train =
+    Fox.pmap
       ~client
       ~check_indices:false
-      ~donate:Accumulator.leaves
-      (accumulate ~config ~execution ~online_loss ~microbatches)
-  in
-  let finish =
-    Fox.pmap ~client ~donate:(fun (x, _) -> Accumulator.leaves x) (apply ~shard_optimizer)
+      ~donate:(fun (~state, ~windows:_, ~keys:_, _) -> leaves state)
+      (update ~config ~execution ~online_loss ~shard_optimizer)
   in
   let evaluate =
     Fox.pmap
@@ -354,9 +342,7 @@ let with_trainer
       (* Training draws are keyed by the one-based step. Replicas must start with
          identical weights even though their data and quantization keys differ. *)
       let key = Fox_random.fold_in (Fox_random.key seed) 0 |> Fox_random.device_key in
-      let initialize =
-        Fox.pmap ~client (create_accumulator ~config ~scan ~shard_optimizer)
-      in
+      let initialize = Fox.pmap ~client (create_state ~config ~scan ~shard_optimizer) in
       initialize (Iarray.init local ~f:(fun _ -> key))
   in
   let states = ref states in
@@ -364,17 +350,16 @@ let with_trainer
     let step = !completed + 1 in
     let schedule = Schedule.create recipe ~step in
     let inputs =
-      Iarray.mapi !states ~f:(fun device init ->
-        let inputs =
+      Iarray.mapi !states ~f:(fun device state ->
+        let { Batch.windows; key = keys } =
           Iarray.init microbatches ~f:(fun index ->
             let windows = samples.:(device) ~batch_size in
             Batch.create ~seed ~replica:replica_ids.:(device) ~step ~index windows)
           |> Fox.stack_host (module Batch)
         in
-        ~init, ~inputs)
+        ~state, ~windows, ~keys, schedule)
     in
-    states := scan inputs |> Iarray.map ~f:(fun (~carry, ~outputs:()) -> carry);
-    let outputs = finish (Iarray.map !states ~f:(fun x -> x, schedule)) in
+    let outputs = train inputs in
     states := Iarray.map outputs ~f:(fun (~next, ~loss:_) -> next);
     completed := step;
     Exn.protect
@@ -389,21 +374,19 @@ let with_trainer
     let total =
       Iarray.fold fixed ~init:0. ~f:(fun total batches ->
         let inputs =
-          Iarray.map2_exn !states batches ~f:(fun x batch -> State.params x.state, batch)
+          Iarray.map2_exn !states batches ~f:(fun x batch -> State.params x, batch)
         in
         total +. read_loss (evaluate inputs).:(0))
     in
     total /. Float.of_int microbatches
   in
   let save ~path =
-    let states = Iarray.map !states ~f:(fun x -> x.state) in
     Option.iter
-      (gather states)
+      (gather !states)
       ~f:(Fox_checkpoint.save (module State) ~path ~step:!completed ~seed)
   in
   Exn.protect
     ~f:(fun () -> f { train_step; validation_loss; save })
     ~finally:(fun () ->
-      Iarray.iter !states ~f:(fun x ->
-        List.iter (Accumulator.leaves x) ~f:Fox_jit.release))
+      Iarray.iter !states ~f:(fun x -> List.iter (leaves x) ~f:Fox_jit.release))
 ;;
