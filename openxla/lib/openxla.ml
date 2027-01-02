@@ -1127,7 +1127,7 @@ module Op = struct
   ;;
 
   let dot ?(precision = `Default) lhs rhs =
-    Raw.dot ~precision:(precision_code precision) ~batched:false ~f32_output:false lhs rhs
+    Raw.dot ~precision:(precision_code precision) ~mode:0 ~f32_output:false lhs rhs
   ;;
 
   let matmul_with ~f32_output ?(precision = `Default) lhs rhs =
@@ -1139,7 +1139,12 @@ module Op = struct
     if l = 0 || r = 0 then invalid_arg "Openxla.Op.matmul: scalar operand";
     let rank = Int.max l r in
     if rank <= 2
-    then Raw.dot ~precision ~batched:false ~f32_output lhs rhs
+    then Raw.dot ~precision ~mode:0 ~f32_output lhs rhs
+    else if l > 2 && r <= 2
+    then (
+      if Iarray.get left (l - 1) <> Iarray.get right 0
+      then invalid_arg "Openxla.Op.matmul: contracting dimensions differ";
+      Raw.dot ~precision ~mode:2 ~f32_output lhs rhs)
     else (
       let m = if l = 1 then 1 else Iarray.get left (l - 2) in
       let k = Iarray.get left (l - 1) in
@@ -1175,7 +1180,7 @@ module Op = struct
          the synthetic matrix dimension is removed afterwards. *)
       let a = expand lhs left m k ~vector_axis:(rank - 1) in
       let b = expand rhs right k n ~vector_axis:(rank - 2) in
-      let result = Raw.dot ~precision ~batched:true ~f32_output a b in
+      let result = Raw.dot ~precision ~mode:1 ~f32_output a b in
       if l = 1
       then reshape_iarray result (Iarray.append batch [: n :])
       else if r = 1

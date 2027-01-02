@@ -142,11 +142,7 @@ let%expect_test "linear uses one matrix product across all leading dimensions" =
       | _ -> None)
   in
   print_s [%sexp (products : int iarray list list)];
-  [%expect {|
-    ((
-      (24 2)
-      (2  3)))
-    |}]
+  [%expect {| (((2 3 4 2) (2 3))) |}]
 ;;
 
 let%expect_test "linear restores leading axes and sums shared parameter gradients" =

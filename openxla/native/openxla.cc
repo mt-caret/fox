@@ -654,7 +654,7 @@ int Binary(int operation, void* lhs, void* rhs, void** out) {
     return SaveOp(a.builder, value, out);
   });
 }
-int Dot(int precision, int batched, int f32_output, void* lhs, void* rhs, void** out) {
+int Dot(int precision, int mode, int f32_output, void* lhs, void* rhs, void** out) {
   return Guard([&]() -> absl::Status {
     auto& a = *static_cast<Op*>(lhs);
     auto& b = *static_cast<Op*>(rhs);
@@ -680,21 +680,40 @@ int Dot(int precision, int batched, int f32_output, void* lhs, void* rhs, void**
         return Invalid("matmul_f32 expects two BF16 operands");
       output = xla::F32;
     }
-    if (!batched)
-      return SaveOp(a.builder, xla::Dot(a.value, b.value, &config, output), out);
-
-    // The OCaml side already broadcast both operands to the same batch shape.
-    const int rank = left.dimensions().size();
-    if (rank < 3 || left.dimensions().size() != right.dimensions().size())
-      return Invalid("Batched matrix multiplication requires matching ranks of at least three");
-    xla::DotDimensionNumbers dims;
-    for (int i = 0; i < rank - 2; ++i) {
-      dims.add_lhs_batch_dimensions(i);
-      dims.add_rhs_batch_dimensions(i);
+    const int left_rank = left.dimensions().size();
+    const int right_rank = right.dimensions().size();
+    switch (mode) {
+      case OX_DOT_PLAIN:
+        return SaveOp(a.builder, xla::Dot(a.value, b.value, &config, output), out);
+      case OX_DOT_SHARED_RHS: {
+        // Keep the leading batch/sequence axes of [lhs] intact instead of
+        // broadcasting [rhs] or flattening to 2D, so XLA layout assignment
+        // preserves row-major layouts across shared linear projections.
+        if (left_rank < 3 || right_rank < 1 || right_rank > 2)
+          return Invalid("Shared-RHS dot requires rank >= 3 on lhs and rank 1 or 2 on rhs");
+        xla::DotDimensionNumbers dims;
+        dims.add_lhs_contracting_dimensions(left_rank - 1);
+        dims.add_rhs_contracting_dimensions(0);
+        return SaveOp(
+            a.builder, xla::DotGeneral(a.value, b.value, dims, &config, output), out);
+      }
+      case OX_DOT_BATCHED: {
+        // The OCaml side already broadcast both operands to the same batch shape.
+        if (left_rank < 3 || left_rank != right_rank)
+          return Invalid("Batched matrix multiplication requires matching ranks of at least three");
+        xla::DotDimensionNumbers dims;
+        for (int i = 0; i < left_rank - 2; ++i) {
+          dims.add_lhs_batch_dimensions(i);
+          dims.add_rhs_batch_dimensions(i);
+        }
+        dims.add_lhs_contracting_dimensions(left_rank - 1);
+        dims.add_rhs_contracting_dimensions(left_rank - 2);
+        return SaveOp(
+            a.builder, xla::DotGeneral(a.value, b.value, dims, &config, output), out);
+      }
+      default:
+        return Invalid("Unknown dot mode");
     }
-    dims.add_lhs_contracting_dimensions(rank - 1);
-    dims.add_rhs_contracting_dimensions(rank - 2);
-    return SaveOp(a.builder, xla::DotGeneral(a.value, b.value, dims, &config, output), out);
   });
 }
 int ReplicaId(void* builder, void** out) {

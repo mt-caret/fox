@@ -18,22 +18,9 @@ let%fox linear
   (x : (Value.t[@shape prefix @ [ inputs ]]))
   : (Value.t[@shape prefix @ [ outputs ]])
   =
-  let dims = Value.dims x in
-  let rank = Iarray.length dims in
-  let y =
-    if rank <= 2
-    then Value.matmul ?out_type ~precision x weight
-    else (
-      (* A shared matrix needs one product for all rows. Count rows explicitly because an
-         inferred dimension would be ambiguous at zero input width. *)
-      let prefix = Iarray.subo dims ~len:(rank - 1) in
-      let rows = Iarray.fold prefix ~init:1 ~f:( * ) in
-      let inputs = Iarray.last_exn dims in
-      let outputs = Iarray.last_exn (Value.dims weight) in
-      let flat = Value.reshape x ~dims:[: rows; inputs :] in
-      Value.matmul ?out_type ~precision flat weight
-      |> Value.reshape ~dims:(Iarray.append prefix [: outputs :]))
-  in
+  (* Keep leading axes intact so XLA lowers the shared-RHS dot directly without flattening
+     away layout constraints on [x]. *)
+  let y = Value.matmul ?out_type ~precision x weight in
   affine y bias ~f:Value.add
 ;;
 

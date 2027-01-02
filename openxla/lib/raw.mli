@@ -77,7 +77,7 @@ val scalar_s32 : builder -> i32 -> op
 val scalar_s64 : builder -> i64 -> op
 val scalar_pred : builder -> bool -> op
 val binary : int -> op -> op -> op
-val dot : precision:int -> batched:bool -> f32_output:bool -> op -> op -> op
+val dot : precision:int -> mode:int -> f32_output:bool -> op -> op -> op
 val ragged_dot : mode:int -> sizes:op -> lhs:op -> rhs:op -> op
 val nvfp4_dot : lhs:op -> rhs:op -> lhs_scales:op -> rhs_scales:op -> scale:op -> op
 

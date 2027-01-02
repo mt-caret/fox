@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* Private, versioned C boundary. C++ objects never cross into OCaml. */
-#define OX_ABI_VERSION 31
+#define OX_ABI_VERSION 32
 #define OX_MAX_RANK 16
 enum ox_kind { OX_CLIENT, OX_BUILDER, OX_OP, OX_COMPUTATION, OX_BUFFER, OX_EXECUTABLE };
 enum ox_reduction {
@@ -26,6 +26,7 @@ static inline int ox_width(int dtype) {
   }
 }
 enum ox_precision { OX_DEFAULT, OX_HIGH, OX_HIGHEST };
+enum ox_dot_mode { OX_DOT_PLAIN, OX_DOT_BATCHED, OX_DOT_SHARED_RHS };
 enum ox_ragged_dot { OX_GROUPED_MATMUL, OX_GROUPED_MATMUL_TRANSPOSED, OX_GROUPED_OUTER_SUM };
 enum ox_binary {
   OX_ADD, OX_SUB, OX_MUL, OX_DIV, OX_MIN, OX_MAX,
@@ -96,7 +97,7 @@ typedef struct {
   int (*constant)(void *builder, const ox_shape *shape, const void *data,
                   size_t bytes, void **out);
   int (*binary)(int operation, void *lhs, void *rhs, void **out);
-  int (*dot)(int precision, int batched, int f32_output, void *lhs, void *rhs, void **out);
+  int (*dot)(int precision, int mode, int f32_output, void *lhs, void *rhs, void **out);
   int (*unary)(int operation, void *operand, void **out);
   int (*optimization_barrier_many)(void *const *operands, int count, void **outputs);
   int (*select)(void *mask, void *when_true, void *when_false, void **out);
