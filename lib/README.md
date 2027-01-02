@@ -110,6 +110,11 @@ again with the EDEN scale correction and stochastically rounds the block
 scales. It supports first-order reverse mode. Use a new key for every
 projection and training step. Replaying a checkpoint preserves the key.
 
+For matrices that fit 32-bit indexing, the forward and EDEN kernels use
+hardware FP4 conversion when every device reports CUDA compute capability
+10.3. Other CUDA clients use explicit midpoint comparisons. Both paths
+round ties to even and encode either sign of zero as zero when packing.
+
 On CUDA, when both operands fit 32-bit indexing, the EDEN kernel writes
 two E2M1 codes per byte, with the even column in the low nibble.
 It emits a corrected Bfloat16 scale per 16 values. XLA normalizes and

@@ -85,42 +85,7 @@ module {
     %expanded = tt.broadcast %column : tensor<128x1x2xf32> -> !candidates
     %both = tt.join %input, %input : !tile -> !candidates
     %unit = arith.divf %both, %expanded : !candidates
-    %mag = math.absf %unit : !candidates
-
-    // Positive E2M1 midpoints. Alternate > and >= for ties to even.
-    %t0 = arith.constant dense<0.25> : !candidates
-    %t1 = arith.constant dense<0.75> : !candidates
-    %t2 = arith.constant dense<1.25> : !candidates
-    %t3 = arith.constant dense<1.75> : !candidates
-    %t4 = arith.constant dense<2.5> : !candidates
-    %t5 = arith.constant dense<3.5> : !candidates
-    %t6 = arith.constant dense<5.0> : !candidates
-    %b0 = arith.cmpf ogt, %mag, %t0 : !candidates
-    %b1 = arith.cmpf oge, %mag, %t1 : !candidates
-    %b2 = arith.cmpf ogt, %mag, %t2 : !candidates
-    %b3 = arith.cmpf oge, %mag, %t3 : !candidates
-    %b4 = arith.cmpf ogt, %mag, %t4 : !candidates
-    %b5 = arith.cmpf oge, %mag, %t5 : !candidates
-    %b6 = arith.cmpf ogt, %mag, %t6 : !candidates
-    %v0 = arith.constant dense<0.0> : !candidates
-    %v1 = arith.constant dense<0.5> : !candidates
-    %v2 = arith.constant dense<1.0> : !candidates
-    %v3 = arith.constant dense<1.5> : !candidates
-    %v4 = arith.constant dense<2.0> : !candidates
-    %v5 = arith.constant dense<3.0> : !candidates
-    %v6 = arith.constant dense<4.0> : !candidates
-    %v7 = arith.constant dense<6.0> : !candidates
-    %l0 = arith.select %b0, %v1, %v0 : !mask, !candidates
-    %l1 = arith.select %b2, %v3, %v2 : !mask, !candidates
-    %l2 = arith.select %b4, %v5, %v4 : !mask, !candidates
-    %l3 = arith.select %b6, %v7, %v6 : !mask, !candidates
-    %lo = arith.select %b1, %l1, %l0 : !mask, !candidates
-    %hi = arith.select %b5, %l3, %l2 : !mask, !candidates
-    %level = arith.select %b3, %hi, %lo : !mask, !candidates
-    %negative = arith.cmpf olt, %unit, %v0 : !candidates
-    %neg = arith.negf %level : !candidates
-    %rounded = arith.select %negative, %neg, %level : !mask, !candidates
-
+$E2M1
     // Sum squared reconstruction error in Float32 for each candidate.
     %reconstruction = arith.mulf %local, %scales : !pair
     %recon_col = tt.expand_dims %reconstruction {axis = 1 : i32} : !pair -> tensor<128x1x2xf32>

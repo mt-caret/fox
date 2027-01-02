@@ -3,6 +3,43 @@ open! Ox_kernel
 open! Fox_core
 module X = Openxla.Op
 
+type kernels =
+  { eden : string
+  ; four_six : string
+  }
+
+let kernels ~eden ~four_six =
+  let insert template ~conversion =
+    String.substr_replace_all template ~pattern:"$E2M1" ~with_:conversion
+  in
+  { eden = insert Quartet_source.eden ~conversion:eden
+  ; four_six = insert Quartet_source.four_six ~conversion:four_six
+  }
+;;
+
+let portable =
+  let round block =
+    String.substr_replace_all Quartet_source.round_e2m1 ~pattern:"$BLOCK" ~with_:block
+  in
+  kernels
+    ~eden:(round "!tile" ^ "\n" ^ Quartet_source.pack_e2m1)
+    ~four_six:(round "!candidates")
+;;
+
+let sm103 =
+  kernels ~eden:Quartet_source.eden_sm103 ~four_six:Quartet_source.four_six_sm103
+;;
+
+(* Use the tested capability explicitly. PJRT reports [None] if the devices disagree or
+   their compute capability is unavailable. Those clients keep the portable kernels. *)
+let select (capability : Openxla.Client.Cuda_capability.t option) =
+  match capability with
+  | Some { major = 10; minor = 3 } -> sm103
+  | Some _ | None -> portable
+;;
+
+let cuda_kernels client = select (Openxla.Client.cuda_capability client)
+
 (* See IST-DASLab/CloverLM at 806f175, quartet2/python/quartet2/linear.py. Keep these
    three components separate so the CUDA backend can pass the two packed matrices and
    their block scales to a native scaled dot. *)
@@ -56,7 +93,7 @@ let four_over_six_xla b input : Quantized.t =
   }
 ;;
 
-let four_over_six_cuda b input ~elements : Quantized.t =
+let four_over_six_cuda b input ~elements ~ir : Quantized.t =
   let shape = dims input in
   let peak = X.reduce_max_iarray (X.abs (X.convert input F32)) ~axes:[: 0; 1 :] in
   let scale = nonzero (X.mul peak (scalar b (1. /. (6. *. 256.)))) in
@@ -64,7 +101,7 @@ let four_over_six_cuda b input ~elements : Quantized.t =
   let outputs =
     X.unsafe_triton_call
       ~name:"four_six"
-      ~ir:Quartet_source.four_six
+      ~ir
       ~grid:(~x:(elements / 2048), ~y:1, ~z:1)
       ~num_warps:4
       ~num_stages:1
@@ -83,11 +120,12 @@ let four_over_six_cuda b input ~elements : Quantized.t =
   | _ -> assert false
 ;;
 
-let four_over_six b ~cuda input =
+let four_over_six b ~kernels input =
   let elements = Openxla.Shape.num_elements (X.shape input) in
-  if cuda && elements <= Int32.to_int_exn Int32.max_value
-  then four_over_six_cuda b input ~elements
-  else four_over_six_xla b input
+  match kernels with
+  | Some kernels when elements <= Int32.to_int_exn Int32.max_value ->
+    four_over_six_cuda b input ~elements ~ir:kernels.four_six
+  | Some _ | None -> four_over_six_xla b input
 ;;
 
 let unscaled (q : Quantized.t) =
@@ -185,13 +223,13 @@ let eden_blocks b rotated =
 
 (* [rotated] is row-major with a multiple of 128 rows and columns. One program covers 128
    blocks of 16 elements. Preserve the global reduction and the keyed noise in XLA. *)
-let eden_cuda rotated ~elements =
+let eden_cuda rotated ~elements ~ir =
   let shape = dims rotated in
   let scales = [: shape.:(0); shape.:(1) / 16 :] in
   let outputs =
     X.unsafe_triton_call
       ~name:"eden"
-      ~ir:Quartet_source.eden
+      ~ir
       ~grid:(~x:(elements / 2048), ~y:1, ~z:1)
       ~num_warps:4
       ~num_stages:1
@@ -206,11 +244,13 @@ let eden_cuda rotated ~elements =
   | _ -> assert false
 ;;
 
-let eden b ~packed ~matrix ~noise input : Quantized.t =
+let eden b ~kernels ~matrix ~noise input : Quantized.t =
   let rotated = rotate ~matrix input in
   let elements = Openxla.Shape.num_elements (X.shape rotated) in
   let ~values, ~corrected =
-    if packed then eden_cuda rotated ~elements else eden_blocks b rotated
+    match kernels with
+    | Some kernels -> eden_cuda rotated ~elements ~ir:kernels.eden
+    | None -> eden_blocks b rotated
   in
   let scale =
     X.mul (X.reduce_max_iarray corrected ~axes:[: 0; 1 :]) (scalar b (1. /. 256.))
@@ -224,14 +264,12 @@ let eden b ~packed ~matrix ~noise input : Quantized.t =
   { values; scales; scale }
 ;;
 
-let lower b ~cuda ~random_bits ~key ~weight ~pass input =
+let lower b ~kernels ~random_bits ~key ~weight ~pass input =
+  let cuda = Option.is_some kernels in
+  let four_over_six = four_over_six b ~kernels in
   match (pass : X.t Operators_intf.Quartet.pass) with
   | Forward ->
-    dot
-      ~cuda
-      ~packed:false
-      ~lhs:(four_over_six b ~cuda input)
-      ~rhs:(four_over_six b ~cuda weight)
+    dot ~cuda ~packed:false ~lhs:(four_over_six input) ~rhs:(four_over_six weight)
   | Tangent _ ->
     invalid_arg "Fox.quartet_linear: use vjp or grad for the stochastic pullback"
   | Backward { cotangent; wrt } ->
@@ -250,13 +288,48 @@ let lower b ~cuda ~random_bits ~key ~weight ~pass input =
       | `Input -> weight
       | `Weight -> input
     in
-    let packed = cuda && fits cotangent && fits other in
-    let quantize stream x = eden b ~packed ~matrix ~noise:(bits ~stream) x in
+    let kernels = Option.filter kernels ~f:(fun _ -> fits cotangent && fits other) in
+    let packed = Option.is_some kernels in
+    let quantize stream x = eden b ~kernels ~matrix ~noise:(bits ~stream) x in
     let requantize stream x =
-      four_over_six b ~cuda x |> dequantize |> transpose |> quantize stream
+      four_over_six x |> dequantize |> transpose |> quantize stream
     in
     (match wrt with
      | `Input -> dot ~cuda ~packed ~lhs:(quantize 1 cotangent) ~rhs:(requantize 2 weight)
      | `Weight ->
        dot ~cuda ~packed ~lhs:(quantize 3 (transpose cotangent)) ~rhs:(requantize 4 input))
+;;
+
+let%expect_test "both Quartet conversions require a common SM 10.3 target" =
+  let show capability =
+    let { eden; four_six } = select capability in
+    let conversion ir =
+      let has substring = String.is_substring ir ~substring in
+      if has "$E2M1" || has "$BLOCK"
+      then "unexpanded"
+      else if has "cvt.rn.satfinite.e2m1x2.f32"
+      then "hardware"
+      else "portable"
+    in
+    print_s
+      [%message
+        (capability : Openxla.Client.Cuda_capability.t option)
+          ~eden:(conversion eden : string)
+          ~four_six:(conversion four_six : string)]
+  in
+  show None;
+  show (Some { major = 8; minor = 9 });
+  show (Some { major = 10; minor = 0 });
+  [%expect
+    {|
+    ((capability ()) (eden portable) (four_six portable))
+    ((capability (((major 8) (minor 9)))) (eden portable) (four_six portable))
+    ((capability (((major 10) (minor 0)))) (eden portable) (four_six portable))
+    |}];
+  show (Some { major = 10; minor = 3 });
+  [%expect
+    {| ((capability (((major 10) (minor 3)))) (eden hardware) (four_six hardware)) |}];
+  show (Some { major = 12; minor = 0 });
+  [%expect
+    {| ((capability (((major 12) (minor 0)))) (eden portable) (four_six portable)) |}]
 ;;

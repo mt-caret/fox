@@ -316,11 +316,6 @@ let xla_argmax builder (value, shape) ~dim ~keep_dims =
   |> X.reduce_min_iarray ~axes ~keep_dims
 ;;
 
-let is_cuda = function
-  | Some client -> String.Caseless.equal (Openxla.Client.platform_name client) "cuda"
-  | None -> false
-;;
-
 let fused_attention qkv ~seed ~rate ~pass =
   let module A = Openxla.Op.Cudnn_attention in
   let dropout = Option.some_if Float.(rate > 0.) (~rate, ~seed) in
@@ -336,7 +331,14 @@ let fused_attention qkv ~seed ~rate ~pass =
     A.backward call ~cotangent
 ;;
 
-let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+let lower ~client ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder ~bounds =
+  let cuda_client =
+    Option.filter client ~f:(fun client ->
+      String.Caseless.equal (Openxla.Client.platform_name client) "cuda")
+  in
+  let cuda = Option.is_some cuda_client in
+  (* Query PJRT once, and only if this computation contains a Quartet projection. *)
+  let quartet = lazy (Option.map cuda_client ~f:Quartet_linear.cuda_kernels) in
   let { Expr.parameters; equations; return_vals; _ } = expr in
   let env =
     List.zip_exn parameters arguments
@@ -511,7 +513,7 @@ let lower ~cuda ~replicas (expr : Value.t Expr.t) arguments ~const_ops ~builder 
         | Quartet_linear { input = input, _; weight = weight, _; key = key, _; pass } ->
           Quartet_linear.lower
             builder
-            ~cuda
+            ~kernels:(Lazy.force quartet)
             ~random_bits:(random_bits builder)
             ~key
             ~weight
@@ -671,9 +673,9 @@ let all_valid builder ~replicas valid =
     X.eq (X.all_reduce_sum error) zero
 ;;
 
-let xla_subcomp ~cuda ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds =
+let xla_subcomp ~client ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds =
   let ops, shapes, valid =
-    lower ~cuda ~replicas expr arguments ~const_ops ~builder ~bounds
+    lower ~client ~replicas expr arguments ~const_ops ~builder ~bounds
   in
   let ops, shapes =
     match valid with
@@ -762,15 +764,7 @@ let build_computation
   in
   let aliases = aliases_with_donors ~donate_captures expr donors in
   let computation, out_shapes =
-    xla_subcomp
-      ~cuda:(is_cuda client)
-      ~replicas
-      ~aliases
-      expr
-      arguments
-      ~const_ops
-      ~builder
-      ~bounds
+    xla_subcomp ~client ~replicas ~aliases expr arguments ~const_ops ~builder ~bounds
   in
   if print_hlo
   then Openxla.Computation.to_hlo_text computation |> String.strip |> print_endline;
@@ -1295,7 +1289,7 @@ let lower_body
     |> Expr.Var.Map.of_alist_exn
   in
   let ops, _, valid =
-    lower ~cuda:(is_cuda client) ~replicas expr arguments ~const_ops ~builder ~bounds
+    lower ~client ~replicas expr arguments ~const_ops ~builder ~bounds
   in
   ops, valid
 ;;

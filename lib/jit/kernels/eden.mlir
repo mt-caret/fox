@@ -67,67 +67,7 @@ module {
     %column = tt.expand_dims %divisor {axis = 1 : i32} : !row -> tensor<128x1xf32>
     %expanded = tt.broadcast %column : tensor<128x1xf32> -> !tile
     %unit = arith.divf %input, %expanded : !tile
-    %mag = math.absf %unit : !tile
-
-    // Positive E2M1 midpoints. Alternate > and >= for ties to even.
-    %t0 = arith.constant dense<0.25> : !tile
-    %t1 = arith.constant dense<0.75> : !tile
-    %t2 = arith.constant dense<1.25> : !tile
-    %t3 = arith.constant dense<1.75> : !tile
-    %t4 = arith.constant dense<2.5> : !tile
-    %t5 = arith.constant dense<3.5> : !tile
-    %t6 = arith.constant dense<5.0> : !tile
-    %b0 = arith.cmpf ogt, %mag, %t0 : !tile
-    %b1 = arith.cmpf oge, %mag, %t1 : !tile
-    %b2 = arith.cmpf ogt, %mag, %t2 : !tile
-    %b3 = arith.cmpf oge, %mag, %t3 : !tile
-    %b4 = arith.cmpf ogt, %mag, %t4 : !tile
-    %b5 = arith.cmpf oge, %mag, %t5 : !tile
-    %b6 = arith.cmpf ogt, %mag, %t6 : !tile
-    %v0 = arith.constant dense<0.0> : !tile
-    %v1 = arith.constant dense<0.5> : !tile
-    %v2 = arith.constant dense<1.0> : !tile
-    %v3 = arith.constant dense<1.5> : !tile
-    %v4 = arith.constant dense<2.0> : !tile
-    %v5 = arith.constant dense<3.0> : !tile
-    %v6 = arith.constant dense<4.0> : !tile
-    %v7 = arith.constant dense<6.0> : !tile
-    %l0 = arith.select %b0, %v1, %v0 : !mask, !tile
-    %l1 = arith.select %b2, %v3, %v2 : !mask, !tile
-    %l2 = arith.select %b4, %v5, %v4 : !mask, !tile
-    %l3 = arith.select %b6, %v7, %v6 : !mask, !tile
-    %lo = arith.select %b1, %l1, %l0 : !mask, !tile
-    %hi = arith.select %b5, %l3, %l2 : !mask, !tile
-    %level = arith.select %b3, %hi, %lo : !mask, !tile
-    %negative = arith.cmpf olt, %unit, %v0 : !tile
-    %neg = arith.negf %level : !tile
-    %rounded = arith.select %negative, %neg, %level : !mask, !tile
-
-    // For levels 1 through 6, keep the exponent and leading fraction bit,
-    // then subtract (127 - 1) * 2 to change the Float32 bias to E2M1.
-    // Treat 0 and 0.5 separately. Encode both signs of zero as zero.
-    %rawmag = tt.bitcast %level : !tile -> tensor<128x16xi32>
-    %twenty_two = arith.constant dense<22> : tensor<128x16xi32>
-    %exponent = arith.shrui %rawmag, %twenty_two : tensor<128x16xi32>
-    %bias_delta = arith.constant dense<252> : tensor<128x16xi32>
-    %highmag = arith.subi %exponent, %bias_delta : tensor<128x16xi32>
-    %codes3 = arith.trunci %highmag : tensor<128x16xi32> to !codes
-    %i0 = arith.constant dense<0> : !codes
-    %i1 = arith.constant dense<1> : !codes
-    %lowmag = arith.select %b0, %i1, %i0 : !mask, !codes
-    %positive = arith.select %b1, %codes3, %lowmag : !mask, !codes
-    %eight = arith.constant dense<8> : !codes
-    %sign = arith.ori %positive, %eight : !codes
-    %below = arith.cmpf olt, %rounded, %v0 : !tile
-    %signed = arith.select %below, %sign, %positive : !mask, !codes
-
-    // The low nibble represents the even column.
-    %pairs = tt.reshape %signed : !codes -> tensor<128x8x2xi8>
-    %even, %odd = tt.split %pairs : tensor<128x8x2xi8> -> tensor<128x8xi8>
-    %four = arith.constant dense<4> : tensor<128x8xi8>
-    %high = arith.shli %odd, %four : tensor<128x8xi8>
-    %bytes = arith.ori %even, %high : tensor<128x8xi8>
-
+$E2M1
     %vp = tt.splat %values : !tt.ptr<i8> -> !out
     %vs = tt.addptr %vp, %offset : !out, !pos
     tt.store %vs, %bytes : !out
