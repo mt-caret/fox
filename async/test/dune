@@ -1,0 +1,34 @@
+; Only test_checkpoint launches this helper, with a fresh path for each run.
+
+(test
+ (name shutdown)
+ (build_if %{lib-available:fox_async})
+ (enabled_if false)
+ (modules shutdown)
+ (libraries async core fox.async fox_core fox_jit ox)
+ (preprocess
+  (pps ppx_jane)))
+
+(library
+ (name test_fox_async)
+ (optional)
+ (modules
+  (:standard \ shutdown))
+ (inline_tests
+  (deps shutdown.exe)
+  (enabled_if %{file-available:../fox_async.cmxa}))
+ (libraries
+  async
+  core
+  core_unix.filename_unix
+  fox
+  fox.async
+  expect_test_helpers_core
+  fox_checkpoint
+  fox_data
+  openxla
+  fox_core
+  fox_jit
+  ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))

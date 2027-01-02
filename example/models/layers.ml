@@ -12,7 +12,6 @@ let weight ~seed dims =
 ;;
 
 let width x = Iarray.last_exn (Value.dims x)
-let expand ~like x = Value.broadcast x ~dims:(Value.dims like)
 
 let%fox linear
   ?(bias : (bool[@static]) = true)
@@ -22,45 +21,27 @@ let%fox linear
   (x : (Value.t[@shape prefix @ [ inputs ]]))
   : (Value.t[@shape prefix @ [ out ]])
   =
-  let projected = Value.matmul x (params ~seed [: width x; out :]) in
-  match bias with
-  | false -> projected
-  | true ->
-    let bias = params ~seed:(seed + 1) [: out :] |> expand ~like:projected in
-    Value.add projected bias
-;;
-
-let norm ~params ~seed x =
-  let broadcast = expand ~like:x in
-  let mean v = Value.mean v ~dims:(`Just [ -1 ]) ~keep_dims:true in
-  let centered = Value.sub x (broadcast (mean x)) in
-  let variance = mean (Value.mul centered centered) in
-  let epsilon = Value.scalar_like x 1e-5 |> expand ~like:variance in
-  let stdev = Value.sqrt (Value.add variance epsilon) in
-  let normalized = Value.div centered (broadcast stdev) in
-  let gain =
-    Value.add
-      (broadcast (Value.scalar_like x 1.))
-      (broadcast (params ~seed [: width x :]))
+  let weight = params ~seed [: width x; out :] in
+  let bias =
+    match bias with
+    | true -> Some (params ~seed:(seed + 1) [: out :])
+    | false -> None
   in
-  let bias = params ~seed:(seed + 1) [: width x :] |> broadcast in
-  Value.O.((normalized * gain) + bias)
+  (Fox_nn.linear () [@fox]) ?bias ~weight x
 ;;
 
-let gelu x =
-  (* (1 + tanh z) / 2 = sigmoid (2z). *)
-  let cube = Value.O.(x * x * x) in
-  let z = Value.add x (Value.scale cube 0.044715) in
-  Value.mul x (Value.sigmoid (Value.scale z (Float.sqrt (8. /. Float.pi))))
-;;
-
-let mask_future scores =
-  let dims = Value.dims scores in
-  let mask =
-    Tensor.init Bool ~dims ~f:(fun index -> index.:(3) <= index.:(2)) |> Value.of_tensor
+let%fox norm
+  ~(params : (params[@static]))
+  ~(seed : (int[@static]))
+  (x : (Value.t[@shape prefix @ [ channels ]]))
+  : (Value.t[@shape prefix @ [ channels ]])
+  =
+  let dims = [: width x :] in
+  let weight =
+    Value.add (Value.broadcast (Value.scalar_like x 1.) ~dims) (params ~seed dims)
   in
-  let on_false = Value.broadcast (Value.scalar_like scores Float.neg_infinity) ~dims in
-  Value.select ~mask ~on_true:scores ~on_false
+  let bias = params ~seed:(seed + 1) dims in
+  (Fox_nn.layer_norm () [@fox]) ~weight ~bias x
 ;;
 
 let%fox attention
@@ -87,16 +68,7 @@ let%fox attention
   let q = project seed x in
   let k = project ~bias:key_bias (seed + 2) context in
   let v = project (seed + 4) context in
-  let scores : (Value.t[@shape [ batch; heads; time; source ]]) =
-    Value.matmul q (Value.transpose k)
-  in
-  let scores = Value.scale scores (1. /. Float.sqrt (Float.of_int depth)) in
-  let scores =
-    match causal with
-    | true -> mask_future scores
-    | false -> scores
-  in
-  Value.matmul (Value.softmax scores ~dim:(-1)) v
+  (Fox_nn.scaled_dot_product_attention ~causal () [@fox]) ~query:q ~key:k ~value:v
   |> Value.permute ~axes:[: 0; 2; 1; 3 :]
   |> Value.reshape ~dims:[: batch; time; width :]
   |> (linear ~seed:(seed + 6) ~width params [@fox])
@@ -113,7 +85,7 @@ let%fox block
   (x : (Value.t[@shape [ batch; time; width ]]))
   : (Value.t[@shape [ batch; time; width ]])
   =
-  let normalized = norm ~params ~seed x in
+  let normalized = (norm ~params ~seed [@fox]) x in
   let self =
     (attention ~params ~seed:(seed + 2) ~heads ~key_bias ~causal [@fox])
       ~context:normalized
@@ -124,34 +96,53 @@ let%fox block
     match memory with
     | None -> x
     | Some context ->
-      norm ~params ~seed:(seed + 10) x
+      (norm ~params ~seed:(seed + 10) [@fox]) x
       |> (attention ~params ~seed:(seed + 12) ~heads ~key_bias ~causal:false [@fox])
            ~context
       |> Value.add x
   in
   let width = width x in
-  norm ~params ~seed:(seed + 20) x
+  (norm ~params ~seed:(seed + 20) [@fox]) x
   |> (linear ~seed:(seed + 22) ~width:(4 * width) params [@fox])
-  |> gelu
+  |> (Fox_nn.gelu ~approximate:true () [@fox])
   |> (linear ~seed:(seed + 24) ~width params [@fox])
   |> Value.add x
 [@@requires width mod heads = 0]
 ;;
 
-let%test_unit "attention validates head depth and shared batch before projection" =
+let%expect_test "attention validates head depth and shared batch before projection" =
   let params ~seed:_ _ = failwith "unexpected parameter lookup" in
   let x = weight ~seed:1 [: 2; 5; 8 :] in
-  let check ~heads ~context ~error =
-    match
-      Or_error.try_with (fun () ->
-        eval ~f:(fun () ->
-          (attention ~params ~seed:1 ~heads ~key_bias:true ~causal:false [@fox])
-            ~context
-            x))
-    with
-    | Ok _ -> failwith "accepted invalid attention shape"
-    | Error e -> assert (String.is_substring (Error.to_string_hum e) ~substring:error)
+  let invalid ~heads ~context =
+    Expect_test_helpers_core.require_does_raise (fun () ->
+      eval ~f:(fun () ->
+        (attention ~params ~seed:1 ~heads ~key_bias:true ~causal:false [@fox]) ~context x))
   in
-  check ~heads:3 ~context:x ~error:"Fox requirement failed";
-  check ~heads:2 ~context:(weight ~seed:2 [: 1; 5; 8 :]) ~error:"Fox shape mismatch"
+  invalid ~heads:3 ~context:x;
+  [%expect
+    {|
+    (src/exn.ml.Reraised
+     "Fox function attention"
+     ("Fox requirement failed"
+       (lhs (
+         Mod
+         (Var   width)
+         (Const 3)))
+       (relation Equal)
+       (rhs (Const 0))
+       (left  2)
+       (right 0)))
+    |}];
+  invalid ~heads:2 ~context:(weight ~seed:2 [: 1; 5; 8 :]);
+  [%expect
+    {|
+    (src/exn.ml.Reraised
+     "Fox function attention"
+     ("Fox shape mismatch"
+       (path x)
+       (axis 0)
+       (dim (Var batch))
+       (expected 1)
+       (actual   2)))
+    |}]
 ;;

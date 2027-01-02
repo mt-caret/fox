@@ -1,5 +1,5 @@
 (executable
  (name main)
- (libraries core fox fox.core fox.jit)
+ (libraries core fox fox.core fox.jit fox.nn fox.loss)
  (preprocess
   (pps ppx_jane fox.ppx)))

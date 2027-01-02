@@ -4,6 +4,7 @@ open! Core
 type _ t =
   | Float : float t
   | Float32 : float32 t
+  | Bfloat16 : Bfloat16.t t
   | Bool : bool t
   | Int64 : int64 t
 [@@deriving sexp_of]
@@ -15,6 +16,7 @@ module Precision : sig
   type t =
     | Float
     | Float32
+    | Bfloat16
 end
 
 module Packed : sig

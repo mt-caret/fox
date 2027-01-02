@@ -1,0 +1,17 @@
+(executable
+ (name smoke)
+ (optional)
+ (libraries core fox fox_core fox_torch torch ox)
+ (preprocess
+  (pps ppx_jane ppx_fox)))
+
+(rule
+ (alias runtest-torch-gpu)
+ (deps expected.txt smoke.exe)
+ (action
+  (no-infer
+   (progn
+    (with-stdout-to
+     actual.txt
+     (run %{exe:smoke.exe}))
+    (diff expected.txt actual.txt)))))

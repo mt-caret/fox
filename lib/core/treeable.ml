@@ -33,6 +33,18 @@ module Of_typed_fields (T : Of_typed_fields_arg) : S with type t := T.t = struct
   ;;
 end
 
+module Unit = struct
+  type t = unit
+
+  let empty = Value_tree.node String.Map.empty
+  let tree_of_t () = empty
+
+  let t_of_tree tree =
+    if Value_tree.num_children_exn tree <> 0
+    then raise_s [%message "Expected an empty node for unit" (tree : Value_tree.t)]
+  ;;
+end
+
 module Option (T : S) : S with type t = T.t option = struct
   type t = T.t option
 
@@ -43,10 +55,7 @@ end
 module Tuple2 (A : S) (B : S) : S with type t = A.t * B.t = struct
   type t = A.t * B.t
 
-  let tree_of_t (a, b) =
-    Value_tree.node
-      (String.Map.of_alist_exn [ "fst", A.tree_of_t a; "snd", B.tree_of_t b ])
-  ;;
+  let tree_of_t (a, b) = Value_tree.pair (A.tree_of_t a) (B.tree_of_t b)
 
   let t_of_tree tree =
     ( A.t_of_tree (Value_tree.get_exn tree "fst")

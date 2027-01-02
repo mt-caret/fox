@@ -1,4 +1,5 @@
 open! Core
+open! Expect_test_helpers_core
 open! Fox_core
 
 (* Robustness regressions surfaced by the differential / multi-agent bug hunt. *)
@@ -10,6 +11,72 @@ let jit f x =
 
 let vec l = Value.of_tensor (Tensor.of_list Float l)
 let mat l = Value.of_tensor (Tensor.of_list2_exn Float l)
+
+let%expect_test "invalid spatial parameters are rejected before dispatch" =
+  (* Without a handler, even the first padding broadcast or gather would raise an
+     unhandled effect. *)
+  let zeros dims = Value.of_tensor (Tensor.zeros ~dims) in
+  let image = zeros [: 1; 3; 3; 1 :] in
+  let kernel = zeros [: 2; 2; 1; 1 :] in
+  let signal = zeros [: 1; 3; 1 :] in
+  let widths = ~before:1, ~after:1 in
+  let padding = ~height:widths, ~width:widths in
+  let matrix = mat [ [ 1.; 2. ] ] in
+  require_does_raise (fun () ->
+    Value.pad matrix ~padding:[: widths; ~before:0, ~after:(-1) :]);
+  [%expect {| (Invalid_argument "pad: negative width on axis 1 (before 0, after -1)") |}];
+  require_does_raise (fun () ->
+    Value.pad matrix ~padding:[: widths; ~before:Int.max_value, ~after:0 :]);
+  [%expect {| (Invalid_argument "pad: dimension overflow on axis 1") |}];
+  require_does_raise (fun () -> Value.conv2d signal ~kernel);
+  [%expect {| (Invalid_argument "conv2d: expected rank 4 input, got shape (1 3 1)") |}];
+  require_does_raise (fun () -> Value.conv2d image ~kernel:signal);
+  [%expect {| (Invalid_argument "conv2d: expected rank 4 kernel, got shape (1 3 1)") |}];
+  require_does_raise (fun () -> Value.conv2d image ~kernel:(zeros [: 2; 2; 3; 4 :]));
+  [%expect
+    {|
+    (Invalid_argument
+     "conv2d: input channels differ for input (1 3 3 1) and kernel (2 2 3 4)")
+    |}];
+  require_does_raise (fun () ->
+    Value.conv2d image ~kernel ~padding ~stride:(~height:1, ~width:0));
+  [%expect {| (Invalid_argument "conv2d: width stride must be positive, got 0") |}];
+  require_does_raise (fun () ->
+    Value.conv2d image ~kernel ~padding ~dilation:(~height:1, ~width:(-1)));
+  [%expect {| (Invalid_argument "conv2d: width dilation must be positive, got -1") |}];
+  require_does_raise (fun () -> Value.max_pool2d image ~window:(~height:2, ~width:0));
+  [%expect {| (Invalid_argument "max_pool2d: width window must be positive, got 0") |}];
+  require_does_raise (fun () -> Value.avg_pool1d signal ~stride:0 ~window:2);
+  [%expect {| (Invalid_argument "avg_pool1d: length stride must be positive, got 0") |}];
+  let kernel =
+    Value.of_tensor (Tensor.zeros_of_shape { type_ = T Float32; dims = [: 2; 1; 1 :] })
+  in
+  require_does_raise (fun () -> Value.conv1d signal ~kernel ~padding:widths);
+  [%expect
+    {|
+    (Invalid_argument
+     "conv1d: expected matching precisions, got input Float and kernel Float32")
+    |}]
+;;
+
+let%expect_test "convolution shares a single matrix product across batches and rows" =
+  let kernel = Tensor.zeros ~dims:[: 2; 3; 2; 3 :] |> Value.of_tensor in
+  let trace =
+    build_expr' ~in_dims:[: 2; 6; 7; 2 :] ~f:(fun x -> Value.conv2d x ~kernel)
+  in
+  let products =
+    List.filter_map trace.equations ~f:(fun eq ->
+      match eq.op with
+      | Matmul _ -> Some (Op.to_list eq.op |> List.map ~f:Expr.Atom.dims)
+      | _ -> None)
+  in
+  print_s [%message (products : int iarray list list)];
+  [%expect {|
+    (products ((
+      (50 12)
+      (12 3))))
+    |}]
+;;
 
 let%expect_test "eval unwinds failed operations at the call site" =
   let x = vec [ 1.; 2. ] in
@@ -46,13 +113,10 @@ let%expect_test "grad and linearize differentiate the fallback after an index er
       print_s [%message (gradient : Tensor.t) (tangent : float)])
   in
   check (fun x i -> Value.gather x ~dim:0 ~indices:(Value.indices [: i :]));
+  [%expect {| ((gradient (0 1)) (tangent 5)) |}];
   check (fun x i ->
     Value.scatter_add x ~dim:0 ~indices:(Value.indices [: i; 0 :]) ~size:2);
-  [%expect
-    {|
-    ((gradient (0 1)) (tangent 5))
-    ((gradient (1 1)) (tangent 8))
-    |}]
+  [%expect {| ((gradient (1 1)) (tangent 8)) |}]
 ;;
 
 let%test_unit "grad skips an unused operation with a singular derivative" =
@@ -64,21 +128,18 @@ let%test_unit "grad skips an unused operation with a singular derivative" =
   [%test_eq: float] (Value.to_float_exn gradient) 1.
 ;;
 
-let%test_unit "grad still checks indices on a discarded forward result" =
+let%expect_test "grad still checks indices on a discarded forward result" =
   let x = vec [ 1.; 2. ] in
   let f x =
     let (_ : Value.t) = Value.gather x ~dim:0 ~indices:(Value.indices [: 2 :]) in
     Value.sum x
   in
   let gradient x = grad' ~f ~x in
-  let check run =
-    match run x with
-    | exception Invalid_argument message ->
-      assert (String.is_substring message ~substring:"out of bounds")
-    | value -> raise_s [%message "Accepted invalid gather" (value : Value.t)]
-  in
-  check (fun x -> eval ~f:(fun () -> gradient x));
-  check (Staged.unstage (Fox_jit.jit' ~f:gradient ()))
+  require_does_raise (fun () -> eval ~f:(fun () -> gradient x));
+  [%expect {| (Invalid_argument "index 2 out of bounds for size 2") |}];
+  let run = Staged.unstage (Fox_jit.jit' ~f:gradient ()) in
+  require_does_raise (fun () -> run x);
+  [%expect {| (Invalid_argument "index 2 out of bounds for size 2") |}]
 ;;
 
 let%test_unit "allclose only accepts matching NaNs when requested" =
@@ -103,14 +164,19 @@ let%expect_test "jit: reshape with -1 resolves (regression: previously aborted t
     [%message
       "reshape [-1]"
         ~r:(jit (fun v -> Value.reshape v ~dims:[: -1 :]) m : Tensor.t Or_error.t)];
+  [%expect {| ("reshape [-1]" (r (Ok (1 2 3 4 5 6)))) |}];
   print_s
     [%message
       "reshape [-1;2]"
         ~r:(jit (fun v -> Value.reshape v ~dims:[: -1; 2 :]) m : Tensor.t Or_error.t)];
   [%expect
     {|
-    ("reshape [-1]" (r (Ok (1 2 3 4 5 6))))
-    ("reshape [-1;2]" (r (Ok ((1 2) (3 4) (5 6)))))
+    ("reshape [-1;2]" (
+      r (
+        Ok (
+          (1 2)
+          (3 4)
+          (5 6)))))
     |}]
 ;;
 
@@ -130,17 +196,14 @@ let%expect_test "jit: a failed compilation does not poison later compilations" =
       ~return_vals:[ Var y ]
       ~out_tree_def:(Value.tree_def ~dims:[::])
   in
-  (match Fox_jit.xla_callable ill_typed with
-   | exception Openxla.Error message ->
-     assert (String.is_substring message ~substring:"different element types")
-   | _ -> failwith "OpenXLA accepted a float plus a predicate");
+  require_does_raise (fun () -> Fox_jit.xla_callable ill_typed);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Binary op add with different element types: f64[] and pred[].\")") |}];
   print_s
     [%message
       "unrelated valid jit still works"
         ~r:(jit (fun x -> Value.O.(x * x)) (vec [ 1.; -2.; 3. ]) : Tensor.t Or_error.t)];
-  [%expect {|
-    ("unrelated valid jit still works" (r (Ok (1 4 9))))
-    |}]
+  [%expect {| ("unrelated valid jit still works" (r (Ok (1 4 9)))) |}]
 ;;
 
 let%expect_test "jit: bool constants" =
@@ -149,19 +212,17 @@ let%expect_test "jit: bool constants" =
   let mask = Value.of_tensor (Tensor.of_list Bool [ true; false; true ]) in
   let zero3 = Value.of_tensor (Tensor.zeros ~dims:[: 3 :]) in
   let x = vec [ 1.; -2.; 3. ] in
-  List.iter
-    [ (fun _ -> mask); (fun x -> Value.O.(Value.O.(x > zero3) = mask)) ]
-    ~f:(fun f ->
-      print_s
-        [%message
-          ""
-            ~eager:(eval ~f:(fun () -> f x) |> Value.to_tensor_exn : Tensor.t)
-            ~jit:(jit f x : Tensor.t Or_error.t)]);
-  [%expect
-    {|
-    ((eager (true false true)) (jit (Ok (true false true))))
-    ((eager (true true true)) (jit (Ok (true true true))))
-    |}]
+  let check f =
+    print_s
+      [%message
+        ""
+          ~eager:(eval ~f:(fun () -> f x) |> Value.to_tensor_exn : Tensor.t)
+          ~jit:(jit f x : Tensor.t Or_error.t)]
+  in
+  check (fun _ -> mask);
+  [%expect {| ((eager (true false true)) (jit (Ok (true false true)))) |}];
+  check (fun x -> Value.O.(Value.O.(x > zero3) = mask));
+  [%expect {| ((eager (true true true)) (jit (Ok (true true true)))) |}]
 ;;
 
 let%expect_test "jit: mixed outputs and a changing boolean constant" =
@@ -184,11 +245,15 @@ let%expect_test "jit: mixed outputs and a changing boolean constant" =
         ((Value.to_tensor_exn values, Value.to_tensor_exn flags) : Tensor.t * Tensor.t)]
   in
   check ();
+  [%expect {|
+    ((-1   2)
+     (true false))
+    |}];
   current := mask [ false; true ];
   check ();
   [%expect {|
-    ((-1 2) (true false))
-    ((-1 2) (false true))
+    ((-1    2)
+     (false true))
     |}]
 ;;
 
@@ -277,6 +342,8 @@ let%expect_test "gradients of outputs independent of the input are zero" =
   [%expect
     {|
     ((vjp_result (Tensor 6 Float))
-     (linearize_result ((Tensor 6 Float) (Tensor 0 Float))))
+     (linearize_result (
+       (Tensor 6 Float)
+       (Tensor 0 Float))))
     |}]
 ;;

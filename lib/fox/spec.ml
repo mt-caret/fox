@@ -38,6 +38,7 @@ let tensor ?prefix dims =
 ;;
 
 let scalar = tensor []
+let unit = tree ~schema:(Node []) (module Treeable.Unit)
 
 let option (type a) (t : a t) : a option t =
   let module T = (val t.treeable) in
@@ -91,6 +92,15 @@ let map (type a b) (t : a t) ~(f : a -> b) ~(f_inverse : b -> a) =
 ;;
 
 let node fields = Value_tree.node (String.Map.of_alist_exn fields)
+
+let record names =
+  let positions = List.mapi names ~f:(fun i name -> name, i) |> String.Map.of_alist_exn in
+  fun fields ->
+    if Iarray.length fields <> Map.length positions
+    then invalid_arg "Fox.Spec.record: wrong number of fields";
+    Value_tree.node (Map.map positions ~f:(Iarray.get fields))
+;;
+
 let field t tree name = t_of_tree t (Value_tree.get_exn tree name)
 
 type bindings =
@@ -100,7 +110,7 @@ type bindings =
 
 let eval_dim dim ~bindings = Dim.eval dim ~bindings:bindings.dims
 
-let check t x ~bindings ~input =
+let check t x ~bindings ~input ~check_requirements =
   let pending = ref [] in
   let check_prefix path prefix actual =
     match Hashtbl.find bindings.prefixes prefix with
@@ -139,23 +149,29 @@ let check t x ~bindings ~input =
         Hashtbl.set bindings.dims ~key:name ~data:actual
       | _ -> pending := (path, axis, dim, actual) :: !pending)
   in
-  let rec visit path (schema : Schema.t) tree =
+  let rec visit ~prefix path (schema : Schema.t) tree =
     match schema with
     | Any -> ()
-    | Named (name, schema) -> visit name schema tree
+    | Named (name, schema) ->
+      (* Keep the transform's role when a parameter already has its own name. *)
+      let path = prefix ^ name in
+      visit ~prefix:(path ^ ".") path schema tree
     | Optional schema ->
-      Option.iter (Value_tree.to_option_exn tree) ~f:(visit path schema)
+      Option.iter (Value_tree.to_option_exn tree) ~f:(visit ~prefix path schema)
     | Node fields ->
       List.iter fields ~f:(fun (key, child) ->
-        visit (path ^ "." ^ key) child (Value_tree.get_exn tree key))
+        visit ~prefix (path ^ "." ^ key) child (Value_tree.get_exn tree key))
     | Tensor None -> ()
     | Tensor (Some dims) -> check_tensor path None dims tree
     | Prefixed { prefix; suffix } -> check_tensor path (Some prefix) suffix tree
   in
   (match t.schema with
    | Any | Tensor None -> ()
-   | schema -> visit (if input then "input" else "output") schema (tree_of_t t x));
-  (* A product may depend on a dimension bound by a later parameter. *)
+   | schema ->
+     visit ~prefix:"" (if input then "input" else "output") schema (tree_of_t t x));
+  (* Bind every axis before testing requirements. Requirements such as [width > 0] guard
+     arithmetic in an input or the cotangents of a VJP. *)
+  check_requirements bindings;
   List.rev !pending
   |> List.iter ~f:(fun (path, axis, dim, actual) ->
     let expected = eval_dim dim ~bindings in
@@ -171,10 +187,12 @@ let check t x ~bindings ~input =
             (actual : int)])
 ;;
 
-let check_input t x =
+let check_input ?(check_requirements = ignore) t x =
   let bindings = { dims = String.Table.create (); prefixes = String.Table.create () } in
-  check t x ~bindings ~input:true;
+  check t x ~bindings ~input:true ~check_requirements;
   bindings
 ;;
 
-let check_output t x ~bindings = check t x ~bindings ~input:false
+let check_output t x ~bindings =
+  check t x ~bindings ~input:false ~check_requirements:ignore
+;;

@@ -5,6 +5,9 @@ open! Base_quickcheck
 module Dims = struct
   type t = int iarray [@@deriving sexp_of, compare]
 
+  (* Bigarray limits the rank of both inputs and intermediate results. *)
+  let fits_bigarray dims = Iarray.length dims <= 16
+
   (* The generator builds a valid (positive, exactly-multiplying) dims array and freezes
      it; the observer and shrinker defer to the [int array] instances. *)
   let quickcheck_generator =
@@ -21,6 +24,7 @@ module Dims = struct
            let%map dims = Generator.with_size quickcheck_generator ~size:remaining_size in
            Array.append dims [| this_dim |]))
     |> Generator.map ~f:Iarray.of_array
+    |> Generator.filter ~f:fits_bigarray
   ;;
 
   let quickcheck_observer =
@@ -45,7 +49,7 @@ module Tensor = struct
       match type_ with
       | Float -> 100.
       (* Keep exponentials well within the float32 range. *)
-      | Float32 -> 2.
+      | Float32 | Bfloat16 -> 2.
     in
     let%map values =
       List.init total_elements ~f:(fun _ -> Generator.float_inclusive (-.limit) limit)
@@ -54,6 +58,7 @@ module Tensor = struct
     let tensor =
       match type_ with
       | Float -> Tensor.of_list Float values
+      | Bfloat16 -> Tensor.of_list Bfloat16 (List.map values ~f:Bfloat16.of_float)
       | Float32 -> Tensor.of_list Float32 (List.map values ~f:Float32.of_float)
     in
     Tensor.reshape tensor ~dims
@@ -86,6 +91,8 @@ module Tensor = struct
         match Tensor.Typed.type_ tensor with
         | Float -> shrink tensor ~f:(fun x -> x /. 2.)
         | Float32 -> shrink tensor ~f:(fun x -> Float32.div x 2.0s)
+        | Bfloat16 ->
+          shrink tensor ~f:(fun x -> Bfloat16.of_float (Bfloat16.to_float x /. 2.))
         | Bool | Int64 -> Sequence.empty
       in
       Sequence.interleave (Sequence.of_list [ sliced_tensors; smaller_tensors ]))
@@ -98,6 +105,7 @@ module Tensor = struct
         hash_state
         := match Tensor.Typed.type_ tensor with
            | Float -> Float.hash_fold_t !hash_state value
+           | Bfloat16 -> Int.hash_fold_t !hash_state (Bfloat16.to_bits value)
            | Float32 -> Float32.hash_fold_t !hash_state value
            | Int64 -> Int64.hash_fold_t !hash_state value
            | Bool -> Bool.hash_fold_t !hash_state value);
@@ -105,7 +113,50 @@ module Tensor = struct
   ;;
 end
 
+module Dtype = struct
+  type t = Type.Packed.t
+
+  let quickcheck_generator = Generator.of_list Type.Packed.all
+  let quickcheck_observer = Observer.unmap [%quickcheck.observer: int] ~f:Type.Packed.hash
+  let quickcheck_shrinker = Shrinker.atomic
+end
+
 module Op = struct
+  module Axis = struct
+    type t = Mesh.Axis.t
+
+    let quickcheck_generator =
+      let mesh = Mesh.create ~axes:[: "single", 1 :] ~devices:[: 0 :] in
+      Generator.return (Mesh.axis mesh ~name:"single")
+    ;;
+
+    let quickcheck_observer = Observer.unmap [%quickcheck.observer: int] ~f:Mesh.Axis.hash
+    let quickcheck_shrinker = Shrinker.atomic
+  end
+
+  module Collective = struct
+    type t = Op.Collective.t
+
+    let quickcheck_generator =
+      let open Op.Collective in
+      Generator.of_list
+        [ Sum
+        ; Mean
+        ; All_gather { replay_in_remat = false }
+        ; Sum_scatter
+        ; Permute [: Some 0 :]
+        ; Permute [: None :]
+        ; All_to_all { split_axis = 0; concat_axis = -1 }
+        ]
+    ;;
+
+    let quickcheck_observer =
+      Observer.unmap [%quickcheck.observer: int] ~f:Op.Collective.hash
+    ;;
+
+    let quickcheck_shrinker = Shrinker.atomic
+  end
+
   module Unary = struct
     type t = Op.Unary.t =
       | Neg
@@ -115,6 +166,10 @@ module Op = struct
       | Exp
       | Log
       | Sigmoid
+      | Tanh
+      | Erf
+      | Round_e4m3fn
+      | Round_e5m2
     [@@deriving quickcheck]
   end
 
@@ -143,12 +198,108 @@ module Op = struct
   type 'value t = 'value Op.t =
     | Unary of Unary.t * 'value
     | Binary of Binary.t * 'value * 'value
+    | Cast of 'value * Dtype.t
+    | Axis_index
+    | Group_index of Axis.t
+    | Grouped of
+        { operation : Collective.t
+        ; axis : Axis.t
+        ; value : 'value
+        }
+    | Psum of 'value
+    | Pmean of 'value
+    | All_gather of
+        { value : 'value
+        ; replicas : int
+        } [@quickcheck.do_not_generate]
+    | Psum_scatter of
+        { value : 'value
+        ; replicas : int
+        } [@quickcheck.do_not_generate]
+    | Fp8_pullback of
+        { value : 'value
+        ; format : [ `E4m3fn | `E5m2 ]
+        ; scale : float
+        } [@quickcheck.do_not_generate]
+    | Soft_cap of
+        { input : 'value
+        ; limit : float
+        ; part : [ `Value | `Slope ]
+        } [@quickcheck.do_not_generate]
+    | Online_log_softmax of 'value [@quickcheck.do_not_generate]
+    | Ragged_dot of
+        { lhs : 'value
+        ; rhs : 'value
+        ; ids : 'value
+        ; groups : int
+        ; mode : [ `Matmul | `Matmul_transposed | `Outer_sum ]
+        } [@quickcheck.do_not_generate]
+    | Quartet_linear of
+        { input : 'value
+        ; weight : 'value
+        ; key : 'value
+        ; pass : 'value Operators_intf.Quartet.pass
+        } [@quickcheck.do_not_generate]
+    | Fused_qkv of
+        { qkv : 'value
+        ; cos : 'value
+        ; sin : 'value
+        ; eps : float
+        ; query_scale : float
+        ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
+        } [@quickcheck.do_not_generate]
+    | Fused_attention of
+        { qkv : 'value
+        ; seed : 'value
+        ; rate : float
+        ; window : int option
+        ; pass : [ `Forward | `Tangent of 'value | `Backward of 'value ]
+        } [@quickcheck.do_not_generate]
+    | Fused_grouped_attention of 'value Operators_intf.Grouped_attention.t
+    [@quickcheck.do_not_generate]
+    | Fused_layer_norm of
+        { input : 'value
+        ; weight : 'value
+        ; eps : float
+        ; kind : Operators_intf.Layer_norm.kind
+        ; pass : 'value Operators_intf.Layer_norm.pass
+        } [@quickcheck.do_not_generate]
+    | Random_bits of
+        { key : 'value
+        ; dims : int iarray
+        } [@quickcheck.do_not_generate]
+    | Argsort of
+        { value : 'value
+        ; dim : int
+        ; descending : bool
+        }
+    | Argmax of
+        { value : 'value
+        ; dim : int
+        ; keep_dims : bool
+        }
+    | Take_along_axis of
+        { value : 'value
+        ; dim : int
+        ; indices : 'value
+        }
+    | Scatter_add_along_axis of
+        { value : 'value
+        ; dim : int
+        ; indices : 'value
+        ; size : int
+        }
     | Select of
         { mask : 'value
         ; on_true : 'value
         ; on_false : 'value
         }
-    | Matmul of 'value * 'value
+    | Matmul of
+        { lhs : 'value
+        ; rhs : 'value
+        ; precision : [ `Default | `High | `Highest ]
+        ; out_type : Dtype.t option
+        }
     | Transpose of 'value
     | Permute of
         { value : 'value
@@ -192,6 +343,12 @@ module Op = struct
         ; start : int
         ; stop : int
         }
+    | Update_slice of
+        { base : 'value
+        ; dim : int
+        ; start : 'value
+        ; update : 'value
+        }
     | Concat of
         { values : 'value Nonempty_list.t
         ; dim : int
@@ -201,6 +358,12 @@ module Op = struct
         ; dim : int
         ; indices : 'value
         }
+    | Index_add of
+        { base : 'value
+        ; dim : int
+        ; indices : 'value
+        ; updates : 'value
+        } [@quickcheck.do_not_generate]
     | Scatter_add of
         { value : 'value
         ; dim : int
@@ -256,14 +419,21 @@ let op_generator ~values_by_shape =
   in
   Op.quickcheck_generator Generator.unit
   |> generator_filter_bind ~f:(function
-    | Unary (kind, ()) ->
+    | Axis_index -> return (Some Op.Axis_index)
+    | Group_index axis -> return (Some (Op.Group_index axis))
+    | (Unary _ | Psum () | Pmean () | Grouped { operation = _; axis = _; value = () }) as
+      unary ->
+      let make value = Fox_core.Op.map unary ~f:(fun () -> value) in
       let valid_shapes =
         Map.keys values_by_shape
         |> List.filter ~f:(fun shape ->
-          Fox_core.Op.infer_shape (Op.Unary (kind, shape)) |> Or_error.is_ok)
+          Fox_core.Op.infer_shape (make shape) |> Or_error.is_ok)
       in
-      let%map value = choose valid_shapes >>| Map.find_exn values_by_shape >>= choose in
-      Some (Op.Unary (kind, value))
+      (match valid_shapes with
+       | [] -> return None
+       | shapes ->
+         let%map value = choose shapes >>| Map.find_exn values_by_shape >>= choose in
+         Some (make value))
     | Binary (kind, (), ()) ->
       let valid_shapes =
         Map.keys values_by_shape
@@ -291,26 +461,27 @@ let op_generator ~values_by_shape =
       and on_true = choose values
       and on_false =
         match Shape.type_ shape, values with
-        | (T Float | T Float32), [ _ ] ->
+        | (T Float | T Float32 | T Bfloat16), [ _ ] ->
           let type_ = Type.Packed.float_exn shape.type_ in
           let%map tensor = Tensor.quickcheck_generator_with_dims ~type_ ~dims in
           Expr.Atom.Value (Value.of_tensor tensor)
         | _ -> choose values
       in
       Some (Op.Select { mask; on_true; on_false })
-    | Matmul ((), ()) ->
+    | Matmul { lhs = (); rhs = (); precision; out_type } ->
+      let make lhs rhs = Fox_core.Op.Matmul { lhs; rhs; precision; out_type } in
       let shapes = Map.keys values_by_shape in
       (match
          List.cartesian_product shapes shapes
          |> List.filter ~f:(fun (lhs, rhs) ->
-           Fox_core.Op.infer_shape (Matmul (lhs, rhs)) |> Or_error.is_ok)
+           Fox_core.Op.infer_shape (make lhs rhs) |> Or_error.is_ok)
        with
        | [] -> return None
        | pairs ->
          let%bind lhs, rhs = choose pairs in
          let%map lhs = Map.find_exn values_by_shape lhs |> choose
          and rhs = Map.find_exn values_by_shape rhs |> choose in
-         Some (Op.Matmul (lhs, rhs)))
+         Some (make lhs rhs))
     | Transpose () ->
       (match
          Map.keys values_by_shape
@@ -332,6 +503,16 @@ let op_generator ~values_by_shape =
         let%bind start = Generator.int_inclusive 0 (size - 1) in
         let%map stop = Generator.int_inclusive (start + 1) size in
         Some (Op.Slice { value; dim; start; stop }))
+    | Update_slice _ ->
+      with_axis (fun ~shape ~value:base ~dim ~size ->
+        let axis = Fox_core.Op.normalize_dim shape.dims dim |> ok_exn in
+        let%bind width = Generator.int_inclusive 1 size in
+        let%map start = index_tensor ~dims:[::] ~size:(size - width + 1) in
+        let dims = Iarray.set shape.dims axis width in
+        let update =
+          Expr.Atom.Value (Tensor.zeros_of_shape { shape with dims } |> Value.of_tensor)
+        in
+        Some (Op.Update_slice { base; dim; start; update }))
     | Concat _ ->
       with_axis (fun ~shape ~value ~dim ~size:_ ->
         let compatible =
@@ -342,19 +523,64 @@ let op_generator ~values_by_shape =
         in
         let%map other = choose compatible >>| Map.find_exn values_by_shape >>= choose in
         Some (Op.Concat { values = [ value; other ]; dim }))
+    (* These programs take a floating-point input. Exercise random_bits with dynamic Int64
+       keys separately in test_numeric_torch. *)
+    | All_gather _
+    | Psum_scatter _
+    | Fp8_pullback _
+    | Soft_cap _
+    | Online_log_softmax _
+    | Fused_qkv _
+    | Fused_attention _
+    | Fused_grouped_attention _
+    | Fused_layer_norm _
+    | Ragged_dot _
+    | Quartet_linear _
+    | Random_bits _ -> return None
+    | Argsort { value = (); dim = _; descending } ->
+      with_axis (fun ~shape ~value ~dim ~size:_ ->
+        match shape.type_ with
+        | T Bool -> return None
+        | _ -> return (Some (Op.Argsort { value; dim; descending })))
+    | Cast ((), type_) ->
+      let%bind values = choose (Map.data values_by_shape) in
+      let%map value = choose values in
+      Some (Op.Cast (value, type_))
+    | Argmax { value = (); dim = _; keep_dims } ->
+      with_axis (fun ~shape ~value ~dim ~size:_ ->
+        match shape.type_ with
+        | T Bool -> return None
+        | _ -> return (Some (Op.Argmax { value; dim; keep_dims })))
+    | Take_along_axis _ ->
+      with_axis (fun ~shape ~value ~dim ~size ->
+        let%bind length = Generator.int_inclusive 1 4 in
+        let axis = Fox_core.Op.normalize_dim shape.dims dim |> ok_exn in
+        let%map indices = index_tensor ~dims:(Iarray.set shape.dims axis length) ~size in
+        Some (Op.Take_along_axis { value; dim; indices }))
+    | Scatter_add_along_axis _ ->
+      with_axis (fun ~shape ~value ~dim ~size:_ ->
+        match shape.type_ with
+        | T Bool | T Int64 -> return None
+        | T Float | T Float32 | T Bfloat16 ->
+          let%bind size = Generator.int_inclusive 1 4 in
+          let%map indices = index_tensor ~dims:shape.dims ~size in
+          Some (Op.Scatter_add_along_axis { value; dim; indices; size }))
     | Gather _ ->
       with_axis (fun ~shape:_ ~value ~dim ~size ->
         let%bind length = Generator.int_inclusive 1 4 in
         let%bind dims = choose [ [::]; [: length :]; [: 2; length :] ] in
         let%map indices = index_tensor ~dims ~size in
         Some (Op.Gather { value; dim; indices }))
+    (* A dedicated generator below covers permutations and duplicate indices while
+       respecting the backend-dependent accumulation order of index_add. *)
+    | Index_add _ -> return None
     | Scatter_add _ ->
       (* An index tensor consumes a contiguous span of the update shape. A scalar consumes
          no axes and inserts one, even for a scalar update. *)
       let%bind shape, values = choose (Map.to_alist values_by_shape) in
       (match Shape.type_ shape with
        | T Bool | T Int64 -> return None
-       | T Float | T Float32 ->
+       | T Float | T Float32 | T Bfloat16 ->
          let dims = Shape.dims shape in
          let rank = Iarray.length dims in
          let%bind length = Generator.int_inclusive 0 (Int.min rank 2)
@@ -386,6 +612,7 @@ let expr_generator ~(type_ : Type.Precision.t) ~op_nums =
     match type_ with
     | Float -> Type.Packed.T Float
     | Float32 -> T Float32
+    | Bfloat16 -> T Bfloat16
   in
   let arg : Expr.Var.t = { name = "arg"; shape = { dims; type_ } } in
   let%map _values_by_shape, equations =
@@ -394,9 +621,13 @@ let expr_generator ~(type_ : Type.Precision.t) ~op_nums =
          ~init:(return (Shape.Map.singleton arg.shape [ Expr.Atom.Var arg ], []))
          ~f:(fun accum i ->
            let%bind values_by_shape, equations = accum in
-           let%map op = op_generator ~values_by_shape in
-           let shape =
-             Fox_core.Op.map op ~f:Expr.Atom.shape |> Fox_core.Op.infer_shape_exn
+           let%map op, shape =
+             op_generator ~values_by_shape
+             |> Generator.filter_map ~f:(fun op ->
+               let shape =
+                 Fox_core.Op.map op ~f:Expr.Atom.shape |> Fox_core.Op.infer_shape_exn
+               in
+               Option.some_if (Dims.fits_bigarray shape.dims) (op, shape))
            in
            let var : Expr.Var.t = { name = [%string "v_%{i#Int}"]; shape } in
            ( Map.add_multi values_by_shape ~key:shape ~data:(Expr.Atom.Var var)
@@ -413,47 +644,58 @@ let expr_generator ~(type_ : Type.Precision.t) ~op_nums =
 
 let%expect_test "expr_generator" =
   let random = Splittable_random.of_int 0 in
-  for i = 1 to 5 do
+  let show op_nums =
     let expr =
-      Generator.generate (expr_generator ~type_:Float ~op_nums:i) ~size:6 ~random
+      Generator.generate (expr_generator ~type_:Float ~op_nums) ~size:6 ~random
     in
     Expr.to_string_hum expr ~value_to_string:(fun value ->
       [%sexp (Value.shape value : Shape.t)] |> Sexp.to_string)
-    |> print_endline;
-    print_endline "--------------------------------"
-  done;
+    |> print_endline
+  in
+  show 1;
   [%expect
     {|
     arg[4]: float ->
-    v_0[8]: float = concat arg arg dim=0;
+    v_0[1]: float = slice arg dim=0 start=3 stop=4;
     ( v_0 )
-    --------------------------------
-    arg[6]: float ->
-    v_0[1,6]: float = scatter_add arg dim=0 indices=((dims())(type_ Int64)) size=1;
-    v_1[6]: float = reshape v_0 dims=[6];
-    ( v_1 )
-    --------------------------------
+    |}];
+  show 2;
+  [%expect
+    {|
     arg[5]: float ->
-    v_0[3]: float = gather arg dim=0 indices=((dims(3))(type_ Int64));
-    v_1[2,4]: float = gather arg dim=0 indices=((dims(2 4))(type_ Int64));
-    v_2[5]: float = scatter_add arg dim=0 indices=((dims(5))(type_ Int64)) size=5;
+    v_0[5]: float = update_slice arg dim=-1 start=((dims())(type_ Int64)) update=((dims(4))(type_ Float));
+    v_1[5,5]: float = scatter_add arg dim=0 indices=((dims())(type_ Int64)) size=5;
+    ( v_1 )
+    |}];
+  show 3;
+  [%expect
+    {|
+    arg[4,1]: float ->
+    v_0[4,1]: float = slice arg dim=1 start=0 stop=1;
+    v_1[4,2]: float = concat v_0 arg dim=1;
+    v_2[]: int64 = axis_index;
     ( v_2 )
-    --------------------------------
+    |}];
+  show 4;
+  [%expect
+    {|
     arg[6]: float ->
-    v_0[]: float = gather arg dim=-1 indices=((dims())(type_ Int64));
-    v_1[12]: float = concat arg arg dim=0;
-    v_2[]: float = gather arg dim=-1 indices=((dims())(type_ Int64));
-    v_3[]: float = matmul v_1 v_1;
+    v_0[]: float = max arg dims=all keep_dims=false;
+    v_1[4]: float = take_along_axis arg dim=-1 indices=((dims(4))(type_ Int64));
+    v_2[]: float = matmul arg arg precision=highest;
+    v_3[12]: float = concat arg arg dim=0;
     ( v_3 )
-    --------------------------------
-    arg[2,1,3,1]: float ->
-    v_0[1,1,3,1]: float = slice arg dim=0 start=1 stop=2;
-    v_1[1,1,3,1]: float = sub v_0 v_0;
-    v_2[1,1,3,1]: float = gather v_0 dim=3 indices=((dims(1))(type_ Int64));
-    v_3[6]: float = reshape arg dims=[6];
-    v_4[]: float = sum arg dims=all keep_dims=false;
+    |}];
+  show 5;
+  [%expect
+    {|
+    arg[4]: float ->
+    v_0[4]: float = scatter_add_along_axis arg dim=-1 indices=((dims(4))(type_ Int64)) size=4;
+    v_1[3]: float = take_along_axis arg dim=0 indices=((dims(3))(type_ Int64));
+    v_2[1]: float = slice arg dim=0 start=3 stop=4;
+    v_3[3]: float = take_along_axis v_1 dim=-1 indices=((dims(3))(type_ Int64));
+    v_4[]: float = matmul v_2 v_2 precision=high;
     ( v_4 )
-    --------------------------------
     |}]
 ;;
 
@@ -477,7 +719,7 @@ let tensors_close ?(atol = 1e-8) a b =
   &&
   match Tensor.type_ a, Tensor.type_ b with
   | T Bool, T Bool | T Int64, T Int64 -> Tensor.allclose a b
-  | T Float32, T Float32 -> Tensor.allclose ~equal_nan:true a b
+  | T Bfloat16, T Bfloat16 | T Float32, T Float32 -> Tensor.allclose ~equal_nan:true a b
   | T Float, T Float ->
     let flat t = Tensor.reshape t ~dims:[: Tensor.length t :] in
     let a = flat a
@@ -516,7 +758,7 @@ let test_programs ~type_ ~trials ~gradients =
           match
             Expr.return_vals expr |> Nonempty_list.hd |> Expr.Atom.shape |> Shape.type_
           with
-          | T Float | T Float32 -> true
+          | T Float | T Float32 | T Bfloat16 -> true
           | T Bool | T Int64 -> false)
     in
     Quickcheck.test
@@ -540,12 +782,61 @@ let test_programs ~type_ ~trials ~gradients =
 
 let%test_unit "random expressions across eager, JIT and Torch" =
   test_programs ~type_:Float ~trials:100 ~gradients:false;
-  test_programs ~type_:Float32 ~trials:30 ~gradients:false
+  test_programs ~type_:Float32 ~trials:30 ~gradients:false;
+  test_programs ~type_:Bfloat16 ~trials:30 ~gradients:false
+;;
+
+let%test_unit "index_add permutations and repeated rows across eager, JIT and Torch" =
+  let cases =
+    let open Generator.Let_syntax in
+    let entries n =
+      Generator.list_with_length ~length:n (Generator.float_inclusive (-8.) 8.)
+    in
+    let%map base = entries 4
+    and updates = entries 6
+    and indices = Generator.list_with_length ~length:6 (Generator.int_inclusive 0 3)
+    and permutation = Generator.list_permutations (List.range 0 4) in
+    ~base, ~updates, ~indices, ~permutation
+  in
+  Quickcheck.test
+    cases
+    ~trials:20
+    ~sexp_of:
+      [%sexp_of:
+        base:float list * updates:float list * indices:int list * permutation:int list]
+    ~f:(fun (~base, ~updates, ~indices, ~permutation) ->
+      let check ~base ~indices ~updates =
+        let indices = Value.indices (Iarray.of_list indices) in
+        let updates = Value.of_tensor updates in
+        let f x = Value.index_add x ~dim:0 ~indices ~updates in
+        ignore (compare_backends (Value.of_tensor base) ~f : Tensor.t)
+      in
+      let vector values =
+        Tensor.of_list Bfloat16 (List.map values ~f:Bfloat16.of_float)
+      in
+      (* A permutation admits arbitrary Bfloat16 values. *)
+      check
+        ~base:(vector base)
+        ~indices:permutation
+        ~updates:(vector (List.take updates 4));
+      (* Six updates into four rows guarantee a repeat. Integer partial sums are bounded
+         by 56, exact in any accumulation order at all three precisions. *)
+      let as_int x = Float.round_nearest x in
+      let base = List.map base ~f:as_int in
+      let updates = List.map updates ~f:as_int in
+      let single values = Tensor.of_list Float32 (List.map values ~f:Float32.of_float) in
+      check ~base:(vector base) ~indices ~updates:(vector updates);
+      check ~base:(single base) ~indices ~updates:(single updates);
+      check
+        ~base:(Tensor.of_list Float base)
+        ~indices
+        ~updates:(Tensor.of_list Float updates))
 ;;
 
 let%test_unit "random gradients across eager, JIT and Torch" =
   test_programs ~type_:Float ~trials:100 ~gradients:true;
-  test_programs ~type_:Float32 ~trials:30 ~gradients:true
+  test_programs ~type_:Float32 ~trials:30 ~gradients:true;
+  test_programs ~type_:Bfloat16 ~trials:30 ~gradients:true
 ;;
 
 let%expect_test "eval expr vs torch" =
@@ -714,7 +1005,9 @@ let%expect_test "extrema share derivatives equally across ties" =
   [%expect {| 1.5 |}];
   let f x = Value.max x ~dims:(`Just [ 0; -1 ]) in
   let tangent = mat [ [ 1.; 2.; 3. ]; [ 6.; 5.; 4. ] ] in
-  check_backends x ~f:(fun primal -> jvp' ~f ~primal ~tangent |> snd);
+  check_backends x ~f:(fun primal ->
+    let ~value:_, ~tangent = jvp' ~f ~primal ~tangent in
+    tangent);
   [%expect {| 3 |}];
   check_backends x ~f:(fun primal ->
     let _, pullback = vjp' ~f ~primal in
@@ -730,7 +1023,11 @@ let%test_unit "averaging tied extrema keeps large finite tangents finite" =
   let x = Value.of_tensor (Tensor.of_list Float [ 1.; 1. ]) in
   let tangent = Value.of_tensor (Tensor.of_list Float [ 1e308; 1e308 ]) in
   let check f expected =
-    let actual = compare_backends x ~f:(fun primal -> jvp' ~f ~primal ~tangent |> snd) in
+    let actual =
+      compare_backends x ~f:(fun primal ->
+        let ~value:_, ~tangent = jvp' ~f ~primal ~tangent in
+        tangent)
+    in
     [%test_result: bool]
       (Tensor.allclose actual (Value.to_tensor_exn expected))
       ~expect:true
@@ -785,7 +1082,9 @@ let%expect_test "indexing and its linearization agree across eager, Torch and XL
   in
   run f;
   [%expect {| ((2 9 3 1 3) (5 8 6 4 6)) |}];
-  run (fun x -> jvp' ~f ~primal:x ~tangent:(Value.neg x) |> snd);
+  run (fun x ->
+    let ~value:_, ~tangent = jvp' ~f ~primal:x ~tangent:(Value.neg x) in
+    tangent);
   [%expect {| ((-2 0 -3 -1 -3) (-5 0 -6 -4 -6)) |}];
   run (fun x ->
     let _, pullback = vjp' ~f ~primal:x in
@@ -853,12 +1152,10 @@ let%expect_test "JIT reads current values of captured index tensors" =
     |> print_s
   in
   run ();
+  [%expect {| (3 1) |}];
   indices := Value.indices [: 1; 1 :];
   run ();
-  [%expect {|
-    (3 1)
-    (2 2)
-    |}]
+  [%expect {| (2 2) |}]
 ;;
 
 let%expect_test "grad+jit vs grad+eval" =
@@ -902,20 +1199,20 @@ let%expect_test "permutations and their inverses across backends" =
   let check f = check_backends x ~f in
   let permute = Value.permute ~axes:[: 1; 2; 0 :] in
   check permute;
+  [%expect {| (((0 6) (1 7) (2 8)) ((3 9) (4 10) (5 11))) |}];
   check Value.transpose;
+  [%expect {| (((0 3) (1 4) (2 5)) ((6 9) (7 10) (8 11))) |}];
   check (fun x -> permute Value.O.(x > Value.scale x 0.));
+  [%expect
+    {|
+    (((false true) (true true) (true true))
+     ((true true) (true true) (true true)))
+    |}];
   check (fun x ->
     grad' ~x ~f:(fun x ->
       let p = permute x in
       Value.sum Value.O.(p * p)));
-  [%expect
-    {|
-    (((0 6) (1 7) (2 8)) ((3 9) (4 10) (5 11)))
-    (((0 3) (1 4) (2 5)) ((6 9) (7 10) (8 11)))
-    (((false true) (true true) (true true))
-     ((true true) (true true) (true true)))
-    (((0 2 4) (6 8 10)) ((12 14 16) (18 20 22)))
-    |}]
+  [%expect {| (((0 2 4) (6 8 10)) ((12 14 16) (18 20 22))) |}]
 ;;
 
 let%expect_test "matmul broadcasts different batch axes on each side" =
@@ -928,7 +1225,7 @@ let%expect_test "matmul broadcasts different batch axes on each side" =
   let f (a, b) = Value.matmul a b in
   let y, dy, (da, db) =
     eval ~f:(fun () ->
-      let y, dy =
+      let ~value:y, ~tangent:dy =
         jvp
           (module Value.Tuple2)
           (module Value)

@@ -51,17 +51,23 @@ val to_i64_exn : t -> i64
 val of_float : ?type_:Type.Precision.t -> float -> t
 
 val of_float32 : float32 -> t
+val of_bfloat16 : Bfloat16.t -> t
+val to_bfloat16_exn : t -> Bfloat16.t
 
 (** Read a [Float32] scalar. Other element types raise. *)
 val to_float32_exn : t -> float32
 
-(** Read a [Float] or [Float32] scalar as an OCaml float. *)
+(** Read a [Float], [Float32] or [Bfloat16] scalar as an OCaml float. *)
 val to_float_exn : t -> float
 
 val to_string : t -> string
 
 include Treeable.S with type t := t
 include Operators_intf.S with type t := t
+
+(** [stop_gradient x] returns [x] unchanged. Forward and reverse differentiation treat
+    this use of [x] as constant, including in higher derivatives. *)
+val stop_gradient : t -> t
 
 module Tuple2 : sig
   include Treeable.S with type t = t * t
@@ -96,3 +102,6 @@ module Private : sig
       when both descriptors use the same payload type. *)
   val buffer : 'a Backend.t -> t -> 'a option
 end
+
+module With_tangent : Treeable.S with type t = value:t * tangent:t
+module With_gradient : Treeable.S with type t = value:t * gradient:t

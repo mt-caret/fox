@@ -30,6 +30,11 @@ val tensor : ?prefix:string -> Dim.t list -> Value.t t
 
 val scalar : Value.t t
 
+(** An empty node. A staged result as a whole needs at least one tensor. A [Fox.pmap_scan]
+    step that only updates its carry can use [output:unit] to avoid storing per-step
+    results. *)
+val unit : unit t
+
 (** [None] has no tensor leaves and binds no dimensions. [Some x] checks [x] using the
     supplied spec in the surrounding call's dimension environment. *)
 val option : 'a t -> 'a option t
@@ -46,11 +51,18 @@ val map : 'a t -> f:('a -> 'b) -> f_inverse:('b -> 'a) -> 'b t
 (** Helpers used by [@@deriving fox]. *)
 val node : (string * Value_tree.t) list -> Value_tree.t
 
+(** Prepare the field positions once. The generated code supplies values in declaration
+    order. Children of the value tree remain sorted by name. *)
+val record : string list -> Value_tree.t iarray -> Value_tree.t
+
 val field : 'a t -> Value_tree.t -> string -> 'a
 
 (** Input axes and shape prefixes are bound afresh for each call. *)
 type bindings
 
-val check_input : 'a t -> 'a -> bindings
+(** Run [check_requirements] after binding all input axes and before evaluating any
+    computed input dimensions. *)
+val check_input : ?check_requirements:(bindings -> unit) -> 'a t -> 'a -> bindings
+
 val eval_dim : Dim.t -> bindings:bindings -> int
 val check_output : 'a t -> 'a -> bindings:bindings -> unit

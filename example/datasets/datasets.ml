@@ -90,6 +90,22 @@ let fetch ~url ~digest ~name =
        : string))
 ;;
 
+let fineweb_train_shards = Iarray.length Fineweb_hashes.digests - 1
+
+let fineweb_shard ~index =
+  if index < 0 || index > fineweb_train_shards
+  then
+    raise_s [%message "Invalid FineWeb shard" (index : int) (fineweb_train_shards : int)];
+  let split = if index = 0 then "val" else "train" in
+  let name = sprintf "fineweb_%s_%06d.bin" split index in
+  let revision = "889765ea1f903759787add96995d81171b632d0c" in
+  let url =
+    [%string
+      "https://huggingface.co/datasets/kjj0/fineweb10B-gpt2/resolve/%{revision}/%{name}"]
+  in
+  fetch ~url ~digest:Fineweb_hashes.digests.:(index) ~name
+;;
+
 let shakespeare () =
   fetch
     ~name:"tinyshakespeare.txt"
@@ -113,7 +129,7 @@ let cora () =
   let cites =
     read "cora.cites" "ec1a372391b7f0f60a6aff0084e8abd8f19f0faa7e1f2441a41c492042d5945e"
   in
-  content, cites
+  ~content, ~cites
 ;;
 
 type mnist =
@@ -249,7 +265,8 @@ let digits () =
   digits
 ;;
 
-let%test_unit "a corrupt download cannot replace a cache entry" =
+let%expect_test "a corrupt download cannot replace a cache entry" =
+  let open Expect_test_helpers_core in
   let dir = Core_unix.mkdtemp "cache with spaces" in
   let path = Filename.concat dir "data" in
   let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" in
@@ -260,26 +277,60 @@ let%test_unit "a corrupt download cannot replace a cache entry" =
       Core_unix.rmdir dir)
     ~f:(fun () ->
       let load write = cached_file ~path ~digest ~write |> In_channel.read_all in
-      assert (Exn.does_raise (fun () -> load (Out_channel.write_all ~data:"bad")));
-      [%test_eq: string] (In_channel.read_all path) "stale";
-      [%test_eq: string] (load (Out_channel.write_all ~data:"abc")) "abc";
-      [%test_eq: string] (load (fun _ -> failwith "expected cache hit")) "abc")
+      let rec sanitize (sexp : Sexp.t) =
+        match sexp with
+        | Atom s when String.equal s path -> Sexp.Atom "data"
+        | Atom _ -> sexp
+        | List xs -> List (List.map xs ~f:sanitize)
+      in
+      require_does_raise ~sanitize (fun () -> load (Out_channel.write_all ~data:"bad"));
+      [%expect
+        {|
+        ("Dataset SHA-256 mismatch"
+          (path data)
+          (digest ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad)
+          (actual 2f05d4b689d270cafb02285f35f44866f7dc8a2d368a3f9d1124373eeab31fb1))
+        |}];
+      let after_failure = In_channel.read_all path in
+      let refreshed = load (Out_channel.write_all ~data:"abc") in
+      let cached = load (fun _ -> failwith "expected cache hit") in
+      print_s [%message (after_failure : string) (refreshed : string) (cached : string)];
+      [%expect
+        {|
+        ((after_failure stale)
+         (refreshed     abc)
+         (cached        abc))
+        |}])
 ;;
 
-let%test_unit "IDX dimensions, counts, lengths and unsigned pixel bytes" =
+let%expect_test "IDX dimensions, counts, lengths and unsigned pixel bytes" =
+  let open Expect_test_helpers_core in
   let labels = idx_payload ~count:2 ~kind:`Labels in
-  [%test_eq: string] (labels "\x00\x00\x08\x01\x00\x00\x00\x02\x09\x00") "\x09\x00";
-  assert (Exn.does_raise (fun () -> labels "\x00\x00\x08\x01\x00\x00\x00\x01\x09\x00"));
+  let bytes = labels "\x00\x00\x08\x01\x00\x00\x00\x02\x09\x00" in
+  print_s [%sexp (String.to_list bytes |> List.map ~f:Char.to_int : int list)];
+  [%expect {| (9 0) |}];
+  require_does_raise (fun () -> labels "\x00\x00\x08\x01\x00\x00\x00\x01\x09\x00");
+  [%expect {| (Invalid_argument "Invalid MNIST IDX dimensions or length") |}];
   let images = idx_payload ~count:1 ~kind:`Images in
   let pixels = String.make 784 '\xff' in
   let header = "\x00\x00\x08\x03\x00\x00\x00\x01\x00\x00\x00\x1c\x00\x00\x00\x1c" in
-  [%test_eq: string] (images (header ^ pixels)) pixels;
+  let decoded = images (header ^ pixels) in
+  let length = String.length decoded in
+  let all_pixels_255 = String.equal decoded pixels in
+  print_s [%message (length : int) (all_pixels_255 : bool)];
+  [%expect {|
+    ((length         784)
+     (all_pixels_255 true))
+    |}];
   let wrong_width = String.drop_suffix header 1 ^ "\x1b" in
-  assert (Exn.does_raise (fun () -> images (wrong_width ^ pixels)));
-  assert (Exn.does_raise (fun () -> images (header ^ String.drop_suffix pixels 1)))
+  require_does_raise (fun () -> images (wrong_width ^ pixels));
+  [%expect {| (Invalid_argument "Invalid MNIST IDX dimensions or length") |}];
+  require_does_raise (fun () -> images (header ^ String.drop_suffix pixels 1));
+  [%expect {| (Invalid_argument "Invalid MNIST IDX dimensions or length") |}]
 ;;
 
-let%test_unit "decode consecutive signed PCM recordings across the held-out boundary" =
+let%expect_test "decode consecutive signed PCM recordings across the held-out boundary" =
+  let open Expect_test_helpers_core in
   let wav =
     "RIFF\x2c\x00\x00\x00WAVEfmt \
      \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data\x08\x00\x00\x00\x00\x80\xff\xff\x00\x00\xff\x7f"
@@ -287,14 +338,28 @@ let%test_unit "decode consecutive signed PCM recordings across the held-out boun
   let stream = wav ^ wav in
   let pos, first = recording stream 0 "recordings/3_alex_4.wav" in
   let stop, second = recording stream pos "recordings/9_alex_5.wav" in
-  [%test_eq: int] stop (String.length stream);
-  [%test_eq: int * int] (first.label, second.label) (3, 9);
-  assert (first.validation && not second.validation);
-  [%test_eq: float array] first.samples [| -1.; -1. /. 32768.; 0.; 32767. /. 32768. |];
-  assert (Exn.does_raise (fun () -> recording stream 0 "10_alex_0.wav"));
-  assert (Exn.does_raise (fun () -> recording (String.drop_suffix wav 1) 0 "3_alex_4.wav"));
+  print_s [%message (pos : int) (stop : int) ~length:(String.length stream : int)];
+  List.iter [ first; second ] ~f:(fun { label; validation; samples } ->
+    print_s [%message (label : int) (validation : bool) (samples : float array)]);
+  [%expect
+    {|
+    ((pos    52)
+     (stop   104)
+     (length 104))
+    ((label      3)
+     (validation true)
+     (samples (-1 -3.0517578125E-05 0 0.999969482421875)))
+    ((label      9)
+     (validation false)
+     (samples (-1 -3.0517578125E-05 0 0.999969482421875)))
+    |}];
+  require_does_raise (fun () -> recording stream 0 "10_alex_0.wav");
+  [%expect {| ("Invalid spoken digit" (name 10_alex_0.wav)) |}];
+  require_does_raise (fun () -> recording (String.drop_suffix wav 1) 0 "3_alex_4.wav");
+  [%expect {| ("Invalid spoken digit" (name 3_alex_4.wav)) |}];
   let wrong_rate =
     String.substr_replace_first wav ~pattern:"\x40\x1f" ~with_:"\x80\x3e"
   in
-  assert (Exn.does_raise (fun () -> recording wrong_rate 0 "3_alex_4.wav"))
+  require_does_raise (fun () -> recording wrong_rate 0 "3_alex_4.wav");
+  [%expect {| ("Invalid spoken digit" (name 3_alex_4.wav)) |}]
 ;;

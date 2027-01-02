@@ -23,6 +23,8 @@ depends: [
   "unboxed"
   "unboxed_indexing"
   "unique"
+  "yojson"
+  "openxla_run" {with-test}
   "torch" {with-test}
   "toplevel_expect_test" {with-test}
   "ocamlformat" {with-dev-setup}

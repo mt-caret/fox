@@ -59,6 +59,18 @@ module Typed : sig
     val fill : t -> elt -> unit [@@zero_alloc]
     val of_lit : elt -> t
     val create : dims:int iarray -> elt -> t
+
+    (** Fill by linear offset in row-major order without allocating an index per entry. *)
+    val init_flat : dims:int iarray -> f:(int -> elt) @ local -> t
+
+    (** [init_rows] calls [f ~row] once per row in order. The function it returns supplies
+        the elements of that row from left to right. *)
+    val init_rows
+      :  rows:int
+      -> columns:int
+      -> f:(row:int -> (column:int -> elt) @ local) @ local
+      -> t
+
     val init : dims:int iarray -> f:(int iarray -> elt) -> t
     val of_iarray : elt iarray -> t
 
@@ -92,6 +104,11 @@ val get_exn : 'a Type.t -> t -> int iarray -> 'a
 val left_slice : t -> indices:int iarray -> t
 val sub_left : t -> pos:int -> len:int -> t
 val init : 'a Type.t -> dims:int iarray -> f:(int iarray -> 'a) -> t
+
+(** Copy equally shaped and typed host tensors into one tensor with an additional leading
+    axis. The input must be nonempty. *)
+val stack : t iarray -> t
+
 val of_list : 'a Type.t -> 'a list -> t
 val of_list2_exn : 'a Type.t -> 'a list list -> t
 val of_lit : 'a Type.t -> 'a -> t
@@ -103,7 +120,8 @@ val zeros : dims:int iarray -> t
 val zeros_of_shape : Shape.t -> t
 
 (** Compare tensors of the same shape and element type. Float32 comparisons have absolute
-    tolerance [1e-6] and relative tolerance [1e-5]. *)
+    tolerance [1e-6] and relative tolerance [1e-5]. Bfloat16 values must compare exactly,
+    with matching NaNs accepted only if [equal_nan] is true. *)
 val allclose : ?equal_nan:bool -> t -> t -> bool
 
 (** A rank-one int64 tensor for indexing. *)
@@ -138,6 +156,9 @@ module For_testing : sig
 end
 
 module Private : sig
+  (** An independent, bit-preserving snapshot if the tensor fits in [max_bytes]. *)
+  val copy_if_small : t -> max_bytes:int -> t option
+
   val to_bigarray
     :  float Typed.t
     -> (float, Bigarray.float64_elt, Bigarray.c_layout) Bigarray.Genarray.t
@@ -145,6 +166,15 @@ module Private : sig
   val to_float32_bigarray
     :  float32 Typed.t
     -> (float, Bigarray.float32_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
+  (** Raw bfloat16 bits. No conversion or allocation of a Float32 tensor. *)
+  val to_bfloat16_bigarray
+    :  Bfloat16.t Typed.t
+    -> (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
+
+  val of_bfloat16_bigarray
+    :  (int, Bigarray.int16_unsigned_elt, Bigarray.c_layout) Bigarray.Genarray.t
+    -> Bfloat16.t Typed.t
 
   val to_char_bigarray
     :  bool Typed.t

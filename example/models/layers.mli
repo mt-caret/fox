@@ -19,10 +19,11 @@ val%fox linear
   -> (Value.t[@shape prefix @ [ width ]])
 
 (** Affine layer normalization over the last dimension. *)
-val norm : params:params -> seed:int -> Value.t -> Value.t
-
-(** Tanh approximation to GELU. *)
-val gelu : Value.t -> Value.t
+val%fox norm
+  :  params:(params[@static])
+  -> seed:(int[@static])
+  -> (Value.t[@shape prefix @ [ channels ]])
+  -> (Value.t[@shape prefix @ [ channels ]])
 
 (** Pre-normalized multi-head attention and a feed-forward network, both with residual
     connections. With [memory], also attend to the encoder output between self-attention

@@ -1,4 +1,5 @@
 open! Core
+open! Expect_test_helpers_core
 open! Fox_core
 
 let table =
@@ -15,25 +16,58 @@ let%expect_test "token batches reuse a compiled lookup and its sparse gradient" 
   in
   let run =
     Staged.unstage
-      (Fox_jit.jit (module Value.Tuple2) (module Value.Tuple2) ~print_hlo:true ~f ())
+      (Fox_jit.jit
+         (module Value.Tuple2)
+         (module Value.With_gradient)
+         ~print_hlo:true
+         ~f
+         ())
   in
   let batch indices =
-    let loss, gradient = run (table, ids indices) in
+    let ~value:loss, ~gradient = run (table, ids indices) in
     let compilations =
       [%expect.output]
       |> String.split_lines
       |> List.count ~f:(String.is_prefix ~prefix:"HloModule ")
     in
-    compilations, Value.to_float_exn loss, Value.to_tensor_exn gradient
+    print_s
+      [%message
+        (compilations : int)
+          ~loss:(Value.to_float_exn loss : float)
+          ~gradient:(Value.to_tensor_exn gradient : Tensor.t)]
   in
-  let first = batch [ [ 2L; 1L ]; [ 2L; 0L ] ] in
-  let second = batch [ [ 0L; 3L ]; [ 3L; 0L ] ] in
-  let shorter = batch [ [ 0L; 1L ] ] in
-  print_s [%sexp ([ first; second; shorter ] : (int * float * Tensor.t) list)];
+  batch [ [ 2L; 1L ]; [ 2L; 0L ] ];
   [%expect
     {|
-    ((1 99 ((1 1) (1 1) (2 2) (0 0))) (0 110 ((2 2) (0 0) (0 0) (2 2)))
-     (1 33 ((1 1) (1 1) (0 0) (0 0))))
+    ((compilations 1)
+     (loss         99)
+     (gradient (
+       (1 1)
+       (1 1)
+       (2 2)
+       (0 0))))
+    |}];
+  batch [ [ 0L; 3L ]; [ 3L; 0L ] ];
+  [%expect
+    {|
+    ((compilations 0)
+     (loss         110)
+     (gradient (
+       (2 2)
+       (0 0)
+       (0 0)
+       (2 2))))
+    |}];
+  batch [ [ 0L; 1L ] ];
+  [%expect
+    {|
+    ((compilations 1)
+     (loss         33)
+     (gradient (
+       (1 1)
+       (1 1)
+       (0 0)
+       (0 0))))
     |}]
 ;;
 
@@ -54,56 +88,85 @@ let%expect_test "index tensors replace an axis, including scalar and empty indic
   check (ids [ [ 1L; 0L ]; [ 0L; 1L ] ]);
   [%expect
     {|
-    (((10 1) (1 10)) ((20 2) (2 20)) ((30 3) (3 30)) ((40 4) (4 40)))
+    (((10 1) (1 10))
+     ((20 2) (2 20))
+     ((30 3) (3 30))
+     ((40 4) (4 40)))
     |}];
   check (ids [ []; [] ]);
   [%expect {| ((dims (4 2 0))) |}]
 ;;
 
-let%test_unit "types distinguish equally shaped cache entries" =
-  let identity = Staged.unstage (Fox_jit.jit' ~f:Fn.id ()) in
+let%expect_test "types distinguish equally shaped cache entries" =
+  let identity = Staged.unstage (Fox_jit.jit' ~f:Fn.id ~print_hlo:true ()) in
   let roundtrip input =
-    let actual = identity (Value.of_tensor input) |> Value.to_tensor_exn in
-    assert (Tensor.allclose input actual)
+    let actual = identity (Value.of_tensor input) in
+    let compilations =
+      String.split_lines [%expect.output]
+      |> List.count ~f:(String.is_prefix ~prefix:"HloModule ")
+    in
+    print_s [%message (compilations : int) (actual : Value.t)]
   in
   roundtrip (Tensor.of_list Float [ 1.; 0. ]);
+  [%expect {| ((compilations 1) (actual (Tensor (1 0) (dims (2)) (type_ Float)))) |}];
   roundtrip (Tensor.of_list Bool [ true; false ]);
+  [%expect
+    {| ((compilations 1) (actual (Tensor (true false) (dims (2)) (type_ Bool)))) |}];
   roundtrip (Tensor.of_list Int64 [ Int64.min_value; Int64.max_value ]);
-  roundtrip (Tensor.of_list Float [ 10.; 3. ])
+  [%expect
+    {|
+    ((compilations 1)
+     (actual (
+       Tensor (-9223372036854775808 9223372036854775807) (dims (2)) (type_ Int64))))
+    |}];
+  roundtrip (Tensor.of_list Float [ 10.; 3. ]);
+  [%expect {| ((compilations 0) (actual (Tensor (10 3) (dims (2)) (type_ Float)))) |}]
 ;;
 
-let reject f =
-  match f () with
-  | exception Invalid_argument _ -> ()
-  | value -> raise_s [%message "Accepted out-of-bounds indices" (value : Value.t)]
-;;
-
-let%test_unit "check direct and computed bounds on cache hits across all backends" =
-  let check f =
+let%expect_test "check direct and computed bounds on cache hits across all backends" =
+  let check ~computed f =
     let jit = Staged.unstage (Fox_jit.jit' ~f ()) in
-    let check_run run =
+    let check_run ~on_device run =
       let valid = Value.indices [: 0; 3 :] in
       let first = run valid |> Value.to_tensor_exn in
-      List.iter [ -1L; 4L; Int64.min_value; Int64.max_value ] ~f:(fun bad ->
+      let reject bad =
         let indices = Value.of_tensor (Tensor.of_list Int64 [ bad; 0L ]) in
-        reject (fun () -> run indices));
+        require_does_raise (fun () -> run indices)
+      in
+      (match on_device with
+       | true ->
+         List.iter [ -1L; 4L; Int64.min_value; Int64.max_value ] ~f:(fun bad ->
+           reject bad;
+           [%expect {| (Invalid_argument "Fox: index out of bounds") |}])
+       | false ->
+         reject (-1L);
+         [%expect {| (Invalid_argument "index -1 out of bounds for size 4") |}];
+         reject 4L;
+         [%expect {| (Invalid_argument "index 4 out of bounds for size 4") |}];
+         reject Int64.min_value;
+         [%expect
+           {| (Invalid_argument "index -9223372036854775808 out of bounds for size 4") |}];
+         reject Int64.max_value;
+         [%expect
+           {| (Invalid_argument "index 9223372036854775807 out of bounds for size 4") |}]);
       assert (Tensor.allclose first (run valid |> Value.to_tensor_exn))
     in
-    check_run (fun i -> eval ~f:(fun () -> f i));
-    check_run (fun i -> Fox_torch.Pytorch.handle ~f:(fun () -> f i));
-    check_run jit
+    check_run ~on_device:false (fun i -> eval ~f:(fun () -> f i));
+    check_run ~on_device:false (fun i -> Fox_torch.Pytorch.handle ~f:(fun () -> f i));
+    check_run ~on_device:computed jit
   in
   let gather indices = Value.gather table ~dim:0 ~indices in
-  let scatter indices =
-    Value.scatter_add
-      (Value.of_tensor (Tensor.of_list Float [ 1.; 2. ]))
-      ~dim:0
-      ~indices
-      ~size:4
+  let updates = Value.of_tensor (Tensor.of_list Float [ 1.; 2. ]) in
+  let row = Value.of_tensor (Tensor.of_list Float [ 1.; 2.; 3.; 4. ]) in
+  let scatter indices = Value.scatter_add updates ~dim:0 ~indices ~size:4 in
+  let add indices = Value.index_add row ~dim:0 ~indices ~updates in
+  let take indices = Value.take_along_axis row ~dim:0 ~indices in
+  let scatter_along indices =
+    Value.scatter_add_along_axis updates ~dim:0 ~indices ~size:4
   in
-  List.iter [ gather; scatter ] ~f:(fun f ->
-    check f;
-    check (fun ids -> f (Value.reshape ids ~dims:[: 2 :])))
+  List.iter [ gather; scatter; add; take; scatter_along ] ~f:(fun f ->
+    check ~computed:false f;
+    check ~computed:true (fun ids -> f (Value.reshape ids ~dims:[: 2 :])))
 ;;
 
 let%expect_test "boolean inputs can select runtime IDs before a gather" =
@@ -115,25 +178,28 @@ let%expect_test "boolean inputs can select runtime IDs before a gather" =
   let batch bit =
     Value.of_tensor (Tensor.of_list Bool [ bit; true ]), Value.indices [: 100; 2 :]
   in
-  reject (fun () -> run (batch true));
+  require_does_raise (fun () -> run (batch true));
+  [%expect {| (Invalid_argument "Fox: index out of bounds") |}];
   let result = run (batch false) |> Value.to_tensor_exn in
   print_s [%sexp (result : Tensor.t)];
-  [%expect {| ((2 20) (3 30)) |}]
+  [%expect {|
+    ((2 20)
+     (3 30))
+    |}]
 ;;
 
-let%expect_test "unchecked gather and scatter clamp in int64 and remain adjoints" =
-  let floats values = Tensor.of_list Float values in
-  let x = floats [ 2.; 3.; 5. ] in
-  let indices =
-    Tensor.of_list Int64 [ Int64.min_value; -1L; 0L; 1L; 2L; 3L; Int64.max_value ]
-  in
-  let updates = floats [ 1.; 2.; 4.; 8.; 16.; 32.; 64. ] in
+let check_clamping ~kind ~x ~indices ~updates =
   let run eval_op =
-    let gathered = eval_op (Op.Gather { value = x; dim = 0; indices }) in
-    let scattered =
-      eval_op (Op.Scatter_add { value = updates; dim = 0; indices; size = 3 })
+    let read, write =
+      match kind with
+      | `Gather ->
+        ( Op.Gather { value = x; dim = 0; indices }
+        , Op.Scatter_add { value = updates; dim = 0; indices; size = 3 } )
+      | `Along_axis ->
+        ( Op.Take_along_axis { value = x; dim = 1; indices }
+        , Op.Scatter_add_along_axis { value = updates; dim = 1; indices; size = 3 } )
     in
-    gathered, scattered
+    eval_op read, eval_op write
   in
   let eager = run Tensor.For_testing.eval_unchecked in
   let torch =
@@ -150,7 +216,12 @@ let%expect_test "unchecked gather and scatter clamp in int64 and remain adjoints
         (module Value.Tuple2)
         ~in_tree_def:(Value.Tuple2.tree_of_t input |> Value_tree.to_def)
         ~f:(fun (primal, indices) ->
-          let gathered, pullback = vjp' ~primal ~f:(Value.gather ~dim:0 ~indices) in
+          let f =
+            match kind with
+            | `Gather -> Value.gather ~dim:0 ~indices
+            | `Along_axis -> Value.take_along_axis ~dim:1 ~indices
+          in
+          let gathered, pullback = vjp' ~primal ~f in
           gathered, pullback (Value.of_tensor updates))
     in
     let args =
@@ -159,14 +230,134 @@ let%expect_test "unchecked gather and scatter clamp in int64 and remain adjoints
       |> List.map ~f:Value.to_tensor_exn
     in
     let consts = Map.data expr.consts |> List.map ~f:Value.to_tensor_exn in
-    let outputs = Fox_jit.For_testing.compile_unchecked expr args consts in
-    outputs.:(0), outputs.:(1)
+    let run = Staged.unstage (Fox_jit.xla_callable ~check_indices:false expr) in
+    match Nonempty_list.to_list (run args consts) with
+    | [ gathered; scattered ] -> gathered, scattered
+    | _ -> assert false
   in
   let dot a b = Tensor.mul a b |> Tensor.sum |> Tensor.item_exn Float in
   List.iter [ eager; torch; jit ] ~f:(fun (gathered, scattered) ->
     assert (Tensor.allclose gathered (fst eager));
     assert (Tensor.allclose scattered (snd eager));
     [%test_eq: float] (dot gathered updates) (dot x scattered));
-  print_s [%sexp (eager : Tensor.t * Tensor.t)];
+  print_s [%sexp (eager : Tensor.t * Tensor.t)]
+;;
+
+let%expect_test "unchecked gather and scatter clamp in int64 and remain adjoints" =
+  check_clamping
+    ~kind:`Gather
+    ~x:(Tensor.of_list Float [ 2.; 3.; 5. ])
+    ~indices:
+      (Tensor.of_list Int64 [ Int64.min_value; -1L; 0L; 1L; 2L; 3L; Int64.max_value ])
+    ~updates:(Tensor.of_list Float [ 1.; 2.; 4.; 8.; 16.; 32.; 64. ]);
   [%expect {| ((2 2 2 3 5 5 5) (7 8 112)) |}]
+;;
+
+let%expect_test "unchecked per-row indices clamp within their own row in both directions" =
+  check_clamping
+    ~kind:`Along_axis
+    ~x:(Tensor.of_list2_exn Float [ [ 2.; 3.; 5. ]; [ 7.; 8.; 9. ] ])
+    ~indices:
+      (Tensor.of_list2_exn
+         Int64
+         [ [ -1L; 0L; 3L ]; [ Int64.max_value; Int64.min_value; 1L ] ])
+    ~updates:(Tensor.of_list2_exn Float [ [ 1.; 2.; 4. ]; [ 8.; 16.; 32. ] ]);
+  [%expect {|
+    (((2 2 5) (9  7  8))
+     ((3 0 4) (16 32 8)))
+    |}]
+;;
+
+let%expect_test "add slices into a nonzero base and differentiate both operands" =
+  let indices = ids [ [ 1L; 3L ]; [ 1L; 0L ] ] in
+  let apply base =
+    let updates = Value.gather base ~dim:0 ~indices in
+    Value.index_add base ~dim:(-2) ~indices ~updates
+  in
+  let eager = eval ~f:(fun () -> apply table) |> Value.to_tensor_exn in
+  let jit = Staged.unstage (Fox_jit.jit' ~f:apply ()) table |> Value.to_tensor_exn in
+  let torch =
+    Fox_torch.Pytorch.handle ~f:(fun () -> apply table) |> Value.to_tensor_exn
+  in
+  print_s [%message (eager : Tensor.t) (jit : Tensor.t) (torch : Tensor.t)];
+  [%expect
+    {|
+    ((eager (
+       (2 20)
+       (6 60)
+       (3 30)
+       (8 80)))
+     (jit (
+       (2 20)
+       (6 60)
+       (3 30)
+       (8 80)))
+     (torch (
+       (2 20)
+       (6 60)
+       (3 30)
+       (8 80))))
+    |}];
+  let loss x = apply x |> Value.sum in
+  let gradient = eval ~f:(fun () -> grad' ~x:table ~f:loss) |> Value.to_tensor_exn in
+  let compiled =
+    Staged.unstage (Fox_jit.jit' ~f:(fun x -> grad' ~x ~f:loss) ()) table
+    |> Value.to_tensor_exn
+  in
+  print_s [%message (gradient : Tensor.t) (compiled : Tensor.t)];
+  [%expect
+    {|
+    ((gradient (
+       (2 2)
+       (3 3)
+       (1 1)
+       (2 2)))
+     (compiled (
+       (2 2)
+       (3 3)
+       (1 1)
+       (2 2))))
+    |}]
+;;
+
+let%expect_test "the base receives the full cotangent and each update receives its slice" =
+  let indices = Value.indices [: 2; 0; 2 :] in
+  let updates =
+    Value.of_tensor (Tensor.of_list2_exn Float [ [ 0.; 1. ]; [ 1.; 2. ]; [ 3.; 4. ] ])
+  in
+  let loss base ~updates =
+    Value.index_add base ~dim:0 ~indices ~updates |> Value.mul table |> Value.sum
+  in
+  let show x ~f =
+    let derivative input = grad' ~x:input ~f in
+    let eager = eval ~f:(fun () -> derivative x) |> Value.to_tensor_exn in
+    let jit = Staged.unstage (Fox_jit.jit' ~f:derivative ()) x |> Value.to_tensor_exn in
+    print_s [%message (eager : Tensor.t) (jit : Tensor.t)]
+  in
+  show table ~f:(loss ~updates);
+  [%expect
+    {|
+    ((eager (
+       (1 10)
+       (2 20)
+       (3 30)
+       (4 40)))
+     (jit (
+       (1 10)
+       (2 20)
+       (3 30)
+       (4 40))))
+    |}];
+  show updates ~f:(fun updates -> loss table ~updates);
+  [%expect
+    {|
+    ((eager (
+       (3 30)
+       (1 10)
+       (3 30)))
+     (jit (
+       (3 30)
+       (1 10)
+       (3 30))))
+    |}]
 ;;

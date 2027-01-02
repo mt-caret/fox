@@ -3,6 +3,31 @@ open! Core
 (** Runs [f], evaluating each tensor op eagerly on the [Tensor] backend. *)
 val eval : f:(unit -> 'a) -> 'a
 
+(** Interpret control flow eagerly, using [handle] for each primitive. *)
+val eval_with : f:(unit -> 'a) -> handle:(Value.t Op.t -> Value.t) -> 'a
+
+(** [remat ~f x] runs [f x]. During [linearize] and reverse-mode differentiation,
+    intermediate results inside [f] are recomputed from their inputs when needed by the
+    linear map or pullback. Input tensors and closed-over values should stay unchanged.
+
+    Only the innermost reverse pass drops these intermediate results. To save memory when
+    differentiating a gradient, checkpoint the gradient function as well.
+
+    Nested checkpoints share their outer block and policy. JIT compilation passes all
+    inputs of a replayed block through one optimization barrier. This keeps the forward
+    and replay computations distinct and makes the replay wait for the incoming
+    cotangents. If every cotangent is constant or wrapped by another AD pass, the compiler
+    can schedule replay earlier. A forward block containing an explicitly replayable
+    parameter gather also waits for its inputs. Nested derivative barriers take
+    precedence. *)
+val remat : f:('a -> 'b) -> 'a -> 'b
+
+(** [`Recompute] is equivalent to [remat]. It retains collectives and recomputes other
+    operations on demand. [`Save_products] also retains matrix products, grouped products
+    and fused attention results, so the pullback can rebuild cheaper intermediates without
+    repeating those operations. *)
+val remat_with_policy : policy:[ `Recompute | `Save_products ] -> f:('a -> 'b) -> 'a -> 'b
+
 (** Forward-mode AD evaluates [f] at [primals] and its directional derivative along
     [tangents], returning both the primal and tangent outputs. Differentiated inputs and
     outputs must be floats. A function can close over boolean and integer tensors. *)
@@ -12,13 +37,13 @@ val jvp
   -> f:('in_ -> 'out)
   -> primals:'in_
   -> tangents:'in_
-  -> 'out * 'out
+  -> value:'out * tangent:'out
 
 val jvp'
   :  f:(Value.t -> Value.t)
   -> primal:Value.t
   -> tangent:Value.t
-  -> Value.t * Value.t
+  -> value:Value.t * tangent:Value.t
 
 (** The derivative of a scalar [f] at [x] (its tangent for a unit input tangent). *)
 val derivative : f:(Value.t -> Value.t) -> x:Value.t -> Value.t
@@ -76,9 +101,12 @@ val grad_and_value
   :  (module Treeable_intf.S with type t = 'in_)
   -> f:('in_ -> Value.t)
   -> x:'in_
-  -> Value.t * 'in_
+  -> value:Value.t * gradient:'in_
 
-val grad_and_value' : f:(Value.t -> Value.t) -> x:Value.t -> Value.t * Value.t
+val grad_and_value'
+  :  f:(Value.t -> Value.t)
+  -> x:Value.t
+  -> value:Value.t * gradient:Value.t
 
 val grad
   :  (module Treeable_intf.S with type t = 'in_)

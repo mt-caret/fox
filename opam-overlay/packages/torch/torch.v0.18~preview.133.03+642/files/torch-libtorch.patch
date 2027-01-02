@@ -1,0 +1,292 @@
+--- a/src/config/discover.ml
++++ b/src/config/discover.ml
+@@ -22,7 +22,8 @@
+   | None -> f ()
+ ;;
+
+-let required_libs = [ "c10"; "torch_cpu"; "torch_cuda"; "torch" ]
++(* Auto-detect CUDA from the supplied libtorch distribution. *)
++let required_libs = [ "c10"; "torch_cpu"; "torch" ]
+
+ let choose_dynamic_links ~lib_dir =
+   let optional_libs = [ "torch_cuda" ] in
+@@ -141,16 +142,21 @@
+       in
+       Printf.sprintf "-D_GLIBCXX_USE_CXX11_ABI=%s" cxx_abi
+     in
++    let cxx_flags =
++      match List.mem torch_flags.libs "-ltorch_cuda" ~equal:String.equal with
++      | true -> [ cxx_abi_flag; "-DOCAML_TORCH_CUDA" ]
++      | false -> [ cxx_abi_flag ]
++    in
+     C.Flags.write_sexp
+       "cxx_flags.sexp"
+-      (cxx_abi_flag :: (torch_flags.cflags @ cuda_flags.cflags));
+-    let torch_flags_lib =
+-      if Stdlib.( = ) cuda_flags empty_flags
+-      then torch_flags.libs
+-      else "-Wl,--no-as-needed" :: torch_flags.libs
+-    in
+-    let ocaml_flags =
+-      ocaml_flags_of_c_flags (torch_flags_lib @ conda_libs @ cuda_flags.libs)
+-    in
+-    C.Flags.write_sexp "flags.sexp" ocaml_flags)
++      (cxx_flags @ torch_flags.cflags @ cuda_flags.cflags);
++    (* Always force [--no-as-needed]: with CPU libtorch the linker would otherwise drop
++       [-ltorch_cpu] etc. when they appear before the objects that reference them. *)
++    let torch_flags_lib = "-Wl,--no-as-needed" :: torch_flags.libs in
++    let link_flags = torch_flags_lib @ conda_libs @ cuda_flags.libs in
++    C.Flags.write_sexp "flags.sexp" (ocaml_flags_of_c_flags link_flags);
++    (* Also expose the raw link flags as [c_library_flags]; dune records those in the
++       library's metadata and propagates them to executables that depend on it, whereas the
++       [-ccopt ...] flags in [(flags)] above are not replayed to downstream links. *)
++    C.Flags.write_sexp "c_library_flags.sexp" link_flags)
+ ;;
+--- a/src/wrapper/dune
++++ b/src/wrapper/dune
+@@ -8,7 +8,10 @@
+    (:include cxx_flags.sexp)))
+  (name torch_core)
+  (public_name torch.core)
+- (c_library_flags :standard -lstdc++)
++ (c_library_flags
++  :standard
++  -lstdc++
++  (:include c_library_flags.sexp))
+  (flags
+   :standard
+   (:include flags.sexp))
+@@ -32,7 +35,7 @@
+   (bash "echo \"#define OCAML_DEPENDENT_MEM_TRACKING true\" > %{targets}")))
+
+ (rule
+- (targets cxx_flags.sexp flags.sexp)
++ (targets cxx_flags.sexp flags.sexp c_library_flags.sexp)
+  (deps ../config/discover.exe)
+  (action
+   (bash %{deps})))
+--- a/src/wrapper/torch_api.cpp
++++ b/src/wrapper/torch_api.cpp
+@@ -2,14 +2,18 @@
+ #include <torch/torch.h>
+ #include <ATen/autocast_mode.h>
+ #include <torch/script.h>
++#ifdef OCAML_TORCH_CUDA
+ #include <torch/csrc/inductor/aoti_runner/model_container_runner_cuda.h>
+ #include <torch/csrc/cuda/memory_snapshot.h>
++#endif
+ #include <stdexcept>
+ #include <vector>
+ #include <caml/fail.h>
+ #include <caml/memory.h>
+ #undef invalid_argument
++#ifdef OCAML_TORCH_CUDA
+ #include <cuda_runtime.h>
++#endif
+ #include "torch_api.h"
+ #include "ctypes_cstubs_internals.h"
+ #include "ocaml_runtime_props.h"
+@@ -796,6 +800,7 @@
+   ~no_runtime_system() { caml_acquire_runtime_system(); }
+ };
+
++#ifdef OCAML_TORCH_CUDA
+ aoti_runner_cuda aoti_runner_cuda_load(char *filename, int num_concurrent_executions,
+                                        int device, char *cubin_dir) {
+   PROTECT({
+@@ -829,6 +834,26 @@
+ }
+
+ void aoti_runner_cuda_free(aoti_runner_cuda r) { delete r; }
++#else
++aoti_runner_cuda aoti_runner_cuda_load(char *filename, int num_concurrent_executions,
++                                       int device, char *cubin_dir) {
++  (void)filename;
++  (void)num_concurrent_executions;
++  (void)device;
++  (void)cubin_dir;
++  caml_failwith("torch: AOTI CUDA runner unavailable in this CPU-only build");
++  return nullptr;
++}
++
++void aoti_runner_cuda_run_unit(aoti_runner_cuda r, gc_tensor *inputs_ptr, int ninputs) {
++  (void)r;
++  (void)inputs_ptr;
++  (void)ninputs;
++  caml_failwith("torch: AOTI CUDA runner unavailable in this CPU-only build");
++}
++
++void aoti_runner_cuda_free(aoti_runner_cuda r) { (void)r; }
++#endif
+
+ ivalue ati_tensor(gc_tensor t) {
+   PROTECT(return new torch::jit::IValue(tensor_from_ocaml(t));)
+@@ -1049,6 +1074,7 @@
+
+ void at_set_graph_executor_optimize(bool o) { torch::jit::setGraphExecutorOptimize(o); }
+
++#ifdef OCAML_TORCH_CUDA
+ void torch_record_memory_history() { torch::cuda::_record_memory_history(); }
+
+ void torch_save_memory_snapshot_pickled(char *output_filepath) {
+@@ -1057,6 +1083,14 @@
+           snapshot_file.write(snapshot_data.data(), snapshot_data.size()); return;)
+   return;
+ }
++#else
++void torch_record_memory_history() {}
++
++void torch_save_memory_snapshot_pickled(char *output_filepath) {
++  (void)output_filepath;
++  caml_failwith("torch: CUDA memory snapshot unavailable in this CPU-only build");
++}
++#endif
+
+
+ #include "torch_api_generated0.cpp"
+--- a/src/wrapper/torch_api.h
++++ b/src/wrapper/torch_api.h
+@@ -9,7 +9,11 @@
+ typedef torch::Scalar *scalar;
+ typedef torch::optim::Optimizer *optimizer;
+ typedef torch::jit::script::Module *module;
++#ifdef OCAML_TORCH_CUDA
+ typedef torch::inductor::AOTIModelContainerRunnerCuda *aoti_runner_cuda;
++#else
++typedef void *aoti_runner_cuda;
++#endif
+ typedef torch::jit::IValue *ivalue;
+ typedef torch::TensorImpl *raw_tensor;
+ typedef torch::TensorImpl *gc_tensor;
+--- a/src/wrapper_refcounted/dune
++++ b/src/wrapper_refcounted/dune
+@@ -12,7 +12,10 @@
+    (:include cxx_flags.sexp)))
+  (name torch_refcounted_core)
+  (public_name torch.refcounted.core)
+- (c_library_flags :standard -lstdc++)
++ (c_library_flags
++  :standard
++  -lstdc++
++  (:include c_library_flags.sexp))
+  (flags
+   :standard
+   (:include flags.sexp))
+@@ -100,7 +103,7 @@
+   (bash "echo \"#define OCAML_DEPENDENT_MEM_TRACKING true\" > %{targets}")))
+
+ (rule
+- (targets cxx_flags.sexp flags.sexp)
++ (targets cxx_flags.sexp flags.sexp c_library_flags.sexp)
+  (deps ../config/discover.exe)
+  (action
+   (bash %{deps})))
+--- a/src/wrapper_refcounted/torch_api.cpp
++++ b/src/wrapper_refcounted/torch_api.cpp
+@@ -3,14 +3,18 @@
+ #include <ATen/autocast_mode.h>
+ #include <ATen/ExpandUtils.h>
+ #include <torch/script.h>
++#ifdef OCAML_TORCH_CUDA
+ #include <torch/csrc/inductor/aoti_runner/model_container_runner_cuda.h>
+ #include <torch/csrc/cuda/memory_snapshot.h>
++#endif
+ #include <stdexcept>
+ #include <vector>
+ #include <caml/fail.h>
+ #include <caml/memory.h>
+ #undef invalid_argument
++#ifdef OCAML_TORCH_CUDA
+ #include <cuda_runtime.h>
++#endif
+ #include "torch_api.h"
+ #include <caml/mlvalues.h>
+ #include <caml/alloc.h>
+@@ -1021,6 +1025,7 @@
+
+ void atc_set_benchmark_cudnn(int b) { at::globalContext().setBenchmarkCuDNN(b); }
+
++#ifdef OCAML_TORCH_CUDA
+ value aoti_runner_cuda_load(const char *filename_cstr, int num_concurrent_executions,
+                             int device, const char *cubin_dir_cstr) {
+   CAMLparam0();
+@@ -1062,6 +1067,24 @@
+   delete pointer_of_custom_val<torch::inductor::AOTIModelContainerRunnerCuda>(r);
+   CAMLreturn0;
+ }
++#else
++value aoti_runner_cuda_load(const char *filename_cstr, int num_concurrent_executions,
++                            int device, const char *cubin_dir_cstr) {
++  (void)filename_cstr;
++  (void)num_concurrent_executions;
++  (void)device;
++  (void)cubin_dir_cstr;
++  caml_failwith("torch: AOTI CUDA runner unavailable in this CPU-only build");
++}
++
++void aoti_runner_cuda_run_unit(value r, value inputs_list) {
++  (void)r;
++  (void)inputs_list;
++  caml_failwith("torch: AOTI CUDA runner unavailable in this CPU-only build");
++}
++
++void aoti_runner_cuda_free(value r) { (void)r; }
++#endif
+
+ void at_set_graph_executor_optimize(bool o) { torch::jit::setGraphExecutorOptimize(o); }
+
+@@ -1073,6 +1096,7 @@
+           CAMLreturn(rc_tensor_to_ocaml(result));)
+ }
+
++#ifdef OCAML_TORCH_CUDA
+ void torch_record_memory_history() { torch::cuda::_record_memory_history(); }
+
+ void torch_save_memory_snapshot_pickled(const char *output_filepath) {
+@@ -1080,3 +1104,11 @@
+   PROTECT(std::ofstream snapshot_file(output_filepath, std::ios_base::binary);
+           snapshot_file.write(snapshot_data.data(), snapshot_data.size());)
+ }
++#else
++void torch_record_memory_history() {}
++
++void torch_save_memory_snapshot_pickled(const char *output_filepath) {
++  (void)output_filepath;
++  caml_failwith("torch: CUDA memory snapshot unavailable in this CPU-only build");
++}
++#endif
+--- a/src/wrapper_refcounted/torch_api.h
++++ b/src/wrapper_refcounted/torch_api.h
+@@ -9,7 +9,11 @@
+ typedef torch::Scalar *scalar;
+ typedef torch::optim::Optimizer *optimizer;
+ typedef torch::jit::script::Module *module;
++#ifdef OCAML_TORCH_CUDA
+ typedef torch::inductor::AOTIModelContainerRunnerCuda *aoti_runner_cuda;
++#else
++typedef void *aoti_runner_cuda;
++#endif
+ typedef torch::jit::IValue *ivalue;
+ typedef torch::TensorImpl *raw_tensor;
+ typedef torch::TensorImpl *gc_tensor;
+--- a/src/wrapper_refcounted/torch_api_for_generated.hpp
++++ b/src/wrapper_refcounted/torch_api_for_generated.hpp
+@@ -2,14 +2,18 @@
+ #include <torch/torch.h>
+ #include <ATen/autocast_mode.h>
+ #include <torch/script.h>
++#ifdef OCAML_TORCH_CUDA
+ #include <torch/csrc/inductor/aoti_runner/model_container_runner_cuda.h>
+ #include <torch/csrc/cuda/memory_snapshot.h>
++#endif
+ #include <stdexcept>
+ #include <vector>
+ #include <caml/fail.h>
+ #include <caml/memory.h>
+ #undef invalid_argument
++#ifdef OCAML_TORCH_CUDA
+ #include <cuda_runtime.h>
++#endif
+ #include "torch_api.h"
+ #include <caml/mlvalues.h>
+ #include <caml/alloc.h>

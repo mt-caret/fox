@@ -32,9 +32,24 @@
   unboxed
   unboxed_indexing
   unique
+  yojson
+  (openxla_run :with-test)
   (torch :with-test)
   (toplevel_expect_test :with-test)
   (ocamlformat :with-dev-setup)
   (odoc
    (or :with-doc :with-dev-setup))
   (utop :with-dev-setup)))
+
+(package
+ (name fox_async)
+ ; The workspace has no fox_async library until both Async dependencies are present.
+ (allow_empty)
+ (synopsis "Wait for and download Fox values from Async")
+ (depends
+  async
+  core
+  (fox (= :version))
+  openxla_async
+  ox
+  ppx_jane))

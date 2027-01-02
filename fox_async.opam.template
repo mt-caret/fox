@@ -1,0 +1,5 @@
+x-maintenance-intent: ["(latest)"]
+build: [
+  ["dune" "subst"] {dev}
+  ["dune" "build" "-p" name "-j" jobs "@install" "@async/runtest" {with-test} "@doc" {with-doc}]
+]

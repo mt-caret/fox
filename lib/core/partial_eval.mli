@@ -11,6 +11,30 @@ module Partial_value : sig
   val shape : t -> Shape.t
 end
 
+module Linear_call : sig
+  type t = private
+    { residuals : Value.t list
+    ; apply : residuals:Value.t list -> Value.t list -> Value.t list
+    }
+end
+
+(** One entry per multi-result call. In reverse mode [apply] runs once per live invocation
+    after all its output cotangents have accumulated. *)
+val record_call
+  :  tangents:Value.t list
+  -> residuals:Value.t list
+  -> output_shapes:Shape.t Nonempty_list.t
+  -> apply:(residuals:Value.t list -> Value.t list -> Value.t list)
+  -> Value.t list
+
+module Linearization : sig
+  type t =
+    { primal_outputs : Value.t list
+    ; expr : (Value.t, Linear_call.t) Expr.program
+    ; blocks : int Expr.Var.Map.t (** the checkpoint that recorded each equation *)
+    }
+end
+
 (** Partially evaluates [f] over [inputs]: [Known] inputs are computed through while
     [Unknown] inputs are traced, yielding an [Expr.t] capturing the traced
     (unknown-dependent) part of the computation.
@@ -23,4 +47,37 @@ end
 val partially_apply_expr_flat
   :  Partial_value.t list
   -> f:(Value.t list -> Value.t list * Value.t list * Value_tree.Def.t)
-  -> Value.t list * Value.t Expr.t
+  -> Linearization.t
+
+type scope
+
+val current : unit -> scope
+
+(** [is_known scope x] holds when [x] is independent of the unknown inputs of this partial
+    evaluation, including unknowns from parent regions. Querying a value does not capture
+    it in any region. *)
+val is_known : scope -> Value.t -> bool
+
+val primal : scope -> Value.t -> Value.t
+val result : scope -> Value.t -> Value.t
+
+(** A custom rule's primal can itself use regions. Lift only the known arguments through
+    the current partial evaluator, leaving the surrounding AD handlers active. *)
+val with_primal_control : f:(unit -> 'a) -> 'a
+
+(** Differentiate inside the current transformation, binding any captured tangent as a new
+    parameter. An entirely discrete output has no linearization. *)
+val region
+  :  scope
+  -> Partial_value.t list
+  -> f:(Value.t list -> Value.t list * Value.t list * Value_tree.Def.t)
+  -> primals:Value.t list
+     * linear:Linearization.t option
+     * captures:Value.t list
+     * locals:Value.On_id.Set.t
+
+val remat : policy:[ `Recompute | `Save_products ] -> f:('a -> 'b) -> 'a -> 'b
+
+(** Resolve deferred residuals on demand. Create once per invocation of the linear
+    function or its transpose so replays never escape their evaluation context. *)
+val materializer : unit -> Value.t -> Value.t

@@ -107,6 +107,7 @@ let of_float ?type_ x = Tensor.of_float ?type_ x |> of_tensor
 let of_f32 x = of_typed_tensor (Tensor.Typed.F32.of_lit x)
 let of_f64 x = of_typed_tensor (Tensor.Typed.F64.of_lit x)
 let of_i64 x = of_typed_tensor (Tensor.Typed.I64.of_lit x)
+let of_bfloat16 x = of_typed_tensor (Tensor.Typed.of_lit Bfloat16 x)
 let of_float32 x = of_f32 (F32.unbox x)
 
 let scalar_tensor_exn expected t =
@@ -119,12 +120,14 @@ let scalar_tensor_exn expected t =
 let to_f32_exn t = Tensor.Typed.F32.item (scalar_tensor_exn Float32 t)
 let to_f64_exn t = Tensor.Typed.F64.item (scalar_tensor_exn Float t)
 let to_i64_exn t = Tensor.Typed.I64.item (scalar_tensor_exn Int64 t)
+let to_bfloat16_exn t = Tensor.Typed.item (scalar_tensor_exn Bfloat16 t)
 let to_float32_exn t = F32.box (to_f32_exn t)
 
 let to_float_exn t =
   match Type.Packed.float_exn (type_ t) with
   | Float -> F64.box (to_f64_exn t)
   | Float32 -> to_float32_exn t |> Float32.to_float
+  | Bfloat16 -> to_bfloat16_exn t |> Bfloat16.to_float
 ;;
 
 let to_string t = [%sexp_of: t] t |> Sexp.to_string
@@ -133,9 +136,47 @@ include Op.Make_operators (struct
     type nonrec t = t [@@deriving sexp_of]
 
     let of_float ~type_ x = of_float ~type_ x
+    let indices = indices
     let eval op = Effect.perform (Fox_effect.Op op)
+    let axis_size = Fox_effect.Private.axis_size
     let shape = shape
   end)
+
+let stop_gradient x =
+  Fox_effect.Private.custom_jvp ~primal:Fn.id x ~tangent:(fun ~input:_ ~primal _ ->
+    broadcast (scalar_like primal 0.) ~dims:(dims primal))
+;;
+
+let normalize ~logarithmic ~dim x =
+  let primal =
+    match logarithmic with
+    | true -> log_softmax ~dim
+    | false -> softmax ~dim
+  in
+  if Iarray.mem (dims x) 0 ~equal:Int.equal
+  then primal x
+  else
+    (* The maximum shifts every logit by the same amount. Its derivative cancels,
+       including at ties. Only the weighted mean of the incoming tangent is needed. *)
+    Fox_effect.Private.custom_jvp ~primal x ~tangent:(fun ~input:_ ~primal dx ->
+      let probabilities =
+        match logarithmic with
+        | true -> exp primal
+        | false -> primal
+      in
+      let mean =
+        mul probabilities dx
+        |> sum ~dims:(`Just [ dim ]) ~keep_dims:true
+        |> broadcast ~dims:(dims primal)
+      in
+      let centered = sub dx mean in
+      match logarithmic with
+      | true -> centered
+      | false -> mul probabilities centered)
+;;
+
+let softmax ~dim x = normalize ~logarithmic:false ~dim x
+let log_softmax x ~dim = normalize ~logarithmic:true ~dim x
 
 module Tuple2 = struct
   include Treeable.Tuple2 (T) (T)
@@ -145,5 +186,27 @@ module Tuple2 = struct
       ( of_typed_tensor (Tensor.Typed.zeros ~dims:dims1)
       , of_typed_tensor (Tensor.Typed.zeros ~dims:dims2) )
     |> Value_tree.to_def
+  ;;
+end
+
+module With_tangent = struct
+  type nonrec t = value:t * tangent:t
+
+  let tree_of_t (~value, ~tangent) = Tuple2.tree_of_t (value, tangent)
+
+  let t_of_tree tree =
+    let value, tangent = Tuple2.t_of_tree tree in
+    ~value, ~tangent
+  ;;
+end
+
+module With_gradient = struct
+  type nonrec t = value:t * gradient:t
+
+  let tree_of_t (~value, ~gradient) = Tuple2.tree_of_t (value, gradient)
+
+  let t_of_tree tree =
+    let value, gradient = Tuple2.t_of_tree tree in
+    ~value, ~gradient
   ;;
 end

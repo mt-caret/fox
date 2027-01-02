@@ -1,0 +1,15 @@
+(library
+ (name fox_async)
+ (public_name fox_async)
+ (optional)
+ (libraries
+  async
+  core
+  fox_checkpoint
+  fox_core
+  fox_data
+  fox_jit
+  openxla.async
+  ox)
+ (preprocess
+  (pps ppx_jane)))
