@@ -289,7 +289,7 @@ let check_overwrite client type_ =
 (* A scalar reference checks grouping and gradient accumulation independently of the
    packing and strides used by either cuDNN graph. Vary the batch, head and time and
    activate opposite ends of the query/key and value depth axes. *)
-let check_separate client type_ ~kv_heads ~window =
+let check_separate ?(packed = false) ?(backward = true) client type_ ~kv_heads ~window =
   let module A = Op.Cudnn_attention.Separate in
   let batch = 2
   and time = 13
@@ -316,21 +316,59 @@ let check_separate client type_ ~kv_heads ~window =
   let ~op:key, ~host:hk = data ~index:1 ~heads:kv_heads ~coordinate:0 ~f:k in
   let ~op:value, ~host:hv = data ~index:2 ~heads:kv_heads ~coordinate:(depth - 1) ~f:v in
   let ~op:cotangent, ~host:hdy = data ~index:3 ~heads ~coordinate:(depth - 1) ~f:dy in
-  let t = A.forward ?window ~query ~key ~value () in
-  let ~query:dq, ~key:dk, ~value:dv = A.backward t ~cotangent in
+  let is_start b i =
+    match b, i with
+    | 0, (1 | 4 | 5 | 7 | 11) | 1, (0 | 2) -> true
+    | _ -> false
+  in
+  let segments =
+    match packed with
+    | false -> None
+    | true ->
+      let starts =
+        Op.parameter builder ~index:4 (Shape.create_iarray Pred [: batch; time :])
+      in
+      Some (Op.Cudnn_attention.Segments.create ~slots_per_row:5 starts)
+  in
+  let t = A.forward ?segments ?window ~query ~key ~value () in
+  let roots =
+    match backward with
+    | false -> [: A.output t :]
+    | true ->
+      let ~query:dq, ~key:dk, ~value:dv = A.backward t ~cotangent in
+      [: A.output t; dq; dk; dv :]
+  in
   let executable =
-    Iarray.map [: A.output t; dq; dk; dv :] ~f:(fun op -> Op.convert op F32)
+    Iarray.map roots ~f:(fun op -> Op.convert op F32)
     |> Computation.tuple_iarray
     |> Executable.compile client
   in
-  let results =
+  let run ~starts ~perturb =
+    let mask =
+      Genarray.init char c_layout [| batch; time |] (fun i ->
+        if starts i.(0) i.(1) then '\001' else '\000')
+    in
+    let changed data =
+      match perturb with
+      | None -> data
+      | Some change ->
+        Genarray.init float32 c_layout (Genarray.dims data) (fun i ->
+          if i.(0) = 0 && change i.(1) then 0.25 else Genarray.get data i)
+    in
+    let q = changed hq
+    and k = changed hk
+    and v = changed hv
+    and dy = changed hdy in
     Executable.run_map
       executable
       ~inputs:(fun scope -> exclave_
         let upload x = exclave_ Buffer.of_bigarray_in scope client x in
-        [: upload hq; upload hk; upload hv; upload hdy :])
+        match packed with
+        | false -> [: upload q; upload k; upload v; upload dy :]
+        | true -> [: upload q; upload k; upload v; upload dy; upload mask :])
       ~f:(fun _ buffer -> Buffer.to_bigarray buffer ~kind:float32)
   in
+  let results = run ~starts:is_start ~perturb:None in
   let window = Option.value window ~default:time in
   let scale = 1. /. Float.sqrt (Float.of_int depth) in
   for b = 0 to batch - 1 do
@@ -359,7 +397,12 @@ let check_separate client type_ ~kv_heads ~window =
         let q = q ~batch:b ~head in
         let dy = dy ~batch:b ~head in
         for i = 0 to time - 1 do
-          let start = Int.max 0 (i - window + 1) in
+          let rec start j =
+            if j = 0 || j = i - window + 1 || (packed && is_start b j)
+            then j
+            else start (j - 1)
+          in
+          let start = start i in
           let score j = Float.exp (q i *. k j *. scale) in
           let sum f =
             let acc = ref 0. in
@@ -373,32 +416,78 @@ let check_separate client type_ ~kv_heads ~window =
           let output = sum (fun j -> p j *. v j) in
           let ds j = dy i *. p j *. (v j -. output) *. scale in
           check 0 ~coordinate:(depth - 1) ~head i output;
-          check 1 ~coordinate:0 ~head i (sum (fun j -> ds j *. k j));
+          if backward then check 1 ~coordinate:0 ~head i (sum (fun j -> ds j *. k j));
           for j = start to i do
             dk.(j) <- dk.(j) +. (ds j *. q i);
             dv.(j) <- dv.(j) +. (p j *. dy i)
           done
         done
       done;
-      Array.iteri dk ~f:(check 2 ~coordinate:0 ~head:shared);
-      Array.iteri dv ~f:(check 3 ~coordinate:(depth - 1) ~head:shared)
+      if backward
+      then (
+        Array.iteri dk ~f:(check 2 ~coordinate:0 ~head:shared);
+        Array.iteri dv ~f:(check 3 ~coordinate:(depth - 1) ~head:shared))
     done
-  done
+  done;
+  if packed
+  then (
+    (* Changing the suffix can leak through the key and value gradients even if the causal
+       forward pass appears correct. Perturb both sides independently. *)
+    let left = run ~starts:is_start ~perturb:(Some (fun i -> i < 5)) in
+    let right = run ~starts:is_start ~perturb:(Some (fun i -> i >= 5)) in
+    let overflow = run ~starts:(fun _ _ -> true) ~perturb:None in
+    Iarray.iteri results ~f:(fun index result ->
+      let width = (Genarray.dims result).(2) in
+      for b = 0 to batch - 1 do
+        for i = 0 to time - 1 do
+          for head = 0 to width - 1 do
+            for d = 0 to depth - 1 do
+              let pos = [| b; i; head; d |] in
+              if not (Float.equal (Genarray.get overflow.:(index) pos) 0.)
+              then
+                raise_s
+                  [%message
+                    "Nonzero result after overflow" (index : int) (pos : int array)];
+              let check changed =
+                if not
+                     Float.(
+                       abs (Genarray.get changed.:(index) pos -. Genarray.get result pos)
+                       <= 0.001)
+                then
+                  raise_s
+                    [%message "Cross-document dependency" (index : int) (pos : int array)]
+              in
+              if b > 0 || i >= 5 then check left;
+              if b > 0 || i < 5 then check right
+            done
+          done
+        done
+      done))
 ;;
 
-let run client ~dropout =
+let run client ~deterministic =
+  (* cuDNN rejects deterministic backward with ragged offsets on SM8x and SM12x. Always
+     exercise the forward graph and boundary checks. *)
+  let backward =
+    match Client.cuda_capability client with
+    | Some { major = 8 | 12; minor = _ } -> not deterministic
+    | _ -> true
+  in
   List.iter [ Element_type.BF16; F16 ] ~f:(fun type_ ->
     check_dense client type_;
     check_separate client type_ ~kv_heads:6 ~window:None;
     check_separate client type_ ~kv_heads:2 ~window:(Some 5);
     check_separate client type_ ~kv_heads:1 ~window:None;
+    check_separate ~packed:true ~backward client type_ ~kv_heads:6 ~window:None;
+    check_separate ~packed:true ~backward client type_ ~kv_heads:2 ~window:(Some 5);
+    check_separate ~packed:true ~backward client type_ ~kv_heads:1 ~window:None;
     check_window_gradient client type_ ~window:1;
     check_window_gradient client type_ ~window:37;
     check_overwrite client type_;
     (* The pinned cuDNN frontend rejects deterministic backward with dropout on SM10. *)
-    match dropout with
-    | true ->
+    match deterministic with
+    | true -> ()
+    | false ->
       check_dropout client type_ ~window:n;
-      check_dropout client type_ ~window:19
-    | false -> ())
+      check_dropout client type_ ~window:19)
 ;;

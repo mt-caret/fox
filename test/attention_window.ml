@@ -38,9 +38,19 @@ let%expect_test "the window is positive and does not change packed attention sha
     |}]
 ;;
 
-let show_config grad =
+let show_config ?(packed = false) grad =
   let hlo = Computation.build grad |> Computation.to_hlo_text in
   let fields = [ "custom_call_target="; {|"maskType":|}; {|"slidingWindowLength":|} ] in
+  let fields =
+    match packed with
+    | false -> fields
+    | true ->
+      let sorts =
+        String.split_lines hlo |> List.count ~f:(String.is_substring ~substring:" sort(")
+      in
+      print_s [%message (sorts : int)];
+      {|"maxSegPerBatch":|} :: fields
+  in
   String.split_lines hlo
   |> List.iter ~f:(fun line ->
     String.split line ~on:','
@@ -84,6 +94,39 @@ let%expect_test "both custom calls carry the same causal window" =
     "slidingWindowLength":5
     custom_call_target="__cudnn$fmhaSoftmaxBackward"
     "maskType":"CAUSAL"
+    "slidingWindowLength":5
+    |}]
+;;
+
+let%expect_test "the two layout sorts are shared by packed forward and backward" =
+  let module S = A.Separate in
+  let builder = Builder.create "document_window" in
+  let input ~index heads =
+    Op.parameter builder ~index (Shape.create_iarray BF16 [: 2; 17; heads; 64 :])
+  in
+  let starts = Op.parameter builder ~index:3 (Shape.create_iarray Pred [: 2; 17 :]) in
+  let segments = A.Segments.create ~slots_per_row:3 starts in
+  let t =
+    S.forward
+      ~window:5
+      ~segments
+      ~query:(input ~index:0 6)
+      ~key:(input ~index:1 2)
+      ~value:(input ~index:2 2)
+      ()
+  in
+  let ~query:_, ~key, ~value:_ = S.backward t ~cotangent:(S.output t) in
+  show_config ~packed:true key;
+  [%expect
+    {|
+    (sorts 2)
+    custom_call_target="__cudnn$fmhaSoftmax"
+    "maskType":"PADDING_CAUSAL"
+    "maxSegPerBatch":3
+    "slidingWindowLength":5
+    custom_call_target="__cudnn$fmhaSoftmaxBackward"
+    "maskType":"PADDING_CAUSAL"
+    "maxSegPerBatch":3
     "slidingWindowLength":5
     |}]
 ;;
@@ -164,4 +207,91 @@ let%expect_test "the native builder checks projection types, layouts and cotange
   require_does_raise (fun () -> S.backward t ~cotangent:x);
   [%expect
     {| ("Openxla.Error(\"INVALID_ARGUMENT: cuDNN attention backward requires at least two time steps. Use unfused attention for a single time step.\")") |}]
+;;
+
+let%expect_test "one executable handles changing boundaries, padding slots and overflow" =
+  let module S = A.Segments in
+  Backend.load "../native/libopenxla.so";
+  let client = Client.cpu () in
+  let builder = Builder.create "document_layout" in
+  let input = Op.parameter builder ~index:0 (Shape.create_iarray Pred [: 2; 5 :]) in
+  let t = S.create ~slots_per_row:2 input in
+  let exe =
+    Computation.tuple_iarray [: S.lengths t; S.offsets t; S.overflow t :]
+    |> Executable.compile client
+  in
+  let show ~first ~second =
+    let mask =
+      Bigarray.Genarray.init Bigarray.char Bigarray.c_layout [| 2; 5 |] (fun i ->
+        let starts = if i.(0) = 0 then first else second in
+        if List.mem starts i.(1) ~equal:Int.equal then '\001' else '\000')
+    in
+    let display index buffer =
+      match index with
+      | 2 ->
+        let flag = Buffer.to_bigarray buffer ~kind:Bigarray.char in
+        let overflow = Char.equal (Bigarray.Genarray.get flag [||]) '\001' in
+        print_s [%message (overflow : bool)]
+      | _ ->
+        let a =
+          Buffer.to_bigarray buffer ~kind:Bigarray.int32 |> Bigarray.array1_of_genarray
+        in
+        let xs = List.init (Bigarray.Array1.dim a) ~f:(Bigarray.Array1.get a) in
+        print_s [%sexp (xs : int32 list)]
+    in
+    ignore
+      (Executable.run_map
+         exe
+         ~inputs:(fun scope -> exclave_ [: Buffer.of_bigarray_in scope client mask :])
+         ~f:display
+       : unit iarray)
+  in
+  show ~first:[] ~second:[ 0 ];
+  [%expect {|
+    (5 5 0 0)
+    (0 5 10 10 10)
+    (overflow false)
+    |}];
+  show ~first:[ 0; 1; 4 ] ~second:[];
+  [%expect {|
+    (1 3 1 5)
+    (0 1 4 5 10)
+    (overflow false)
+    |}];
+  show ~first:[ 1; 4 ] ~second:[ 2 ];
+  [%expect {|
+    (1 3 1 5)
+    (0 1 4 5 10)
+    (overflow true)
+    |}]
+;;
+
+let%expect_test "segments check capacity, dtype, batch, time and offset width" =
+  let module S = A.Segments in
+  Backend.load "../native/libopenxla.so";
+  let builder = Builder.create "segment_checks" in
+  let input ~index kind dims =
+    Op.parameter builder ~index (Shape.create_iarray kind dims)
+  in
+  let starts = input ~index:0 Pred [: 2; 8 :] in
+  require_does_raise (fun () -> S.create ~slots_per_row:1 starts);
+  [%expect
+    {|
+    (Invalid_argument
+     "Openxla: segmented attention needs at least two slots per row")
+    |}];
+  require_does_raise (fun () -> S.create ~slots_per_row:9 starts);
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Use between two and time slots per row and at most INT32_MAX/2 tokens\")") |}];
+  require_does_raise (fun () -> S.create ~slots_per_row:2 (input ~index:1 S32 [: 2; 8 :]));
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Segment starts must be a nonempty Pred [batch, time]\")") |}];
+  let segments = S.create ~slots_per_row:3 starts in
+  let forward x = A.Separate.forward ~segments ~query:x ~key:x ~value:x () in
+  require_does_raise (fun () -> forward (input ~index:2 BF16 [: 2; 7; 1; 8 :]));
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Segment starts and projections must agree on batch and time\")") |}];
+  require_does_raise (fun () -> forward (input ~index:3 BF16 [: 2; 8; 1048576; 128 :]));
+  [%expect
+    {| ("Openxla.Error(\"INVALID_ARGUMENT: Segmented attention element offsets must fit in S32\")") |}]
 ;;

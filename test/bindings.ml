@@ -880,7 +880,7 @@ let () =
     expect_error (fun () -> Backend.load "/different/backend.so");
     Stdlib.print_endline "Loader errors: passed"
   | "--gpu-deterministic-attention" ->
-    Attention.run (Client.gpu ~memory_fraction:0.1 ()) ~dropout:false;
+    Attention.run (Client.gpu ~memory_fraction:0.1 ()) ~deterministic:true;
     Stdlib.print_endline "Deterministic cuDNN causal attention: passed"
   | "--bytecode-smoke" ->
     let client = Client.cpu () in
@@ -955,7 +955,7 @@ let () =
         :: ("ragged matrix products and transposes", fun () -> ragged_dot client)
         :: ("NVFP4 block-scaled product", fun () -> nvfp4 client)
         :: ("Packed NVFP4 product", fun () -> packed_nvfp4 client)
-        :: ("cuDNN causal attention", fun () -> Attention.run client ~dropout:true)
+        :: ("cuDNN causal attention", fun () -> Attention.run client ~deterministic:false)
         :: ("Triton kernel execution", fun () -> triton_run client)
         :: ( "cross-backend compilation and GPU concurrency"
            , fun () -> cross_backend client )

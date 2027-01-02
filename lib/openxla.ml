@@ -638,29 +638,85 @@ module Op = struct
       results.:(0)
     ;;
 
+    module Segments = struct
+      type t =
+        { starts : op
+        ; slots_per_row : int
+        ; lengths : op
+        ; offsets : op
+        ; overflow : op
+        }
+
+      let create ~slots_per_row starts =
+        if slots_per_row < 2
+        then invalid_arg "Openxla: segmented attention needs at least two slots per row";
+        let result =
+          Raw.separate_attention ~window:0 ~slots_per_row (stack_ [: starts :])
+        in
+        { starts
+        ; slots_per_row
+        ; lengths = result.:(0)
+        ; offsets = result.:(1)
+        ; overflow = result.:(2)
+        }
+      ;;
+
+      let lengths t = t.lengths
+      let offsets t = t.offsets
+      let overflow t = t.overflow
+    end
+
     module Separate = struct
       type t =
         { query : op
         ; key : op
         ; value : op
+        ; segments : Segments.t option
         ; window : int
         ; output : op
         ; stats : op
         }
 
-      let forward ?window ~query ~key ~value () =
+      let forward ?segments ?window ~query ~key ~value () =
         let window = window_size window in
-        let results = Raw.separate_attention ~window (stack_ [: query; key; value :]) in
-        { query; key; value; window; output = results.:(0); stats = results.:(1) }
+        let results =
+          match (segments : Segments.t option) with
+          | None ->
+            Raw.separate_attention
+              ~window
+              ~slots_per_row:0
+              (stack_ [: query; key; value :])
+          | Some layout ->
+            Raw.separate_attention
+              ~window
+              ~slots_per_row:layout.slots_per_row
+              (stack_ [: query; key; value; layout.starts :])
+        in
+        { query
+        ; key
+        ; value
+        ; segments
+        ; window
+        ; output = results.:(0)
+        ; stats = results.:(1)
+        }
       ;;
 
       let output t = t.output
 
-      let backward { query; key; value; window; output; stats } ~cotangent =
+      let backward { query; key; value; segments; window; output; stats } ~cotangent =
         let gradients =
-          Raw.separate_attention
-            ~window
-            (stack_ [: query; key; value; stats; cotangent; output :])
+          match segments with
+          | None ->
+            Raw.separate_attention
+              ~window
+              ~slots_per_row:0
+              (stack_ [: query; key; value; stats; cotangent; output :])
+          | Some layout ->
+            Raw.separate_attention
+              ~window
+              ~slots_per_row:layout.slots_per_row
+              (stack_ [: query; key; value; stats; cotangent; output; layout.starts :])
         in
         ~query:gradients.:(0), ~key:gradients.:(1), ~value:gradients.:(2)
       ;;
