@@ -544,6 +544,15 @@ let dot ~precision ~batched ~f32_output lhs rhs =
      : op value)]
 ;;
 
+let ragged_dot ~mode ~sizes ~lhs ~rhs =
+  [%c.alloc
+    ({|
+    RETURN_OP(ragged_dot, Int_val(%{mode:int value}), OP(%{sizes:op value}),
+              OP(%{lhs:op value}), OP(%{rhs:op value}));
+  |}
+     : op value)]
+;;
+
 let nvfp4_dot ~lhs ~rhs ~lhs_scales ~rhs_scales ~scale =
   [%c.alloc
     ({|

@@ -946,6 +946,65 @@ module Op = struct
 
   let matmul = matmul_with ~f32_output:false
   let matmul_f32 = matmul_with ~f32_output:true
+
+  module Ragged_dot = struct
+    type op = t
+
+    type t =
+      { sizes : op
+      ; rows : int
+      ; groups : int
+      }
+
+    let of_ids builder ~groups ids =
+      (* The GPU kernels use prefix sums as offsets. Build the lengths from a histogram so
+         even malformed IDs always partition exactly [rows] rows. *)
+      let input = shape ids in
+      let rows =
+        match Shape.element_type input, Shape.dims_iarray input with
+        | S64, [: n :] when n > 0 -> n
+        | _ -> invalid_arg "Openxla.Op.Ragged_dot: expected a nonempty S64 vector"
+      in
+      if groups <= 0 || groups > 0x7fff_ffff || rows > 0x7fff_ffff
+      then invalid_arg "Openxla.Op.Ragged_dot: expected positive 32-bit dimensions";
+      let zero = scalar_s64 builder #0L in
+      let indices = min (max ids zero) (scalar_s64 builder (I64.of_int (groups - 1))) in
+      let fill n x = broadcast_in_dim_iarray x ~dims:[: n :] ~axes:[::] in
+      let sizes =
+        index_add
+          (fill groups zero)
+          ~axis:0
+          ~indices
+          ~updates:(fill rows (scalar_s64 builder #1L))
+      in
+      { sizes; rows; groups }
+    ;;
+
+    let apply mode { sizes; rows; groups } ~lhs ~rhs =
+      let left = shape lhs in
+      let right = shape rhs in
+      (match Shape.element_type left, Shape.element_type right with
+       | F32, F32 | BF16, BF16 -> ()
+       | _ -> invalid_arg "Openxla.Op.Ragged_dot: expected two F32 or two BF16 operands");
+      let dims = Shape.dims_iarray in
+      let valid op = Iarray.for_all (dims op) ~f:(fun n -> n > 0 && n <= 0x7fff_ffff) in
+      if not (valid left && valid right)
+      then invalid_arg "Openxla.Op.Ragged_dot: expected positive 32-bit dimensions";
+      let code =
+        match mode, dims left, dims right with
+        | `Matmul, [: n; d :], [: e; k; _ :] when n = rows && d = k && e = groups -> 0
+        | `Transposed, [: n; d :], [: e; _; k :] when n = rows && d = k && e = groups -> 1
+        | `Outer_sum, [: n; _ :], [: m; _ :] when n = rows && m = rows -> 2
+        | _ ->
+          invalid_arg "Openxla.Op.Ragged_dot: incompatible matrix or group dimensions"
+      in
+      Raw.ragged_dot ~mode:code ~sizes ~lhs ~rhs
+    ;;
+
+    let matmul = apply `Matmul
+    let matmul_transposed = apply `Transposed
+    let outer_sum = apply `Outer_sum
+  end
 end
 
 module Computation = struct

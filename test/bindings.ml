@@ -605,6 +605,67 @@ let lifetimes_and_threads () =
   check32 output [| 2.; 4.; 6. |]
 ;;
 
+let ragged_dot client =
+  let module R = Op.Ragged_dot in
+  let builder = Builder.create "ragged" in
+  let parameter index typ dims =
+    Op.parameter builder ~index (Shape.create_iarray typ dims)
+  in
+  let ids = parameter 0 S64 [: 3 :] in
+  let x = parameter 1 F32 [: 3; 2 :] in
+  let w = parameter 2 F32 [: 3; 2; 1 :] in
+  let dy = parameter 3 F32 [: 3; 1 :] in
+  let groups = R.of_ids builder ~groups:3 ids in
+  let flat n op = Op.reshape_iarray op [: n :] in
+  let executable =
+    Computation.tuple_iarray
+      [: R.matmul groups ~lhs:x ~rhs:w |> flat 3
+       ; R.matmul_transposed groups ~lhs:dy ~rhs:w |> flat 6
+       ; R.outer_sum groups ~lhs:x ~rhs:dy |> flat 6
+      :]
+    |> Executable.compile client
+  in
+  let run ids ~output ~d_input ~d_weight =
+    Buffer.with_scope (fun scope ->
+      let input dims values = exclave_
+        Buffer.of_bigarray_in scope client (reshape (f32 values) dims)
+      in
+      let ids = genarray_of_array1 (Array1.of_array int64 c_layout ids) in
+      let args =
+        stack_
+          [: Buffer.of_bigarray_in scope client ids
+           ; input [| 3; 2 |] [| 1.; 2.; 3.; 4.; 5.; 6. |]
+           ; input [| 3; 2; 1 |] [| 1.; 2.; 4.; 5.; 7.; 8. |]
+           ; input [| 3; 1 |] [| 3.; 5.; 7. |]
+          :]
+      in
+      let results = Executable.run_in scope executable args in
+      let check i expected =
+        let actual = array1_of_genarray (Buffer.to_bigarray results.:(i) ~kind:float32) in
+        Array.iteri expected ~f:(fun i value -> close actual.{i} value)
+      in
+      check 0 output;
+      check 1 d_input;
+      check 2 d_weight [@nontail])
+  in
+  (* Only the histogram matters. Empty groups contribute zero to d_weight. *)
+  run
+    [| 2L; 0L; 0L |]
+    ~output:[| 5.; 11.; 83. |]
+    ~d_input:[| 3.; 6.; 5.; 10.; 49.; 56. |]
+    ~d_weight:[| 18.; 26.; 0.; 0.; 35.; 42. |];
+  run
+    [| 1L; 1L; 1L |]
+    ~output:[| 14.; 32.; 50. |]
+    ~d_input:[| 12.; 15.; 20.; 25.; 28.; 35. |]
+    ~d_weight:[| 0.; 0.; 53.; 68.; 0.; 0. |];
+  run
+    [| Int64.min_value; 2L; Int64.max_value |]
+    ~output:[| 5.; 53.; 83. |]
+    ~d_input:[| 3.; 6.; 35.; 40.; 49.; 56. |]
+    ~d_weight:[| 3.; 6.; 0.; 0.; 50.; 62. |]
+;;
+
 let nvfp4 client =
   let m = 128
   and n = 256
@@ -770,6 +831,7 @@ let () =
         ("Triton graph validation", fun () -> ignore (triton_program ())) :: tests
       | true ->
         ("device memory release", fun () -> Ownership.device_memory client)
+        :: ("ragged matrix products and transposes", fun () -> ragged_dot client)
         :: ("NVFP4 block-scaled product", fun () -> nvfp4 client)
         :: ("cuDNN causal attention", fun () -> Attention.run client ~dropout:true)
         :: ("Triton kernel execution", fun () -> triton_run client)

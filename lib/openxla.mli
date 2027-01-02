@@ -356,6 +356,36 @@ module Op : sig
       the output type on the dot operation before rounding. [precision] is as in [dot]. *)
   val matmul_f32 : ?precision:[ `Default | `High | `Highest ] -> t -> t -> t
 
+  (** Experimental products over contiguous runs of matrix rows. Each dimension must fit a
+      positive signed 32-bit integer. Matrices are F32 or BF16 and use XLA's default dot
+      precision. Requires CUDA compute capability 8.0 or later. Computations containing
+      these operations enable XLA's experimental Triton ragged-dot fallback for products
+      unsupported by cuDNN. *)
+  module Ragged_dot : sig
+    type op = t
+    type t
+
+    (** [of_ids builder ~groups ids] counts each ID in the nonempty S64 vector [ids] after
+        clamping to [0 .. groups - 1]. The counts partition the rows of every matrix into
+        contiguous runs in ascending group order. The first run has as many rows as there
+        are zeros in [ids], the next as many as there are ones, and so on. Groups may be
+        empty. No matrix rows are reordered. *)
+    val of_ids : Builder.t -> groups:int -> op -> t
+
+    (** Multiply each run of [lhs : rows × inputs] by its own matrix from
+        [rhs : groups × inputs × outputs]. The result has shape [rows × outputs]. *)
+    val matmul : t -> lhs:op -> rhs:op -> op
+
+    (** Like [matmul] with each matrix in [rhs] transposed. This maps an output cotangent
+        of shape [rows × outputs] back to [rows × inputs]. *)
+    val matmul_transposed : t -> lhs:op -> rhs:op -> op
+
+    (** For each group, contract corresponding runs of [lhs : rows × inputs] and
+        [rhs : rows × outputs] along their row dimension. The result has shape
+        [groups × inputs × outputs] and contains zeros for empty groups. *)
+    val outer_sum : t -> lhs:op -> rhs:op -> op
+  end
+
   (** Round an F32 array to the nearest finite E2M1 value and return it as F32. Finite
       inputs saturate at +/-6. Ties round to even. *)
   val round_f4e2m1fn : t -> t
