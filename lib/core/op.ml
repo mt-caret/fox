@@ -337,6 +337,49 @@ let map t ~f =
     Scatter_add { value = f value; dim; indices = f indices; size }
 ;;
 
+let as_custom = function
+  | Custom { primitive; operands } -> Some (~primitive, ~operands)
+  | Unary _
+  | Binary _
+  | Cast _
+  | Axis_index
+  | Group_index _
+  | Grouped _
+  | Psum _
+  | Pmean _
+  | All_gather _
+  | Psum_scatter _
+  | Fp8_pullback _
+  | Soft_cap _
+  | Online_log_softmax _
+  | Ragged_dot _
+  | Quartet_linear _
+  | Fused_qkv _
+  | Fused_attention _
+  | Fused_grouped_attention _
+  | Fused_layer_norm _
+  | Random_bits _
+  | Argsort _
+  | Argmax _
+  | Take_along_axis _
+  | Scatter_add_along_axis _
+  | Select _
+  | Matmul _
+  | Transpose _
+  | Permute _
+  | Sum _
+  | Max _
+  | Min _
+  | Broadcast _
+  | Reshape _
+  | Slice _
+  | Update_slice _
+  | Concat _
+  | Gather _
+  | Index_add _
+  | Scatter_add _ -> None
+;;
+
 let to_list = function
   | Custom { primitive = _; operands } -> Iarray.to_list operands
   | Axis_index | Group_index _ -> []

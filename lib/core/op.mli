@@ -224,6 +224,10 @@ type 'value t =
 val map : 'a t -> f:('a -> 'b) -> 'b t
 val to_list : 'a t -> 'a list
 
+(** Inspect a custom operation without relying on names. Use [Primitive.matches] to
+    recover a particular declaration's static parameters. *)
+val as_custom : 'a t -> (primitive:Primitive.t * operands:'a iarray) option
+
 (** Whether evaluating the operation requires communication between replicas. *)
 val is_collective : _ t -> bool
 

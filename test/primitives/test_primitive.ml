@@ -332,3 +332,120 @@ let%expect_test "frozen inputs do not require a derivative, even when computed i
   show (eval ~f:(fun () -> (grad loss [@fox]) x));
   [%expect {| -2 |}]
 ;;
+
+let%expect_test "lowerings can recognize a direct, single-use producer" =
+  let inspect =
+    Primitive.declare
+      ~name:"inspect"
+      (module Unit)
+      ~infer
+      [: Implements
+           ( Jit.backend
+           , fun () { operands; unique_producer; _ } ->
+               let producer =
+                 Option.bind (unique_producer 1) ~f:(Primitive.matches combine)
+               in
+               print_s [%message (producer : Choice.t option)];
+               Openxla.Op.add operands.:(0) operands.:(1) )
+      :]
+  in
+  let use = ref `Private in
+  let%fox call (x : (Value.t[@shape []]))
+    : value:(Value.t[@shape []]) * extra:(Value.t[@shape []])
+    =
+    let y = (difference [@fox]) ~left:x ~right:(Value.of_float 1.) in
+    let ~left, ~right, ~extra =
+      match !use with
+      | `Private -> ~left:x, ~right:y, ~extra:x
+      | `Borrowed -> ~left:x, ~right:x, ~extra:y
+      | `Repeated -> ~left:y, ~right:y, ~extra:x
+      | `Returned -> ~left:x, ~right:y, ~extra:y
+      | `Shared -> ~left:x, ~right:y, ~extra:(Value.neg y)
+      | `Indirect -> ~left:x, ~right:(Value.neg y), ~extra:x
+      | `Captured ->
+        let%fox yes (() : unit) : (Value.t[@shape []]) = y in
+        let%fox no (() : unit) : (Value.t[@shape []]) = x in
+        let predicate = Value.gt x (Value.of_float 0.) in
+        let extra = Control.cond ~predicate ~on_true:yes ~on_false:no () in
+        ~left:x, ~right:y, ~extra
+    in
+    let value = Primitive.call inspect ~static:() ~operands:[: left; right :] in
+    ~value, ~extra
+  in
+  let run = jit ~result:`Host ~retrace:true call in
+  let show mode =
+    use := mode;
+    let ~value, ~extra = run (Value.of_float 4.) in
+    let scalar = Value.to_float_exn in
+    print_s [%sexp (scalar value : float), (scalar extra : float)]
+  in
+  show `Private;
+  [%expect {|
+    (producer (Subtract))
+    (7 4)
+    |}];
+  show `Borrowed;
+  [%expect {|
+    (producer ())
+    (8 3)
+    |}];
+  show `Repeated;
+  [%expect {|
+    (producer ())
+    (6 4)
+    |}];
+  show `Returned;
+  [%expect {|
+    (producer ())
+    (7 3)
+    |}];
+  show `Shared;
+  [%expect {|
+    (producer ())
+    (7 -3)
+    |}];
+  show `Indirect;
+  [%expect {|
+    (producer ())
+    (1 4)
+    |}];
+  show `Captured;
+  [%expect {|
+    (producer ())
+    (7 3)
+    |}];
+  (* A structurally identical trace reuses the first executable. *)
+  show `Private;
+  [%expect {| (7 4) |}]
+;;
+
+let%expect_test "a primitive can enforce its capacity on cache hits with index checks off"
+  =
+  let bounded =
+    Primitive.declare
+      ~name:"bounded"
+      (module Unit)
+      ~infer
+      [: Implements
+           ( Jit.backend
+           , fun () { operands; check_capacity; _ } ->
+               let used = operands.:(0) in
+               let limit = operands.:(1) in
+               check_capacity ~overflow:(Openxla.Op.gt used limit);
+               Openxla.Op.min used limit )
+      :]
+  in
+  let%fox apply ~(used : (Value.t[@shape []])) ~(limit : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+    =
+    Primitive.call bounded ~static:() ~operands:[: used; limit :]
+  in
+  let run = jit ~result:`Host ~check_indices:false apply in
+  let call used = run ~used:(Value.of_float used) ~limit:(Value.of_float 2.) in
+  show (call 2.);
+  [%expect {| 2 |}];
+  require_does_raise (fun () -> call 3.);
+  [%expect {| (Invalid_argument "Fox: primitive exceeded its declared capacity") |}];
+  show (call 1.);
+  [%expect {| 1 |}]
+;;

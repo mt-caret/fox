@@ -120,7 +120,7 @@ let validate_exn kind tensor =
   match indices, capacity with
   | true, true -> ()
   | false, true -> invalid_arg "Fox: index out of bounds"
-  | true, false -> invalid_arg "Fox: packed attention exceeded document capacity"
+  | true, false -> invalid_arg "Fox: primitive exceeded its declared capacity"
   | false, false ->
-    invalid_arg "Fox: index out of bounds and packed attention exceeded document capacity"
+    invalid_arg "Fox: index out of bounds and primitive exceeded its declared capacity"
 ;;

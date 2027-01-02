@@ -9,19 +9,31 @@ open! Fox_core
     operands and static parameters. [shape] is the expected Fox result shape. Query
     [target] only when choosing between device-specific implementations. The capability is
     shared across the computation and may be unknown for a heterogeneous client.
-    [random_bits] uses Fox's keyed random stream and takes an explicit key operand. *)
+    [random_bits] uses Fox's keyed random stream and takes an explicit key operand.
+    [check_capacity ~overflow] reports a scalar predicate for the executed path. A true
+    predicate rejects the outputs. The lowering must still use safe addresses on overflow. *)
 module Primitive : sig
   type target =
     [ `Cpu
     | `Cuda of Openxla.Client.Cuda_capability.t option Lazy.t
     ]
 
+  (** [unique_producer i] identifies the primitive that produced operand [i] if the result
+      flows directly to this operand and occurs nowhere else in this program. An input, a
+      view through a built-in operation, a region result or a shared value returns [None].
+      Captures, program outputs and repeated operands all count as uses.
+
+      The graph alone cannot guarantee ownership. A producer may itself return an alias.
+      Check its exact declaration with [Fox_core.Primitive.matches] and the backend's
+      aliasing contract before requesting storage reuse. *)
   type context =
     { builder : Openxla.Builder.t
     ; operands : Openxla.Op.t iarray
     ; shape : Shape.t
     ; target : target
+    ; unique_producer : int -> Fox_core.Primitive.t option
     ; random_bits : key:Openxla.Op.t -> dims:int iarray -> Openxla.Op.t
+    ; check_capacity : overflow:Openxla.Op.t -> unit
     }
 
   val backend : (context -> Openxla.Op.t) Type_equal.Id.t
