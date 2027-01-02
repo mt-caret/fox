@@ -39,7 +39,7 @@ let check_capped_columns client =
     : gate:(Value.t[@shape [ rows; 1 ]]) * target:(Value.t[@shape [ rows; 1 ]])
     =
     let%fox cap (x : (Value.t[@shape [ rows; 1 ]])) : (Value.t[@shape [ rows; 1 ]]) =
-      Value.cast (Value.For_backend.soft_cap x ~limit:15. ~part:`Value) Float32
+      Value.cast ((Sparse.soft_cap ~limit:15. [@fox]) x) Float32
     in
     let stop = (Value.dims raw).:(1) in
     let indices = Value.reshape targets ~dims:[: (Value.dims raw).:(0); 1 :] in
@@ -202,9 +202,7 @@ let check_projection client ~soft_cap ~with_bias ~copy =
       (* The posterior reads the last and target columns before the sparse loss overwrites
          its private input. Test both reads in the partial tile. *)
       let limit = Option.value_exn soft_cap in
-      let cap column =
-        Value.cast (Value.For_backend.soft_cap column ~limit ~part:`Value) Float32
-      in
+      let cap column = Value.cast ((Sparse.soft_cap ~limit [@fox]) column) Float32 in
       let raw = Value.stop_gradient x in
       let targets = Value.reshape targets ~dims:[: rows; 1 :] in
       let target = Value.take_along_axis raw ~dim:1 ~indices:targets |> cap in
@@ -367,9 +365,7 @@ let check_offsets client ~classes ~shift =
     |> Value.of_tensor
   in
   let%fox objective (x : (Value.t[@shape [ rows; classes ]])) : (Value.t[@shape []]) =
-    let capped =
-      Value.cast (Value.For_backend.soft_cap x ~limit:15. ~part:`Value) Float32
-    in
+    let capped = Value.cast ((Sparse.soft_cap ~limit:15. [@fox]) x) Float32 in
     let adjusted = Value.add capped (Value.broadcast offsets ~dims:(Value.dims x)) in
     (Sparse.weighted_cross_entropy () [@fox]) ~targets ~weights adjusted
   in
@@ -428,9 +424,7 @@ let check_group_offsets client ~classes =
   let%fox objective (x : (Value.t[@shape [ groups; rows; classes ]]))
     : (Value.t[@shape []])
     =
-    let capped =
-      Value.cast (Value.For_backend.soft_cap x ~limit:15. ~part:`Value) Float32
-    in
+    let capped = Value.cast ((Sparse.soft_cap ~limit:15. [@fox]) x) Float32 in
     let adjusted = Value.add capped (Value.broadcast offsets ~dims:(Value.dims x)) in
     (Sparse.weighted_cross_entropy () [@fox]) ~targets ~weights adjusted
   in

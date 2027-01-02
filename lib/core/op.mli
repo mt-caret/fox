@@ -71,12 +71,6 @@ type 'value t =
       { value : 'value
       ; replicas : int
       }
-  | Soft_cap of
-      { input : 'value
-      ; limit : float
-      ; part : [ `Value | `Slope ]
-      }
-  | Online_log_softmax of 'value
   | Ragged_dot of
       { lhs : 'value
       ; rhs : 'value

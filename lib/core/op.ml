@@ -106,12 +106,6 @@ type 'value t =
       { value : 'value
       ; replicas : int
       }
-  | Soft_cap of
-      { input : 'value
-      ; limit : float
-      ; part : [ `Value | `Slope ]
-      }
-  | Online_log_softmax of 'value
   | Ragged_dot of
       { lhs : 'value
       ; rhs : 'value
@@ -233,8 +227,6 @@ let map t ~f =
   | Pmean x -> Pmean (f x)
   | All_gather { value; replicas } -> All_gather { value = f value; replicas }
   | Psum_scatter { value; replicas } -> Psum_scatter { value = f value; replicas }
-  | Soft_cap { input; limit; part } -> Soft_cap { input = f input; limit; part }
-  | Online_log_softmax x -> Online_log_softmax (f x)
   | Ragged_dot { lhs; rhs; ids; groups; mode } ->
     Ragged_dot { lhs = f lhs; rhs = f rhs; ids = f ids; groups; mode }
   | Unary (kind, a) -> Unary (kind, f a)
@@ -281,8 +273,6 @@ let as_custom = function
   | Pmean _
   | All_gather _
   | Psum_scatter _
-  | Soft_cap _
-  | Online_log_softmax _
   | Ragged_dot _
   | Random_bits _
   | Argsort _
@@ -317,8 +307,6 @@ let to_list = function
   | Ragged_dot { lhs; rhs; ids; groups = _; mode = _ } -> [ lhs; rhs; ids ]
   | Argsort { value = a; dim = _; descending = _ }
   | Random_bits { key = a; dims = _ }
-  | Soft_cap { input = a; limit = _; part = _ }
-  | Online_log_softmax a
   | Cast (a, _)
   | Argmax { value = a; dim = _; keep_dims = _ }
   | Unary (_, a) -> [ a ]
@@ -362,8 +350,6 @@ let replay_kind = function
   | Cast _
   | Axis_index
   | Group_index _
-  | Soft_cap _
-  | Online_log_softmax _
   | Random_bits _
   | Argsort _
   | Argmax _
@@ -471,8 +457,6 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
       | Lt -> M.lt
     in
     f a b
-  | Soft_cap { input; limit; part } -> M.For_backend.soft_cap input ~limit ~part
-  | Online_log_softmax x -> M.For_backend.online_log_softmax x
   | Ragged_dot { lhs; rhs; ids; groups; mode } ->
     M.For_backend.ragged_dot ~lhs ~rhs ~ids ~groups ~mode
   | Random_bits { key; dims } -> M.random_bits ~dims key
@@ -527,15 +511,6 @@ let to_string t ~f =
     [%string "all_gather %{f value} replicas=%{replicas#Int}"]
   | Psum_scatter { value; replicas } ->
     [%string "psum_scatter %{f value} replicas=%{replicas#Int}"]
-  | Soft_cap { input; limit; part } ->
-    sprintf
-      "soft_cap%s %g %s"
-      (match part with
-       | `Value -> ""
-       | `Slope -> "_slope")
-      limit
-      (f input)
-  | Online_log_softmax x -> [%string "online_log_softmax %{f x}"]
   | Random_bits { key; dims } -> [%string "random_bits %{f key} dims=[%{ints dims}]"]
   | Argsort { value; dim; descending } ->
     [%string "argsort %{f value} dim=%{dim#Int} descending=%{descending#Bool}"]
@@ -650,8 +625,6 @@ let index_bound t ~dims =
   | Pmean _
   | All_gather _
   | Psum_scatter _
-  | Soft_cap _
-  | Online_log_softmax _
   | Custom _
   | Random_bits _
   | Argsort _
@@ -789,42 +762,6 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     else
       Or_error.map (require_numeric value.type_) ~f:(fun () ->
         { value with dims = Iarray.subo value.dims ~pos:1 })
-  | Soft_cap { input; limit; part } ->
-    if (not (Type.Packed.equal input.type_ (T Bfloat16)))
-       || not (Float.between limit ~low:0x1p-126 ~high:0x1.fep127)
-    then
-      Or_error.error_string
-        "Fox.soft_cap: expected Bfloat16 logits and a limit in the positive normal \
-         Bfloat16 range"
-    else
-      Ok
-        { input with
-          type_ =
-            (match part with
-             | `Value -> T Bfloat16
-             | `Slope -> T Float32)
-        }
-  | Online_log_softmax input ->
-    (* The CUDA grid has one program per row. Its base pointer uses a 64-bit offset. The
-       signed 32-bit column loop increments by 4096 on the final iteration, even for a
-       partial tile. Check the Float32 byte size too. *)
-    let elements =
-      Iarray.fold input.dims ~init:1 ~f:(fun n dim ->
-        if dim <= 0 || n > Int.max_value / 4 / dim then 0 else n * dim)
-    in
-    let width = if Iarray.is_empty input.dims then 0 else Iarray.last_exn input.dims in
-    (match input.type_ with
-     | T Bfloat16
-       when elements > 0
-            && width > 0
-            && width <= 0x7fff_f000
-            && elements / width <= 0x7fff_ffff -> Ok { input with type_ = T Float32 }
-     | _ ->
-       Or_error.error_s
-         [%message
-           "online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit row and \
-            column counts"
-             ~op:(t : Shape.t t)])
   | Random_bits { key; dims } ->
     if not (Type.Packed.equal key.type_ (T Int64) && Iarray.is_empty key.dims)
     then Or_error.error_string "random_bits: expected a scalar Int64 key"
@@ -1355,8 +1292,6 @@ module Make_operators (M : sig
 
   module For_backend = struct
     let custom ~primitive ~operands = eval (Custom { primitive; operands })
-    let soft_cap input ~limit ~part = eval (Soft_cap { input; limit; part })
-    let online_log_softmax x = eval (Online_log_softmax x)
 
     let ragged_dot ~lhs ~rhs ~ids ~groups ~mode =
       eval (Ragged_dot { lhs; rhs; ids; groups; mode })

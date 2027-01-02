@@ -257,25 +257,28 @@ let%expect_test "Bfloat16 accuracy keeps an odd mask count above 256 until divis
 ;;
 
 let%expect_test "online loss checks row and tile limits independently" =
-  let show dims =
-    let shape = Op.infer_shape (Online_log_softmax { dims; type_ = T Bfloat16 }) in
-    print_s [%sexp (shape : Shape.t Or_error.t)]
+  let trace dims =
+    let in_tree_def = Value_tree.Def.leaf_of_shape { dims; type_ = T Bfloat16 } in
+    Fox.Fn.trace Sparse.online_log_softmax ~in_tree_def
   in
-  show [: 64; 1024; 50_304 :];
-  [%expect {| (Ok ((dims (64 1024 50304)) (type_ Float32))) |}];
-  show [: 65_536; 32_768; 1 :];
+  let expr = trace [: 64; 1024; 50_304 :] in
+  print_s [%sexp (Expr.Atom.shape (Nonempty_list.hd expr.return_vals) : Shape.t)];
+  [%expect {| ((dims (64 1024 50304)) (type_ Float32)) |}];
+  require_does_raise (fun () -> trace [: 65_536; 32_768; 1 :]);
   [%expect
     {|
-    (Error (
-      "online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit row and column counts"
-      (op (Online_log_softmax ((dims (65536 32768 1)) (type_ Bfloat16))))))
+    (("Invalid primitive operands" (
+       primitive (Fox_loss.Sparse.online_log_softmax ())))
+     ("online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit row and column counts"
+      (input ((dims (65536 32768 1)) (type_ Bfloat16)))))
     |}];
-  show [: 1; 0x7fff_f001 :];
+  require_does_raise (fun () -> trace [: 1; 0x7fff_f001 :]);
   [%expect
     {|
-    (Error (
-      "online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit row and column counts"
-      (op (Online_log_softmax ((dims (1 2147479553)) (type_ Bfloat16))))))
+    (("Invalid primitive operands" (
+       primitive (Fox_loss.Sparse.online_log_softmax ())))
+     ("online_log_softmax: expected a nonempty Bfloat16 tensor with 32-bit row and column counts"
+      (input ((dims (1 2147479553)) (type_ Bfloat16)))))
     |}]
 ;;
 

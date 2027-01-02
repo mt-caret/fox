@@ -1,6 +1,7 @@
 (library
  (name fox_jit)
  (public_name fox.jit)
+ (private_modules loss_primitives primitive_backend)
  (inline_tests)
  (libraries core core_unix fox_core openxla ox.kernel unique)
  (preprocess

@@ -3,6 +3,21 @@
 open! Core
 open! Fox_core
 
+(** Smoothly bound Bfloat16 logits in a CPU or CUDA jit. With a positive normal Bfloat16
+    limit [c], compute [x c / sqrt(x² + c²)] in Float32 and round to Bfloat16. The slope
+    at zero is one. *)
+val%fox soft_cap
+  :  limit:(float[@static])
+  -> (Value.t[@shape dims])
+  -> (Value.t[@shape dims])
+
+(** Compute Float32 log probabilities from nonempty Bfloat16 logits in a CUDA jit.
+    Normalize the last axis with one pass over each row for the maximum and scaled sum of
+    exponentials. The gradient with respect to the logits is Bfloat16. *)
+val%fox online_log_softmax
+  :  (Value.t[@shape rows @ [ classes ]])
+  -> (Value.t[@shape rows @ [ classes ]])
+
 (** For logits of shape [...; classes] and labels of shape [...], compute the mean
     negative log probability of the target classes. [ignore_index] excludes rows from both
     the numerator and the count. Ignored rows have zero gradient even when their logits

@@ -51,8 +51,6 @@ let donation_source (op : _ Expr.Atom.t Op.t) =
   | Pmean _
   | All_gather _
   | Psum_scatter _
-  | Soft_cap _
-  | Online_log_softmax _
   | Ragged_dot _
   | Custom _
   | Random_bits _
@@ -340,34 +338,6 @@ let scatter_add_along_axis builder ~dims ~dim ~indices ~size ~zero value =
     X.reshape_iarray (X.index_add zeros ~axis:0 ~indices:offsets ~updates) dims)
 ;;
 
-(* x c / hypot(x,c). A single ratio in [0,1] suffices for both the output and its slope.
-   In particular, squaring a large finite Bfloat16 input before dividing would spuriously
-   turn the result into zero or NaN. *)
-let soft_cap builder ~dims ~limit ~part value =
-  let module X = Openxla.Op in
-  let constant x =
-    X.scalar_f32 builder (F32.of_f64 (F64.unbox x))
-    |> X.broadcast_in_dim_iarray ~dims ~axes:[::]
-  in
-  let x = X.convert value F32 in
-  let magnitude = X.abs x in
-  let limit = constant limit in
-  let larger = X.gt magnitude limit in
-  let select on_true on_false = X.select ~mask:larger ~on_true ~on_false in
-  let ratio = X.div (select limit magnitude) (select magnitude limit) in
-  let one = constant 1. in
-  let denominator = X.sqrt (X.add one (X.mul ratio ratio)) in
-  match part with
-  | `Value ->
-    let signed =
-      X.select ~mask:(X.lt x (constant 0.)) ~on_true:(X.neg limit) ~on_false:limit
-    in
-    X.convert (X.div (select signed x) denominator) BF16
-  | `Slope ->
-    let scale = X.div (select ratio one) denominator in
-    X.mul (X.mul scale scale) scale
-;;
-
 (* Avoid feeding NaNs or out-of-range values into a backend float-to-int conversion. The
    upper bound is exclusive since 2^63 - 1 rounds to 2^63 as a float. *)
 let saturated_int64 builder value shape =
@@ -415,24 +385,7 @@ let xla_argmax builder (value, shape) ~dim ~keep_dims =
 ;;
 
 module Primitive = struct
-  type target =
-    [ `Cpu
-    | `Cuda of Openxla.Client.Cuda_capability.t option Lazy.t
-    ]
-
-  type context =
-    { builder : Openxla.Builder.t
-    ; operands : Openxla.Op.t iarray
-    ; shape : Shape.t
-    ; target : target
-    ; unique_producer : int -> Fox_core.Primitive.t option
-    ; random_bits : key:Openxla.Op.t -> dims:int iarray -> Openxla.Op.t
-    ; check_capacity : overflow:Openxla.Op.t -> unit
-    }
-
-  let backend : (context -> Openxla.Op.t) Type_equal.Id.t =
-    Type_equal.Id.create ~name:"jit" sexp_of_opaque
-  ;;
+  include Primitive_backend
 
   (* Use the same program as the lowering. Captures are parameters in a child program, so
      they can never inherit the caller's producer. *)
@@ -455,7 +408,16 @@ module Primitive = struct
       | Var input -> Map.find (Lazy.force producers) input
   ;;
 
-  let lower primitive ~builder ~operands ~shape ~target ~unique_producer ~check_capacity =
+  let lower
+    primitive
+    ~builder
+    ~operands
+    ~shape
+    ~target
+    ~unique_producer
+    ~check_capacity
+    ~report
+    =
     let lower = Fox_core.Primitive.find_exn primitive ~backend in
     let result =
       lower
@@ -466,6 +428,7 @@ module Primitive = struct
         ; unique_producer
         ; random_bits = random_bits builder
         ; check_capacity
+        ; report
         }
     in
     let actual = Openxla.Op.shape result in
@@ -841,6 +804,7 @@ let rec lower
             ~operands:(Iarray.map operands ~f:fst)
             ~shape
             ~target:device
+            ~report
             ~unique_producer:(unique_producer source)
             ~check_capacity:(fun ~overflow ->
               checks := Device_check.capacity ~overflow :: !checks)
@@ -859,11 +823,6 @@ let rec lower
         | Psum_scatter { value; replicas } ->
           check_replicas replicas;
           collective var Sum_scatter value
-        | Soft_cap { input = value, _; limit; part } ->
-          soft_cap builder ~dims:(Expr.Var.dims var) ~limit ~part value
-        | Online_log_softmax (input, _) ->
-          if not cuda then invalid_arg "Fox.online_log_softmax: requires a CUDA jit";
-          Online_log_softmax.lower ?report input
         | Random_bits { key = key, _; dims } -> random_bits builder ~key ~dims
         | Ragged_dot { lhs = lhs, _; rhs = rhs, _; ids = ids, _; groups; mode } ->
           if not cuda then invalid_arg "Fox.ragged_dot: requires a CUDA jit";
@@ -1875,6 +1834,8 @@ let pmap_scan
 ;;
 
 module Private = struct
+  let soft_cap = Loss_primitives.soft_cap
+  let online_log_softmax = Loss_primitives.online_log_softmax
   let snapshot = Runtime.snapshot
   let with_buffer = Runtime.with_buffer
   let check_placement = Runtime.check_placement
@@ -1907,14 +1868,14 @@ let%expect_test "loss kernel diagnostics during HLO construction" =
             let log_p =
               if grouped
               then (
-                let capped = Value.For_backend.soft_cap x ~limit:15. ~part:`Value in
+                let capped = Loss_primitives.soft_cap x ~limit:15. in
                 let x = Value.cast capped Float32 in
                 let offsets =
                   Value.broadcast (Value.scalar_like x 1.) ~dims:[: 2; 1; width :]
                 in
                 Value.add x (Value.broadcast offsets ~dims:shape.dims)
                 |> Value.log_softmax ~dim:(-1))
-              else Value.For_backend.online_log_softmax x
+              else Loss_primitives.online_log_softmax x
             in
             Value.take_along_axis log_p ~dim:(-1) ~indices |> Value.sum))
       |> Expr.inline_consts ~f:Option.some
