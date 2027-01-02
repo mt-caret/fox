@@ -10,8 +10,8 @@ from zipfile import ZipFile
 import common
 import cpu_ci
 
-REPO = "mt-caret/ocaml-openxla"
-WORKFLOW = ".github/workflows/cpu.yml"
+REPO = "mt-caret/fox"
+WORKFLOW = ".github/workflows/build.yml"
 
 
 def api(path, method="GET", body=None):
@@ -36,7 +36,7 @@ def check_run(run_id, revision):
             or (run["head_repository"] or {}).get("full_name") != REPO):
         raise SystemExit("Expected a successful Linux CPU build of this exact commit on main")
     jobs = api(f"actions/runs/{run_id}/jobs")["jobs"]
-    for name in ("native", "bindings"):
+    for name in ("openxla", "build"):
         if not any(job["name"] == name and job["conclusion"] == "success" for job in jobs):
             raise SystemExit(f"Missing successful {name} job")
 

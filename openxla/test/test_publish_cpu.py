@@ -11,9 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import publish_cpu as release
 
 REV = "b" * 40
-RUN = dict(path=release.WORKFLOW, head_repository={"full_name": release.REPO},
+RUN = dict(path=".github/workflows/build.yml", head_repository={"full_name": "mt-caret/fox"},
            head_branch="main", head_sha=REV, event="push", conclusion="success")
-JOBS = [dict(name=n, conclusion="success") for n in ("native", "bindings")]
+JOBS = [dict(name=n, conclusion="success") for n in ("openxla", "build")]
 
 
 class Publication(unittest.TestCase):
@@ -41,14 +41,16 @@ class Publication(unittest.TestCase):
     def test_origin(self, api):
         api.side_effect = [RUN, {"jobs": JOBS}]
         release.check_run(7, REV)
-        for field, value in (("path", "another.yml"), ("head_branch", "branch"),
+        for field, value in (("path", ".github/workflows/cpu.yml"),
+                             ("head_repository", {"full_name": "mt-caret/ocaml-openxla"}),
+                             ("head_branch", "branch"),
                              ("head_sha", "a" * 40), ("event", "pull_request"),
                              ("head_repository", None), ("conclusion", "cancelled")):
             api.side_effect = [{**RUN, field: value}]
             with self.subTest(field=field), self.assertRaises(SystemExit):
                 release.check_run(7, REV)
-        api.side_effect = [RUN, {"jobs": [JOBS[0], dict(name="bindings", conclusion="skipped")]}]
-        with self.assertRaisesRegex(SystemExit, "bindings"):
+        api.side_effect = [RUN, {"jobs": [JOBS[0], dict(name="build", conclusion="skipped")]}]
+        with self.assertRaisesRegex(SystemExit, "build"):
             release.check_run(7, REV)
 
     @patch.object(release, "collect")

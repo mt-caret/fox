@@ -19,7 +19,7 @@ LIBRARY = "libopenxla.so"
 RECIPE = "cpu-v1-linux-x86_64-v3"
 PLATFORM = "ubuntu-24.04"
 # Git records the gitlink even when CI has not yet populated the submodule.
-INPUTS = ("native", "vendor/openxla", ".gitmodules", "tools/cpu_ci.py",
+INPUTS = ("native", "vendor/openxla", "../.gitmodules", "tools/cpu_ci.py",
           "tools/build.py", "tools/common.py", "tools/prepare.py")
 
 
@@ -32,13 +32,26 @@ def ensure_clean_inputs():
         raise SystemExit("Native build inputs differ from HEAD")
 
 
-def fingerprint(image):
+def native_input_id():
+    """Identify the adapter sources shared by CI and pinned Fox releases."""
     ensure_clean_inputs()
     records = git("ls-tree", "-rz", "HEAD", "--", *INPUTS)
     if not any(re.fullmatch(r"160000 commit [0-9a-f]{40}\tvendor/openxla", entry)
                for entry in records.split("\0")):
         raise SystemExit("Missing vendor/openxla gitlink")
-    return hashlib.sha256("\0".join([RECIPE, PLATFORM, image, records]).encode()).hexdigest()
+    if not any(entry.endswith("\t../.gitmodules") for entry in records.split("\0")):
+        raise SystemExit("Missing .gitmodules at the repository root")
+    return hashlib.sha256("\0".join([RECIPE, PLATFORM, records]).encode()).hexdigest()
+
+
+def fingerprint(image):
+    # Each runner image has its own build cache even when the sources match.
+    return hashlib.sha256(f"{native_input_id()}\0{image}".encode()).hexdigest()
+
+
+def xla_revision():
+    # Git's HEAD:path normally starts at the repository root.
+    return git("rev-parse", "HEAD:./vendor/openxla")
 
 
 def abi():
@@ -73,7 +86,7 @@ def inspect_elf(library):
 
 
 def build(image):
-    if git("-C", "vendor/openxla", "rev-parse", "HEAD") != git("rev-parse", "HEAD:vendor/openxla"):
+    if git("-C", "vendor/openxla", "rev-parse", "HEAD") != xla_revision():
         raise SystemExit("Expected the pinned vendor/openxla checkout")
     ensure_clean_inputs()
     config = common.manifest(cuda=False)
@@ -96,7 +109,7 @@ def build(image):
         library = PACKAGE / LIBRARY
         shutil.copy2(source / "bazel-bin" / package / name, library)
         metadata = dict(recipe=RECIPE, platform=PLATFORM, image=image, abi=abi(),
-                        native_inputs=fingerprint(image), openxla=git("rev-parse", "HEAD:vendor/openxla"),
+                        native_inputs=native_input_id(), openxla=xla_revision(),
                         build_revision=git("rev-parse", "HEAD"), flags=flags(), pins=common.read_json("pins.json"),
                         bazel_version=config["pins"]["bazel_version"],
                         sha256=common.digest(library), size=library.stat().st_size, **inspect_elf(library))
@@ -112,7 +125,7 @@ def verify(metadata, library, image):
         raise SystemExit("Wrong bazel_version in CPU adapter package")
     expected = dict(recipe=RECIPE, platform=PLATFORM, image=image, abi=abi(),
                     pins=common.read_json("pins.json"),
-                    native_inputs=fingerprint(image), openxla=git("rev-parse", "HEAD:vendor/openxla"),
+                    native_inputs=native_input_id(), openxla=xla_revision(),
                     flags=flags(), size=library.stat().st_size, sha256=common.digest(library))
     for key, value in expected.items():
         if metadata.get(key) != value:

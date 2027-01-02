@@ -24,12 +24,13 @@ Use `opam install ./openxla.opam --locked` to install only the bindings, or
 
 ## Linux CPU CI
 
-The [workflow](../.github/workflows/cpu.yml) builds the same pinned
+The [Fox workflow](../../.github/workflows/build.yml) builds the same pinned
 adapter online in a temporary checkout. The regular Dune build remains
 offline. The hosted build uses Ubuntu 24.04, the pinned XLA toolchain
-and an explicit x86-64-v3 baseline. Its cache key covers the exact
-runner image version, native source tree, XLA gitlink, patches, flags,
-build scripts and recipe. A binding-only change can reuse a matching
+and an explicit x86-64-v3 baseline. The manifest records a `native_inputs`
+digest of the native sources, XLA gitlink, root `.gitmodules`, patches,
+flags, build scripts, platform and recipe. The cache key also includes
+the exact runner image version. A binding-only change can reuse a matching
 build in [GitHub's cache scope](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache).
 On a cache hit we still verify the bytes and record both the original
 build revision and the current binding revision. An interrupted cold
@@ -42,16 +43,16 @@ CPU without TSX. This
 exercises the adapter and a JIT computation with the baseline ISA.
 
 To repeat the test stage locally, use a trusted `openxla-cpu` CI
-artifact for the exact checkout. Extract it to `ci-inputs/`, check the
-manifest digest against the producing run, then run the commands below.
-Use the value of `image` from the verified manifest.
+artifact for the exact checkout. Extract it to `openxla/ci-inputs/` and
+check the manifest digest against the producing run. Run these commands
+from the Fox root using the `image` value in the verified manifest.
 
 ```sh
-python3 tools/cpu_ci.py check --image "$image"
-OPENXLA_CI_INPUTS=1 dune build @install @runtest examples/vector_add.exe
+python3 openxla/tools/cpu_ci.py check --image "$image"
+OPENXLA_CI_INPUTS=1 dune build @openxla/test/runtest
 ```
 
-Setting `OPENXLA_CI_INPUTS=1` selects `ci-inputs/libopenxla.so` as a
+Setting `OPENXLA_CI_INPUTS=1` selects `openxla/ci-inputs/libopenxla.so` as a
 Dune dependency while keeping the development profile and its warnings.
 Dune does not download or authenticate that file. Use the normal
 source build for untrusted or unsupported packages.
@@ -66,12 +67,12 @@ artifact to a temporary directory, verifies it, and prints the proposed
 tag and SHA-256 digests. It does not create a release.
 
 ```sh
-python3 tools/publish_cpu.py "$run_id"
+python3 openxla/tools/publish_cpu.py "$run_id"
 ```
 
-Only a push to `main` or a manual dispatch on `main` qualifies. Both
-CPU jobs must have passed. Use a fresh run if the artifact has expired.
-The tag includes the recipe, CPU baseline, ABI and full binding commit.
+Only a push to `main` or a manual dispatch on `main` qualifies. The
+`openxla` and `build` jobs must have passed. Use a fresh run if the artifact
+has expired. The tag includes the recipe, CPU baseline, ABI and full Fox commit.
 The manifest also records the minimum glibc version and build commit.
 
 Publishing is irreversible. It requires the repository owner to enable
