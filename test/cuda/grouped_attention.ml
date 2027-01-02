@@ -79,7 +79,7 @@ let starts f = Tensor.init Bool ~dims:[: 2; 13 :] ~f |> Value.of_tensor
 let expect_overflow f =
   match f () with
   | exception Invalid_argument message
-    when String.equal message "Fox: packed attention exceeded document capacity" -> ()
+    when String.equal message "Fox: primitive exceeded its declared capacity" -> ()
   | _ -> failwith "CUDA accepted a document overrun"
 ;;
 

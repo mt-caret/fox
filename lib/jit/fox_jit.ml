@@ -35,28 +35,74 @@ let parameter builder ~index ~name shape =
   Openxla.Op.parameter builder ~index ~name xla_shape, shape
 ;;
 
-(* Forward a possible input buffer along shape-preserving elementwise operations.
-   Requiring one consumer per step prevents two outputs claiming the same buffer and
-   avoids forcing copies when another branch still needs the original data. *)
-let infer_aliases ~donate_captures (expr : _ Expr.t) =
+(* A binary operation such as [x * x] reads a single buffer element twice. This counts as
+   one use for donation. Primitive lowerings need the actual operand count. *)
+let donation_source (op : _ Expr.Atom.t Op.t) =
+  match op with
+  | Index_add { base; dim = _; indices = _; updates = _ }
+  | Update_slice { base; dim = _; start = _; update = _ } -> `Base base
+  | Binary (_, (Var x as lhs), Var y) when Expr.Var.equal x y -> `Elementwise [ lhs ]
+  | Unary _ | Binary _ | Select _ -> `Elementwise (Op.to_list op)
+  | Argsort _
+  | Axis_index
+  | Group_index _
+  | Grouped _
+  | Psum _
+  | Pmean _
+  | All_gather _
+  | Psum_scatter _
+  | Fp8_pullback _
+  | Soft_cap _
+  | Online_log_softmax _
+  | Fused_qkv _
+  | Fused_attention _
+  | Fused_grouped_attention _
+  | Fused_layer_norm _
+  | Ragged_dot _
+  | Custom _
+  | Quartet_linear _
+  | Random_bits _
+  | Cast _
+  | Argmax _
+  | Take_along_axis _
+  | Scatter_add_along_axis _
+  | Matmul _
+  | Transpose _
+  | Permute _
+  | Sum _
+  | Max _
+  | Min _
+  | Broadcast _
+  | Reshape _
+  | Slice _
+  | Concat _
+  | Gather _
+  | Scatter_add _ -> `None
+;;
+
+let count_uses (expr : _ Expr.t) ~operands =
   let uses = Hashtbl.create (module Expr.Var) in
   let count = function
     | Expr.Atom.Var var -> Hashtbl.incr uses var
     | Value _ -> ()
   in
-  List.iter expr.equations ~f:(fun { op; _ } ->
-    match op with
-    | Binary (_, lhs, rhs) ->
-      (match lhs, rhs with
-       | Var x, Var y ->
-         (* For example, [x * x] reads the same element twice in one operation. *)
-         Hashtbl.incr uses x;
-         if not (Expr.Var.equal x y) then Hashtbl.incr uses y
-       | Value _, other | other, Value _ -> count other)
-    | _ -> List.iter (Op.to_list op) ~f:count);
+  List.iter expr.equations ~f:(fun { op; _ } -> List.iter (operands op) ~f:count);
   List.iter expr.regions ~f:(fun r -> List.iter r.operands ~f:count);
+  Nonempty_list.iter expr.return_vals ~f:count;
+  uses
+;;
+
+(* Forward a possible input buffer along shape-preserving elementwise operations.
+   Requiring one consumer per step prevents two outputs claiming the same buffer and
+   avoids forcing copies when another branch still needs the original data. *)
+let infer_aliases ~donate_captures (expr : _ Expr.t) =
+  let uses =
+    count_uses expr ~operands:(fun op ->
+      match donation_source op with
+      | `Elementwise inputs -> inputs
+      | `Base _ | `None -> Op.to_list op)
+  in
   let outputs = Nonempty_list.to_list expr.return_vals in
-  List.iter outputs ~f:count;
   let donors = Hashtbl.create (module Expr.Var) in
   let offer var parameter =
     match Hashtbl.find uses var with
@@ -73,53 +119,15 @@ let infer_aliases ~donate_captures (expr : _ Expr.t) =
     if not (Iarray.is_empty dims || Iarray.mem dims 0 ~equal:Int.equal)
     then offer var parameter);
   List.iter expr.equations ~f:(fun { var; op } ->
-    match op with
-    | Index_add { base = Var input; dim = _; indices = _; updates = _ } ->
-      Option.iter (Hashtbl.find donors input) ~f:(offer var)
-    | Index_add { base = Value _; dim = _; indices = _; updates = _ } -> ()
-    | Update_slice { base = Var input; dim = _; start = _; update = _ } ->
-      Option.iter (Hashtbl.find donors input) ~f:(offer var)
-    | Update_slice { base = Value _; dim = _; start = _; update = _ } -> ()
-    | Unary _ | Binary _ | Select _ ->
-      List.find_map (Op.to_list op) ~f:(function
-        | Var input when Shape.equal input.shape var.shape -> Hashtbl.find donors input
+    match donation_source op with
+    | `Base (Var input) -> Option.iter (Hashtbl.find donors input) ~f:(offer var)
+    | `Base (Value _) | `None -> ()
+    | `Elementwise inputs ->
+      List.find_map inputs ~f:(function
+        | Expr.Atom.Var input when Shape.equal input.shape var.shape ->
+          Hashtbl.find donors input
         | Var _ | Value _ -> None)
-      |> Option.iter ~f:(offer var)
-    | Argsort _
-    | Axis_index
-    | Group_index _
-    | Grouped _
-    | Psum _
-    | Pmean _
-    | All_gather _
-    | Psum_scatter _
-    | Fp8_pullback _
-    | Soft_cap _
-    | Online_log_softmax _
-    | Fused_qkv _
-    | Fused_attention _
-    | Fused_grouped_attention _
-    | Fused_layer_norm _
-    | Ragged_dot _
-    | Custom _
-    | Quartet_linear _
-    | Random_bits _
-    | Cast _
-    | Argmax _
-    | Take_along_axis _
-    | Scatter_add_along_axis _
-    | Matmul _
-    | Transpose _
-    | Permute _
-    | Sum _
-    | Max _
-    | Min _
-    | Broadcast _
-    | Reshape _
-    | Slice _
-    | Concat _
-    | Gather _
-    | Scatter_add _ -> ());
+      |> Option.iter ~f:(offer var));
   List.filter_mapi outputs ~f:(fun output -> function
     | Value _ -> None
     | Var var ->
@@ -423,17 +431,48 @@ module Primitive = struct
     ; operands : Openxla.Op.t iarray
     ; shape : Shape.t
     ; target : target
+    ; unique_producer : int -> Fox_core.Primitive.t option
     ; random_bits : key:Openxla.Op.t -> dims:int iarray -> Openxla.Op.t
+    ; check_capacity : overflow:Openxla.Op.t -> unit
     }
 
   let backend : (context -> Openxla.Op.t) Type_equal.Id.t =
     Type_equal.Id.create ~name:"jit" sexp_of_opaque
   ;;
 
-  let lower primitive ~builder ~operands ~shape ~target =
+  (* Use the same program as the lowering. Captures are parameters in a child program, so
+     they can never inherit the caller's producer. *)
+  let unique_producer (expr : _ Expr.t) =
+    let producers =
+      lazy
+        (let uses = count_uses expr ~operands:Op.to_list in
+         List.filter_map expr.equations ~f:(fun { var; op } ->
+           match Hashtbl.find uses var with
+           | Some 1 ->
+             Option.map (Op.as_custom op) ~f:(fun (~primitive, ~operands:_) ->
+               var, primitive)
+           | Some _ | None -> None)
+         |> Expr.Var.Map.of_alist_exn)
+    in
+    fun source i ->
+      let ~primitive:_, ~operands = Option.value_exn (Op.as_custom source) in
+      match operands.:(i) with
+      | Expr.Atom.Value _ -> None
+      | Var input -> Map.find (Lazy.force producers) input
+  ;;
+
+  let lower primitive ~builder ~operands ~shape ~target ~unique_producer ~check_capacity =
     let lower = Fox_core.Primitive.find_exn primitive ~backend in
     let result =
-      lower { builder; operands; shape; target; random_bits = random_bits builder }
+      lower
+        { builder
+        ; operands
+        ; shape
+        ; target
+        ; unique_producer
+        ; random_bits = random_bits builder
+        ; check_capacity
+        }
     in
     let actual = Openxla.Op.shape result in
     if not
@@ -561,6 +600,7 @@ let rec lower
     |> Expr.Var.Map.of_alist_exn
     |> Map.merge_disjoint_exn const_ops
   in
+  let unique_producer = Primitive.unique_producer expr in
   let reusable_qkv = lazy (Qkv_kernel.reusable expr) in
   let literals = ref Value.On_id.Map.empty in
   let read_atom (atom : Value.t Expr.Atom.t) ~env =
@@ -839,6 +879,7 @@ let rec lower
         | Scatter_add { indices; value = _; dim = _; size = _ } -> is_permutation indices
         | _ -> false
       in
+      let source = op in
       let op = Op.map op ~f:(read_operand ~env var) in
       let shape = Op.map op ~f:snd |> Op.infer_shape_exn in
       let xla_op =
@@ -850,6 +891,9 @@ let rec lower
             ~operands:(Iarray.map operands ~f:fst)
             ~shape
             ~target:device
+            ~unique_producer:(unique_producer source)
+            ~check_capacity:(fun ~overflow ->
+              checks := Device_check.capacity ~overflow :: !checks)
         | Axis_index ->
           if replicas = 1
           then Openxla.Op.scalar_s64 builder #0L
@@ -2384,8 +2428,7 @@ let%expect_test "device checks follow the chosen branch, every iteration and eve
   [%expect
     {|
     ((outcome
-      (Error
-       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+      (Error (Invalid_argument "Fox: primitive exceeded its declared capacity")))
      (downloads 1) (elements 1))
     |}];
   let both = setup ~steps:3 ~indices:true in
@@ -2400,8 +2443,7 @@ let%expect_test "device checks follow the chosen branch, every iteration and eve
   [%expect
     {|
     ((outcome
-      (Error
-       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+      (Error (Invalid_argument "Fox: primitive exceeded its declared capacity")))
      (downloads 1) (elements 2))
     |}];
   mixed ~left:invalid ~right:overflow;
@@ -2410,7 +2452,7 @@ let%expect_test "device checks follow the chosen branch, every iteration and eve
     ((outcome
       (Error
        (Invalid_argument
-        "Fox: index out of bounds and packed attention exceeded document capacity")))
+        "Fox: index out of bounds and primitive exceeded its declared capacity")))
      (downloads 1) (elements 2))
     |}];
   mixed ~left:ok ~right:ok;
@@ -2419,8 +2461,7 @@ let%expect_test "device checks follow the chosen branch, every iteration and eve
   [%expect
     {|
     ((outcome
-      (Error
-       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+      (Error (Invalid_argument "Fox: primitive exceeded its declared capacity")))
      (downloads 1) (elements 2))
     |}];
   both ~result:`Host ~left:ok ~right:ok;
@@ -2474,8 +2515,7 @@ let%expect_test "a mandatory check survives combining flags from the same comput
   [%expect
     {|
     ((outcome
-      (Error
-       (Invalid_argument "Fox: packed attention exceeded document capacity")))
+      (Error (Invalid_argument "Fox: primitive exceeded its declared capacity")))
      (downloads 1) (elements 2))
     |}];
   show ~result:`Device ~valid:false ~overflow:false;
