@@ -8,8 +8,9 @@ import shutil
 import subprocess
 import tempfile
 
-from common import (OPENXLA, ROOT, bazel_command, copy_source, digest,
-                    environment, manifest, overlay_adapter, overlay_cuda, require_platform, run)
+from common import (OPENXLA, ROOT, bazel_command, bazel_sha256, copy_source, digest,
+                    environment, host_platform, manifest, overlay_adapter, overlay_cuda,
+                    require_linux_x86_64, run)
 
 
 def relocate_vendor_links(work):
@@ -38,7 +39,8 @@ def relocate_vendor_links(work):
 
 
 def prepare_bazel(destination, pins):
-    expected = pins["bazel_sha256"]
+    target = pins.get("platform")
+    expected = bazel_sha256(pins, target)
     if destination.is_file() and digest(destination) == expected:
         return
     installed = shutil.which("bazel")
@@ -46,7 +48,8 @@ def prepare_bazel(destination, pins):
         shutil.copyfile(installed, destination)
         return
     version = pins["bazel_version"]
-    url = f"https://releases.bazel.build/{version}/release/bazel-{version}-linux-x86_64"
+    target = target or host_platform()
+    url = f"https://releases.bazel.build/{version}/release/bazel-{version}-{target}"
     temporary = destination.with_suffix(".download")
     run(["curl", "--fail", "--location", "--retry", "2",
          "--output", str(temporary), url])
@@ -93,7 +96,7 @@ def build_cpu_online(output, config, *, flags, cache=None):
 
 
 def main():
-    require_platform()
+    require_linux_x86_64()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cuda", action="store_true",
                         help="Prepare the optional CUDA PJRT plugin separately")

@@ -8,11 +8,11 @@ import shutil
 import tempfile
 
 from common import (ROOT, NATIVE, bazel_command, copy_source, digest, environment, manifest,
-                    overlay_adapter, overlay_cuda, require_platform, run)
+                    overlay_adapter, overlay_cuda, require_linux_x86_64, run)
 
 
 def main():
-    require_platform()
+    require_linux_x86_64()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cuda", action="store_true")
     cuda = parser.parse_args().cuda

@@ -135,7 +135,12 @@ a source build. Verification failures stop the download with an error.
 
 ## Native build
 
-Use Linux x86-64, Git, Python 3.9+, tar, curl, GNU patch, a C compiler and Bubblewrap.
+On macOS arm64, build the CPU adapter online from the Fox root with
+`tools/build-openxla` (using Xcode, Git, Python 3.9+, curl and `patch`), then set
+`OPENXLA_CI_INPUTS=1` and `OPENXLA_LIBRARY="$PWD/openxla/ci-inputs/libopenxla.so"`.
+
+For the offline Bubblewrap Dune build below, use Linux x86-64, Git, Python 3.9+,
+tar, curl, GNU patch, a C compiler and Bubblewrap.
 The checkout, Dune build directory and optional Bazel cache must be outside
 `/tmp`. Bubblewrap must be allowed to create a network namespace.
 

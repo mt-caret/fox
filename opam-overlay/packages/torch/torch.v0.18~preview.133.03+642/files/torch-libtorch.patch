@@ -10,7 +10,7 @@
 
  let choose_dynamic_links ~lib_dir =
    let optional_libs = [ "torch_cuda" ] in
-@@ -141,16 +142,21 @@
+@@ -141,16 +142,29 @@
        in
        Printf.sprintf "-D_GLIBCXX_USE_CXX11_ABI=%s" cxx_abi
      in
@@ -32,9 +32,17 @@
 -    in
 -    C.Flags.write_sexp "flags.sexp" ocaml_flags)
 +      (cxx_flags @ torch_flags.cflags @ cuda_flags.cflags);
-+    (* Always force [--no-as-needed]: with CPU libtorch the linker would otherwise drop
-+       [-ltorch_cpu] etc. when they appear before the objects that reference them. *)
-+    let torch_flags_lib = "-Wl,--no-as-needed" :: torch_flags.libs in
++    let is_macos =
++      match C.ocaml_config_var c "system" with
++      | Some "macosx" -> true
++      | _ -> false
++    in
++    (* Force [--no-as-needed] on ELF linkers: with CPU libtorch the linker would
++       otherwise drop [-ltorch_cpu] etc. when they appear before the objects that
++       reference them. Apple's ld64 does not accept [--no-as-needed]. *)
++    let torch_flags_lib =
++      if is_macos then torch_flags.libs else "-Wl,--no-as-needed" :: torch_flags.libs
++    in
 +    let link_flags = torch_flags_lib @ conda_libs @ cuda_flags.libs in
 +    C.Flags.write_sexp "flags.sexp" (ocaml_flags_of_c_flags link_flags);
 +    (* Also expose the raw link flags as [c_library_flags]; dune records those in the
