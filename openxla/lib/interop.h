@@ -3,11 +3,13 @@
 #include <dlfcn.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <caml/address_class.h>
 #include <caml/alloc.h>
 #include <caml/bigarray.h>
 #include <caml/callback.h>
@@ -157,15 +159,47 @@ static void *get_handle(value v, int kind) {
 }
 /* Each backing buffer has one dependent-memory block, shared across retained
    slots and transferred on successful donation. The GC sees the same block
-   at allocation and finalization, even if an alias outlives the first slot. */
+   at allocation and finalization, even if an alias outlives the first slot.
+
+   Keep the block in the minor heap and cap each buffer's accounted size to the
+   current domain's minor heap size (one quarter of the default minor dependent
+   limit). [caml_alloc_custom_dep] places blocks above [custom_minor_max_size]
+   directly on the major heap, where [caml_free_dependent_memory] does not undo
+   major slice pacing, and a single charge above the minor dependent limit would
+   request a minor GC before [Buffer.release] can run. Keeping the block young
+   lets explicit release reclaim its accounting immediately without GC work,
+   while unreleased buffers still trigger collections promptly. */
+static void free_buffer_memory(value v) {
+  /* [caml_free_dependent_memory] updates the current domain's minor dependent
+     counter whenever [Is_young(v)] holds. Only reclaim a young block on the
+     domain that owns its minor heap; otherwise leave it for that domain's
+     minor GC finalizer. */
+  if (Is_young(v) &&
+      ((const value *)v < Caml_state->young_start ||
+       (const value *)v >= Caml_state->young_end))
+    return;
+  size_t bytes = atomic_exchange((_Atomic size_t *)Data_custom_val(v), 0);
+  if (bytes) caml_free_dependent_memory(v, bytes);
+}
 static void finalize_buffer_memory(value v) {
-  caml_free_dependent_memory(v, *(size_t *)Data_custom_val(v));
+  free_buffer_memory(v);
 }
 static struct custom_operations buffer_memory_ops = {
   "ocaml_openxla.buffer_memory.v1", finalize_buffer_memory, custom_compare_default,
   custom_hash_default, custom_serialize_default, custom_deserialize_default,
   custom_compare_ext_default, custom_fixed_length_default
 };
+static value allocate_buffer_memory(size_t bytes) {
+  CAMLparam0();
+  CAMLlocal1(memory);
+  memory = caml_alloc_custom(&buffer_memory_ops, sizeof(_Atomic size_t), 0, 1);
+  size_t minor_bytes =
+    (size_t)((const char *)Caml_state->young_end - (const char *)Caml_state->young_start);
+  size_t accounted = minor_bytes && bytes > minor_bytes ? minor_bytes : bytes;
+  atomic_init((_Atomic size_t *)Data_custom_val(memory), accounted);
+  if (accounted) caml_alloc_dependent_memory(memory, accounted);
+  CAMLreturn(memory);
+}
 
 /* Raw.buffer is unboxed. The first field of Raw.buffer_handle is the slot. */
 static void *get_buffer(value buffer) {

@@ -240,12 +240,15 @@ let buffer_memory slot =
     ({|
     ox_shape shape;
     check(api->buffer_shape(get_handle(%{slot:buffer_slot value}, OX_BUFFER), &shape));
-    size_t bytes = shape_bytes(&shape);
-    value memory = caml_alloc_custom_dep(&buffer_memory_ops, sizeof(size_t), bytes);
-    *(size_t *)Data_custom_val(memory) = bytes;
-    CAMLreturn(memory);
+    CAMLreturn(allocate_buffer_memory(shape_bytes(&shape)));
   |}
      : buffer_memory value)]
+;;
+
+let release_memory memory =
+  [%c.alloc {|
+    free_buffer_memory(%{memory:buffer_memory value});
+  |}]
 ;;
 
 let upload client ~device (array @ local) bf16_bits =
@@ -299,11 +302,28 @@ let buffer_retain (buffer @ local) =
   { slot; memory }
 ;;
 
-let buffer_release (buffer @ local) =
+let release_slot_with_memory (buffer @ local) (memory @ local) =
+  [%c.alloc
+    {|
+    void *slot = get_buffer(%{buffer:buffer local_value});
+    int last = api->buffer_reference_count(slot) == 1;
+    api->buffer_release(slot);
+    if (last) free_buffer_memory(%{memory:buffer_memory local_value});
+  |}]
+;;
+
+let release_slot (buffer @ local) =
   [%c.alloc {|
     api->buffer_release(get_buffer(%{buffer:buffer local_value}));
-  |}];
-  buffer.handle.memory <- Null
+  |}]
+;;
+
+let buffer_release (buffer @ local) =
+  let memory = buffer.handle.memory in
+  buffer.handle.memory <- Null;
+  match memory with
+  | This mem -> release_slot_with_memory buffer mem
+  | Null -> release_slot buffer
 ;;
 
 let buffer_reference_count (buffer @ local) =
@@ -1042,34 +1062,80 @@ let execute_slots executable (arguments @ local) (mixed @ local) asynchronous =
      : buffer_slot array value)]
 ;;
 
-let attach slots ~start ~count (mixed @ local) =
+let attach ~release_declined slots ~start ~count (mixed @ local) (exclusive @ local) =
   (* PJRT may decline donation. Only a consumed input transfers its accounting block.
-     [run_donating] and [run_map] release the input slots after this call. *)
-  let donors = Array.create_local ~len:(List.length mixed) Null in
+     [run_donating] and [run_map] release the input slots after this call. For exclusive
+     synchronous donors that PJRT declined, native storage is already gone, so release
+     their dependent-memory accounting now. *)
+  let donor_count = List.length mixed in
+  let donors = Array.create_local ~len:donor_count Null in
+  let claimed = Array.create_local ~len:donor_count false in
   [%template List.iteri [@mode local]] mixed ~f:(fun i -> function
     | Borrow _ -> ()
-    | Donate b -> donors.(i) <- b.handle.memory);
-  Array.init count ~f:(fun i ->
-    let slot = slots.(start + i) in
-    let memory =
-      match donated_parameter slot with
-      | -1 -> buffer_memory slot
-      | i -> Or_null.value_exn donors.(i)
-    in
-    { handle = { slot; memory = This memory } })
-  [@nontail]
+    | Donate b ->
+      donors.(i) <- b.handle.memory;
+      b.handle.memory <- Null);
+  let outputs =
+    Array.init count ~f:(fun i ->
+      let slot = slots.(start + i) in
+      let memory =
+        match donated_parameter slot with
+        | -1 -> buffer_memory slot
+        | p ->
+          claimed.(p) <- true;
+          Or_null.value_exn donors.(p)
+      in
+      { handle = { slot; memory = This memory } })
+  in
+  if release_declined
+  then
+    for i = 0 to donor_count - 1 do
+      if exclusive.(i) && not claimed.(i)
+      then (
+        let memory = donors.(i) in
+        donors.(i) <- Null;
+        match memory with
+        | This mem -> release_memory mem
+        | Null -> ())
+    done;
+  outputs
+;;
+
+let exclusive_donors (mixed @ local) = exclave_
+  let flags = Array.create_local ~len:(List.length mixed) false in
+  [%template List.iteri [@mode local]] mixed ~f:(fun i -> function
+    | Borrow _ -> ()
+    | Donate b -> flags.(i) <- buffer_reference_count b = 1);
+  flags
 ;;
 
 let execute ?(asynchronous = false) executable (arguments @ local) (mixed @ local) =
+  let exclusive = if asynchronous then [||] else exclusive_donors mixed in
   let slots =
     match mixed with
     | [] -> execute_slots executable (local_ [: arguments :]) [] asynchronous
     | _ :: _ -> execute_slots executable [::] (local_ [ mixed ]) asynchronous
   in
-  attach slots ~start:0 ~count:(Array.length slots) mixed [@nontail]
+  attach
+    ~release_declined:(not asynchronous)
+    slots
+    ~start:0
+    ~count:(Array.length slots)
+    mixed
+    exclusive [@nontail]
 ;;
 
 let execute_replicated ~asynchronous executable (arguments @ local) (mixed @ local) =
+  let rows = List.length mixed in
+  let exclusive = Array.create_local ~len:rows [||] in
+  if not asynchronous
+  then
+    [%template List.iteri [@mode local]] mixed ~f:(fun r row ->
+      let flags = Array.create ~len:(List.length row) false in
+      [%template List.iteri [@mode local]] row ~f:(fun i -> function
+        | Borrow _ -> ()
+        | Donate b -> flags.(i) <- buffer_reference_count b = 1);
+      exclusive.(r) <- flags);
   let slots = execute_slots executable arguments mixed asynchronous in
   (* The native boundary validates the number of rows and arguments before running.
      Donation metadata refers to parameter numbers within one replica. *)
@@ -1077,12 +1143,20 @@ let execute_replicated ~asynchronous executable (arguments @ local) (mixed @ loc
   | [] ->
     let rows = Iarray.length arguments in
     let count = Array.length slots / rows in
-    Array.init rows ~f:(fun r -> attach slots ~start:(r * count) ~count [])
+    Array.init rows ~f:(fun r ->
+      attach ~release_declined:false slots ~start:(r * count) ~count [] [||])
   | _ :: _ ->
-    let rows = List.length mixed in
     let count = Array.length slots / rows in
     let result = Array.create ~len:rows [||] in
     [%template List.iteri [@mode local]] mixed ~f:(fun r row ->
-      result.(r) <- attach slots ~start:(r * count) ~count row);
+      let flags = if asynchronous then [||] else exclusive.(r) in
+      result.(r)
+      <- attach
+           ~release_declined:(not asynchronous)
+           slots
+           ~start:(r * count)
+           ~count
+           row
+           flags);
     result
 ;;

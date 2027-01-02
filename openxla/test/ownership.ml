@@ -130,6 +130,40 @@ let mapped e (input @ local) =
   check_released () [@nontail]
 ;;
 
+let dependent_memory_pacing client =
+  let size = 4 * 1024 * 1024 in
+  let host = Genarray.create float32 c_layout [| size |] in
+  Genarray.fill host 1.;
+  let e =
+    let b = Builder.create "declined_donor" in
+    let x = Op.parameter b ~index:0 (Shape.create_iarray F32 [: size :]) in
+    Executable.compile client (Computation.build x)
+  in
+  Stdlib.Gc.full_major ();
+  let before = Stdlib.Gc.quick_stat () in
+  for _ = 1 to 16 do
+    let b = Buffer.of_bigarray client host in
+    Buffer.release b
+  done;
+  for _ = 1 to 16 do
+    let donor = Buffer.of_bigarray client host in
+    match Executable.run_donating e [ Donate donor ] with
+    | [ out ] -> Buffer.release out
+    | _ -> failwith "Expected one output"
+  done;
+  let after_released = Stdlib.Gc.quick_stat () in
+  [%test_eq: int] after_released.major_collections before.major_collections;
+  (* Unreleased buffers must still drive collection so abandoned storage is reclaimed. *)
+  let last = ref None in
+  for _ = 1 to 16 do
+    last := Some (Buffer.of_bigarray client host)
+  done;
+  let after_dropped = Stdlib.Gc.quick_stat () in
+  assert (after_dropped.minor_collections > after_released.minor_collections);
+  last := None;
+  Stdlib.Gc.full_major ()
+;;
+
 let run client =
   let e = program client 3 in
   let b = Buffer.of_bigarray client (host ()) in
@@ -139,7 +173,8 @@ let run client =
   assert (Buffer.reference_count (borrow_ retained) = 1);
   scopes client e (borrow_ retained);
   Buffer.release retained;
-  Buffer.with_release (Buffer.of_bigarray client (host ())) (mapped e)
+  Buffer.with_release (Buffer.of_bigarray client (host ())) (mapped e);
+  dependent_memory_pacing client
 ;;
 
 let device_memory client =
