@@ -87,7 +87,7 @@ let requires_cuda () = invalid_arg "Fox.fused_grouped_attention: requires a CUDA
 
 let lower ({ window; slots_per_row } : Config.t) (context : Fox_jit.Primitive.context) =
   match context.target with
-  | `Cpu -> requires_cuda ()
+  | `Cpu | `Plugin _ -> requires_cuda ()
   | `Cuda _ ->
     let operands = context.operands in
     let segments =

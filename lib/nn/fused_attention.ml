@@ -51,7 +51,7 @@ let requires_cuda () = invalid_arg "Fox.fused_attention: requires a CUDA jit"
 
 let lower ({ rate; window } : Config.t) (context : Fox_jit.Primitive.context) =
   match context.target with
-  | `Cpu -> requires_cuda ()
+  | `Cpu | `Plugin _ -> requires_cuda ()
   | `Cuda _ ->
     let qkv = context.operands.:(0) in
     let seed = context.operands.:(1) in

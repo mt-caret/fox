@@ -423,7 +423,7 @@ let eden b ~kernels ~matrix ~noise operand : Quantized.t =
 ;;
 
 let kernels_for = function
-  | `Cpu -> None
+  | `Cpu | `Plugin _ -> None
   | `Cuda capability -> Some (select (Lazy.force capability))
 ;;
 

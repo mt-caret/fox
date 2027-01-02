@@ -157,7 +157,7 @@ let tangent builder ~center ~input ~weight ~mean ~stdev ~dx ~dw ~rows ~width =
 
 let lower pass ({ kind; eps } : Config.t) (context : Fox_jit.Primitive.context) =
   (match context.target with
-   | `Cpu -> requires_cuda kind
+   | `Cpu | `Plugin _ -> requires_cuda kind
    | `Cuda _ -> ());
   let builder = context.builder in
   let operands = context.operands in

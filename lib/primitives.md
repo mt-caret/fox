@@ -85,6 +85,13 @@ Torch backend from `fox.torch` and `torch`. Return the result on the
 requested device, even for an operation with no operands. A call requires
 an implementation for the selected backend.
 
+A portable OpenXLA implementation can ignore `context.target`. If a
+lowering uses a device-specific kernel, match the target explicitly.
+Fox recognizes CPU and CUDA. For every other platform, the variant
+`` `Plugin name `` carries the name reported by PJRT. Use standard XLA
+operations as a fallback when possible, or reject unsupported targets
+before building the kernel.
+
 Fox checks operand shapes before dispatch and compares the backend result
 with the inferred shape and dtype. Two declarations with the same name are
 distinct. Use `Primitive.matches` to recover a declaration's static options
