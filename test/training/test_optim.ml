@@ -131,6 +131,89 @@ let%expect_test "Float32 clipping keeps a representable result even if the ratio
       |}])
 ;;
 
+let%test_unit "global clipping agrees with a Float64 norm across Float32 exponents" =
+  let open Base_quickcheck in
+  let max_norm = 0x1p-24 in
+  let clip = Optim.clip_by_global_norm ~max_norm in
+  let run = Fox.jit ~result:`Host clip in
+  let coordinate =
+    let open Generator.Let_syntax in
+    let wide =
+      let%map exponent = Generator.int_inclusive (-126) 127
+      and mantissa = Generator.of_list [ -1.5; -1.; 1.; 1.5 ] in
+      Float.ldexp mantissa exponent
+    in
+    let near_limit =
+      let%map n = Generator.int_inclusive (-4) 4 in
+      Float.of_int n *. max_norm /. 4.
+    in
+    Generator.weighted_union
+      [ 2., wide
+      ; 2., near_limit
+      ; ( 1.
+        , Generator.of_list
+            [ Float.nan; Float.infinity; Float.neg_infinity; 3e38; -3e38; 0. ] )
+      ]
+    |> Generator.map ~f:Float32.of_float
+  in
+  (* Keep both leaf shapes fixed so shrinking can isolate a bad coordinate while
+     exercising the same compiled program. *)
+  let shrinker =
+    Shrinker.create (fun xs ->
+      List.filter_mapi xs ~f:(fun i x ->
+        if Float32.equal x 0.s
+        then None
+        else Some (List.mapi xs ~f:(fun j y -> if i = j then 0.s else y)))
+      |> Sequence.of_list)
+  in
+  Quickcheck.test
+    (Generator.list_with_length coordinate ~length:5)
+    ~trials:128
+    ~shrinker
+    ~sexp_of:[%sexp_of: Float32.t list]
+    ~f:(fun xs ->
+      let #(left, right) = List.split_n xs 2 in
+      let leaf xs = Tensor.of_list Float32 xs |> Value.of_tensor in
+      let gradients = leaf left, leaf right in
+      (* Every finite Float32 square fits in Float64, even when the Float32 scale factor
+         would underflow. Any nonfinite input poisons the whole update. *)
+      let xs = List.map xs ~f:Float32.to_float in
+      let norm = Float.sqrt (List.sum (module Float) xs ~f:(fun x -> x *. x)) in
+      let factor =
+        if not (Float.is_finite norm)
+        then Float.nan
+        else if Float.(norm > max_norm)
+        then max_norm /. norm
+        else 1.
+      in
+      let expected = List.map xs ~f:(fun x -> x *. factor) in
+      let values leaf =
+        let tensor = Value.to_tensor_exn leaf in
+        List.init (Tensor.length tensor) ~f:(fun i ->
+          Tensor.get_exn Float32 tensor [: i :] |> Float32.to_float)
+      in
+      let check ~backend (left, right) =
+        let actual = values left @ values right in
+        let tolerance = 2e-6 *. Float.min max_norm norm in
+        let agrees =
+          List.for_all2_exn actual expected ~f:(fun actual expected ->
+            if Float.is_nan expected
+            then Float.is_nan actual
+            else Float.(abs (actual - expected) <= tolerance))
+        in
+        if not agrees
+        then
+          raise_s
+            [%message
+              "incorrect global clipping"
+                (backend : string)
+                (expected : float list)
+                (actual : float list)]
+      in
+      check ~backend:"eager" (eval ~f:(fun () -> (clip [@fox]) gradients));
+      check ~backend:"jit" (run gradients))
+;;
+
 let%expect_test "AdamW carries moments and corrects their bias across steps" =
   let update = Fox.jit ~result:`Host (Optim.adamw ~weight_decay:0.5 ()) in
   let initial = Optim.init (f32 2., f32 (-3.)) in
