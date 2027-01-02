@@ -1062,10 +1062,11 @@ let%expect_test "vocabulary-sized top-k uses one stable sort and preserves tied 
       (Float32.of_int ((1000 * row) + 999)))
 ;;
 
+let%fox increment (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+  Value.add x (Value.of_float 1.)
+;;
+
 let%expect_test "async results compose as device inputs across immediate donation" =
-  let%fox increment (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
-    Value.add x (Value.of_float 1.)
-  in
   let transfers = Transfers.create () in
   let put = Fox_jit.device_put ~transfers in
   let step = Fox.jit ~dispatch:`Async ~transfers ~donate:List.return increment in
@@ -1089,6 +1090,124 @@ let%expect_test "async results compose as device inputs across immediate donatio
   assert (not (Fox_jit.is_device host));
   Fox_jit.release result
 ;;
+
+module Device_lifetime = struct
+  type owner =
+    | Live of float
+    | Released
+    | Donated
+  [@@deriving sexp_of]
+
+  type action =
+    | Retain
+    | Use
+    | Donate
+    | Wait
+    | Read
+    | Release
+  [@@deriving quickcheck, sexp_of]
+
+  type target =
+    | Latest
+    | Previous
+    | Original
+  [@@deriving quickcheck, sexp_of]
+
+  type t = (target * action) list [@@deriving quickcheck, sexp_of]
+
+  type observation =
+    | Done
+    | Scalar of float
+    | Invalid of string
+  [@@deriving equal, sexp_of]
+
+  (* Owners are ordered newest first. Initially every target denotes the sole owner.
+     Donation consumes only the selected owner, including when its storage is shared.
+     Releasing any dead owner is a no-op. *)
+  let step owners ~index action =
+    let replace state =
+      List.mapi owners ~f:(fun i old -> if i = index then state else old)
+    in
+    match List.nth_exn owners index, action with
+    | Live n, Retain -> Live n :: owners, Done
+    | Live n, Use -> Live (n +. 1.) :: owners, Done
+    | Live n, Donate -> Live (n +. 1.) :: replace Donated, Done
+    | Live n, Read -> owners, Scalar n
+    | Live _, Wait | (Released | Donated), Release -> owners, Done
+    | Live _, Release -> replace Released, Done
+    | Released, (Retain | Use | Donate | Wait | Read) ->
+      owners, Invalid "Fox: device value has been released"
+    | Donated, (Retain | Use | Donate | Wait | Read) ->
+      owners, Invalid "Fox: device value has been donated"
+  ;;
+
+  let%test_unit "async ownership agrees with a scalar model across retained aliases" =
+    let use = Fox.jit ~dispatch:`Async increment in
+    let donate = Fox.jit ~dispatch:`Async ~donate:List.return increment in
+    let run steps =
+      let handles = ref [ Fox_jit.device_put (Value.of_float 0.) ] in
+      let push value =
+        handles := value :: !handles;
+        Done
+      in
+      let perform owners ~index action =
+        let handle = List.nth_exn !handles index in
+        let next, expected = step owners ~index action in
+        let actual =
+          try
+            match action with
+            | Retain -> push (Fox_jit.device_put handle)
+            | Use -> push (use handle)
+            | Donate -> push (donate handle)
+            | Read -> Scalar (Value.to_float_exn handle)
+            | Wait ->
+              Fox_jit.block_until_ready handle;
+              Done
+            | Release ->
+              Fox_jit.release handle;
+              Done
+          with
+          | Invalid_argument reason -> Invalid reason
+        in
+        if not (equal_observation expected actual)
+        then
+          raise_s
+            [%message
+              "Device transition disagrees"
+                (owners : owner list)
+                (index : int)
+                (action : action)
+                (expected : observation)
+                (actual : observation)];
+        next
+      in
+      Exn.protect
+        ~finally:(fun () -> List.iter !handles ~f:Fox_jit.release)
+        ~f:(fun () ->
+          let owners =
+            List.fold steps ~init:[ Live 0. ] ~f:(fun owners (target, action) ->
+              let index =
+                match target with
+                | Latest -> 0
+                | Previous -> Int.min 1 (List.length owners - 1)
+                | Original -> List.length owners - 1
+              in
+              perform owners ~index action)
+          in
+          (* Leave adjacent async calls unsynchronized until the program demands a read. *)
+          List.iteri owners ~f:(fun index _ ->
+            ignore (perform owners ~index Read : owner list)))
+    in
+    Quickcheck.test
+      quickcheck_generator
+      ~seed:(`Deterministic "fox-device-owners")
+      ~sizes:(Sequence.cycle_list_exn [ 12; 10; 8; 6 ])
+      ~trials:64
+      ~shrinker:quickcheck_shrinker
+      ~sexp_of:sexp_of_t
+      ~f:run
+  ;;
+end
 
 let%expect_test "async sliced host indices survive immediate release of a prior result" =
   let transfers = Transfers.create () in
