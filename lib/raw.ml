@@ -311,13 +311,13 @@ let buffer_await_ready (buffer @ local) =
   |}]
 ;;
 
-let buffer_copy (buffer @ local) array bf16_bits =
+let buffer_copy (buffer @ local) (array @ local) bf16_bits =
   [%c.alloc
     {|
     ox_shape expected, actual;
     void *b = get_buffer(%{buffer:buffer local_value});
     check(api->buffer_shape(b, &expected));
-    bigarray_shape(%{array:('a, 'b) host value}, Bool_val(%{bf16_bits:bool value}), &actual);
+    bigarray_shape(%{array:('a, 'b) host local_value}, Bool_val(%{bf16_bits:bool value}), &actual);
     if (expected.dtype != actual.dtype || expected.rank != actual.rank ||
         memcmp(expected.dims, actual.dims, expected.rank * sizeof(int64_t)) != 0)
       caml_invalid_argument("Openxla: destination shape or kind does not match buffer");

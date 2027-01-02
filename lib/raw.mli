@@ -59,7 +59,7 @@ val buffer_reference_count : buffer @ local -> int
 val buffer_donated_parameter : buffer @ local -> int
 val buffer_shape : buffer @ local -> shape
 val buffer_await_ready : buffer @ local -> unit
-val buffer_copy : buffer @ local -> ('a, 'b) host -> bool -> unit
+val buffer_copy : buffer @ local -> ('a, 'b) host @ local -> bool -> unit
 val builder : string -> builder
 val parameter : builder -> int -> int iarray @ local -> int -> string -> op
 val constant : builder -> ('a, 'b) host @ local -> bool -> op
