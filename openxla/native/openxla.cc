@@ -12,19 +12,27 @@
 #include <optional>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
 
 #include "absl/status/status.h"
 #include "absl/time/time.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/MLIRContext.h"
+#include "stablehlo/dialect/StablehloOps.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/translate/stablehlo.h"
 #include "xla/literal.h"
 #include "xla/pjrt/c_api_client/pjrt_c_api_client.h"
 #include "xla/pjrt/distributed/distributed.h"
+#include "xla/pjrt/maybe_owning_mlir_module.h"
 #include "xla/pjrt/pjrt_api.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -48,9 +56,11 @@ struct Distributed {
 };
 
 struct ClientState {
-  explicit ClientState(std::unique_ptr<xla::PjRtClient> c) : value(std::move(c)) {}
+  explicit ClientState(std::unique_ptr<xla::PjRtClient> c, bool stablehlo = false)
+      : value(std::move(c)), use_stablehlo(stablehlo) {}
   std::unique_ptr<Distributed> distributed;
   std::unique_ptr<xla::PjRtClient> value;
+  bool use_stablehlo = false;
   std::mutex mutex;
   std::vector<xla::Future<>> pending;
 
@@ -383,6 +393,47 @@ int GpuCreate(const char* plugin, const int64_t* devices, int count,
   return Guard([&]() {
     return GpuClient(plugin, devices, count, fraction, preallocate, distributed, out);
   });
+}
+absl::Status PluginClient(const char* name, const char* plugin, void** out) {
+  if (!name || !name[0]) return Invalid("Missing PJRT plugin name");
+  if (!plugin || !plugin[0]) return Invalid("Missing PJRT plugin path");
+  static std::mutex mutex;
+  static std::unordered_map<std::string, std::string> registered;
+  static std::unordered_set<std::string> initialized;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = registered.find(name);
+  if (it == registered.end()) {
+    auto loaded = pjrt::LoadPjrtPlugin(name, plugin);
+    if (!loaded.ok()) return loaded.status();
+    registered.emplace(name, plugin);
+  } else if (it->second != plugin) {
+    return Invalid("A different PJRT plugin is already registered for this name");
+  }
+  if (!initialized.count(name)) {
+    CHECK_STATUS(pjrt::InitializePjrtPlugin(name));
+    initialized.insert(name);
+  }
+  absl::flat_hash_map<std::string, xla::PjRtValueType> options;
+  if (std::string_view(name) == "mtl") {
+    // Use the Metal runtime's unified-memory buffer cache instead of XLA's
+    // default 75% BFC preallocation, and avoid redundant host-staging copies.
+    options = {
+        {"platform_name", std::string("METAL")},
+        {"allocator", std::string("platform")},
+        {"preallocate", false},
+        {"memory_fraction", 1.0f},
+        {"visible_devices", std::vector<int64_t>{0}},
+        {"should_stage_host_to_device_transfers", false},
+    };
+  }
+  TRY(client, xla::GetCApiClient(name, options));
+  if (client->addressable_devices().empty())
+    return Invalid("The PJRT plugin exposed no addressable devices");
+  *out = new Client(std::make_shared<ClientState>(std::move(client), /*stablehlo=*/true));
+  return absl::OkStatus();
+}
+int PluginCreate(const char* name, const char* plugin, void** out) {
+  return Guard([&]() { return PluginClient(name, plugin, out); });
 }
 int ClientShutdown(void* client) {
   return Guard([&]() { return (*static_cast<Client*>(client))->Shutdown(); });
@@ -1659,6 +1710,27 @@ int HloText(void* computation, const char** out) {
     return absl::OkStatus();
   });
 }
+void LegalizeDeprecatedStablehlo(mlir::ModuleOp module) {
+  std::vector<mlir::stablehlo::DotOp> dots;
+  module.walk([&](mlir::stablehlo::DotOp op) { dots.push_back(op); });
+  for (auto op : dots) {
+    auto lhs_type = mlir::dyn_cast<mlir::RankedTensorType>(op.getLhs().getType());
+    if (!lhs_type || lhs_type.getRank() == 0) continue;
+    mlir::OpBuilder builder(op);
+    auto dims = mlir::stablehlo::DotDimensionNumbersAttr::get(
+        op.getContext(),
+        /*lhsBatchingDimensions=*/{},
+        /*rhsBatchingDimensions=*/{},
+        /*lhsContractingDimensions=*/{lhs_type.getRank() - 1},
+        /*rhsContractingDimensions=*/{0});
+    auto replacement = mlir::stablehlo::DotGeneralOp::create(
+        builder, op.getLoc(), op.getType(), op.getLhs(), op.getRhs(), dims,
+        op.getPrecisionConfigAttr(), mlir::stablehlo::DotAlgorithmAttr());
+    op.replaceAllUsesWith(replacement.getResult());
+    op.erase();
+  }
+}
+
 int Compile(void* client, void* computation, int replicated, void** out) {
   return Guard([&]() -> absl::Status {
     const auto& c = *static_cast<Client*>(client);
@@ -1668,7 +1740,9 @@ int Compile(void* client, void* computation, int replicated, void** out) {
     xla::CompileOptions options;
     // Preserve explicit rounding when a value is widened again. With excess
     // precision XLA can replace f32 -> bf16 -> f32 by the original f32.
-    options.env_option_overrides.emplace_back("xla_allow_excess_precision", false);
+    if (!c->use_stablehlo) {
+      options.env_option_overrides.emplace_back("xla_allow_excess_precision", false);
+    }
     // cuDNN handles only some ragged products. In particular the weight
     // gradient would expand to a dense [groups, rows, width] intermediate
     // on our CUDA toolchain. Allow Triton for these programs alone.
@@ -1701,7 +1775,18 @@ int Compile(void* client, void* computation, int replicated, void** out) {
       options.executable_build_options.set_num_replicas(total);
       options.executable_build_options.set_device_assignment(assignment);
     }
-    TRY(executable, c->value->CompileAndLoad(program->value, options));
+    std::unique_ptr<xla::PjRtLoadedExecutable> executable;
+    if (c->use_stablehlo) {
+      auto ctx = std::make_unique<mlir::MLIRContext>();
+      TRY(module, xla::ConvertHloToStablehlo(*ctx, &program->value.proto()));
+      LegalizeDeprecatedStablehlo(*module);
+      xla::MaybeOwningMlirModule mlir_module(std::move(ctx), std::move(module));
+      TRY(loaded, c->value->CompileAndLoad(std::move(mlir_module), options));
+      executable = std::move(loaded);
+    } else {
+      TRY(loaded, c->value->CompileAndLoad(program->value, options));
+      executable = std::move(loaded);
+    }
     auto devices = executable->addressable_devices();
     if (devices.size() != static_cast<size_t>(local) ||
         !std::equal(devices.begin(), devices.end(), c->value->addressable_devices().begin()))
@@ -1833,7 +1918,7 @@ int Execute(void* executable, const ox_argument* arguments, int replicas,
 }
 
 const ox_api api = {
-    sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, ClientShutdown, ClientInfo,
+    sizeof(ox_api), Error, Destroy, ClientCreate, GpuCreate, PluginCreate, ClientShutdown, ClientInfo,
     ClientCudaCapability, ClientDeviceCount, ClientProcessIndex,
     ClientBytesInUse, BufferCreate, BufferRetain, BufferRelease, BufferReferenceCount,
     BufferDonatedParameter, BufferDevice, BufferShape, BufferAwaitReady, BufferCopy, BuilderCreate,

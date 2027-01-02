@@ -47,10 +47,11 @@ The ocaml-torch project provides some OCaml bindings for the Torch library.
 This brings to OCaml NumPy-like tensor computations with GPU acceleration and
 tape-based automatic differentiation.
 """
-patches: ["torch-libtorch.patch" "torch-aoti.patch"]
+patches: ["torch-libtorch.patch" "torch-aoti.patch" "torch-mps.patch"]
 extra-files: [
   ["torch-libtorch.patch" "sha256=20d6d2dfa8600f3fa745d3c86700de9f45a6c37dacb4963c82bae4cf0b48717a"]
   ["torch-aoti.patch" "sha256=588dc788e905c37c1f9d2f496bb38c0a804ca637870f6b53fdb51f94744ecb03"]
+  ["torch-mps.patch" "sha256=21f49548280f59f3b57fc4639e2a3cb47639b2986f8da310fa9f9b867441b250"]
 ]
 url {
   src:

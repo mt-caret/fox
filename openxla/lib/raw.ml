@@ -132,6 +132,34 @@ let gpu path (devices @ local) fraction preallocate ~distributed =
      : client value)]
 ;;
 
+let plugin ~name ~path =
+  [%c.alloc
+    ({|
+    CAMLlocal1(result);
+    ensure_backend(NULL);
+    value name_val = %{name:string value};
+    value path_val = %{path:string value};
+    if (caml_string_length(name_val) == 0 ||
+        caml_string_length(name_val) >= 256 ||
+        strlen(String_val(name_val)) != caml_string_length(name_val))
+      caml_invalid_argument("Openxla: invalid PJRT plugin name");
+    if (caml_string_length(path_val) == 0 ||
+        caml_string_length(path_val) >= PATH_MAX ||
+        strlen(String_val(path_val)) != caml_string_length(path_val))
+      caml_invalid_argument("Openxla: invalid PJRT plugin path");
+    char plugin_name[256], plugin_path[PATH_MAX], canonical[PATH_MAX];
+    strcpy(plugin_name, String_val(name_val));
+    strcpy(plugin_path, String_val(path_val));
+    if (strchr(plugin_path, '/') && realpath(plugin_path, canonical))
+      strcpy(plugin_path, canonical);
+    result = allocate_handle(OX_CLIENT, 1024 * 1024);
+    struct handle *owner = Handle(result);
+    BLOCKING_CALL(api->plugin_create(plugin_name, plugin_path, &owner->pointer));
+    CAMLreturn(result);
+  |}
+     : client value)]
+;;
+
 let shutdown client =
   [%c.alloc
     {|

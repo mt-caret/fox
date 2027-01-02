@@ -888,6 +888,10 @@ let () =
     expect_error (fun () -> Backend.load "libc.so.6");
     Backend.load (Sys.getenv_exn "OPENXLA_LIBRARY");
     expect_error (fun () -> ignore (Client.gpu ~plugin:"/does/not/exist/plugin.so" ()));
+    expect_error (fun () ->
+      ignore (Client.plugin ~name:"mtl" ~path:"/does/not/exist/plugin.dylib" ()));
+    expect_error (fun () ->
+      ignore (Client.metal ~plugin:"/does/not/exist/plugin.dylib" ()));
     expect_error (fun () -> ignore (Client.gpu ~device:(-1) ()));
     expect_error (fun () -> ignore (Client.gpu ~memory_fraction:Float.nan ()));
     expect_error (fun () -> ignore (Client.gpu ~memory_fraction:1.1 ()));
