@@ -57,6 +57,76 @@ let%expect_test "residuals retain their dependence on the primal under remat" =
     |}]
 ;;
 
+(* At 3, [custom] specifies a pullback of 9, while differentiating its primal gives 6.
+   Wrapping it in another derivative must preserve that distinction. *)
+module Nested = struct
+  module Case = struct
+    type step =
+      | Add_input
+      | Duplicate
+      | Negate
+      | Checkpoint
+      | Capture
+    [@@deriving sexp_of, quickcheck]
+
+    type t = step list [@@deriving sexp_of, quickcheck]
+  end
+
+  let%fox program ~(steps : (Case.t[@static])) (x : (Value.t[@shape []]))
+    : (Value.t[@shape []])
+    =
+    let f =
+      List.fold steps ~init:(custom [@fox]) ~f:(fun f step ->
+        match step with
+        | Add_input -> fun x -> Value.add (f x) x
+        | Duplicate ->
+          fun x ->
+            let y = f x in
+            Value.add y y
+        | Negate -> fun x -> Value.neg (f x)
+        | Checkpoint ->
+          let%fox block (x : (Value.t[@shape []])) : (Value.t[@shape []]) = f x in
+          Fox.remat block [@fox]
+        | Capture ->
+          fun x ->
+            (* Differentiating [f x * y] with respect to y recovers [f x]. *)
+            let%fox inner (y : (Value.t[@shape []])) : (Value.t[@shape []]) =
+              Value.mul (f x) y
+            in
+            (Fox.grad inner [@fox]) (scalar 1.))
+    in
+    f x
+  ;;
+
+  let property (steps : Case.t) =
+    let expected =
+      List.fold steps ~init:9. ~f:(fun d step ->
+        match step with
+        | Add_input -> d +. 1.
+        | Duplicate -> d +. d
+        | Negate -> -.d
+        | Capture | Checkpoint -> d)
+    in
+    let actual =
+      eval ~f:(fun () -> (Fox.grad (program ~steps) [@fox]) (scalar 3.))
+      |> Value.to_float_exn
+    in
+    if not (Float.equal actual expected)
+    then raise_s [%message "wrong pullback" (expected : float) (actual : float)]
+  ;;
+
+  let%test_unit "nested transforms preserve the owner of a custom pullback" =
+    Quickcheck.test
+      Case.quickcheck_generator
+      ~seed:(`Deterministic "fox-trace-scope")
+      ~sizes:(Sequence.cycle_list_exn [ 8; 6; 5; 4; 3; 2; 1; 0 ])
+      ~trials:256
+      ~shrinker:Case.quickcheck_shrinker
+      ~sexp_of:Case.sexp_of_t
+      ~f:property
+  ;;
+end
+
 let%expect_test "one pullback receives duplicate, discarded and constant results" =
   let%fox pair ~(x : (Value.t[@shape []])) ~(y : (Value.t[@shape []]))
     : a:(Value.t[@shape []])
