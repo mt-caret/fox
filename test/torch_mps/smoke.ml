@@ -31,37 +31,6 @@ let%fox dropout_mask (key : (Value.t[@shape []])) : (Value.t[@shape [ 2; 4; 8 ]]
   (Fox_random.dropout_mask_from_key ~rate:0.1 ~dims:[: 2; 4; 8 :] [@fox]) key
 ;;
 
-let check ~label ?(tol = 1e-4) ~expected actual =
-  let actual = Value.to_tensor_exn actual in
-  let expected = Value.to_tensor_exn expected in
-  let actual_f = Tensor.to_typed_exn Float32 actual in
-  let expected_f = Tensor.to_typed_exn Float32 expected in
-  let max_diff = ref 0. in
-  Tensor.Typed.iteri expected_f ~f:(fun idx e ->
-    let a = Tensor.Typed.get actual_f idx in
-    let d = Float.abs (Float32.to_float a -. Float32.to_float e) in
-    if Float.(d > !max_diff) then max_diff := d);
-  if Float.(!max_diff > tol) || not (Float.is_finite !max_diff)
-  then
-    raise_s
-      [%message
-        "MPS mismatch"
-          (label : string)
-          (max_diff : float ref)
-          (actual : Tensor.t)
-          (expected : Tensor.t)]
-;;
-
-let check_exact ~label ~expected actual =
-  let actual = Value.to_tensor_exn actual in
-  let expected = Value.to_tensor_exn expected in
-  if not (Tensor.allclose actual expected)
-  then
-    raise_s
-      [%message
-        "MPS exact mismatch" (label : string) (actual : Tensor.t) (expected : Tensor.t)]
-;;
-
 let () =
   let available = Torch.Mps.is_available () in
   print_s [%message (available : bool)];
@@ -82,8 +51,8 @@ let () =
     match Pytorch.device v with
     | Some actual when Torch.Device.equal device actual -> ()
     | actual -> raise_s [%message "Unexpected placement" (actual : Torch.Device.t option)]);
-  check ~label:"loss" ~expected:reference value;
-  check ~label:"grad" ~expected gradient;
+  Smoke_check.float32 ~label:"loss" ~atol:1e-4 ~expected:reference ~actual:value;
+  Smoke_check.float32 ~label:"grad" ~atol:1e-4 ~expected ~actual:gradient;
   print_s
     [%message "basic" (device : Torch.Device.t) (value : Value.t) (gradient : Value.t)];
   (* Test BF16 matmul *)
@@ -103,7 +72,11 @@ let () =
       (bf16_matmul [@fox]) (Pytorch.device_put ~device a) (Pytorch.device_put ~device b))
   in
   Torch.Mps.synchronize ();
-  check ~label:"bf16_matmul" ~tol:1e-2 ~expected:expected_bf16 actual_bf16;
+  Smoke_check.float32
+    ~label:"bf16_matmul"
+    ~atol:1e-2
+    ~expected:expected_bf16
+    ~actual:actual_bf16;
   print_endline "bf16_matmul ok";
   (* Test SplitMix64 dropout mask on MPS *)
   let key = Fox_random.key 42 |> Fox_random.device_key in
@@ -113,7 +86,7 @@ let () =
       (dropout_mask [@fox]) (Pytorch.device_put ~device key))
   in
   Torch.Mps.synchronize ();
-  check_exact ~label:"dropout_mask" ~expected:expected_mask actual_mask;
+  Smoke_check.exact ~label:"dropout_mask" ~expected:expected_mask ~actual:actual_mask;
   print_endline "dropout_mask ok";
   (* Test Cast Float32 and Bfloat16 -> Int64 on MPS *)
   let floats =
@@ -129,6 +102,9 @@ let () =
           (cast_to_int64 [@fox]) (Pytorch.device_put ~device input))
       in
       Torch.Mps.synchronize ();
-      check_exact ~label:("cast_to_int64_" ^ label) ~expected:expected_i64 actual_i64);
+      Smoke_check.exact
+        ~label:("cast_to_int64_" ^ label)
+        ~expected:expected_i64
+        ~actual:actual_i64);
   print_endline "cast_to_int64 ok"
 ;;

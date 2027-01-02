@@ -1,0 +1,6 @@
+(library
+ (name smoke_check)
+ (inline_tests)
+ (libraries core expect_test_helpers_core fox_core ox)
+ (preprocess
+  (pps ppx_jane)))

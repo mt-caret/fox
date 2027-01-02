@@ -39,37 +39,6 @@ let%fox donated_step (state : (Value.t[@shape [ n ]])) (delta : (Value.t[@shape 
   ~next, ~total:(Value.sum next)
 ;;
 
-let check ~label ?(tol = 1e-4) ~expected actual =
-  let actual = Value.to_tensor_exn actual in
-  let expected = Value.to_tensor_exn expected in
-  let actual_f = Tensor.to_typed_exn Float32 actual in
-  let expected_f = Tensor.to_typed_exn Float32 expected in
-  let max_diff = ref 0. in
-  Tensor.Typed.iteri expected_f ~f:(fun idx e ->
-    let a = Tensor.Typed.get actual_f idx in
-    let d = Float.abs (Float32.to_float a -. Float32.to_float e) in
-    if Float.(d > !max_diff) then max_diff := d);
-  if Float.(!max_diff > tol) || not (Float.is_finite !max_diff)
-  then
-    raise_s
-      [%message
-        "Metal mismatch"
-          (label : string)
-          (max_diff : float ref)
-          (actual : Tensor.t)
-          (expected : Tensor.t)]
-;;
-
-let check_exact ~label ~expected actual =
-  let actual = Value.to_tensor_exn actual in
-  let expected = Value.to_tensor_exn expected in
-  if not (Tensor.allclose actual expected)
-  then
-    raise_s
-      [%message
-        "Metal exact mismatch" (label : string) (actual : Tensor.t) (expected : Tensor.t)]
-;;
-
 let run_test label f =
   f ();
   printf "%s: OK\n%!" label
@@ -104,12 +73,12 @@ let () =
     let expected = eval ~f:(fun () -> (matmul_f32 [@fox]) a b) in
     let f = Fox.jit ~client ~result:`Host matmul_f32 in
     let actual = f a b in
-    check ~label:"matmul_f32" ~expected actual);
+    Smoke_check.float32 ~label:"matmul_f32" ~atol:1e-4 ~expected ~actual);
   run_test "matmul_bf16" (fun () ->
     let expected = eval ~f:(fun () -> (matmul_bf16 [@fox]) a b) in
     let f = Fox.jit ~client ~result:`Host matmul_bf16 in
     let actual = f a b in
-    check ~label:"matmul_bf16" ~tol:1e-2 ~expected actual);
+    Smoke_check.float32 ~label:"matmul_bf16" ~atol:1e-2 ~expected ~actual);
   run_test "attn_grad_and_value" (fun () ->
     let mk seed =
       Fox_random.normal
@@ -147,16 +116,16 @@ let () =
     in
     let compiled = Fox.jit ~client ~result:`Host grad_attn in
     let ~value, ~dq, ~dk, ~dv = compiled q k v in
-    check ~label:"value" ~tol:1e-3 ~expected:ev value;
-    check ~label:"dq" ~tol:1e-3 ~expected:edq dq;
-    check ~label:"dk" ~tol:1e-3 ~expected:edk dk;
-    check ~label:"dv" ~tol:1e-3 ~expected:edv dv);
+    Smoke_check.float32 ~label:"value" ~atol:1e-3 ~expected:ev ~actual:value;
+    Smoke_check.float32 ~label:"dq" ~atol:1e-3 ~expected:edq ~actual:dq;
+    Smoke_check.float32 ~label:"dk" ~atol:1e-3 ~expected:edk ~actual:dk;
+    Smoke_check.float32 ~label:"dv" ~atol:1e-3 ~expected:edv ~actual:dv);
   run_test "dropout_mask_splitmix64" (fun () ->
     let key = Fox_random.key 42 |> Fox_random.device_key in
     let expected = eval ~f:(fun () -> (dropout_mask [@fox]) key) in
     let compiled = Fox.jit ~client ~result:`Host dropout_mask in
     let actual = compiled key in
-    check_exact ~label:"dropout_mask" ~expected actual);
+    Smoke_check.exact ~label:"dropout_mask" ~expected ~actual);
   run_test "donation_and_async" (fun () ->
     let init = Tensor.of_list Float32 [ 1.0s; 2.0s; 3.0s; 4.0s ] |> Value.of_tensor in
     let delta = Tensor.of_list Float32 [ 0.5s; 0.5s; 0.5s; 0.5s ] |> Value.of_tensor in
@@ -172,7 +141,9 @@ let () =
     let expected_s2 =
       Tensor.of_list Float32 [ 2.0s; 3.0s; 4.0s; 5.0s ] |> Value.of_tensor
     in
-    check ~label:"donated_s2" ~expected:expected_s2 s2;
+    Smoke_check.float32 ~label:"donated_s2" ~atol:1e-4 ~expected:expected_s2 ~actual:s2;
+    if not Float.(t1_f = 12. && t2_f = 14.)
+    then raise_s [%message "Unexpected donated totals" (t1_f : float) (t2_f : float)];
     print_s [%message "donated" (t1_f : float) (t2_f : float)];
     Fox_jit.release t1;
     Fox_jit.release t2;

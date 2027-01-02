@@ -10,7 +10,8 @@
   fox_optim
   fox_random
   openxla
-  ox)
+  ox
+  smoke_check)
  (preprocess
   (pps ppx_jane ppx_fox)))
 

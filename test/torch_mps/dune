@@ -1,7 +1,16 @@
 (executable
  (name smoke)
  (optional)
- (libraries core fox fox_core fox_nn fox_random fox_torch torch ox)
+ (libraries
+  core
+  fox
+  fox_core
+  fox_nn
+  fox_random
+  fox_torch
+  torch
+  ox
+  smoke_check)
  (preprocess
   (pps ppx_jane ppx_fox)))
 
