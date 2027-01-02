@@ -21,8 +21,10 @@ capability 8.0 or later. XLA can use cuDNN or Triton for these operations.
 
 `Op.nvfp4_dot` builds a CUDA product between rows of two matrices, with
 one E4M3 scale per 16 E2M1 values. Pass ordinary float32 arrays for the
-values and scales. XLA selects the native cuDNN path on supported Blackwell
-GPUs. Use `Op.round_f4e2m1fn` and `Op.round_f8e4m3fn` to inspect the
+values and scales. If you already have E2M1 codes, `Op.packed_nvfp4_dot`
+accepts two codes per unsigned byte, with the even column in the low nibble.
+Keep the scales in float32. XLA selects the native cuDNN path on supported
+Blackwell GPUs. Use `Op.round_f4e2m1fn` and `Op.round_f8e4m3fn` to inspect the
 rounding on CPU or GPU. For FP8 gradients, `Op.round_f8e5m2` uses a wider
 range of ±57,344 with two fraction bits. All three return float32 arrays.
 

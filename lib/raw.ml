@@ -563,6 +563,16 @@ let nvfp4_dot ~lhs ~rhs ~lhs_scales ~rhs_scales ~scale =
      : op value)]
 ;;
 
+let packed_nvfp4_dot ~lhs ~rhs ~lhs_scales ~rhs_scales ~scale =
+  [%c.alloc
+    ({|
+    RETURN_OP(packed_nvfp4_dot, OP(%{lhs:op value}), OP(%{rhs:op value}),
+              OP(%{lhs_scales:op value}), OP(%{rhs_scales:op value}),
+              OP(%{scale:op value}));
+  |}
+     : op value)]
+;;
+
 let cudnn_attention ~backward ~rate (operands @ local) =
   [%c.alloc
     ({|

@@ -704,6 +704,7 @@ xla::XlaOp Narrow(xla::XlaOp x, xla::PrimitiveType type) {
   return xla::ConvertElementType(xla::Clamp(xla::Neg(bound), x, bound), type);
 }
 
+template <bool packed>
 int Nvfp4Dot(void* lhs, void* rhs, void* lhs_scales, void* rhs_scales,
              void* scale, void** out) {
   return Guard([&]() -> absl::Status {
@@ -723,25 +724,45 @@ int Nvfp4Dot(void* lhs, void* rhs, void* lhs_scales, void* rhs_scales,
     TRY(sl, builder.GetShape(sa.value));
     TRY(sr, builder.GetShape(sb.value));
     TRY(global, builder.GetShape(alpha.value));
-    for (const auto* shape : {&left, &right, &sl, &sr}) {
+    for (const auto* shape : {&left, &right}) {
+      if (shape->element_type() != (packed ? xla::U8 : xla::F32) ||
+          shape->dimensions().size() != 2) {
+        return Invalid(packed ? "Packed NVFP4 inputs must be U8 matrices"
+                              : "NVFP4 inputs must be F32 matrices");
+      }
+    }
+    for (const auto* shape : {&sl, &sr}) {
       if (shape->element_type() != xla::F32 || shape->dimensions().size() != 2)
-        return Invalid("NVFP4 inputs and block scales must be F32 matrices");
+        return Invalid("NVFP4 block scales must be F32 matrices");
     }
     if (global.element_type() != xla::F32 || !global.dimensions().empty())
       return Invalid("NVFP4 global scale must be an F32 scalar");
-    int64_t m = left.dimensions(0), n = right.dimensions(0), k = left.dimensions(1);
-    if (m == 0 || n == 0 || k == 0 || k % 32 || right.dimensions(1) != k)
-      return Invalid("NVFP4 needs nonempty matrices with the same width divisible by 32");
+    int64_t m = left.dimensions(0), n = right.dimensions(0);
+    int64_t width = left.dimensions(1);
+    if (m == 0 || n == 0 || width == 0 || width % (packed ? 16 : 32) ||
+        right.dimensions(1) != width) {
+      return Invalid(packed ? "Packed NVFP4 needs equal nonempty row sizes divisible by 16 bytes"
+                            : "NVFP4 needs nonempty matrices with the same width divisible by 32");
+    }
+    if (packed && width > std::numeric_limits<int64_t>::max() / 2)
+      return Invalid("Packed NVFP4 row size is too large");
+    int64_t k = packed ? width * 2 : width;
     if (sl.dimensions(0) != m || sr.dimensions(0) != n ||
         sl.dimensions(1) != k / 16 || sr.dimensions(1) != k / 16)
       return Invalid("NVFP4 needs one scale per 16 values of each row");
     auto shape = xla::ShapeUtil::MakeShape(xla::F32, {m, n});
+    auto values = [k](xla::XlaOp x, int64_t rows) {
+      if constexpr (!packed) return Narrow(x, xla::F4E2M1FN);
+      // The low nibble holds the even column. With a contiguous row-major
+      // layout the conversion is a bitcast, so CUDA needs no packing kernel.
+      return xla::Reshape(xla::BitcastConvertType(x, xla::F4E2M1FN), {rows, k});
+    };
     // XLA checks both operand layouts before choosing the cuDNN path. A
     // transposed producer can otherwise leave a column-major weight here,
     // causing XLA to unpack both operands and multiply them in F32.
     auto dot = xla::CustomCallWithLayout(
         &builder, "__op$block_scaled_dot",
-        {Narrow(a.value, xla::F4E2M1FN), Narrow(b.value, xla::F4E2M1FN),
+        {values(a.value, m), values(b.value, n),
          Narrow(sa.value, xla::F8E4M3FN), Narrow(sb.value, xla::F8E4M3FN), alpha.value},
         shape,
         {xla::ShapeUtil::MakeShape(xla::F4E2M1FN, {m, k}),
@@ -1585,7 +1606,7 @@ const ox_api api = {
     Broadcast, Reduce, Convert, Bitcast, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
     WhileLoop, TupleSize, Conditional, DynamicUpdateSlice, CudnnAttention, TritonCall,
-    Nvfp4Dot, RaggedDot};
+    Nvfp4Dot<false>, RaggedDot, Nvfp4Dot<true>};
 }  // namespace
 
 extern "C" const ox_api* ocaml_openxla_get_api(int version) {
