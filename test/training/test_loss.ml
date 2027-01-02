@@ -72,9 +72,7 @@ let%expect_test "the online loss soft cap stays bounded past Float32 square over
     |> Tensor.of_list Bfloat16
     |> Value.of_tensor
   in
-  let%fox cap (x : (Value.t[@shape [ n ]])) : (Value.t[@shape [ n ]]) =
-    Value.For_backend.soft_cap x ~limit:15. ~part:`Value
-  in
+  let cap = Fox_loss.Sparse.soft_cap ~limit:15. in
   let%fox total (x : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
     Value.cast ((cap [@fox]) x) Float32 |> Value.sum
   in
@@ -84,6 +82,13 @@ let%expect_test "the online loss soft cap stays bounded past Float32 square over
   let show y = print_s [%sexp (Value.to_tensor_exn y : Tensor.t)] in
   show (Fox.jit ~result:`Host cap x);
   [%expect {| (-15 -12 0 12 15) |}];
+  let tangents =
+    Tensor.Typed.create Bfloat16 ~dims:(Value.dims x) (Bfloat16.of_float 2.)
+    |> Value.of_typed_tensor
+  in
+  let ~value:_, ~tangent = Fox.jit ~result:`Host (Fox.jvp cap) x ~tangents in
+  show tangent;
+  [%expect {| (0 0.431640625 2 0.431640625 0) |}];
   show (Fox.jit ~result:`Host (Fox.grad total) x);
   [%expect {| (0 0.215820312 1 0.215820312 0) |}];
   show (Fox.jit ~result:`Host (Fox.grad slopes) x);

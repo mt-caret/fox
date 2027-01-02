@@ -1066,8 +1066,6 @@ let eval_unchecked (op : t Op.t) =
     let (T t) = value in
     let out = Op.map op ~f:shape |> Op.infer_shape_exn in
     T (Typed.reshape t ~dims:out.dims)
-  | Soft_cap _ -> invalid_arg "Fox.soft_cap: requires jit"
-  | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
   | Ragged_dot _ -> invalid_arg "Fox.ragged_dot: requires a CUDA jit"
   | Custom { primitive; operands } ->
     Primitive.find_exn primitive ~backend:primitive_backend operands

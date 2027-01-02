@@ -167,8 +167,6 @@ module Eval = struct
     | Psum_scatter { value; replicas = _ } ->
       let out = Op.map op ~f:shape |> Op.infer_shape_exn in
       Tt.reshape value ~shape:(Iarray.to_list out.dims)
-    | Soft_cap _ -> invalid_arg "Fox.soft_cap: requires jit"
-    | Online_log_softmax _ -> invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
     | Ragged_dot _ -> invalid_arg "Fox.ragged_dot: requires a CUDA jit"
     | Custom { primitive; operands } ->
       (* [handle_on_device] enters this interpreter directly. Validate the external

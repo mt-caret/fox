@@ -11,7 +11,8 @@ open! Fox_core
     shared across the computation and may be unknown for a heterogeneous client.
     [random_bits] uses Fox's keyed random stream and takes an explicit key operand.
     [check_capacity ~overflow] reports a scalar predicate for the executed path. A true
-    predicate rejects the outputs. The lowering must still use safe addresses on overflow. *)
+    predicate rejects the outputs. The lowering must still use safe addresses on overflow.
+    [report] receives kernel selection diagnostics when printing CUDA HLO. *)
 module Primitive : sig
   type target =
     [ `Cpu
@@ -34,6 +35,7 @@ module Primitive : sig
     ; unique_producer : int -> Fox_core.Primitive.t option
     ; random_bits : key:Openxla.Op.t -> dims:int iarray -> Openxla.Op.t
     ; check_capacity : overflow:Openxla.Op.t -> unit
+    ; report : (kernel:string -> Sexp.t -> unit) option
     }
 
   val backend : (context -> Openxla.Op.t) Type_equal.Id.t
@@ -280,6 +282,11 @@ val scan
   -> (init:'a -> Value.t -> carry:'a * outputs:Value.t) Staged.t
 
 module Private : sig
+  (** Low-level entry points for the shaped [Fox_loss.Sparse] descriptors. *)
+  val soft_cap : Value.t -> limit:float -> Value.t
+
+  val online_log_softmax : Value.t -> Value.t
+
   (** Snapshot host storage and retain independent device handles for a background reader.
       Call [release] back on the submitting thread after the reader has finished,
       including on failure. *)

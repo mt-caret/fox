@@ -83,8 +83,6 @@ module type S = sig
   (** Backend-specific primitives used by higher-level layers and transformations. *)
   module For_backend : sig
     val custom : primitive:Primitive.t -> operands:t iarray -> t
-    val soft_cap : t -> limit:float -> part:[ `Value | `Slope ] -> t
-    val online_log_softmax : t -> t
 
     (** The histogram of [ids] partitions the rows into contiguous runs in ascending group
         order. The matrices must already have this order. *)

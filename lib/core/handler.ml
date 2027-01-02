@@ -813,8 +813,6 @@ let eval_expr_transposed
           | Pmean _
           | All_gather _
           | Psum_scatter _
-          | Soft_cap _
-          | Online_log_softmax _
           | Ragged_dot _
           | Random_bits _
           | Cast _

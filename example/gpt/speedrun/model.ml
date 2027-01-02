@@ -1127,8 +1127,7 @@ let%fox loss_and_peaks
       let capped =
         match online with
         | false -> (cap [@fox]) raw
-        | true ->
-          Value.cast (Value.For_backend.soft_cap raw ~limit:15. ~part:`Value) Float32
+        | true -> Value.cast ((Fox_loss.Sparse.soft_cap ~limit:15. [@fox]) raw) Float32
       in
       let logits =
         Value.add capped (Value.broadcast log_inverse ~dims:(Value.dims raw))

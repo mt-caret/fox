@@ -41,24 +41,36 @@ let prepare ?ignore_index ~targets logits =
                Value.div (Value.sum (exclude x)) (Value.maximum one count))) )
 ;;
 
+let%fox soft_cap ~(limit : (float[@static])) (logits : (Value.t[@shape dims]))
+  : (Value.t[@shape dims])
+  =
+  Fox_jit.Private.soft_cap logits ~limit
+;;
+
+let%fox online_log_softmax (logits : (Value.t[@shape rows @ [ classes ]]))
+  : (Value.t[@shape rows @ [ classes ]])
+  =
+  Fox_jit.Private.online_log_softmax logits
+;;
+
 let%fox log_probabilities
   ~(online : (bool[@static]))
-  ?(soft_cap : (float option[@static]))
+  ?(limit : (float option[@static]))
   (() : (unit[@static]))
   (logits : (Value.t[@shape rows @ [ classes ]]))
   : (Value.t[@shape rows @ [ classes ]])
   =
   let logits =
-    match soft_cap with
+    match limit with
     | None -> logits
-    | Some limit -> Value.For_backend.soft_cap logits ~limit ~part:`Value
+    | Some limit -> (soft_cap ~limit [@fox]) logits
   in
   match online with
   | false -> Value.log_softmax logits ~dim:(-1)
   | true ->
     if Iarray.mem (Value.dims logits) 0 ~equal:Int.equal
     then Value.cast logits Float32
-    else Value.For_backend.online_log_softmax logits
+    else (online_log_softmax [@fox]) logits
 ;;
 
 let%fox negative_log_likelihood
@@ -85,7 +97,7 @@ let%fox negative_log_likelihood
         ~on_true:(Value.broadcast (Value.scalar_like logits 0.) ~dims)
         ~on_false:logits
   in
-  let log_probabilities = (log_probabilities ~online ?soft_cap () [@fox]) logits in
+  let log_probabilities = (log_probabilities ~online ?limit:soft_cap () [@fox]) logits in
   let indices = Value.reshape targets ~dims:(Iarray.append dims [: 1 :]) in
   log_probabilities
   |> Value.take_along_axis ~dim:(-1) ~indices
@@ -132,7 +144,7 @@ let%fox weighted_cross_entropy
   let rows =
     Iarray.subo dims ~len:(Iarray.length dims - 1) |> Iarray.fold ~init:1 ~f:Int.( * )
   in
-  let log_p = (log_probabilities ~online ?soft_cap () [@fox]) logits in
+  let log_p = (log_probabilities ~online ?limit:soft_cap () [@fox]) logits in
   let selected = Value.take_along_axis log_p ~dim:(-1) ~indices:targets in
   let total = Value.mul selected weights |> Value.sum in
   Value.scale total (-1. /. Float.of_int (Int.max rows 1))

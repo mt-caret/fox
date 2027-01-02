@@ -191,8 +191,7 @@ let%fox gap
       match online with
       | false -> x
       | true ->
-        Value.For_backend.soft_cap x ~limit:15. ~part:`Value
-        |> fun x -> Value.cast x Float32
+        (Fox_loss.Sparse.soft_cap ~limit:15. [@fox]) x |> fun x -> Value.cast x Float32
     in
     Value.reshape x ~dims:(Value.dims targets)
   in
@@ -477,9 +476,7 @@ let%expect_test "correcting a negative preserves the raw target and gate pullbac
     (raw : (Value.t[@shape [ 1; 1; 3 ]]))
     : (Value.t[@shape []])
     =
-    let scores =
-      Value.cast (Value.For_backend.soft_cap raw ~limit:15. ~part:`Value) Float32
-    in
+    let scores = Value.cast ((Fox_loss.Sparse.soft_cap ~limit:15. [@fox]) raw) Float32 in
     let logits = Value.add scores (Value.broadcast offsets ~dims:(Value.dims scores)) in
     let raw = Option.some_if read_raw raw in
     (joint_loss ~online:false [@fox]) ?raw ~probability ~labels ~weights logits

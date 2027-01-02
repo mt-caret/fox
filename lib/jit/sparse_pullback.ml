@@ -117,10 +117,39 @@ let private_projection (expr : Value.t Expr.t) ~get ~capped ~update logits =
     List.iter (List.rev expr.equations) ~f:(fun { var; op } ->
       (* A stopped derivative can leave an unused cap slope. Only prune dead arithmetic,
          keeping every index check, collective and replay live. *)
+      let cap = Loss_primitives.as_cap op ~part:`Value in
       let arithmetic =
         match op with
-        | Soft_cap _ | Unary _ | Binary _ | Cast _ | Reshape _ -> true
-        | _ -> false
+        | Unary _ | Binary _ | Cast _ | Reshape _ -> true
+        | Custom _ ->
+          Option.is_some cap || Option.is_some (Loss_primitives.as_cap op ~part:`Slope)
+        | Axis_index
+        | Group_index _
+        | Grouped _
+        | Psum _
+        | Pmean _
+        | All_gather _
+        | Psum_scatter _
+        | Ragged_dot _
+        | Random_bits _
+        | Argsort _
+        | Argmax _
+        | Take_along_axis _
+        | Scatter_add_along_axis _
+        | Select _
+        | Matmul _
+        | Transpose _
+        | Permute _
+        | Sum _
+        | Max _
+        | Min _
+        | Broadcast _
+        | Slice _
+        | Update_slice _
+        | Concat _
+        | Gather _
+        | Index_add _
+        | Scatter_add _ -> false
       in
       let inputs = Op.to_list op in
       if (not arithmetic) || Hashtbl.mem live var || Map.mem expr.replay_blocks var
@@ -128,9 +157,9 @@ let private_projection (expr : Value.t Expr.t) ~get ~capped ~update logits =
       if Hash_set.mem needed var
       then (
         List.iter inputs ~f:require;
-        match op with
-        | Soft_cap { input = Var x; part = `Value; limit = _ } -> Hash_set.add capped x
-        | _ -> ()));
+        match cap with
+        | Some (~input:(Var x), ~limit:_) -> Hash_set.add capped x
+        | Some (~input:(Value _), ~limit:_) | None -> ()));
     Hash_set.count capped ~f:column
   in
   (* The cap and its derivative each read the raw projection once. Both consumers
@@ -210,7 +239,7 @@ let adjusted_normalizer ~(get : Var.t -> Value.t Expr.Atom.t Op.t option) normal
   in
   (* The ordinary log_softmax accepts more shapes than the CUDA row grid. *)
   let%bind () =
-    Op.infer_shape (Online_log_softmax (Expr.Atom.shape logits))
+    Loss_primitives.online_shape (Expr.Atom.shape logits)
     |> Result.ok
     |> Option.map ~f:ignore
   in
@@ -259,12 +288,13 @@ let find (expr : Value.t Expr.t) ~(equations : Value.t Eq.t list) =
   let get var = Map.find (Lazy.force definitions) var in
   let%bind.Result ~normalizer, ~logits, ~offsets, ~extra =
     List.find_map equations ~f:(fun { var; op } ->
-      match op with
-      | Online_log_softmax logits ->
-        Some (~normalizer:var, ~logits, ~offsets:None, ~extra:Var.Set.empty)
-      | Take_along_axis { value = Var normalizer; indices = _; dim = _ } ->
-        adjusted_normalizer ~get normalizer
-      | _ -> None)
+      match Loss_primitives.as_online op with
+      | Some logits -> Some (~normalizer:var, ~logits, ~offsets:None, ~extra:Var.Set.empty)
+      | None ->
+        (match op with
+         | Take_along_axis { value = Var normalizer; indices = _; dim = _ } ->
+           adjusted_normalizer ~get normalizer
+         | _ -> None))
     |> Result.of_option ~error:No_normalizer
   in
   let dims = Var.dims normalizer in
@@ -324,21 +354,26 @@ let find (expr : Value.t Expr.t) ~(equations : Value.t Eq.t list) =
        | _ -> None)
     | _ -> None
   in
+  let cap var ~part =
+    let%bind op = get var in
+    let%bind ~input, ~limit = Loss_primitives.as_cap op ~part in
+    match input with
+    | Var input -> Some (~input, ~limit)
+    | Value _ -> None
+  in
   let cap_and_slope ~gradient ~internal =
     match logits with
     | Value _ -> None
     | Var capped ->
-      (match get capped with
+      (match cap capped ~part:`Value with
        (* The fused row kernel squares the bound in Float32 and sums exponentials without
           subtracting a maximum. In this range the square stays normal and 65536 *
           exp(limit) fits in Float32. Outside it we can still fuse the uncapped part of
           the loss. *)
-       | Some (Soft_cap { input = Var raw; limit; part = `Value })
-         when Float.between limit ~low:0x1p-63 ~high:20. ->
+       | Some (~input:raw, ~limit) when Float.between limit ~low:0x1p-63 ~high:20. ->
          let matches ~slope ~dx =
-           match get slope, get dx with
-           | ( Some (Soft_cap { input = Var source; limit = bound; part = `Slope })
-             , Some (Cast (Var v, T Float32)) )
+           match cap slope ~part:`Slope, get dx with
+           | Some (~input:source, ~limit:bound), Some (Cast (Var v, T Float32))
              when Var.equal v gradient && Float.equal limit bound && Var.equal source raw
              -> true
            | _ -> false
@@ -353,7 +388,7 @@ let find (expr : Value.t Expr.t) ~(equations : Value.t Eq.t list) =
                 Some (Expr.Atom.Var raw, Some limit, var, Set.union internal hidden)
               | _ -> None)
            | _ -> None)
-       | _ -> None)
+       | Some _ | None -> None)
   in
   (* Multiple targets or adjusted classes need the bounded kernel. *)
   let needs_cap = labels > 1 || Option.is_some offsets in
@@ -532,19 +567,15 @@ let lower
   let width = Iarray.last_exn (Var.dims gradient) in
   (* Check the actual buffers at the unsafe boundary. Every program consumes one
      contiguous BF16 row and an Int64 label plus Float32 cotangent per target. *)
-  let matches shape var =
-    Iarray.equal Int.equal (Shape.dims_iarray shape) (Var.dims var)
+  let matches ~element_type shape var =
+    Openxla.Element_type.equal (Shape.element_type shape) element_type
+    && Iarray.equal Int.equal (Shape.dims_iarray shape) (Var.dims var)
   in
-  (match
-     ( Shape.element_type shape
-     , Shape.element_type label_shape
-     , Shape.element_type update_shape )
-   with
-   | BF16, S64, F32
-     when matches shape gradient
-          && matches label_shape selected
-          && matches update_shape selected -> ()
-   | _ -> invalid_arg "Fox: unexpected sparse pullback operands");
+  if not
+       (matches ~element_type:BF16 shape gradient
+        && matches ~element_type:S64 label_shape selected
+        && matches ~element_type:F32 update_shape selected)
+  then invalid_arg "Fox: unexpected sparse pullback operands";
   let ~inputs, ~layout =
     match offsets with
     | None -> ~inputs:[: input; labels; cotangent :], ~layout:None
@@ -553,12 +584,11 @@ let lower
       let terms_shape = X.shape terms in
       let dims = Shape.dims_iarray terms_shape in
       let layout =
-        match
-          ( Shape.element_type terms_shape
-          , offset_layout ~logits:(Shape.dims_iarray shape) ~offsets:dims )
-        with
-        | F32, Some layout -> layout
-        | _ -> invalid_arg "Fox: expected one Float32 offset per class in each group"
+        match offset_layout ~logits:(Shape.dims_iarray shape) ~offsets:dims with
+        | Some layout when Openxla.Element_type.equal (Shape.element_type terms_shape) F32
+          -> layout
+        | None | Some _ ->
+          invalid_arg "Fox: expected one Float32 offset per class in each group"
       in
       let axis = Iarray.length dims - 1 in
       let maximum = X.reduce_max_iarray terms ~axes:[: axis :] ~keep_dims:false in
@@ -674,13 +704,13 @@ let%expect_test "fusing a row pullback and reusing a private projection" =
     let loss logits =
       let logits =
         match limit with
-        | Some limit -> Value.For_backend.soft_cap logits ~limit ~part:`Value
+        | Some limit -> Loss_primitives.soft_cap logits ~limit
         | None -> logits
       in
       let indices = Value.reshape indices ~dims:[: 2; labels :] in
       let log_p =
         match adjust with
-        | false -> Value.For_backend.online_log_softmax logits
+        | false -> Loss_primitives.online_log_softmax logits
         | true ->
           let x = Value.cast logits Float32 in
           let offsets = Value.broadcast (Value.scalar_like x 1.) ~dims:[: classes :] in
@@ -834,7 +864,7 @@ let%expect_test "a classifier can share one vector of offsets per group" =
     in
     let indices = Value.indices (Iarray.init 15 ~f:Fn.id) in
     let loss logits =
-      let capped = Value.For_backend.soft_cap logits ~limit:15. ~part:`Value in
+      let capped = Loss_primitives.soft_cap logits ~limit:15. in
       let x = Value.cast capped Float32 in
       let offsets = Value.broadcast (Value.scalar_like x 1.) ~dims in
       let indices = Value.reshape indices ~dims:[: 3; 5; 1 :] in
@@ -881,10 +911,10 @@ let%expect_test "classifier columns used to construct the incoming cotangent" =
       Value_tree.Def.leaf_of_shape { dims = [: 2; 8 :]; type_ = T Bfloat16 }
     in
     let indices = Value.of_tensor (Tensor.of_list2_exn Int64 [ [ 0L ]; [ 7L ] ]) in
-    let cap x = Value.For_backend.soft_cap x ~limit:15. ~part:`Value in
+    let cap x = Loss_primitives.soft_cap x ~limit:15. in
     let loss x =
       cap x
-      |> Value.For_backend.online_log_softmax
+      |> Loss_primitives.online_log_softmax
       |> Value.take_along_axis ~dim:1 ~indices
       |> Value.sum
     in
@@ -894,7 +924,7 @@ let%expect_test "classifier columns used to construct the incoming cotangent" =
         let raw = Value.matmul left x in
         let gate = Value.slice raw ~dim:1 ~start:7 ~stop:8 in
         let target = Value.take_along_axis raw ~dim:1 ~indices in
-        let slope = Value.For_backend.soft_cap gate ~limit:15. ~part:`Slope in
+        let slope = Loss_primitives.slope gate ~limit:15. in
         let tangent =
           Value.mul slope (Value.broadcast (Value.scalar_like slope 0.) ~dims:[: 2; 1 :])
         in
@@ -952,7 +982,7 @@ let%expect_test "fusing the loss preserves the order of replica collectives" =
   in
   let loss logits =
     let indices = Value.indices [: 1; 2 :] |> Value.reshape ~dims:[: 2; 1 :] in
-    Value.For_backend.online_log_softmax logits
+    Loss_primitives.online_log_softmax logits
     |> Value.take_along_axis ~indices ~dim:(-1)
     |> Value.sum
   in
@@ -985,8 +1015,8 @@ let%expect_test "a captured label tensor can be embedded before the sparse rewri
   in
   let indices = labels () in
   let loss x =
-    Value.For_backend.soft_cap x ~limit:15. ~part:`Value
-    |> Value.For_backend.online_log_softmax
+    Loss_primitives.soft_cap x ~limit:15.
+    |> Loss_primitives.online_log_softmax
     |> Value.take_along_axis ~dim:(-1) ~indices
     |> Value.sum
   in
@@ -998,12 +1028,67 @@ let%expect_test "a captured label tensor can be embedded before the sparse rewri
       grad_and_value' ~x ~f:loss)
     |> Expr.inline_consts ~f:Option.some
   in
-  let show expr =
-    print_s
-      [%message "" ~fused:(Result.is_ok (plan expr ~equations:expr.equations) : bool)]
+  let show equations =
+    let candidate =
+      Expr.create
+        ~parameters:expr.parameters
+        ~consts:expr.consts
+        ~equations
+        ~return_vals:expr.return_vals
+        ~out_tree_def:expr.out_tree_def
+    in
+    print_s [%message "" ~fused:(Result.is_ok (plan candidate ~equations) : bool)]
   in
-  show expr;
+  show expr.equations;
   [%expect {| (fused true) |}];
+  (* An unrelated declaration with identical name, parameters and shape rule must not
+     grant the optimizer permission to substitute the CUDA kernel. Multiple labels make
+     the match depend on all three declarations. *)
+  let replace which =
+    let equations =
+      List.map expr.equations ~f:(fun (eq : _ Eq.t) ->
+        match Op.as_custom eq.op with
+        | None -> eq
+        | Some (~primitive, ~operands) ->
+          let clone (type a) (module Config : Primitive.Static with type t = a) static =
+            let declaration =
+              Primitive.declare
+                ~name:(Primitive.name primitive)
+                (module Config)
+                ~infer:(fun _ -> Primitive.infer primitive)
+                [::]
+            in
+            let primitive = Primitive.apply declaration static in
+            print_s [%sexp (primitive : Primitive.t)];
+            { eq with op = Custom { primitive; operands } }
+          in
+          (match which with
+           | `Online ->
+             (match Loss_primitives.as_online eq.op with
+              | None -> eq
+              | Some _ -> clone (module Unit) ())
+           | (`Value | `Slope) as part ->
+             (match Loss_primitives.as_cap eq.op ~part with
+              | None -> eq
+              | Some (~input:_, ~limit) -> clone (module Float) limit)))
+    in
+    show equations
+  in
+  replace `Online;
+  [%expect {|
+    (Fox_loss.Sparse.online_log_softmax ())
+    (fused false)
+    |}];
+  replace `Value;
+  [%expect {|
+    (Fox_loss.Sparse.soft_cap 15)
+    (fused false)
+    |}];
+  replace `Slope;
+  [%expect {|
+    (Fox_loss.Sparse.soft_cap_slope 15)
+    (fused false)
+    |}];
   (* A different tensor in the scatter does not establish that its labels match the
      gather, even if their current contents agree. *)
   let equations =
@@ -1015,20 +1100,14 @@ let%expect_test "a captured label tensor can be embedded before the sparse rewri
         }
       | _ -> eq)
   in
-  show
-    (Expr.create
-       ~parameters:expr.parameters
-       ~consts:expr.consts
-       ~equations
-       ~return_vals:expr.return_vals
-       ~out_tree_def:expr.out_tree_def);
+  show equations;
   [%expect {| (fused false) |}]
 ;;
 
 let%expect_test "fuse between scans and account for logits captured by a later scan" =
   let loss logits =
     let indices = Value.indices [: 1; 2 :] |> Value.reshape ~dims:[: 2; 1 :] in
-    Value.For_backend.online_log_softmax logits
+    Loss_primitives.online_log_softmax logits
     |> Value.take_along_axis ~indices ~dim:(-1)
     |> Value.sum
   in

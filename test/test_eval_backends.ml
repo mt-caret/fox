@@ -223,12 +223,6 @@ module Op = struct
         { value : 'value
         ; replicas : int
         } [@quickcheck.do_not_generate]
-    | Soft_cap of
-        { input : 'value
-        ; limit : float
-        ; part : [ `Value | `Slope ]
-        } [@quickcheck.do_not_generate]
-    | Online_log_softmax of 'value [@quickcheck.do_not_generate]
     | Ragged_dot of
         { lhs : 'value
         ; rhs : 'value
@@ -501,13 +495,8 @@ let op_generator ~values_by_shape =
         Some (Op.Concat { values = [ value; other ]; dim }))
     (* These programs take a floating-point input. Exercise random_bits with dynamic Int64
        keys separately in test_numeric_torch. *)
-    | All_gather _
-    | Psum_scatter _
-    | Soft_cap _
-    | Online_log_softmax _
-    | Ragged_dot _
-    | Custom _
-    | Random_bits _ -> return None
+    | All_gather _ | Psum_scatter _ | Ragged_dot _ | Custom _ | Random_bits _ ->
+      return None
     | Argsort { value = (); dim = _; descending } ->
       with_axis (fun ~shape ~value ~dim ~size:_ ->
         match shape.type_ with
