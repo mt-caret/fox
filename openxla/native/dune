@@ -48,6 +48,7 @@
   pins.json
   build-flags.json
   packed-attention.patch
+  nvfp4-store.patch
   cudnn-redist.patch
   cuda-flags.json
   (source_tree ../vendor/openxla)
