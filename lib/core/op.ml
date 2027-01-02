@@ -712,19 +712,18 @@ let inverse_permutation_exn axes =
 ;;
 
 let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
-  let require_float = function
-    | Type.Packed.T Type.Float | T Float32 | T Bfloat16 -> Ok ()
-    | (T Bool | T Int64) as type_ ->
+  let require supported type_ =
+    if supported type_
+    then Ok ()
+    else (
       let name = Variants.to_name t in
       let dtype = [%sexp_of: Type.Packed.t] type_ |> Sexp.to_string in
       Or_error.error_s
         [%message
-          [%string "infer_shape: %{name}: %{dtype} not supported"] ~op:(t : Shape.t t)]
+          [%string "infer_shape: %{name}: %{dtype} not supported"] ~op:(t : Shape.t t)])
   in
-  let require_numeric = function
-    | Type.Packed.T Type.Int64 -> Ok ()
-    | (T Bool | T Float | T Float32 | T Bfloat16) as other -> require_float other
-  in
+  let require_float = require Type.Packed.is_float in
+  let require_numeric = require Type.Packed.is_numeric in
   match t with
   | Custom { primitive; operands } -> Primitive.infer primitive operands
   | Axis_index | Group_index _ -> Ok { Shape.dims = [::]; type_ = T Int64 }
@@ -866,8 +865,7 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
         match binary_op with
         | Eq -> true
         | Div -> Type.Packed.is_float type1
-        | Add | Sub | Mul | Maximum | Minimum | Gt | Lt ->
-          Type.Packed.is_float type1 || Type.Packed.equal type1 (T Int64)
+        | Add | Sub | Mul | Maximum | Minimum | Gt | Lt -> Type.Packed.is_numeric type1
       in
       if supported && Type.Packed.equal type1 type2
       then Ok ()
@@ -1425,7 +1423,7 @@ module Make_operators (M : sig
 
   let cumsum x ~dim =
     let dim = axis x dim in
-    if Type.Packed.equal (M.shape x).type_ (T Bool)
+    if not (Type.Packed.is_numeric (M.shape x).type_)
     then invalid_arg "cumsum: expected a numeric tensor";
     let size = (dims x).:(dim) in
     (* After each round the accumulated width doubles. Keeping the prefix intact also

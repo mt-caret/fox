@@ -7,6 +7,18 @@ type _ t =
   | Bool : bool t
   | Int64 : int64 t
 
+(* Enumeration order is independent of the comparison and hash ranks below. *)
+module Tag = struct
+  type t =
+    [ `Bool
+    | `Float
+    | `Int64
+    | `Float32
+    | `Bfloat16
+    ]
+  [@@deriving enumerate, sexp]
+end
+
 let rank (type a) (t : a t) =
   match t with
   | Float -> 0
@@ -17,7 +29,7 @@ let rank (type a) (t : a t) =
 ;;
 
 let sexp_of_t (type a) _sexp_of_a (t : a t) =
-  [%sexp_of: [ `Float | `Float32 | `Bfloat16 | `Bool | `Int64 ]]
+  Tag.sexp_of_t
     (match t with
      | Float -> `Float
      | Float32 -> `Float32
@@ -58,8 +70,7 @@ module Packed = struct
   let hash = Hash.of_fold hash_fold_t
   let sexp_of_t (T t) = [%sexp_of: _ typed] t
 
-  let t_of_sexp sexp =
-    match [%of_sexp: [ `Float | `Float32 | `Bfloat16 | `Bool | `Int64 ]] sexp with
+  let of_tag : Tag.t -> t = function
     | `Float -> T Float
     | `Float32 -> T Float32
     | `Bfloat16 -> T Bfloat16
@@ -67,7 +78,23 @@ module Packed = struct
     | `Int64 -> T Int64
   ;;
 
-  let all = [ T Bool; T Float; T Int64; T Float32; T Bfloat16 ]
+  let t_of_sexp sexp = of_tag (Tag.t_of_sexp sexp)
+  let all = List.map Tag.all ~f:of_tag
+
+  let is_numeric = function
+    | T (Float | Float32 | Bfloat16 | Int64) -> true
+    | T Bool -> false
+  ;;
+
+  let%expect_test "dtype enumeration and comparison have distinct stable orders" =
+    let decoded = List.map all ~f:(fun t -> t_of_sexp (sexp_of_t t)) in
+    print_s [%sexp (decoded : t list)];
+    [%expect {| (Bool Float Int64 Float32 Bfloat16) |}];
+    print_s [%sexp (List.sort all ~compare : t list)];
+    [%expect {| (Float Bool Int64 Float32 Bfloat16) |}];
+    print_s [%sexp (List.filter all ~f:is_numeric : t list)];
+    [%expect {| (Float Int64 Float32 Bfloat16) |}]
+  ;;
 
   let is_float = function
     | T (Float | Float32 | Bfloat16) -> true
