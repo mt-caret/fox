@@ -736,13 +736,18 @@ int Nvfp4Dot(void* lhs, void* rhs, void* lhs_scales, void* rhs_scales,
         sl.dimensions(1) != k / 16 || sr.dimensions(1) != k / 16)
       return Invalid("NVFP4 needs one scale per 16 values of each row");
     auto shape = xla::ShapeUtil::MakeShape(xla::F32, {m, n});
-    // XLA handles the cuDNN scale layout and the fallback on pre-Blackwell GPUs.
-    auto dot = xla::CustomCall(&builder, "__op$block_scaled_dot",
-                               {Narrow(a.value, xla::F4E2M1FN),
-                                Narrow(b.value, xla::F4E2M1FN),
-                                Narrow(sa.value, xla::F8E4M3FN),
-                                Narrow(sb.value, xla::F8E4M3FN), alpha.value},
-                               shape);
+    // XLA checks both operand layouts before choosing the cuDNN path. A
+    // transposed producer can otherwise leave a column-major weight here,
+    // causing XLA to unpack both operands and multiply them in F32.
+    auto dot = xla::CustomCallWithLayout(
+        &builder, "__op$block_scaled_dot",
+        {Narrow(a.value, xla::F4E2M1FN), Narrow(b.value, xla::F4E2M1FN),
+         Narrow(sa.value, xla::F8E4M3FN), Narrow(sb.value, xla::F8E4M3FN), alpha.value},
+        shape,
+        {xla::ShapeUtil::MakeShape(xla::F4E2M1FN, {m, k}),
+         xla::ShapeUtil::MakeShape(xla::F4E2M1FN, {n, k}),
+         xla::ShapeUtil::MakeShape(xla::F8E4M3FN, {m, k / 16}),
+         xla::ShapeUtil::MakeShape(xla::F8E4M3FN, {n, k / 16}), global});
     return SaveOp(a.builder, dot, out);
   });
 }
