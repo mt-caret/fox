@@ -1341,6 +1341,104 @@ int CudnnAttention(int64_t window, double rate, int backward, void* const* opera
   });
 }
 
+// Separate projections in [batch,time,heads,depth] order. cuDNN groups
+// consecutive query heads that share one key/value head.
+int SeparateAttention(int64_t window, void* const* operands, int count, void** out) {
+  return Guard([&]() -> absl::Status {
+    if (count != 3 && count != 6)
+      return Invalid("Expected query, key, value and optionally three backward operands");
+    const bool backward = count == 6;
+    const auto& b = static_cast<Op*>(operands[0])->builder;
+    CHECK_STATUS(Active(b));
+    std::vector<xla::XlaOp> inputs;
+    std::vector<xla::Shape> layouts;
+    for (int i = 0; i < count; ++i) {
+      const auto& op = *static_cast<Op*>(operands[i]);
+      if (op.builder != b) return Invalid("Attention operands belong to different builders");
+      TRY(shape, b->value.GetShape(op.value));
+      inputs.push_back(op.value);
+      layouts.push_back(xla::ShapeUtil::MakeShape(shape.element_type(), shape.dimensions()));
+    }
+    const auto& q = layouts[0];
+    const auto& k = layouts[1];
+    const auto type = q.element_type();
+    if ((type != xla::BF16 && type != xla::F16) || k.element_type() != type ||
+        q.dimensions().size() != 4 || k.dimensions().size() != 4 ||
+        xla::ShapeUtil::IsZeroElementArray(q) || xla::ShapeUtil::IsZeroElementArray(k) ||
+        !xla::ShapeUtil::Compatible(k, layouts[2]))
+      return Invalid("Expected nonempty BF16 or F16 [batch, time, heads, depth] "
+                     "with matching key and value shapes");
+    const int64_t batch = q.dimensions(0), time = q.dimensions(1);
+    const int64_t heads = q.dimensions(2), kv_heads = k.dimensions(2), depth = q.dimensions(3);
+    if (batch != k.dimensions(0) || time != k.dimensions(1) || depth != k.dimensions(3) ||
+        heads % kv_heads != 0)
+      return Invalid("Query and key must agree on batch, time and depth, "
+                     "with a multiple of the key heads");
+    if (depth > 128 || depth % 8 != 0)
+      return Invalid("Attention depth must be a multiple of 8 up to 128");
+    if (window >= time) window = 0;
+    if (window < 0 || window > INT32_MAX) return Invalid("Invalid attention window");
+    TRY(stats, xla::ShapeUtil::MakeValidatedShape(xla::F32, {batch, heads, time}));
+    if (backward) {
+      if (time == 1)
+        return Invalid("cuDNN attention backward requires at least two time steps. "
+                       "Use unfused attention for a single time step.");
+      if (!xla::ShapeUtil::Compatible(layouts[3], stats) ||
+          !xla::ShapeUtil::Compatible(layouts[4], q) ||
+          !xla::ShapeUtil::Compatible(layouts[5], q))
+        return Invalid("Incompatible attention operand shape or type");
+    }
+    xla::gpu::GpuBackendConfig backend;
+    auto* config = backend.mutable_cudnn_fmha_backend_config();
+    config->set_is_flash_attention(true);
+    config->set_fmha_scale(1.0 / std::sqrt(static_cast<double>(depth)));
+    config->set_mask_type(xla::gpu::CudnnfMHABackendConfig::CAUSAL);
+    config->set_max_seg_per_batch(1);
+    config->set_sliding_window_length(window);
+    TRY(scores, xla::ShapeUtil::MakeValidatedShape(type, {batch, heads, time, time}));
+    *config->mutable_intermediate_tensor_shape() = scores.ToProto();
+    // Tensors are BTHD, softmax probabilities are BHTT.
+    auto dot = [](xla::DotDimensionNumbers* dims, int lhs_head, int lhs_contract,
+                  int rhs_contract) {
+      dims->add_lhs_batch_dimensions(0);
+      dims->add_lhs_batch_dimensions(lhs_head);
+      dims->add_rhs_batch_dimensions(0);
+      dims->add_rhs_batch_dimensions(2);
+      dims->add_lhs_contracting_dimensions(lhs_contract);
+      dims->add_rhs_contracting_dimensions(rhs_contract);
+    };
+    if (backward) {
+      dot(config->mutable_bmm1_grad_gemm1_dot_dimension_numbers(), 1, 2, 1);
+      dot(config->mutable_bmm1_grad_gemm2_dot_dimension_numbers(), 1, 3, 1);
+      dot(config->mutable_bmm2_grad_gemm1_dot_dimension_numbers(), 1, 2, 1);
+      dot(config->mutable_bmm2_grad_gemm2_dot_dimension_numbers(), 2, 3, 3);
+    } else {
+      dot(config->mutable_bmm1_dot_dimension_numbers(), 2, 3, 3);
+      dot(config->mutable_bmm2_dot_dimension_numbers(), 1, 3, 1);
+    }
+    std::string json;
+    CHECK_STATUS(tsl::protobuf::util::MessageToJsonString(backend, &json));
+    auto result = [&](int64_t h) {
+      return xla::ShapeUtil::MakeShapeWithDenseLayout(
+          type, {batch, h, time, depth}, {3, 1, 2, 0});
+    };
+    const auto workspace = xla::ShapeUtil::MakeShape(xla::U8, {0});
+    const auto shape = backward
+        ? xla::ShapeUtil::MakeTupleShape({result(heads), result(kv_heads), result(kv_heads),
+                                          workspace})
+        : xla::ShapeUtil::MakeTupleShape({result(heads), stats, workspace});
+    auto name = backward ? "__cudnn$fmhaSoftmaxBackward" : "__cudnn$fmhaSoftmax";
+    auto* builder = &b->value;
+    auto call = xla::CustomCallWithLayout(builder, name, inputs, shape, layouts, json);
+    auto tensor = [&](int index) {
+      return xla::Transpose(xla::GetTupleElement(call, index), {0, 2, 1, 3});
+    };
+    if (backward)
+      return Unpack(b, xla::Tuple(builder, {tensor(0), tensor(1), tensor(2)}), 3, out);
+    return Unpack(b, xla::Tuple(builder, {tensor(0), xla::GetTupleElement(call, 1)}), 2, out);
+  });
+}
+
 int TritonCall(const char* config, void* const* operands, int count,
                const ox_shape* results, int result_count,
                const ox_alias* aliases, int alias_count, void** out) {
@@ -1654,7 +1752,7 @@ const ox_api api = {
     Broadcast, Reduce, Convert, Bitcast, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
     WhileLoop, TupleSize, Conditional, DynamicUpdateSlice, CudnnAttention, TritonCall,
-    Nvfp4Dot<false>, RaggedDot, Nvfp4Dot<true>};
+    Nvfp4Dot<false>, RaggedDot, Nvfp4Dot<true>, SeparateAttention};
 }  // namespace
 
 extern "C" const ox_api* ocaml_openxla_get_api(int version) {

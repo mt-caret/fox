@@ -369,6 +369,25 @@ module Op : sig
         time steps for the backward pass, with or without dropout. On SM10 GPUs,
         deterministic backward requires cuDNN 9.18 or later and disallows dropout. *)
     val backward : t -> cotangent:op -> op
+
+    (** Causal attention with separate query, key and value tensors. No dropout. Inputs
+        have shape [batch, time, heads, depth] and the same BF16 or F16 type. The depth
+        must be a multiple of eight up to 128. Query heads form equal consecutive groups
+        sharing one key and value head. This includes ordinary multi-head attention and a
+        single key/value head. *)
+    module Separate : sig
+      type t
+
+      (** As with the packed projection, [window] includes the current position. *)
+      val forward : ?window:int -> query:op -> key:op -> value:op -> unit -> t
+
+      (** The result has the shape of the query. *)
+      val output : t -> op
+
+      (** Return one gradient per input. Each key and value head receives the sum of
+          contributions from its query group. Requires at least two time steps. *)
+      val backward : t -> cotangent:op -> query:op * key:op * value:op
+    end
   end
 
   val add : t -> t -> t

@@ -597,14 +597,15 @@ module Op = struct
       ; stats : op
       }
 
+    let window_size = function
+      | None -> 0
+      | Some w ->
+        if w <= 0 then invalid_arg "Openxla: attention window must be positive";
+        w
+    ;;
+
     let forward ?window ?dropout qkv =
-      let window =
-        match window with
-        | None -> 0
-        | Some w ->
-          if w <= 0 then invalid_arg "Openxla: attention window must be positive";
-          w
-      in
+      let window = window_size window in
       let results =
         match dropout with
         | None -> Raw.cudnn_attention ~window ~backward:false ~rate:0. (stack_ [: qkv :])
@@ -636,6 +637,34 @@ module Op = struct
       in
       results.:(0)
     ;;
+
+    module Separate = struct
+      type t =
+        { query : op
+        ; key : op
+        ; value : op
+        ; window : int
+        ; output : op
+        ; stats : op
+        }
+
+      let forward ?window ~query ~key ~value () =
+        let window = window_size window in
+        let results = Raw.separate_attention ~window (stack_ [: query; key; value :]) in
+        { query; key; value; window; output = results.:(0); stats = results.:(1) }
+      ;;
+
+      let output t = t.output
+
+      let backward { query; key; value; window; output; stats } ~cotangent =
+        let gradients =
+          Raw.separate_attention
+            ~window
+            (stack_ [: query; key; value; stats; cotangent; output :])
+        in
+        ~query:gradients.:(0), ~key:gradients.:(1), ~value:gradients.:(2)
+      ;;
+    end
   end
 
   let sigmoid x =

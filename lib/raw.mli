@@ -95,6 +95,7 @@ val cudnn_attention
   -> op iarray @ local
   -> op iarray
 
+val separate_attention : window:int -> op iarray @ local -> op iarray
 val unary : int -> op -> op
 
 val triton_call
