@@ -257,5 +257,5 @@ build: [
   "@doc" {with-doc}
 ]
 dev-repo: "git+https://github.com/mt-caret/fox.git"
-available: os = "linux" & arch = "x86_64"
+available: (os = "linux" & arch = "x86_64") | (os = "macos" & arch = "arm64")
 build-env: OPENXLA_BINDINGS_ONLY = "1"

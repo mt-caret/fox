@@ -1,4 +1,4 @@
-"""Shared configuration for the Linux x86-64 build drivers."""
+"""Shared configuration for the Linux x86-64 and macOS arm64 build drivers."""
 import hashlib
 import json
 import os
@@ -27,9 +27,36 @@ def digest(path):
     return result.hexdigest()
 
 
+SUPPORTED_PLATFORMS = {
+    ("Linux", "x86_64"): "linux-x86_64",
+    ("Darwin", "arm64"): "darwin-arm64",
+}
+
+
+def host_platform():
+    key = SUPPORTED_PLATFORMS.get((platform.system(), platform.machine()))
+    if key is None:
+        raise SystemExit("This build currently requires Linux x86-64 or macOS arm64.")
+    return key
+
+
 def require_platform():
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
-        raise SystemExit("This experiment currently requires Linux x86-64.")
+    return host_platform()
+
+
+def require_linux_x86_64():
+    if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
+        raise SystemExit("This command currently requires Linux x86-64.")
+
+
+def bazel_sha256(pins, target=None):
+    expected = pins["bazel_sha256"]
+    if isinstance(expected, dict):
+        key = target or host_platform()
+        if key not in expected:
+            raise SystemExit(f"No pinned Bazel SHA-256 for {key}.")
+        return expected[key]
+    return expected
 
 
 def environment(work):
@@ -61,12 +88,19 @@ def dependency_digest():
 
 
 def manifest(cuda):
+    target = host_platform()
+    if cuda and target != "linux-x86_64":
+        raise SystemExit("CUDA builds currently require Linux x86-64.")
     if not (OPENXLA / ".bazelversion").is_file():
         raise SystemExit("Run git submodule update --init vendor/openxla first.")
     flags = read_json("build-flags.json")
+    if target == "darwin-arm64":
+        flags += read_json("macos-flags.json")
     if cuda:
         flags += read_json("cuda-flags.json")
     pins = read_json("pins.json")
+    pins["bazel_sha256"] = bazel_sha256(pins, target)
+    pins["platform"] = target
     pins["bazel_version"] = (OPENXLA / ".bazelversion").read_text().strip()
     pins["module_sha256"] = digest(OPENXLA / "MODULE.bazel")
     result = {"pins": pins, "flags": flags,

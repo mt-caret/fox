@@ -63,8 +63,8 @@ placement, forward evaluation and gradients against Fox.
 ## CPU
 
 Follow the [CPU installation](../../README.md#optional-torch-backend-and-test-suite).
-The same overlay builds against libtorch 2.7.1+cpu without a CUDA toolkit.
-GPU-only AOTInductor calls raise on that build.
+The same overlay builds against CPU libtorch 2.7.1 on Linux x86-64 and macOS arm64
+without a CUDA toolkit. GPU-only AOTInductor calls raise on that build.
 
 ## Binding patches
 

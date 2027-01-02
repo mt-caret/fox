@@ -226,3 +226,149 @@ jobs:
 
       - name: Check formatting
         run: opam exec -- dune build @fmt
+
+  openxla-macos:
+    runs-on: macos-15
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Identify native inputs and check build scripts
+        id: inputs
+        run: |
+          python3 -B openxla/test/test_prepare.py
+          python3 -B openxla/test/test_cpu_ci.py
+          python3 -B openxla/test/test_publish_cpu.py
+          python3 -B tools/test_openxla_cpu.py
+          echo "xla=$(git rev-parse HEAD:openxla/vendor/openxla)" >> "$GITHUB_OUTPUT"
+          echo "image=${ImageVersion:-$(sw_vers -buildVersion)}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: adapter
+        with:
+          path: openxla/ci-inputs/libopenxla.so
+          key: adapter-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.image }}-${{ steps.inputs.outputs.xla }}-${{ hashFiles('.gitmodules', 'openxla/native/**', 'openxla/tools/**', 'tools/build-openxla') }}
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: steps.adapter.outputs.cache-hit != 'true'
+        id: partial
+        with:
+          path: openxla/_bazel
+          key: partial-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.image }}-${{ steps.inputs.outputs.xla }}-${{ hashFiles('.gitmodules', 'openxla/native/**', 'openxla/tools/**', 'tools/build-openxla') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: partial-${{ runner.os }}-${{ runner.arch }}-${{ steps.inputs.outputs.image }}-${{ steps.inputs.outputs.xla }}-${{ hashFiles('.gitmodules', 'openxla/native/**', 'openxla/tools/**', 'tools/build-openxla') }}-
+      - name: Build the pinned adapter
+        if: steps.adapter.outputs.cache-hit != 'true'
+        id: build
+        env:
+          OPENXLA_BAZEL_CACHE: ${{ github.workspace }}/openxla/_bazel
+        run: |
+          git submodule update --init --depth 1 openxla/vendor/openxla
+          python3 -c '
+          import os, signal, subprocess, sys
+          jobs = str(max(1, os.cpu_count() or 3))
+          proc = subprocess.Popen([sys.executable, "-B", "tools/build-openxla", "--jobs", jobs])
+          try:
+              sys.exit(proc.wait(timeout=5 * 3600))
+          except subprocess.TimeoutExpired:
+              proc.send_signal(signal.SIGINT)
+              try:
+                  proc.wait(timeout=60)
+              except subprocess.TimeoutExpired:
+                  proc.kill()
+                  proc.wait()
+              sys.exit(124)
+          '
+      - name: Preserve completed Bazel actions after an interrupted build
+        if: failure() && steps.build.outcome == 'failure'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: openxla/_bazel
+          key: ${{ steps.partial.outputs.cache-primary-key }}
+      - name: Cache verified macOS adapter build
+        if: steps.build.outcome == 'success'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: openxla/ci-inputs/libopenxla.so
+          key: ${{ steps.adapter.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: openxla-cpu-macos
+          path: openxla/ci-inputs/libopenxla.so
+          if-no-files-found: error
+          retention-days: 7
+
+  build-macos:
+    needs: openxla-macos
+    runs-on: macos-15
+    timeout-minutes: 355
+    env:
+      TZ: UTC
+      OPENXLA_CI_INPUTS: '1'
+      OPENXLA_LIBRARY: ${{ github.workspace }}/openxla/ci-inputs/libopenxla.so
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: openxla-cpu-macos
+          path: openxla/ci-inputs
+      - name: Install macOS system dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: brew install automake libffi pkgconf libomp
+      - uses: ocaml/setup-ocaml@ff66428f72b64472e749b22e0ad4dded4b2ddca6 # v3
+        with:
+          ocaml-compiler: ocaml-variants.5.4.0+ox
+          dune-cache: true
+          opam-pin: false
+          opam-repositories: |
+            oxcaml: "git+https://github.com/oxcaml/opam-repository.git#b55228f98b66180813286ab3b6719436efb29529"
+            default: "git+https://github.com/ocaml/opam-repository.git"
+      - name: Download libtorch (CPU)
+        run: |
+          curl -sSL --fail --retry 3 \
+            "https://download.pytorch.org/libtorch/cpu/libtorch-macos-arm64-2.7.1.zip" -o libtorch.zip
+          unzip -q libtorch.zip
+          rm -f libtorch.zip
+          echo "LIBTORCH=$PWD/libtorch" >> "$GITHUB_ENV"
+      - name: Cache the locked local switch
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: _opam
+          key: fox-switch-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('*.opam.locked', 'openxla/*.opam.locked', 'opam-overlay/repo', 'opam-overlay/packages/**', '.github/workflows/build.yml') }}
+      - name: Register the CPU Torch overlay
+        run: |
+          opam repo remove fox-overlay 2>/dev/null || true
+          opam repo add fox-overlay "$PWD/opam-overlay" --rank 1
+      - name: Install locked library dependencies
+        env:
+          OPAMJOBS: 1
+        run: |
+          opam option --global 'archive-mirrors=["https://opam.ocaml.org/cache"]'
+          opam install . ./openxla --deps-only --locked
+      - name: Run an independent consumer against installed libraries
+        run: |
+          prefix="$RUNNER_TEMP/fox"
+          opam exec -- dune build @install
+          opam exec -- dune install --prefix "$prefix" openxla fox
+          cp -r test/installed "$RUNNER_TEMP/consumer"
+          opam exec -- env OCAMLPATH="$prefix/lib" \
+            dune exec --root "$RUNNER_TEMP/consumer" ./main.exe
+      - name: Install locked test dependencies including Torch
+        env:
+          OPAMJOBS: 1
+        run: opam install . ./openxla --deps-only --with-test --locked
+      - name: Load installed Fox libraries in the bytecode toplevel
+        run: |
+          opam exec -- bash -ec '
+            export OCAMLPATH="$RUNNER_TEMP/fox/lib"
+            export CAML_LD_LIBRARY_PATH="$OCAMLPATH/stublibs:$CAML_LD_LIBRARY_PATH"
+            exec ocaml-expect -diff-cmd "diff -u" test/installed/load.mlt
+          '
+      - name: Build the libraries and examples
+        run: opam exec -- dune build @default openxla/examples/vector_add.exe
+      - name: Test Fox, the bindings, bytecode and ownership
+        run: opam exec -- dune build @runtest @openxla/test/check-driver
+      - name: Check formatting
+        run: opam exec -- dune build @fmt

@@ -49,7 +49,7 @@ tape-based automatic differentiation.
 """
 patches: ["torch-libtorch.patch" "torch-aoti.patch"]
 extra-files: [
-  ["torch-libtorch.patch" "sha256=beb5bc3c1d6a60073aeb3bcd2875522711758ebf1062773f3be64227a50481d6"]
+  ["torch-libtorch.patch" "sha256=20d6d2dfa8600f3fa745d3c86700de9f45a6c37dacb4963c82bae4cf0b48717a"]
   ["torch-aoti.patch" "sha256=588dc788e905c37c1f9d2f496bb38c0a804ca637870f6b53fdb51f94744ecb03"]
 ]
 url {

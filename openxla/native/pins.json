@@ -1,3 +1,6 @@
 {
-  "bazel_sha256": "bf463ba0f5f782e8fe31071bd2b821c2f6a27f03e5bb62f0879e88cbf3656e04"
+  "bazel_sha256": {
+    "darwin-arm64": "ae640432a3fdb8a08c637562895f91c7ff1f63f04b1a9d34de9e9c46162bc10b",
+    "linux-x86_64": "bf463ba0f5f782e8fe31071bd2b821c2f6a27f03e5bb62f0879e88cbf3656e04"
+  }
 }

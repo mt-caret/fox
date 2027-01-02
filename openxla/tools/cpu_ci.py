@@ -122,7 +122,7 @@ def verify(metadata, library, image):
 
 
 def main():
-    common.require_platform()
+    common.require_linux_x86_64()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["key", "build", "check", "package"])
     parser.add_argument("--image", default=os.environ.get("ImageVersion"))

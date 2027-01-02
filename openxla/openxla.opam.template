@@ -1,4 +1,4 @@
-available: os = "linux" & arch = "x86_64"
+available: (os = "linux" & arch = "x86_64") | (os = "macos" & arch = "arm64")
 build-env: [[OPENXLA_BINDINGS_ONLY = "1"]]
 build: [
   ["dune" "build" "-p" name "-j" jobs "@install" "@test/runtest" {with-test} "@doc" {with-doc}]
