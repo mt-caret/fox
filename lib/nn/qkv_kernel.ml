@@ -83,7 +83,7 @@ let requires_cuda () = invalid_arg "Fox.fused_qkv: requires a CUDA jit"
 
 let lower pass ({ eps; query_scale } as config : Config.t) (context : Jit.context) =
   (match context.target with
-   | `Cpu -> requires_cuda ()
+   | `Cpu | `Plugin _ -> requires_cuda ()
    | `Cuda _ -> ());
   let operands = context.operands in
   let dims =

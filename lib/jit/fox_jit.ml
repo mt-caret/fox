@@ -471,12 +471,25 @@ let cuda_target ~print_hlo ~capability =
   { device = `Cuda capability; report }
 ;;
 
+let cpu_target = { device = `Cpu; report = None }
+
+let target_of_platform ~platform ~print_hlo ~capability =
+  if String.Caseless.equal platform "cpu"
+  then cpu_target
+  else if String.Caseless.equal platform "cuda"
+  then cuda_target ~print_hlo ~capability
+  else { device = `Plugin platform; report = None }
+;;
+
 let target ~print_hlo = function
-  | Some client when String.Caseless.equal (Openxla.Client.platform_name client) "cuda" ->
+  | None -> cpu_target
+  | Some client ->
     (* Share the capability query across custom lowerings and optional loss diagnostics.
        Other computations do not need to query the devices. *)
-    cuda_target ~print_hlo ~capability:(lazy (Openxla.Client.cuda_capability client))
-  | Some _ | None -> { device = `Cpu; report = None }
+    target_of_platform
+      ~platform:(Openxla.Client.platform_name client)
+      ~print_hlo
+      ~capability:(lazy (Openxla.Client.cuda_capability client))
 ;;
 
 let control_parameter builder ~index shape =
@@ -505,7 +518,7 @@ let rec lower
   let { device; report } = target in
   let cuda =
     match device with
-    | `Cpu -> false
+    | `Cpu | `Plugin _ -> false
     | `Cuda _ -> true
   in
   let { Expr.parameters; equations; return_vals; _ } = expr in
@@ -1845,6 +1858,28 @@ let scan (type a) (module State : Treeable.S with type t = a) =
 ;;
 
 let foo x = Value.O.(x * (x + Value.of_float 3.))
+
+let%expect_test "primitive targets preserve other PJRT platform names" =
+  let show platform =
+    let capability = lazy (failwith "unexpected capability query") in
+    let { device; report } = target_of_platform ~platform ~print_hlo:true ~capability in
+    let target =
+      match device with
+      | `Cpu -> [%sexp Cpu]
+      | `Cuda _ -> [%sexp Cuda]
+      | `Plugin name -> [%sexp Plugin (name : string)]
+    in
+    print_s [%message (target : Sexp.t) ~diagnostics:(Option.is_some report : bool)]
+  in
+  show "CPU";
+  [%expect {| ((target Cpu) (diagnostics false)) |}];
+  show "cuda";
+  [%expect {| ((target Cuda) (diagnostics true)) |}];
+  show "METAL";
+  [%expect {| ((target (Plugin METAL)) (diagnostics false)) |}];
+  show "OtherPjrt";
+  [%expect {| ((target (Plugin OtherPjrt)) (diagnostics false)) |}]
+;;
 
 let%expect_test "loss kernel diagnostics during HLO construction" =
   (* Building a CUDA computation does not require compiling it on a device. *)

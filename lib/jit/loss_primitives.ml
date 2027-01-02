@@ -130,7 +130,7 @@ let requires_cuda () = invalid_arg "Fox.online_log_softmax: requires a CUDA jit"
 
 let lower_online () (context : Primitive_backend.context) =
   match context.target with
-  | `Cpu -> requires_cuda ()
+  | `Cpu | `Plugin _ -> requires_cuda ()
   | `Cuda _ -> Online_log_softmax.lower ?report:context.report context.operands.:(0)
 ;;
 

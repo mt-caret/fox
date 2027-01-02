@@ -14,9 +14,13 @@ open! Fox_core
     predicate rejects the outputs. The lowering must still use safe addresses on overflow.
     [report] receives kernel selection diagnostics when printing CUDA HLO. *)
 module Primitive : sig
+  (** CPU and CUDA are recognized by platform name. [`Plugin name] preserves the spelling
+      reported by [Openxla.Client.platform_name] for every other platform. This can differ
+      from the name used to load the plugin. *)
   type target =
     [ `Cpu
     | `Cuda of Openxla.Client.Cuda_capability.t option Lazy.t
+    | `Plugin of string
     ]
 
   (** [unique_producer i] identifies the primitive that produced operand [i] if the result

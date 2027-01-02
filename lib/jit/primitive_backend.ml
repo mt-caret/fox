@@ -4,6 +4,7 @@ open! Fox_core
 type target =
   [ `Cpu
   | `Cuda of Openxla.Client.Cuda_capability.t option Lazy.t
+  | `Plugin of string
   ]
 
 type context =
