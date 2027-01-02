@@ -165,5 +165,21 @@ let () =
     expected.(i).(0) <- 36.;
     expected.(i).(1) <- second);
   expected.(3).(0) <- 36. *. 0x1p-18;
-  check "four-over-six rounding" value ~expected ~tolerance:0.
+  check "four-over-six rounding" value ~expected ~tolerance:0.;
+  (* Rotate the signed E2M1 levels across adjacent pairs and block boundaries. Six
+     represents every level exactly. A diagonal weight exposes each column. *)
+  let levels =
+    [: 0.; 0.5; 1.; 1.5; 2.; 3.; 4.; 6.; -0.; -0.5; -1.; -1.5; -2.; -3.; -4.; -6. :]
+  in
+  let level ~column = levels.:((column + (column / 16)) % 16) in
+  let input =
+    probe ~rows:m ~f:(fun ~row ~column -> if row = m - 1 then level ~column else 0.)
+  in
+  let weight = probe ~rows:n ~f:(fun ~row ~column -> if row = column then 6. else 0.) in
+  let ~value, ~dx:_, ~dw:_ = direct ~key ~weight ~cotangent:zero input in
+  let expected = Array.make_matrix ~dimx:m ~dimy:n 0. in
+  for column = 0 to k - 1 do
+    expected.(m - 1).(column) <- 6. *. level ~column
+  done;
+  check "ordered E2M1 levels" value ~expected ~tolerance:0.
 ;;

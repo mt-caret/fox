@@ -2,12 +2,10 @@
 // The trailing dimension holds the six and four candidates respectively.
 !rows = tensor<128xi32>
 !row = tensor<128xf32>
-!cols = tensor<16xi32>
 !mask = tensor<128x16x2xi1>
 !pos = tensor<128x16xi32>
+!pairs = tensor<128x8xi32>
 !tile = tensor<128x16xf32>
-!in = tensor<128x16x!tt.ptr<bf16>>
-!out = tensor<128x16x!tt.ptr<i8>>
 !scales = tensor<128x!tt.ptr<bf16>>
 !pair = tensor<128x2xf32>
 !candidates = tensor<128x16x2xf32>
@@ -23,17 +21,7 @@ module {
     %base = tt.splat %start : i32 -> !rows
     %dr = tt.make_range {start = 0 : i32, end = 128 : i32} : !rows
     %rows = arith.addi %base, %dr : !rows
-    %stride = arith.constant dense<16> : !rows
-    %row = arith.muli %rows, %stride : !rows
-    %r = tt.expand_dims %row {axis = 1 : i32} : !rows -> tensor<128x1xi32>
-    %rt = tt.broadcast %r : tensor<128x1xi32> -> !pos
-    %dc = tt.make_range {start = 0 : i32, end = 16 : i32} : !cols
-    %c = tt.expand_dims %dc {axis = 0 : i32} : !cols -> tensor<1x16xi32>
-    %ct = tt.broadcast %c : tensor<1x16xi32> -> !pos
-    %offset = arith.addi %rt, %ct : !pos
-    %xp = tt.splat %x : !tt.ptr<bf16> -> !in
-    %xs = tt.addptr %xp, %offset : !in, !pos
-    %loaded = tt.load %xs : !in
+$LOAD
     %input = arith.extf %loaded : tensor<128x16xbf16> to !tile
     %abs = math.absf %input : !tile
     %max = "tt.reduce"(%abs) <{axis = 1 : i32}> ({
@@ -113,11 +101,7 @@ $E2M1
     %col = tt.expand_dims %use_four {axis = 1 : i32} : tensor<128xi1> -> tensor<128x1xi1>
     %mask = tt.broadcast %col : tensor<128x1xi1> -> tensor<128x16xi1>
     %selected = arith.select %mask, %v4s, %v6s : tensor<128x16xi1>, !tile
-    %doubled = arith.addf %selected, %selected : !tile
-    %codes = arith.fptosi %doubled : !tile to tensor<128x16xi8>
-    %vp = tt.splat %values : !tt.ptr<i8> -> !out
-    %vs = tt.addptr %vp, %offset : !out, !pos
-    tt.store %vs, %codes : !out
+$STORE
     tt.return
   }
 }
