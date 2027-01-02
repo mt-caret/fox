@@ -56,6 +56,30 @@ let run client =
     Op.matmul x y |> Op.shape |> Shape.dims
   in
   [%test_eq: int array] (shape [| 0; 2; 3 |] [| 1; 3; 4 |]) [| 0; 2; 4 |];
+  [%test_eq: int array] (shape [| 0; 2; 3 |] [| 3; 4 |]) [| 0; 2; 4 |];
+  [%test_eq: int array] (shape [| 2; 3; 4; 5 |] [| 5; 7 |]) [| 2; 3; 4; 7 |];
+  (* Shared-RHS matmul lowers directly to DotGeneral without broadcasting rhs. *)
+  let check_shared_rhs ~lhs_dims ~rhs_dims ~expected_contracting =
+    let b = Builder.create "shared_rhs_hlo" in
+    let x = Op.parameter b ~index:0 (Shape.create_iarray F32 lhs_dims) in
+    let w = Op.parameter b ~index:1 (Shape.create_iarray F32 rhs_dims) in
+    let hlo = Computation.build (Op.matmul x w) |> Computation.to_hlo_text in
+    assert (not (String.is_substring hlo ~substring:"broadcast("));
+    assert (not (String.is_substring hlo ~substring:"lhs_batch_dims="));
+    assert (String.is_substring hlo ~substring:expected_contracting)
+  in
+  check_shared_rhs
+    ~lhs_dims:[: 2; 64; 384 :]
+    ~rhs_dims:[: 384; 128 :]
+    ~expected_contracting:"lhs_contracting_dims={2}, rhs_contracting_dims={0}";
+  check_shared_rhs
+    ~lhs_dims:[: 2; 64; 384 :]
+    ~rhs_dims:[: 384 :]
+    ~expected_contracting:"lhs_contracting_dims={2}, rhs_contracting_dims={0}";
+  check_shared_rhs
+    ~lhs_dims:[: 2; 3; 4; 5 :]
+    ~rhs_dims:[: 5; 7 :]
+    ~expected_contracting:"lhs_contracting_dims={3}, rhs_contracting_dims={0}";
   let invalid a b =
     match shape a b with
     | exception Invalid_argument _ -> ()

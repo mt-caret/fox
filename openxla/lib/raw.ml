@@ -590,10 +590,10 @@ let binary operation lhs rhs =
      : op value)]
 ;;
 
-let dot ~precision ~batched ~f32_output lhs rhs =
+let dot ~precision ~mode ~f32_output lhs rhs =
   [%c.alloc
     ({|
-    RETURN_OP(dot, Int_val(%{precision:int value}), Bool_val(%{batched:bool value}),
+    RETURN_OP(dot, Int_val(%{precision:int value}), Int_val(%{mode:int value}),
               Bool_val(%{f32_output:bool value}), OP(%{lhs:op value}), OP(%{rhs:op value}));
   |}
      : op value)]
