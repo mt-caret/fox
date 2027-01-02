@@ -477,12 +477,12 @@ module Typed = struct
   let map type_ t ~f = mapi type_ t ~f:(fun _index value -> f value)
 
   let map2 out_type t1 t2 ~f =
-    (match Type.Packed.T (type_ t1), Type.Packed.T (type_ t2) with
-     | T (Float | Float32), T Bfloat16
-     | T Bfloat16, T (Float | Float32)
-     | T Float, T Float32
-     | T Float32, T Float -> invalid_arg "Tensor.map2: precision mismatch"
-     | _ -> ());
+    let lhs = Type.Packed.T (type_ t1) in
+    let rhs = Type.Packed.T (type_ t2) in
+    if Type.Packed.is_float lhs
+       && Type.Packed.is_float rhs
+       && not (Type.Packed.equal lhs rhs)
+    then invalid_arg "Tensor.map2: precision mismatch";
     check_same_dims t1 t2;
     init out_type ~dims:(dims t1) ~f:(fun index -> f (get t1 index) (get t2 index))
   ;;
@@ -673,7 +673,7 @@ let length (T t) = Typed.length t
 let storage
   (type a b c)
   (expected : (a, b, c) Typed.mapping)
-  (T (T { bigarray; mapping; flat = _; dims = _ }))
+  (T { bigarray; mapping; flat = _; dims = _ } : c Typed.t)
   : (a, b, Bigarray.c_layout) Bigarray.Genarray.t
   =
   match expected, mapping with
@@ -682,19 +682,21 @@ let storage
   | Bfloat16, Bfloat16 -> bigarray
   | Bool, Bool -> bigarray
   | Int64, Int64 -> bigarray
-  | _ -> invalid_arg "Tensor.stack: tensor types must agree"
 ;;
 
 let stack xs =
   let module B = Bigarray.Genarray in
   let n = Iarray.length xs in
   if n = 0 then invalid_arg "Tensor.stack: expected at least one tensor";
-  let (T (T { mapping; bigarray; flat = _; dims = inner })) = xs.:(0) in
+  let (T (T { mapping; bigarray; flat = _; dims = inner } as first)) = xs.:(0) in
+  let id = Type.type_equal_id (Typed.type_ first) in
   let sources =
-    Iarray.map xs ~f:(fun x ->
-      if not ([%equal: int iarray] (dims x) inner)
+    Iarray.map xs ~f:(fun (T x) ->
+      if not ([%equal: int iarray] (Typed.dims x) inner)
       then invalid_arg "Tensor.stack: tensor dimensions must agree";
-      storage mapping x)
+      match Type_equal.Id.same_witness id (Type.type_equal_id (Typed.type_ x)) with
+      | Some T -> storage mapping x
+      | None -> invalid_arg "Tensor.stack: tensor types must agree")
   in
   let sizes = Iarray.append [: n :] inner |> Iarray.to_array in
   let out = B.create (B.kind bigarray) Bigarray.c_layout sizes in
@@ -1018,7 +1020,8 @@ let eval_unchecked (op : t Op.t) =
          | `Sum -> 0L, fun x y -> Int64.(x + y)
          | `Max -> Int64.min_value, Int64.max
          | `Min -> Int64.max_value, Int64.min)
-    | _ ->
+    | T Bool -> invalid_arg "Expected a floating-point tensor"
+    | T (Float | Float32 | Bfloat16) ->
       let module F = (val floating_point value) in
       reduce
         (to_typed_exn F.type_ value)
@@ -1080,6 +1083,11 @@ let eval_unchecked (op : t Op.t) =
   | Unary (kind, value) ->
     let module F = (val floating_point value) in
     let t = to_typed_exn F.type_ value in
+    let rounded ~limit ~precision ~min_quantum : F.t -> F.t =
+      match F.type_ with
+      | Float32 -> round_fp8 ~limit ~precision ~min_quantum
+      | Float | Bfloat16 | Bool | Int64 -> invalid_arg "FP8 rounding expects Float32"
+    in
     let f =
       match kind with
       | Neg -> F.neg
@@ -1087,14 +1095,8 @@ let eval_unchecked (op : t Op.t) =
       | Cos -> F.cos
       | Tanh -> F.tanh
       | Erf -> F.erf
-      | Round_e4m3fn ->
-        (match F.type_ with
-         | Float32 -> round_fp8 ~limit:448. ~precision:4 ~min_quantum:(-9)
-         | _ -> assert false)
-      | Round_e5m2 ->
-        (match F.type_ with
-         | Float32 -> round_fp8 ~limit:57_344. ~precision:3 ~min_quantum:(-16)
-         | _ -> assert false)
+      | Round_e4m3fn -> rounded ~limit:448. ~precision:4 ~min_quantum:(-9)
+      | Round_e5m2 -> rounded ~limit:57_344. ~precision:3 ~min_quantum:(-16)
       | Sqrt -> F.sqrt
       | Exp -> F.exp
       | Log -> F.log
@@ -1148,11 +1150,11 @@ let eval_unchecked (op : t Op.t) =
          Typed.get (if Typed.get mask index then on_true else on_false) index))
   | Matmul { lhs = T a; rhs = b; precision = _; out_type } ->
     let b = to_typed_exn (Typed.type_ a) b in
-    (match Typed.type_ a, out_type with
-     | Bfloat16, Some (T Float32) ->
-       let promote x = Typed.map Float32 x ~f:Bfloat16.to_float32 in
+    (match Type.Packed.matmul_result_exn ~input:(T (Typed.type_ a)) ~out_type with
+     | `Bfloat16_to_float32 ->
+       let promote x = Typed.map Float32 x ~f:(cast_scalar (Typed.type_ x) Float32) in
        T (Typed.matmul (promote a) (promote b))
-     | _ -> T (Typed.matmul a b))
+     | `Native | `Bfloat16 -> T (Typed.matmul a b))
   | Transpose (T t) ->
     T (Typed.permute t ~axes:(Op.transpose_axes ~rank:(Typed.num_dims t)))
   | Permute { value = T t; axes } -> T (Typed.permute t ~axes)

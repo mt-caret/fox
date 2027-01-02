@@ -427,10 +427,12 @@ let handle_ops t ~regions ~f =
         (* For wide results, use Float32 products in the linearization. Transposition then
            keeps upstream cotangents in Float32 through the dot and rounds each input
            gradient back to its operand type. *)
-        let operand x =
-          match out_type, Value.type_ lhs.primal with
-          | Some (T Float32), T Bfloat16 -> Value.cast x Float32
-          | _ -> x
+        let operand =
+          match
+            Type.Packed.matmul_result_exn ~input:(Value.type_ lhs.primal) ~out_type
+          with
+          | `Bfloat16_to_float32 -> fun x -> Value.cast x Float32
+          | `Native | `Bfloat16 -> Fn.id
         in
         Option.map2 lhs.tangent rhs.tangent ~f:(fun da db ->
           Value.add

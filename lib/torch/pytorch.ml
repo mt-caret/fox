@@ -119,7 +119,9 @@ module Eval = struct
       let scalar =
         match out.type_ with
         | T Int64 -> of_tensor (Tensor.of_lit Int64 integer_identity)
-        | _ -> of_float ~type_:(Type.Packed.float_exn out.type_) identity
+        | T Bool -> invalid_arg "Fox: expected numeric values for an extremum"
+        | T (Float | Float32 | Bfloat16) ->
+          of_float ~type_:(Type.Packed.float_exn out.type_) identity
       in
       Tt.broadcast_to
         (Tt.to_device scalar ~device:(Tt.device like))
@@ -171,31 +173,31 @@ module Eval = struct
         ~index
     | Argsort { value; dim; descending } ->
       Tt.argsort_stable value ~stable:true ~dim ~descending
-    | Cast (value, type_) ->
+    | Cast (value, target) ->
       let type_ =
-        match type_ with
+        match target with
         | T Float -> Kind.T Double
         | T Float32 -> Kind.T Float
         | T Bfloat16 -> Kind.T BFloat16
         | T Bool -> Kind.T Bool
         | T Int64 -> Kind.T Int64
       in
-      (match type_, (shape value).type_ with
-       | T Int64, (T Float | T Float32 | T Bfloat16) ->
-         (* Convert only finite, representable inputs. Apply the exact Int64 endpoints
-            after conversion, leaving NaN mapped to zero. *)
-         let low = Tt.le_tensor value (Tt.of_double0 (-0x1p63)) in
-         let high = Tt.ge_tensor value (Tt.of_double0 0x1p63) in
-         let invalid = Tt.logical_or (Tt.isnan value) (Tt.logical_or low high) in
-         let safe = Tt.where_self ~condition:invalid (Tt.zeros_like value) value in
-         let fill x =
-           of_tensor (Tensor.of_lit Int64 x) |> Tt.to_device ~device:(Tt.device value)
-         in
-         Tt.where_self
-           ~condition:high
-           (fill Int64.max_value)
-           (Tt.where_self ~condition:low (fill Int64.min_value) (Tt.to_type safe ~type_))
-       | _ -> Tt.to_type value ~type_)
+      if Type.Packed.equal target (T Int64) && Type.Packed.is_float (shape value).type_
+      then (
+        (* Convert only finite, representable inputs. Apply the exact Int64 endpoints
+           after conversion, leaving NaN mapped to zero. *)
+        let low = Tt.le_tensor value (Tt.of_double0 (-0x1p63)) in
+        let high = Tt.ge_tensor value (Tt.of_double0 0x1p63) in
+        let invalid = Tt.logical_or (Tt.isnan value) (Tt.logical_or low high) in
+        let safe = Tt.where_self ~condition:invalid (Tt.zeros_like value) value in
+        let fill x =
+          of_tensor (Tensor.of_lit Int64 x) |> Tt.to_device ~device:(Tt.device value)
+        in
+        Tt.where_self
+          ~condition:high
+          (fill Int64.max_value)
+          (Tt.where_self ~condition:low (fill Int64.min_value) (Tt.to_type safe ~type_)))
+      else Tt.to_type value ~type_
     | Argmax { value; dim; keep_dims } -> Tt.argmax value ~dim ~keepdim:keep_dims
     | Take_along_axis { value; dim; indices } ->
       let index =
@@ -244,14 +246,14 @@ module Eval = struct
     | Select { mask; on_true; on_false } ->
       Tt.where_self ~condition:(Tt.to_type mask ~type_:Kind.(T Bool)) on_true on_false
     | Matmul { lhs; rhs; precision = _; out_type } ->
-      (match (shape lhs).type_ with
-       | T Bfloat16 ->
-         let promote t = Tt.to_type t ~type_:Kind.(T Float) in
-         let product = Tt.matmul (promote lhs) (promote rhs) in
-         (match out_type with
-          | Some (T Float32) -> product
-          | _ -> Tt.to_type product ~type_:Kind.(T BFloat16))
-       | _ -> Tt.matmul lhs rhs)
+      let wide_product () =
+        let promote t = Tt.to_type t ~type_:Kind.(T Float) in
+        Tt.matmul (promote lhs) (promote rhs)
+      in
+      (match Type.Packed.matmul_result_exn ~input:(shape lhs).type_ ~out_type with
+       | `Native -> Tt.matmul lhs rhs
+       | `Bfloat16 -> Tt.to_type (wide_product ()) ~type_:Kind.(T BFloat16)
+       | `Bfloat16_to_float32 -> wide_product ())
     | Transpose a -> Tt.transpose a ~dim0:(-2) ~dim1:(-1)
     | Permute { value; axes } -> Tt.permute value ~dims:(Iarray.to_list axes)
     | Sum { value; dims; keep_dims } ->

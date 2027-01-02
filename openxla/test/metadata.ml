@@ -16,7 +16,7 @@ let[@zero_alloc] check_shape s =
     && Shape.num_elements s = 6
     && Shape.dim s 0 = 2
     && (Shape.dims_iarray s).:(1) = 3
-  | _ -> false
+  | F16 | BF16 | F64 | Pred | S8 | U8 | S16 | U16 | S32 | S64 -> false
 ;;
 
 let borrowed_constant builder (array @ local) = Op.constant builder array

@@ -39,6 +39,12 @@ module Element_type = struct
     | BF16 -> "bf16"
   ;;
 
+  let float_accumulator = function
+    | F16 | BF16 | F32 -> Some F32
+    | F64 -> Some F64
+    | Pred | S8 | U8 | S16 | U16 | S32 | S64 -> None
+  ;;
+
   let width = function
     | Pred | S8 | U8 -> 1
     | S16 | U16 | F16 | BF16 -> 2
@@ -724,9 +730,8 @@ module Op = struct
   end
 
   let sigmoid x =
-    (match Shape.element_type (shape x) with
-     | F16 | BF16 | F32 | F64 -> ()
-     | _ -> invalid_arg "Openxla.Op.sigmoid: expected floating-point input");
+    if Option.is_none (Element_type.float_accumulator (Shape.element_type (shape x)))
+    then invalid_arg "Openxla.Op.sigmoid: expected floating-point input";
     let one = ones_like x in
     let z = exp (neg (abs x)) in
     select ~mask:(ge x (zeros_like x)) ~on_true:one ~on_false:z
@@ -872,9 +877,10 @@ module Op = struct
 
   let indexed_shape input ~axis ~indices =
     let index_shape = shape indices in
-    (match Shape.rank index_shape, Shape.element_type index_shape with
-     | 1, (S32 | S64) -> ()
-     | _ -> invalid_arg "Openxla.Op: expected a vector of S32 or S64 indices");
+    let type_ = Shape.element_type index_shape in
+    if Shape.rank index_shape <> 1
+       || not (Element_type.equal type_ S32 || Element_type.equal type_ S64)
+    then invalid_arg "Openxla.Op: expected a vector of S32 or S64 indices";
     let size = Shape.dim input axis
     and count = Shape.num_elements index_shape in
     if size = 0 && count > 0 then invalid_arg "Openxla.Op: cannot index an empty axis";
@@ -988,10 +994,10 @@ module Op = struct
   let bitcast op dtype = Raw.bitcast op (Element_type.to_int dtype)
 
   let with_float_accumulator dtype op (f @ local) =
-    match (dtype : Element_type.t) with
-    | F16 | BF16 -> convert (f (convert op F32)) dtype
-    | F32 | F64 -> f op
-    | _ -> invalid_arg "Openxla: expected floating-point input"
+    match Element_type.float_accumulator dtype with
+    | None -> invalid_arg "Openxla: expected floating-point input"
+    | Some acc when Element_type.equal dtype acc -> f op
+    | Some acc -> convert (f (convert op acc)) dtype
   ;;
 
   type reduction =
@@ -1166,8 +1172,8 @@ module Op = struct
          even malformed IDs always partition exactly [rows] rows. *)
       let input = shape ids in
       let rows =
-        match Shape.element_type input, Shape.dims_iarray input with
-        | S64, [: n :] when n > 0 -> n
+        match Shape.dims_iarray input with
+        | [: n :] when n > 0 && Element_type.equal (Shape.element_type input) S64 -> n
         | _ -> invalid_arg "Openxla.Op.Ragged_dot: expected a nonempty S64 vector"
       in
       if groups <= 0 || groups > 0x7fff_ffff || rows > 0x7fff_ffff
@@ -1188,9 +1194,11 @@ module Op = struct
     let apply mode { sizes; rows; groups } ~lhs ~rhs =
       let left = shape lhs in
       let right = shape rhs in
-      (match Shape.element_type left, Shape.element_type right with
-       | F32, F32 | BF16, BF16 -> ()
-       | _ -> invalid_arg "Openxla.Op.Ragged_dot: expected two F32 or two BF16 operands");
+      let type_ = Shape.element_type left in
+      if not
+           (Element_type.equal type_ (Shape.element_type right)
+            && (Element_type.equal type_ F32 || Element_type.equal type_ BF16))
+      then invalid_arg "Openxla.Op.Ragged_dot: expected two F32 or two BF16 operands";
       let dims = Shape.dims_iarray in
       let valid op = Iarray.for_all (dims op) ~f:(fun n -> n > 0 && n <= 0x7fff_ffff) in
       if not (valid left && valid right)

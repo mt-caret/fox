@@ -460,8 +460,8 @@ let op_generator ~values_by_shape =
             (Tensor.of_list Bool bits |> Tensor.reshape ~dims |> Value.of_tensor)
       and on_true = choose values
       and on_false =
-        match Shape.type_ shape, values with
-        | (T Float | T Float32 | T Bfloat16), [ _ ] ->
+        match values with
+        | [ _ ] when Type.Packed.is_float (Shape.type_ shape) ->
           let type_ = Type.Packed.float_exn shape.type_ in
           let%map tensor = Tensor.quickcheck_generator_with_dims ~type_ ~dims in
           Expr.Atom.Value (Value.of_tensor tensor)
@@ -541,7 +541,8 @@ let op_generator ~values_by_shape =
       with_axis (fun ~shape ~value ~dim ~size:_ ->
         match shape.type_ with
         | T Bool -> return None
-        | _ -> return (Some (Op.Argsort { value; dim; descending })))
+        | T (Float | Float32 | Bfloat16 | Int64) ->
+          return (Some (Op.Argsort { value; dim; descending })))
     | Cast ((), type_) ->
       let%bind values = choose (Map.data values_by_shape) in
       let%map value = choose values in
@@ -550,7 +551,8 @@ let op_generator ~values_by_shape =
       with_axis (fun ~shape ~value ~dim ~size:_ ->
         match shape.type_ with
         | T Bool -> return None
-        | _ -> return (Some (Op.Argmax { value; dim; keep_dims })))
+        | T (Float | Float32 | Bfloat16 | Int64) ->
+          return (Some (Op.Argmax { value; dim; keep_dims })))
     | Take_along_axis _ ->
       with_axis (fun ~shape ~value ~dim ~size ->
         let%bind length = Generator.int_inclusive 1 4 in
@@ -715,12 +717,12 @@ let fun_generator ~type_ ~op_nums =
    Require the same infinities and NaN positions, then compare finite results with both
    absolute and relative tolerances. *)
 let tensors_close ?(atol = 1e-8) a b =
-  [%equal: int iarray] (Tensor.dims a) (Tensor.dims b)
+  Shape.equal (Tensor.shape a) (Tensor.shape b)
   &&
-  match Tensor.type_ a, Tensor.type_ b with
-  | T Bool, T Bool | T Int64, T Int64 -> Tensor.allclose a b
-  | T Bfloat16, T Bfloat16 | T Float32, T Float32 -> Tensor.allclose ~equal_nan:true a b
-  | T Float, T Float ->
+  match Tensor.type_ a with
+  | T (Bool | Int64) -> Tensor.allclose a b
+  | T (Bfloat16 | Float32) -> Tensor.allclose ~equal_nan:true a b
+  | T Float ->
     let flat t = Tensor.reshape t ~dims:[: Tensor.length t :] in
     let a = flat a
     and b = flat b in
@@ -733,7 +735,6 @@ let tensors_close ?(atol = 1e-8) a b =
       || (Float.is_finite x
           && Float.is_finite y
           && Float.(abs (x - y) <= atol + (1e-5 * max (abs x) (abs y)))))
-  | _, _ -> false
 ;;
 
 let compare_backends ?(atol = 1e-8) input ~f =

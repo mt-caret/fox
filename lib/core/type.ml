@@ -69,10 +69,60 @@ module Packed = struct
 
   let all = [ T Bool; T Float; T Int64; T Float32; T Bfloat16 ]
 
+  let is_float = function
+    | T (Float | Float32 | Bfloat16) -> true
+    | T (Bool | Int64) -> false
+  ;;
+
   let float_exn : t -> Precision.t = function
     | T Float -> Float
     | T Float32 -> Float32
     | T Bfloat16 -> Bfloat16
     | T Bool | T Int64 -> invalid_arg "Expected a floating-point tensor"
+  ;;
+
+  type matmul_result =
+    [ `Native
+    | `Bfloat16
+    | `Bfloat16_to_float32
+    ]
+
+  let matmul_result ~input ~out_type =
+    let output = Option.value out_type ~default:input in
+    match input with
+    | T (Float | Float32) -> Option.some_if (equal input output) `Native
+    | T Bfloat16 ->
+      (match output with
+       | T Bfloat16 -> Some `Bfloat16
+       | T Float32 -> Some `Bfloat16_to_float32
+       | T (Float | Bool | Int64) -> None)
+    | T (Bool | Int64) -> None
+  ;;
+
+  let%expect_test "matmul defaults and supported explicit results" =
+    let supported input =
+      let default = Option.is_some (matmul_result ~input ~out_type:None) in
+      let outputs =
+        List.filter all ~f:(fun output ->
+          Option.is_some (matmul_result ~input ~out_type:(Some output)))
+      in
+      print_s [%message (input : t) (default : bool) (outputs : t list)]
+    in
+    List.iter all ~f:supported;
+    [%expect
+      {|
+      ((input Bool) (default false) (outputs ()))
+      ((input Float) (default true) (outputs (Float)))
+      ((input Int64) (default false) (outputs ()))
+      ((input Float32) (default true) (outputs (Float32)))
+      ((input Bfloat16) (default true) (outputs (Float32 Bfloat16)))
+      |}]
+  ;;
+
+  let matmul_result_exn ~input ~out_type =
+    match matmul_result ~input ~out_type with
+    | Some result -> result
+    | None ->
+      raise_s [%message "Invalid matmul precision" (input : t) (out_type : t option)]
   ;;
 end

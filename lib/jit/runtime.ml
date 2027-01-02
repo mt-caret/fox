@@ -302,9 +302,9 @@ let max_index tensor =
 ;;
 
 let snapshot_indices value =
-  match Device.get value, Value.type_ value with
-  | Some owner, _ -> value, owner.max_index
-  | None, T Int64 ->
+  match Device.get value with
+  | Some owner -> value, owner.max_index
+  | None when Type.Packed.equal (Value.type_ value) (T Int64) ->
     (* Bound the copying and scanning cost for large uploads. The private snapshot gives
        the summary and every upload attempt the same bytes. *)
     (match
@@ -312,7 +312,7 @@ let snapshot_indices value =
      with
      | Some tensor -> Value.of_tensor tensor, max_index tensor
      | None -> value, None)
-  | None, _ -> value, None
+  | None -> value, None
 ;;
 
 let device_put ?client ?(device = 0) ?(transfers = Transfers.create ()) value =

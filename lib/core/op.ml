@@ -798,7 +798,7 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
   in
   let require_numeric = function
     | Type.Packed.T Type.Int64 -> Ok ()
-    | other -> require_float other
+    | (T Bool | T Float | T Float32 | T Bfloat16) as other -> require_float other
   in
   match t with
   | Axis_index | Group_index _ -> Ok { Shape.dims = [::]; type_ = T Int64 }
@@ -1011,12 +1011,11 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
          "expected a nonempty Float32 or Bfloat16 input with 32-bit offsets and a \
           Float32 gain matching its final axis (a multiple of 8 up to 1024)")
   | Random_bits { key; dims } ->
-    (match key.type_, key.dims with
-     | T Int64, [::] ->
-       if Iarray.exists dims ~f:(fun d -> d < 0)
-       then Or_error.error_string "random_bits: expected nonnegative dimensions"
-       else Ok { Shape.dims; type_ = T Int64 }
-     | _ -> Or_error.error_string "random_bits: expected a scalar Int64 key")
+    if not (Type.Packed.equal key.type_ (T Int64) && Iarray.is_empty key.dims)
+    then Or_error.error_string "random_bits: expected a scalar Int64 key"
+    else if Iarray.exists dims ~f:(fun d -> d < 0)
+    then Or_error.error_string "random_bits: expected nonnegative dimensions"
+    else Ok { Shape.dims; type_ = T Int64 }
   | Ragged_dot { lhs; rhs; ids; groups; mode } ->
     let invalid () =
       Or_error.error_s
@@ -1027,10 +1026,16 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     in
     let valid n = n > 0 && n <= 0x7fff_ffff in
     let result dims = Ok { lhs with dims } in
-    (match lhs.type_, rhs.type_, ids.type_, ids.dims with
-     | T Float32, T Float32, T Int64, [: rows :]
-     | T Bfloat16, T Bfloat16, T Int64, [: rows :]
-       when valid groups
+    let supported =
+      match lhs.type_ with
+      | T (Float32 | Bfloat16) -> Type.Packed.equal lhs.type_ rhs.type_
+      | T (Bool | Int64 | Float) -> false
+    in
+    (match ids.dims with
+     | [: rows :]
+       when supported
+            && Type.Packed.equal ids.type_ (T Int64)
+            && valid groups
             && Iarray.for_all lhs.dims ~f:valid
             && Iarray.for_all rhs.dims ~f:valid ->
        (match mode, lhs.dims, rhs.dims with
@@ -1040,7 +1045,7 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
           when n = rows && h = k && groups = e -> result [: n; d :]
         | `Outer_sum, [: n; d :], [: m; h :] when n = rows && m = rows ->
           result [: groups; d; h :]
-        | _ -> invalid ())
+        | (`Matmul | `Matmul_transposed | `Outer_sum), _, _ -> invalid ())
      | _ -> invalid ())
   | Argsort { value = { dims; type_ }; dim; descending = _ } ->
     let%bind.Or_error () = require_numeric type_ in
@@ -1076,16 +1081,15 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
           "infer_shape: Scatter_add_along_axis: invalid updates or size"
             ~op:(t : Shape.t t)]
     else Ok { Shape.dims = Iarray.set dims dim size; type_ }
-  | Unary ((Round_e4m3fn | Round_e5m2), ({ type_ = T Float32; dims = _ } as shape)) ->
-    Ok shape
-  | Unary (((Round_e4m3fn | Round_e5m2) as kind), { type_; dims = _ }) ->
-    let message = Unary.to_string kind ^ " requires Float32" in
-    Or_error.error_s [%message message (type_ : Type.Packed.t)]
-  | Unary (Neg, ({ type_ = T Int64; dims = _ } as shape)) -> Ok shape
-  | Unary ((Neg | Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), { dims; type_ })
-    ->
-    let%map.Or_error () = require_float type_ in
-    { Shape.dims; type_ }
+  | Unary (((Round_e4m3fn | Round_e5m2) as kind), shape) ->
+    if Type.Packed.equal shape.type_ (T Float32)
+    then Ok shape
+    else (
+      let message = Unary.to_string kind ^ " requires Float32" in
+      Or_error.error_s [%message message ~type_:(shape.type_ : Type.Packed.t)])
+  | Unary (Neg, shape) -> Or_error.map (require_numeric shape.type_) ~f:(fun () -> shape)
+  | Unary ((Sin | Cos | Sqrt | Exp | Log | Sigmoid | Tanh | Erf), shape) ->
+    Or_error.map (require_float shape.type_) ~f:(fun () -> shape)
   | Binary (binary_op, { dims = dims1; type_ = type1 }, { dims = dims2; type_ = type2 })
     ->
     let%map.Or_error () =
@@ -1093,11 +1097,16 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
       then Ok ()
       else Or_error.error_s [%message "infer_dims: dims mismatch" ~op:(t : Shape.t t)]
     and () =
-      match binary_op, type1, type2 with
-      | _, T Float, T Float | _, T Float32, T Float32 | _, T Bfloat16, T Bfloat16 -> Ok ()
-      | (Add | Sub | Mul | Maximum | Minimum | Eq | Gt | Lt), T Int64, T Int64
-      | Eq, T Bool, T Bool -> Ok ()
-      | _, _, _ ->
+      let supported =
+        match binary_op with
+        | Eq -> true
+        | Div -> Type.Packed.is_float type1
+        | Add | Sub | Mul | Maximum | Minimum | Gt | Lt ->
+          Type.Packed.is_float type1 || Type.Packed.equal type1 (T Int64)
+      in
+      if supported && Type.Packed.equal type1 type2
+      then Ok ()
+      else
         Or_error.error_s
           [%message "infer_shape: Binary: type mismatch" ~op:(t : Shape.t t)]
     in
@@ -1130,18 +1139,17 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
       ; out_type
       } ->
     let%bind.Or_error type_ =
-      match type1, type2 with
-      | T Float, T Float | T Float32, T Float32 | T Bfloat16, T Bfloat16 ->
-        let type_ = Option.value out_type ~default:type1 in
-        (match type1, type_ with
-         | T Bfloat16, T Float32 -> Ok type_
-         | _ when Type.Packed.equal type1 type_ -> Ok type_
-         | _ ->
-           Or_error.error_s
-             [%message "infer_shape: Matmul: unsupported output type" ~op:(t : Shape.t t)])
-      | _ ->
+      if not (Type.Packed.equal type1 type2 && Type.Packed.is_float type1)
+      then
         Or_error.error_s
           [%message "infer_shape: Matmul: type mismatch" ~op:(t : Shape.t t)]
+      else (
+        match Type.Packed.matmul_result ~input:type1 ~out_type with
+        | None ->
+          Or_error.error_s
+            [%message "infer_shape: Matmul: unsupported output type" ~op:(t : Shape.t t)]
+        | Some (`Native | `Bfloat16 | `Bfloat16_to_float32) ->
+          Ok (Option.value out_type ~default:type1))
     in
     let%map.Or_error shape =
       Matmul_shape.create ~lhs:dims1 ~rhs:dims2
@@ -1713,7 +1721,8 @@ module Make_operators (M : sig
       lazy
         (match shape.type_ with
          | T (Float | Float32 | Bfloat16) -> scalar_like x 0.
-         | T type_ -> cast (M.of_float ~type_:Float 0.) type_)
+         | T Bool -> cast (M.of_float ~type_:Float 0.) Bool
+         | T Int64 -> cast (M.of_float ~type_:Float 0.) Int64)
     in
     Iarray.foldi padding ~init:x ~f:(fun dim x (~before, ~after) ->
       let fill n = broadcast (Lazy.force zero) ~dims:(Iarray.set (dims x) dim n) in

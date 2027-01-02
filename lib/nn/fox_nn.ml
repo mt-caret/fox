@@ -71,9 +71,8 @@ let%fox fp8_operand
   (x : (Value.t[@shape dims]))
   : (Value.t[@shape dims])
   =
-  (match Value.type_ x with
-   | T Bfloat16 -> ()
-   | _ -> invalid_arg "Fox_nn.fp8_linear: expected Bfloat16 input and weight");
+  if not (Type.Packed.equal (Value.type_ x) (T Bfloat16))
+  then invalid_arg "Fox_nn.fp8_linear: expected Bfloat16 input and weight";
   let tangent ~input ~primal:_ dx =
     match saturated_gradient, scale with
     | `Straight_through, _ | `Zero, None -> dx
@@ -228,9 +227,10 @@ let%fox fp8_linear_step
   (x : (Value.t[@shape prefix @ [ inputs ]]))
   : (Value.t[@shape prefix @ [ outputs ]])
   =
-  (match Value.type_ input_step, Value.type_ x with
-   | T Float32, T Bfloat16 -> ()
-   | _ -> invalid_arg "Fox_nn.fp8_linear_step: expected Float32 step and Bfloat16 input");
+  if not
+       (Type.Packed.equal (Value.type_ input_step) (T Float32)
+        && Type.Packed.equal (Value.type_ x) (T Bfloat16))
+  then invalid_arg "Fox_nn.fp8_linear_step: expected Float32 step and Bfloat16 input";
   let step = (safe_step [@fox]) input_step in
   let x = Value.cast x Float32 in
   let expand y = Value.broadcast y ~dims:(Value.dims x) in
@@ -459,9 +459,8 @@ let%fox grouped_attention
   ~(value : (Value.t[@shape [ batch; keys; kv_heads; depth ]]))
   : (Value.t[@shape [ batch; queries; q_heads; depth ]])
   =
-  (match Value.type_ mask with
-   | T Bool -> ()
-   | _ -> invalid_arg "Fox_nn.grouped_attention: expected a Boolean visibility mask");
+  if not (Type.Packed.equal (Value.type_ mask) (T Bool))
+  then invalid_arg "Fox_nn.grouped_attention: expected a Boolean visibility mask";
   let dims = Value.dims query in
   let batch, queries, heads, depth = dims.:(0), dims.:(1), dims.:(2), dims.:(3) in
   let keys = (Value.dims key).:(1) in
@@ -598,9 +597,8 @@ let%fox document_attention
   ~(value : (Value.t[@shape [ batch; time; kv_heads; depth ]]))
   : (Value.t[@shape [ batch; time; q_heads; depth ]])
   =
-  (match Value.type_ document_starts with
-   | T Bool -> ()
-   | _ -> invalid_arg "Fox_nn.document_attention: expected Boolean document starts");
+  if not (Type.Packed.equal (Value.type_ document_starts) (T Bool))
+  then invalid_arg "Fox_nn.document_attention: expected Boolean document starts";
   let batch = (Value.dims query).:(0) in
   let time = (Value.dims query).:(1) in
   let dims = [: batch; time; time :] in
@@ -741,9 +739,9 @@ let%fox gelu_tanh (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =
      t in the accumulator precision. *)
   let tangent ~input ~primal:_ dx =
     let widen x =
-      match Value.type_ x with
-      | T Bfloat16 -> Value.cast x Float32
-      | _ -> x
+      match Type.Packed.float_exn (Value.type_ x) with
+      | Bfloat16 -> Value.cast x Float32
+      | Float | Float32 -> x
     in
     let x = widen input in
     let fill a = Value.broadcast (Value.scalar_like x a) ~dims:(Value.dims x) in

@@ -39,7 +39,8 @@ let operand_shape operand : Fox_core.Shape.t =
     match Shape.element_type shape with
     | BF16 -> T Bfloat16
     | F32 -> T Float32
-    | _ -> invalid_arg "Fox.fused_qkv: unexpected OpenXLA operand type"
+    | F16 | F64 | Pred | S8 | U8 | S16 | U16 | S32 | S64 ->
+      invalid_arg "Fox.fused_qkv: unexpected OpenXLA operand type"
   in
   { dims = Shape.dims_iarray shape; type_ }
 ;;

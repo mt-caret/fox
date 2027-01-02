@@ -75,11 +75,7 @@ let lower builder input ~kind ~weight ~eps ~(pass : X.t Operators_intf.Layer_nor
     | Rms -> false
   in
   let shape = X.shape input in
-  let bf16 =
-    match Shape.element_type shape with
-    | BF16 -> true
-    | _ -> false
-  in
+  let bf16 = Openxla.Element_type.equal (Shape.element_type shape) BF16 in
   let dims = Shape.dims_iarray shape in
   let width = Iarray.last_exn dims in
   let rows = Shape.num_elements shape / width in

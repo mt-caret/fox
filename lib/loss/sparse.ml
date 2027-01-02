@@ -10,18 +10,11 @@ let prepare ?ignore_index ~targets logits =
   (* Retain exact counts through the division even for batch sizes such as 257, which
      would round to 256 as a Bfloat16 scalar. *)
   let mean ~f x =
-    let cast_bool type_ =
-      match Value.type_ x with
-      | T Bool -> Value.cast x type_
-      | _ -> x
-    in
+    let is_indicator = Type.Packed.equal (Value.type_ x) (T Bool) in
+    let cast_bool type_ = if is_indicator then Value.cast x type_ else x in
     (* The online loss widens to Float32. Accuracy casts its boolean indicators to the
        precision of the original logits. *)
-    let type_ =
-      match Value.type_ x with
-      | T Bool -> Value.type_ logits
-      | type_ -> type_
-    in
+    let type_ = if is_indicator then Value.type_ logits else Value.type_ x in
     match Type.Packed.float_exn type_ with
     | Float -> f (cast_bool Float)
     | Float32 -> f (cast_bool Float32)
