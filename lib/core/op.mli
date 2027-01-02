@@ -71,11 +71,6 @@ type 'value t =
       { value : 'value
       ; replicas : int
       }
-  | Fp8_pullback of
-      { value : 'value
-      ; format : Operators_intf.Fp8.format
-      ; scale : float
-      }
   | Soft_cap of
       { input : 'value
       ; limit : float

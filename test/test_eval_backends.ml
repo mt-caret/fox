@@ -223,11 +223,6 @@ module Op = struct
         { value : 'value
         ; replicas : int
         } [@quickcheck.do_not_generate]
-    | Fp8_pullback of
-        { value : 'value
-        ; format : [ `E4m3fn | `E5m2 ]
-        ; scale : float
-        } [@quickcheck.do_not_generate]
     | Soft_cap of
         { input : 'value
         ; limit : float
@@ -538,7 +533,6 @@ let op_generator ~values_by_shape =
        keys separately in test_numeric_torch. *)
     | All_gather _
     | Psum_scatter _
-    | Fp8_pullback _
     | Soft_cap _
     | Online_log_softmax _
     | Fused_qkv _

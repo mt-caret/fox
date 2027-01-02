@@ -37,13 +37,38 @@ let%fox linear
   affine y bias ~f:Value.add
 ;;
 
+let valid_fp8_scale scale =
+  let valid x =
+    let x = Float32.of_float x in
+    Float32.is_finite x && Float32.(x > 0.s)
+  in
+  valid scale && valid (1. /. scale)
+;;
+
 let check_fp8_scale ~name scale =
-  if not (Operators_intf.Fp8.valid_scale scale)
+  if not (valid_fp8_scale scale)
   then
     invalid_arg
       (sprintf
          "Fox_nn.fp8_linear: %s and its reciprocal must be positive finite Float32 values"
          name)
+;;
+
+let%fox scaled_fp8
+  ~(format : ([ `E4m3fn | `E5m2 ][@static]))
+  ~(factor : (float[@static]))
+  (x : (Value.t[@shape dims]))
+  : (Value.t[@shape dims])
+  =
+  let round =
+    match format with
+    | `E4m3fn -> Value.round_e4m3fn
+    | `E5m2 -> Value.round_e5m2
+  in
+  (* XLA folds the inverse scaling into the product when the Bfloat16 cast follows
+     scaling, with no intermediate cast after rounding. *)
+  let rounded = round (Value.scale (Value.cast x Float32) factor) in
+  Value.cast (Value.scale rounded (1. /. factor)) Bfloat16
 ;;
 
 let%fox current_e4m3fn (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =
@@ -89,13 +114,44 @@ let%fox fp8_operand
     ~primal:(fun x ->
       match scale with
       | None -> (current_e4m3fn [@fox]) x
-      | Some factor -> Value.For_backend.scaled_e4m3fn x ~factor)
+      | Some factor -> (scaled_fp8 ~format:`E4m3fn ~factor [@fox]) x)
     ~tangent
+;;
+
+(* The approximation belongs to the backward computation only. Rounding the incoming
+   cotangent is nonlinear, so it cannot be transposed from a JVP. The identity saves no
+   residual tensors. *)
+let with_rounded_gradient ~format ~factor =
+  let%fox identity (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) = x in
+  let%fox reject
+    ~input:(_input : (Value.t[@shape dims]))
+    ~primal:(_primal : (Value.t[@shape dims]))
+    ~tangent:(_tangent : (Value.t[@shape dims]))
+    : (Value.t[@shape dims])
+    =
+    invalid_arg
+      "Fox_nn.fp8_linear: gradient_scale supports only first-order reverse mode. Omit \
+       gradient_scale for forward or higher derivatives."
+  in
+  let first_order f = Fox.custom_jvp f ~tangent:reject in
+  let%fox forward (x : (Value.t[@shape dims]))
+    : value:(Value.t[@shape dims]) * residuals:unit
+    =
+    let value = (first_order identity [@fox]) x in
+    ~value, ~residuals:()
+  in
+  let%fox backward ~(residuals : unit) ~(cotangents : (Value.t[@shape dims]))
+    : (Value.t[@shape dims])
+    =
+    let () = residuals in
+    (first_order (scaled_fp8 ~format ~factor) [@fox]) cotangents
+  in
+  Fox.custom_vjp identity ~residuals:Fox.Spec.unit ~forward ~backward
 ;;
 
 let%fox round_pullback
   ~(gradient_scale : (float option[@static]))
-  ~(gradient_format : (Operators_intf.Fp8.format option[@static]))
+  ~(gradient_format : ([ `E4m3fn | `E5m2 ] option[@static]))
   (y : (Value.t[@shape dims]))
   : (Value.t[@shape dims])
   =
@@ -106,21 +162,13 @@ let%fox round_pullback
   | Some scale, format ->
     let format = Option.value format ~default:`E4m3fn in
     check_fp8_scale ~name:"gradient_scale" scale;
-    (* Use the identity in an ordinary evaluation. Inside a derivative, its own derivative
-       must reject nesting before we record any pullback equations. *)
-    let reject ~input:_ ~primal:_ _ = Operators_intf.Fp8.unsupported () in
-    let primal = Fox_effect.Private.custom_jvp ~primal:Fn.id ~tangent:reject in
-    let tangent ~input:_ ~primal:_ dy =
-      Value.For_backend.fp8_pullback dy ~format ~scale
-    in
-    Fox_effect.Private.forward_jvp { primal; tangent = Pushforward tangent } y
-    |> Option.value ~default:y
+    (with_rounded_gradient ~format ~factor:scale [@fox]) y
 ;;
 
 let%fox project_fp8
   ?(weight_scale : (float option[@static]))
   ?(gradient_scale : (float option[@static]))
-  ?(gradient_format : (Operators_intf.Fp8.format option[@static]))
+  ?(gradient_format : ([ `E4m3fn | `E5m2 ] option[@static]))
   ?(precision : (Matmul_precision.t[@static]) = `Highest)
   (() : (unit[@static]))
   ?(bias : (Value.t[@shape [ outputs ]]) option)
@@ -142,7 +190,7 @@ let%fox fp8_linear
   ?(input_scale : (float option[@static]))
   ?(weight_scale : (float option[@static]))
   ?(gradient_scale : (float option[@static]))
-  ?(gradient_format : (Operators_intf.Fp8.format option[@static]))
+  ?(gradient_format : ([ `E4m3fn | `E5m2 ] option[@static]))
   ?(saturated_input_gradient : ([ `Straight_through | `Zero ][@static]) =
     `Straight_through)
   ?(precision : (Matmul_precision.t[@static]) = `Highest)
@@ -219,7 +267,7 @@ let%fox safe_step (step : (Value.t[@shape []])) : (Value.t[@shape []]) =
 let%fox fp8_linear_step
   ?(weight_scale : (float option[@static]))
   ?(gradient_scale : (float option[@static]))
-  ?(gradient_format : (Operators_intf.Fp8.format option[@static]))
+  ?(gradient_format : ([ `E4m3fn | `E5m2 ] option[@static]))
   ?(precision : (Matmul_precision.t[@static]) = `Highest)
   (() : (unit[@static]))
   ?(bias : (Value.t[@shape [ outputs ]]) option)

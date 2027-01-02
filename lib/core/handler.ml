@@ -778,21 +778,6 @@ let eval_expr_transposed
                  var
                  (materialize v)
                  cotangent)
-          | Fp8_pullback { value = Var var; format; scale } ->
-            (* The approximation belongs to the backward computation only. There is no
-               linear JVP whose transpose rounds its incoming cotangent. *)
-            let round =
-              match format with
-              | `E4m3fn -> Value.For_backend.scaled_e4m3fn
-              | `E5m2 -> Value.For_backend.scaled_e5m2
-            in
-            let rounded =
-              Fox_effect.Private.custom_jvp
-                cotangent
-                ~primal:(fun dy -> round dy ~factor:scale)
-                ~tangent:(fun ~input:_ ~primal:_ _ -> Operators_intf.Fp8.unsupported ())
-            in
-            accum_gradient ~ct_env var rounded
           | Grouped { operation; axis; value = Var var } ->
             let operation = Op.Collective.transpose operation in
             let cotangent =
@@ -944,7 +929,6 @@ let eval_expr_transposed
           | Pmean _
           | All_gather _
           | Psum_scatter _
-          | Fp8_pullback _
           | Soft_cap _
           | Online_log_softmax _
           | Fused_qkv _

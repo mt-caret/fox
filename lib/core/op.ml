@@ -106,11 +106,6 @@ type 'value t =
       { value : 'value
       ; replicas : int
       }
-  | Fp8_pullback of
-      { value : 'value
-      ; format : Operators_intf.Fp8.format
-      ; scale : float
-      }
   | Soft_cap of
       { input : 'value
       ; limit : float
@@ -267,8 +262,6 @@ let map t ~f =
   | Pmean x -> Pmean (f x)
   | All_gather { value; replicas } -> All_gather { value = f value; replicas }
   | Psum_scatter { value; replicas } -> Psum_scatter { value = f value; replicas }
-  | Fp8_pullback { value; format; scale } ->
-    Fp8_pullback { value = f value; format; scale }
   | Soft_cap { input; limit; part } -> Soft_cap { input = f input; limit; part }
   | Online_log_softmax x -> Online_log_softmax (f x)
   | Ragged_dot { lhs; rhs; ids; groups; mode } ->
@@ -349,7 +342,6 @@ let as_custom = function
   | Pmean _
   | All_gather _
   | Psum_scatter _
-  | Fp8_pullback _
   | Soft_cap _
   | Online_log_softmax _
   | Ragged_dot _
@@ -416,7 +408,6 @@ let to_list = function
     input :: weight :: rest
   | Argsort { value = a; dim = _; descending = _ }
   | Random_bits { key = a; dims = _ }
-  | Fp8_pullback { value = a; format = _; scale = _ }
   | Soft_cap { input = a; limit = _; part = _ }
   | Online_log_softmax a
   | Cast (a, _)
@@ -463,7 +454,6 @@ let replay_kind = function
   | Cast _
   | Axis_index
   | Group_index _
-  | Fp8_pullback _
   | Soft_cap _
   | Online_log_softmax _
   | Fused_qkv _
@@ -584,8 +574,6 @@ let eval (type a) (module M : Operators_intf.S with type t = a) (t : a t) =
     M.For_backend.quartet_linear ~key ~weight ~pass input
   | Fused_layer_norm { input; weight; eps; kind; pass } ->
     M.For_backend.fused_layer_norm input ~kind ~weight ~eps ~pass
-  | Fp8_pullback { value; format; scale } ->
-    M.For_backend.fp8_pullback value ~format ~scale
   | Soft_cap { input; limit; part } -> M.For_backend.soft_cap input ~limit ~part
   | Online_log_softmax x -> M.For_backend.online_log_softmax x
   | Ragged_dot { lhs; rhs; ids; groups; mode } ->
@@ -697,9 +685,6 @@ let to_string t ~f =
     [%string "all_gather %{f value} replicas=%{replicas#Int}"]
   | Psum_scatter { value; replicas } ->
     [%string "psum_scatter %{f value} replicas=%{replicas#Int}"]
-  | Fp8_pullback { value; format; scale } ->
-    let format = Operators_intf.Fp8.sexp_of_format format |> Sexp.to_string in
-    sprintf "fp8_pullback %s %g %s" format scale (f value)
   | Soft_cap { input; limit; part } ->
     sprintf
       "soft_cap%s %g %s"
@@ -823,7 +808,6 @@ let index_bound t ~dims =
   | Pmean _
   | All_gather _
   | Psum_scatter _
-  | Fp8_pullback _
   | Soft_cap _
   | Online_log_softmax _
   | Fused_qkv _
@@ -968,11 +952,6 @@ let rec infer_shape (t : Shape.t t) : Shape.t Or_error.t =
     else
       Or_error.map (require_numeric value.type_) ~f:(fun () ->
         { value with dims = Iarray.subo value.dims ~pos:1 })
-  | Fp8_pullback { value; format = _; scale } ->
-    if Type.Packed.equal value.type_ (T Bfloat16) && Operators_intf.Fp8.valid_scale scale
-    then Ok value
-    else
-      Or_error.error_string "fp8_pullback: expected a Bfloat16 tangent and a valid scale"
   | Soft_cap { input; limit; part } ->
     if (not (Type.Packed.equal input.type_ (T Bfloat16)))
        || not (Float.between limit ~low:0x1p-126 ~high:0x1.fep127)
@@ -1659,17 +1638,6 @@ module Make_operators (M : sig
 
   module For_backend = struct
     let custom ~primitive ~operands = eval (Custom { primitive; operands })
-
-    let scaled_fp8 ~round x ~factor =
-      (* XLA recognizes the Float32 inverse scale followed by a Bfloat16 cast as
-         dequantization. A cast between rounding and scaling prevents fusion. *)
-      let rounded = round (scale (cast x Float32) factor) in
-      cast (scale rounded (1. /. factor)) Bfloat16
-    ;;
-
-    let scaled_e4m3fn = scaled_fp8 ~round:round_e4m3fn
-    let scaled_e5m2 = scaled_fp8 ~round:round_e5m2
-    let fp8_pullback value ~format ~scale = eval (Fp8_pullback { value; format; scale })
     let soft_cap input ~limit ~part = eval (Soft_cap { input; limit; part })
     let online_log_softmax x = eval (Online_log_softmax x)
 

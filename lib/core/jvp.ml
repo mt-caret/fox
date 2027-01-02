@@ -281,7 +281,6 @@ let lift_op t (op : Value.t Op.t) : Dual_number.t Op.t =
   | Pmean _
   | All_gather _
   | Psum_scatter _
-  | Fp8_pullback _
   | Soft_cap _
   | Online_log_softmax _
   | Ragged_dot _
@@ -421,7 +420,6 @@ let handle_ops t ~regions ~f =
         Option.map value.tangent ~f:Value.Parallel.all_gather
       | Psum_scatter { value; replicas = _ } ->
         Option.map value.tangent ~f:Value.Parallel.psum_scatter
-      | Fp8_pullback _ -> Operators_intf.Fp8.unsupported ()
       | Soft_cap { input; limit; part } ->
         Option.map input.tangent ~f:(fun dx ->
           let dx = Value.cast dx Float32 in
