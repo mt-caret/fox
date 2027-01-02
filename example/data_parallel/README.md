@@ -18,7 +18,7 @@ opam exec -- "$train"
 ```
 
 For two GPUs, use the [CUDA environment](../../README.md#device-values-and-cuda)
-with the NCCL-enabled plugin. Here `ox` is the matching ocaml-openxla checkout
+with the NCCL-enabled plugin. Here `ox` is `$PWD/openxla` from the Fox root
 and `cuda_work` is its CUDA preparation directory.
 
 ```bash
@@ -26,7 +26,7 @@ and `cuda_work` is its CUDA preparation directory.
 "$ox/tools/with-cuda" "$cuda_work" opam exec -- "$train" -cuda
 
 # Two processes each drive one device.
-opam install openxla_run
+opam install --locked ./openxla/openxla_run.opam
 "$ox/tools/with-cuda" "$cuda_work" opam exec -- \
   openxla-run --devices 0,1 --timeout-seconds 120 -- "$train" -distributed
 ```
@@ -266,7 +266,7 @@ stops the other workers if one fails.
 
 For a separate job supervisor, set `OPENXLA_COORDINATOR_ADDRESS`,
 `OPENXLA_NUM_PROCESSES` and `OPENXLA_PROCESS_ID` as described in the
-[OpenXLA guide](https://github.com/mt-caret/ocaml-openxla/blob/f318eb402437eb4f78b64940494311d244953ad8/docs/distributed.md).
+[OpenXLA guide](../../openxla/docs/distributed.md).
 Use a trusted, isolated network. The coordinator is unauthenticated and
 the traffic is unencrypted. The local launcher uses loopback.
 

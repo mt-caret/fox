@@ -9,13 +9,10 @@ the default opam repository. It works without a Fox-specific overlay.
 
 From an existing OxCaml switch, choose the same revision for the bindings
 and the separately built [native adapter](building.md#native-build).
-For example, run these commands from a checkout of that revision.
+For example, run these commands from `openxla/` in a checkout of that revision.
 
 ```sh
-revision=$(git rev-parse HEAD)
-opam pin add --no-action openxla.dev \
-  "https://github.com/mt-caret/ocaml-openxla/archive/$revision.tar.gz"
-opam install --with-test openxla
+opam install --locked --with-test ./openxla.opam
 ```
 
 The [opam recipe](../openxla.opam.template) sets
@@ -46,8 +43,8 @@ and the CUDA profile still build and test the native implementation.
   overlay-only dependencies such as `ppx_c_bindings` in the public index.
 - **Project overlay or pin.** A pin can use the source package directly.
   An overlay can supply versioned metadata and a checksummed URL for a
-  group of consumers. [Fox](https://github.com/mt-caret/fox/pull/10)
-  uses that approach to lock the bindings and runtime to the same commit.
+  group of consumers. Fox now builds the local bindings in the same
+  workspace and pins all five packages together.
 
 ## Next steps for a public release
 

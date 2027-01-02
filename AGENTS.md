@@ -40,6 +40,13 @@
 - Read the generated diff before running `dune promote`. Check the output
   against the intended behavior and rerun the test after promotion.
 
+## OpenXLA
+
+Keep binding and Fox changes in the same PR. The binding packages live in
+`openxla/`. Only `openxla/vendor/openxla` is a submodule. Use the local
+packages when updating locks. Rebuild the adapter after editing native code
+and run both projects' tests from this workspace.
+
 ## Style and checks
 
 Use the existing Jane Street conventions, including `open! Core` or `open! Base`,

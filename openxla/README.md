@@ -45,7 +45,9 @@ Reusing a caller's input also requires [buffer donation](docs/building.md#buffer
 ## Build
 
 This early release targets Linux x86-64 and static shapes.
-Use a Git clone and the [locked OxCaml 5.4.0+ox setup](docs/building.md#ocaml-toolchain).
+The bindings are part of the [Fox workspace](../README.md#building) and
+remain independently installable. Run the commands here from `openxla/`
+using the [locked OxCaml 5.4.0+ox setup](docs/building.md#ocaml-toolchain).
 The native build needs Git, Python 3.9+, tar, curl, a C compiler, Bubblewrap with
 network namespace support, and substantial disk space.
 

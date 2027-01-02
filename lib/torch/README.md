@@ -51,7 +51,7 @@ export LIBTORCH=$(.venv-torch/bin/python -c 'import pathlib, torch; print(pathli
 nv=$(dirname "$LIBTORCH")/nvidia
 export CPLUS_INCLUDE_PATH="$nv/cuda_runtime/include:$nv/cuda_nvcc/include${CPLUS_INCLUDE_PATH:+:$CPLUS_INCLUDE_PATH}"
 opam update fox-overlay
-opam install . --deps-only --with-test --locked
+opam install --locked --deps-only --with-test . ./openxla
 opam exec -- dune build @runtest-torch-gpu
 ```
 

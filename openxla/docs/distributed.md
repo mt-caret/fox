@@ -119,7 +119,7 @@ From the source checkout, set `cuda_work` to the CUDA preparation directory.
 The following test uses two GPUs, one per process.
 
 ```sh
-dune build --profile cuda --build-dir _build-cuda @cuda
+dune build --root . --profile cuda --build-dir _build-cuda @cuda
 OPENXLA_TEST_DISTRIBUTED_GPU=1 \
 OPENXLA_GPU_PLUGIN="$PWD/_build-cuda/default/native/pjrt_c_api_gpu_plugin.so" \
   tools/with-cuda "$cuda_work" dune build @test/runtest --force

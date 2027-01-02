@@ -136,8 +136,8 @@ the prediction task and the validation windows.
 
 `full.exe` runs a short descent check at the original widths with a fixed
 batch of real text. Follow the [CUDA setup](../../README.md#device-values-and-cuda)
-first. Use the adapter and CUDA plugin from the pinned ocaml-openxla
-revision and set `OPENXLA_LIBRARY` and `OPENXLA_GPU_PLUGIN`. If the CUDA
+first. Use the adapter and CUDA plugin from [this workspace](../../openxla)
+and set `OPENXLA_LIBRARY` and `OPENXLA_GPU_PLUGIN`. If the CUDA
 libraries live outside the runtime search paths, prefix each training
 command with `"$ox/tools/with-cuda" "$cuda_work" opam exec --`.
 

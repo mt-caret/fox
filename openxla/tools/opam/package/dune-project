@@ -7,7 +7,7 @@
 (generate_opam_files true)
 
 (source
- (github mt-caret/ocaml-openxla))
+ (github mt-caret/fox))
 
 (authors "Masayuki Takeda")
 

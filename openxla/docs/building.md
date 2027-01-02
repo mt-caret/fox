@@ -2,6 +2,12 @@
 
 ## OCaml toolchain
 
+Run binding commands from the `openxla/` directory unless a section
+specifies the Fox root. To work on [Fox and the bindings](../../README.md#building)
+together, share the switch at the Fox root. Dune puts the shared build products
+under `_build/default/openxla/` there. To work on just the bindings, use
+`dune build --root .` from `openxla/` for a separate build directory.
+
 The tested switch uses OxCaml 5.4.0+ox and Dune 3.25.0. From the project
 root, create a local switch using the checked-in opam locks and
 the same OxCaml repository snapshot as Fox.
@@ -223,7 +229,7 @@ To run them on two GPUs with the plugin built above, use
 
 ```sh
 OPENXLA_TEST_REPLICAS_GPU=1 \
-OPENXLA_GPU_PLUGIN="$PWD/_build/default/native/pjrt_c_api_gpu_plugin.so" \
+OPENXLA_GPU_PLUGIN="$PWD/../_build/default/openxla/native/pjrt_c_api_gpu_plugin.so" \
   tools/with-cuda "$cuda_work" dune runtest --profile cuda --force
 ```
 

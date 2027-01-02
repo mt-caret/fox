@@ -56,7 +56,7 @@ def main():
     version = parser.parse_args().version
     if not re.fullmatch(r"[0-9][a-zA-Z0-9.~+_-]*", version):
         parser.error("expected an opam version starting with a digit")
-    subprocess.run(["dune", "build", "tools/opam/expand.exe", "lib/raw_stubs.c"],
+    subprocess.run(["dune", "build", "--root", ".", "tools/opam/expand.exe", "lib/raw_stubs.c"],
                    cwd=ROOT, check=True)
     name = "openxla-" + version
     output = ROOT / "_build" / (name + ".tar.gz")
