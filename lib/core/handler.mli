@@ -23,9 +23,9 @@ val eval_with : f:(unit -> 'a) -> handle:(Value.t Op.t -> Value.t) -> 'a
 val remat : f:('a -> 'b) -> 'a -> 'b
 
 (** [`Recompute] is equivalent to [remat]. It retains collectives and recomputes other
-    operations on demand. [`Save_products] also retains dense, grouped and Quartet matrix
-    products and both forms of fused attention, so the pullback can rebuild cheaper
-    intermediates without repeating those operations. *)
+    operations on demand. [`Save_products] also retains dense and grouped matrix products,
+    both forms of fused attention and primitives marked as [`Product]. The pullback can
+    reconstruct cheaper intermediates without repeating those operations. *)
 val remat_with_policy : policy:[ `Recompute | `Save_products ] -> f:('a -> 'b) -> 'a -> 'b
 
 (** Forward-mode AD evaluates [f] at [primals] and its directional derivative along

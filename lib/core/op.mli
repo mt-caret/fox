@@ -88,12 +88,6 @@ type 'value t =
       { primitive : Primitive.t
       ; operands : 'value iarray
       }
-  | Quartet_linear of
-      { input : 'value
-      ; weight : 'value
-      ; key : 'value
-      ; pass : 'value Operators_intf.Quartet.pass
-      }
   | Fused_layer_norm of
       { input : 'value
       ; weight : 'value

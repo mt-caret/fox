@@ -240,12 +240,6 @@ module Op = struct
         { primitive : Primitive.t
         ; operands : 'value iarray
         } [@quickcheck.do_not_generate]
-    | Quartet_linear of
-        { input : 'value
-        ; weight : 'value
-        ; key : 'value
-        ; pass : 'value Operators_intf.Quartet.pass
-        } [@quickcheck.do_not_generate]
     | Fused_layer_norm of
         { input : 'value
         ; weight : 'value
@@ -521,7 +515,6 @@ let op_generator ~values_by_shape =
     | Fused_layer_norm _
     | Ragged_dot _
     | Custom _
-    | Quartet_linear _
     | Random_bits _ -> return None
     | Argsort { value = (); dim = _; descending } ->
       with_axis (fun ~shape ~value ~dim ~size:_ ->

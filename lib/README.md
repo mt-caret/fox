@@ -158,6 +158,10 @@ Pass Bfloat16 activations `[tokens; input]`, Bfloat16 weights `[output; input]`
 and a scalar Int64 key to `Fox_quartet.linear` inside `Fox.jit`. All three
 extents must be positive multiples of 128. The result is Bfloat16.
 
+The [projection and its pullback](quartet/fox_quartet.ml) use
+`Fox.Primitive` and count as products for `Fox.remat`. Freezing either
+operand skips its gradient and preserves the other gradient's random stream.
+
 For each group of 16 values the forward pass tries scaling the largest
 magnitude to four or six and keeps the smaller squared error. It stores
 values on the E2M1 grid with E4M3 block scales and one Float32 factor per

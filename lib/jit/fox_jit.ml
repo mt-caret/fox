@@ -56,7 +56,6 @@ let donation_source (op : _ Expr.Atom.t Op.t) =
   | Fused_layer_norm _
   | Ragged_dot _
   | Custom _
-  | Quartet_linear _
   | Random_bits _
   | Cast _
   | Argmax _
@@ -489,7 +488,6 @@ end
 
 type target =
   { device : Primitive.target
-  ; quartet : Quartet_linear.kernels option Lazy.t
   ; report : (kernel:string -> Sexp.t -> unit) option
   }
 
@@ -508,16 +506,15 @@ let cuda_target ~print_hlo ~capability =
                 (decision : Sexp.t)])
     else None
   in
-  let quartet = lazy (Some (Quartet_linear.select (Lazy.force capability))) in
-  { device = `Cuda capability; quartet; report }
+  { device = `Cuda capability; report }
 ;;
 
 let target ~print_hlo = function
   | Some client when String.Caseless.equal (Openxla.Client.platform_name client) "cuda" ->
-    (* Share the capability query across Quartet conversion and optional loss diagnostics.
+    (* Share the capability query across custom lowerings and optional loss diagnostics.
        Other computations do not need to query the devices. *)
     cuda_target ~print_hlo ~capability:(lazy (Openxla.Client.cuda_capability client))
-  | Some _ | None -> { device = `Cpu; quartet = lazy None; report = None }
+  | Some _ | None -> { device = `Cpu; report = None }
 ;;
 
 let control_parameter builder ~index shape =
@@ -543,7 +540,7 @@ let rec lower
   ~builder
   ~(bounds : Bounds.t)
   =
-  let { device; quartet; report } = target in
+  let { device; report } = target in
   let cuda =
     match device with
     | `Cpu -> false
@@ -877,15 +874,6 @@ let rec lower
             ~weight
             ~eps
             ~pass:(Operators_intf.Layer_norm.map pass ~f:fst)
-        | Quartet_linear { input = input, _; weight = weight, _; key = key, _; pass } ->
-          Quartet_linear.lower
-            builder
-            ~kernels:(Lazy.force quartet)
-            ~random_bits:(random_bits builder)
-            ~key
-            ~weight
-            ~pass:(Operators_intf.Quartet.map pass ~f:fst)
-            input
         | Random_bits { key = key, _; dims } -> random_bits builder ~key ~dims
         | Ragged_dot { lhs = lhs, _; rhs = rhs, _; ids = ids, _; groups; mode } ->
           if not cuda then invalid_arg "Fox.ragged_dot: requires a CUDA jit";
