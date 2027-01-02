@@ -35,39 +35,13 @@ initializers, schedules and checkpoint operations are ordinary OCaml functions.
 
 ## External primitives
 
-Use [Fox.Primitive.declare](core/primitive.mli) for a pure operation that returns
-one tensor. Create the declaration once outside the traced function. Its static
-parameters participate in the JIT cache key. Pass all changing tensors through
-`~operands` and give the public wrapper a `let%fox` shape signature.
+Use `Fox.Primitive` to add a pure operation with one tensor result. A
+declaration connects shape inference, backend implementations and
+derivatives. Changing tensors are explicit operands.
 
-The [two-input example](../test/primitives/test_primitive.ml) supplies a shape
-rule and separate eager and OpenXLA implementations. The
-[Torch example](../test/primitives/test_primitive_torch.ml) uses the optional
-Torch backend. A call requires an implementation for the selected backend.
-
-Fox checks operand shapes before dispatch and compares the backend result
-with the inferred shape and dtype. Two declarations with the same name are
-distinct. Use `Primitive.matches` to recover a declaration's static options
-when inspecting a trace. Keep those options immutable and include every
-choice affecting the result in their comparison and hash.
-
-Implementations must be safe to replay. Give keyed randomness an explicit
-key operand. Use Fox's existing control flow and collectives for work that
-depends on regions or other replicas.
-
-For differentiation, provide [a pushforward or a pullback](../test/primitives/test_primitive_ad.ml)
-alongside the backend implementations. A `Primitive.jvp` rule gets the inputs,
-result and one optional direction per operand. Give it a linear expression in
-the directions so Fox can transpose it. With only a `Primitive.vjp` rule the
-operation supports reverse mode. With both rules, reverse mode uses the
-explicit pullback. The pullback receives a mask of active inputs and returns
-one optional gradient per operand, in order. Repeated inputs get a separate
-slot per occurrence. Fox sums their gradients.
-
-A discrete value, a captured constant and a stopped gradient have no active
-direction. Passing a zero tensor as the direction of a floating input still
-asks for its derivative. The tests exercise these cases in nested transforms,
-rematerialization and generated examples with repeated indices.
+[Define a Fox primitive](primitives.md) walks through a standalone example
+with eager evaluation and a compiled gradient. It also covers cached
+tracing, optional Torch support and the kernels used by the training libraries.
 
 ## A classifier with dropout
 
