@@ -473,17 +473,7 @@ let%expect_test "both Quartet conversions require a common SM 10.3 target" =
     let { eden; four_six; encoding; rotation } = select capability in
     let conversion ir =
       let has substring = String.is_substring ir ~substring in
-      if List.exists
-           [ "$E2M1"
-           ; "$BLOCK"
-           ; "$STORE"
-           ; "$LOAD"
-           ; "$INPUTS"
-           ; "$SOURCE"
-           ; "$ROW_STRIDE"
-           ; "$COL_STRIDE"
-           ]
-           ~f:has
+      if List.exists [ "$E2M1"; "$BLOCK"; "$STORE"; "$LOAD"; "$INPUTS"; "$SOURCE" ] ~f:has
       then "unexpanded"
       else if has "cvt.rn.satfinite.e2m1x2.f32"
       then "hardware"

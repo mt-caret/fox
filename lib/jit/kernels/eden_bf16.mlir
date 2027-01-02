@@ -1,6 +1,5 @@
-    // E and its transpose only differ in their row and column strides.
+    // Read the BF16 gradient in transposed order for the weight gradient.
     %unit_stride = arith.constant 1 : i32
-    %row_major = arith.muli %tiles_x, %n128 : i32
     %col_major = arith.muli %tiles_y, %n64 : i32
     %row_stride = tt.splat %unit_stride : i32 -> tensor<64xi32>
     %col_stride = tt.splat %col_major : i32 -> tensor<128xi32>
