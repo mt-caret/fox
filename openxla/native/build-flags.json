@@ -1,0 +1,8 @@
+[
+  "--jobs=100",
+  "--repo_env=HERMETIC_PYTHON_VERSION=3.11",
+  "--define=framework_shared_object=false",
+  "--spawn_strategy=standalone",
+  "--color=no",
+  "--curses=no"
+]

@@ -1,0 +1,120 @@
+"""Fast regression tests for the portability bugs found during the experiment."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).absolute().parent.parent / "tools"))
+from common import copy_source, dependency_digest, digest, overlay_cuda
+from prepare import prepare_bazel, relocate_vendor_links
+
+
+class SourceTests(unittest.TestCase):
+    def test_patch_change_invalidates_preparation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+            llvm = checkout / "third_party" / "llvm"
+            llvm.mkdir(parents=True)
+            with patch("common.OPENXLA", checkout):
+                (llvm / "fix.patch").write_text("first")
+                original = dependency_digest()
+                (llvm / ".github").mkdir()
+                (llvm / ".github" / "workflow").write_text("ignored")
+                self.assertEqual(original, dependency_digest())
+                (llvm / "fix.patch").write_text("second")
+                self.assertNotEqual(original, dependency_digest())
+
+    def test_cuda_override_on_read_only_input(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            module = checkout / "MODULE.bazel"
+            text = 'archive_override(\n    module_name = "rules_ml_toolchain",\n)\n'
+            module.write_text(text)
+            module.chmod(0o444)
+            metadata = root / "cudnn-redist.patch"
+            metadata.write_text("metadata patch")
+            metadata.chmod(0o444)
+            source = root / "work"
+            with patch("common.OPENXLA", checkout), patch("common.NATIVE", root):
+                # Repeat preparation in the same work directory.
+                for _ in range(2):
+                    copy_source(source)
+                    overlay_cuda(source)
+            self.assertEqual(module.read_text(), text)
+            self.assertIn('"//:cudnn-redist.patch"', (source / "MODULE.bazel").read_text())
+            self.assertEqual((source / "cudnn-redist.patch").read_text(), "metadata patch")
+
+    def test_reuse_verified_bazel(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            installed = work / "installed"
+            installed.write_bytes(b"pinned binary")
+            dest = work / "bazel"
+            with patch("prepare.shutil.which", return_value=str(installed)), \
+                    patch("prepare.run") as run:
+                prepare_bazel(dest, {"bazel_sha256": digest(installed)})
+                run.assert_not_called()
+            self.assertEqual(dest.read_bytes(), installed.read_bytes())
+
+    def test_copy_source_preserves_prepared_lock(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            checkout, work = parent / "checkout", parent / "work"
+            checkout.mkdir()
+            work.mkdir()
+            (checkout / ".git").write_text("gitdir: elsewhere")
+            (checkout / ".bazelrc").write_text("options")
+            (checkout / "bazel-bin").symlink_to(parent / "missing")
+            (checkout / "MODULE.bazel.lock").write_text("unrelated")
+            (work / "MODULE.bazel.lock").write_text("prepared")
+            with patch("common.OPENXLA", checkout):
+                copy_source(work)
+            self.assertEqual((work / "MODULE.bazel.lock").read_text(), "prepared")
+            self.assertEqual((work / ".bazelrc").read_text(), "options")
+            self.assertFalse((work / ".git").exists())
+            self.assertFalse(os.path.lexists(work / "bazel-bin"))
+
+
+class VendorRelocationTests(unittest.TestCase):
+    def test_main_repo_link_survives_move(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            work = parent / "original"
+            source = work / "xla"
+            vendor = work / "vendor"
+            source.mkdir(parents=True)
+            vendor.mkdir()
+            (source / "BUILD").write_text("source input\n")
+            (vendor / "BUILD").symlink_to(source / "BUILD")
+            (vendor / "bazel-external").symlink_to(work / "old-output-base")
+            relocate_vendor_links(work)
+            moved = parent / "moved"
+            work.rename(moved)
+            self.assertEqual((moved / "vendor/BUILD").read_text(), "source input\n")
+            self.assertFalse(os.path.lexists(moved / "vendor/bazel-external"))
+
+    def test_python_bytecode_cache_is_disposable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            (work / "vendor").mkdir()
+            cache = work / "vendor/__pycache__"
+            cache.symlink_to("/tmp/rules_python_pycache/example/__pycache__")
+            relocate_vendor_links(work)
+            self.assertFalse(cache.is_symlink())
+            self.assertTrue(cache.is_dir())
+
+    def test_unknown_absolute_link_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            (work / "vendor").mkdir()
+            (work / "vendor/input").symlink_to("/undeclared/source")
+            with self.assertRaisesRegex(SystemExit, "Non-portable vendor link"):
+                relocate_vendor_links(work)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,4 @@
+[submodule "openxla/vendor/openxla"]
+	path = openxla/vendor/openxla
+	url = https://github.com/openxla/xla.git
+	shallow = true

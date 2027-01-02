@@ -1,0 +1,155 @@
+(executable
+ (name distributed_worker)
+ (modules distributed_worker)
+ (libraries base bigarray openxla ox)
+ (preprocess
+  (pps ppx_jane)))
+
+(executable
+ (name bindings)
+ (modules
+  bindings
+  batched
+  attention
+  control_flow
+  indexing
+  reductions
+  metadata
+  domains
+  ownership
+  donation)
+ (modes byte exe)
+ ; Prefer this checkout's generated C symbols over any installed stubs.
+ (ocamlc_flags :standard -I lib)
+ (libraries base openxla bigarray ox.kernel threads)
+ (preprocess
+  (pps ppx_jane)))
+
+(rule
+ (alias runtest)
+ (deps ../lib/dllopenxla_stubs.so)
+ (action
+  (setenv
+   OPENXLA_LIBRARY
+   /does/not/exist/libopenxla.so
+   (progn
+    (run %{exe:bindings.exe} --missing-backend)
+    (run %{bin:ocamlrun} -I ../lib %{exe:bindings.bc} --missing-backend)))))
+
+(rule
+ (alias runtest)
+ (enabled_if
+  (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))
+ (deps ../lib/dllopenxla_stubs.so)
+ (action
+  (setenv
+   OPENXLA_LIBRARY
+   %{dep:../native/libopenxla.so}
+   (progn
+    (run %{exe:bindings.exe})
+    (run %{bin:ocamlrun} -I ../lib %{exe:bindings.bc} --bytecode-smoke)
+    (run %{exe:bindings.exe} --loader-errors)))))
+
+(rule
+ (alias check-driver)
+ (deps
+  test_prepare.py
+  test_cpu_ci.py
+  test_publish_cpu.py
+  ../tools/publish_cpu.py
+  ../tools/prepare.py
+  ../tools/cpu_ci.py
+  ../tools/common.py)
+ (action
+  (progn
+   (run python3 -B test_prepare.py)
+   (run python3 -B test_cpu_ci.py)
+   (run python3 -B test_publish_cpu.py))))
+
+; Give the toplevel the public interface from this build.
+
+(rule
+ (action
+  (copy %{lib:openxla:openxla.cmi} openxla.cmi)))
+
+(rule
+ (alias runtest)
+ (deps
+  ownership.mlt
+  %{lib:base:base.cmi}
+  %{lib:ox.kernel:ox_kernel.cmi}
+  openxla.cmi
+  ../lib/openxla.cma
+  ../lib/dllopenxla_stubs.so)
+ (action
+  (progn
+   (run %{bin:ocaml-expect} -diff-cmd - ownership.mlt)
+   (diff? ownership.mlt ownership.mlt.corrected))))
+
+(alias
+ (name runtest)
+ (enabled_if
+  (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))
+ (deps
+  (alias check-driver)))
+
+(rule
+ (alias runtest-gpu)
+ (enabled_if
+  (= %{profile} cuda))
+ (deps ../native/pjrt_c_api_gpu_plugin.so)
+ (action
+  (setenv
+   OPENXLA_LIBRARY
+   %{dep:../native/libopenxla.so}
+   (setenv
+    OPENXLA_GPU_PLUGIN
+    ""
+    (progn
+     (run %{exe:bindings.exe} --gpu)
+     (setenv
+      XLA_FLAGS
+      "%{env:XLA_FLAGS=} --xla_gpu_deterministic_ops=true"
+      (run %{exe:bindings.exe} --gpu-deterministic-attention)))))))
+
+(library
+ (name replicas)
+ (modules
+  replicas
+  distributed
+  download
+  triton
+  bitcast
+  nvfp4
+  ragged
+  attention_window
+  host_blit)
+ (inline_tests
+  (enabled_if
+   (<> %{env:OPENXLA_BINDINGS_ONLY=0} 1))
+  (deps
+   distributed_worker.exe
+   ../native/libopenxla.so
+   (env_var OPENXLA_GPU_PLUGIN)
+   (env_var OPENXLA_TEST_REPLICAS_GPU)))
+ (libraries core expect_test_helpers_core openxla ox unix)
+ (preprocess
+  (pps ppx_jane)))
+
+(library
+ (name distributed_gpu)
+ (modules distributed_gpu)
+ (inline_tests
+  (enabled_if
+   (= %{env:OPENXLA_TEST_DISTRIBUTED_GPU=0} 1))
+  (deps
+   ../bin/openxla_run.exe
+   ../native/libopenxla.so
+   distributed_worker.exe
+   (env_var OPENXLA_GPU_PLUGIN)
+   (env_var CUDA_VISIBLE_DEVICES)
+   (env_var XLA_FLAGS)
+   (env_var XLA_PJRT_GPU_VALIDATE_TOPOLOGY)))
+ (libraries core expect_test_helpers_core openxla ox unix)
+ (preprocess
+  (pps ppx_jane)))
