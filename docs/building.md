@@ -15,10 +15,12 @@ eval "$(opam env)"
 The snapshot matters because the `oxcaml` metapackage uses the version name
 `latest`. In a compatible existing switch, run
 `opam install --deps-only --locked --with-test .`. To update the lock intentionally, run
-`dune build openxla.opam openxla_run.opam` followed by
-`opam lock ./openxla.opam ./openxla_run.opam`.
+`dune build openxla.opam openxla_run.opam openxla_async.opam` followed by
+`opam lock ./openxla.opam ./openxla_run.opam ./openxla_async.opam` in a
+switch that has this checkout's `openxla.dev` installed.
 Use `opam install ./openxla.opam --locked` to install only the bindings, or
 [`openxla_run`](distributed.md) to install just the worker launcher.
+[Async support](async.md) has its own package and lock.
 
 ## Native build
 

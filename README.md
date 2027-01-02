@@ -97,7 +97,9 @@ other inputs available.
 
 `Executable.run_donating_async` returns pending buffers that can feed the
 next call directly. Use `Buffer.await_ready` or copy a result to the host
-to wait for completion and check for execution errors.
+to wait for completion and check for execution errors. With the optional
+[`openxla_async`](docs/async.md) package, `Openxla_async.ready buffer`
+returns a `unit Deferred.Or_error.t` without blocking the scheduler.
 
 To run the same computation on several devices, use
 `Client.cpus ~count:2` or `Client.gpus ~devices:[: 0; 1 :] ()` and
