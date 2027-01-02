@@ -40,12 +40,22 @@ module Dependency = struct
     | _ -> Constant
   ;;
 
+  (* Only the data operands contribute to a linear combination. Predicates, indices and
+     offsets must be independent of the tangent. *)
+  let additive values =
+    if List.exists values ~f:is_linear
+    then (
+      List.iter values ~f:homogeneous;
+      Linear)
+    else if List.for_all values ~f:is_zero
+    then Zero
+    else Constant
+  ;;
+
   (* Restrict the tangent-dependent subgraph to homogeneous operations with known
      transposes. Constants can undergo arbitrary operations before being used as
      coefficients. In particular, do not accept predicates made from tangents. *)
   let infer (op : t Op.t) =
-    let args = Op.to_list op in
-    let depends = List.exists args ~f:is_linear in
     match op with
     | Unary (Neg, x)
     | Transpose x
@@ -65,30 +75,23 @@ module Dependency = struct
     | Take_along_axis { value = x; dim = _; indices = Zero | Constant }
     | Scatter_add_along_axis { value = x; dim = _; indices = Zero | Constant; size = _ }
       -> x
-    | Binary ((Add | Sub), _, _) | Concat _ ->
-      if depends
-      then (
-        List.iter args ~f:homogeneous;
-        Linear)
-      else if List.for_all args ~f:is_zero
-      then Zero
-      else Constant
+    | Binary ((Add | Sub), _, _) | Concat _ -> additive (Op.to_list op)
     | Select { mask = Zero | Constant; on_true; on_false } ->
-      if depends
-      then (
-        homogeneous on_true;
-        homogeneous on_false;
-        Linear)
-      else if is_zero on_true && is_zero on_false
-      then Zero
-      else Constant
-    | Binary (Mul, Zero, Zero)
-    | Matmul { lhs = Zero; rhs = Zero; precision = _; out_type = _ } -> Zero
-    | Binary (Mul, Linear, Linear)
-    | Matmul { lhs = Linear; rhs = Linear; precision = _; out_type = _ } -> reject ()
-    | Binary (Mul, _, _) | Matmul _ | Binary (Div, _, (Zero | Constant)) ->
-      if depends then Linear else Constant
-    | _ -> if depends then reject () else Constant
+      additive [ on_true; on_false ]
+    | Index_add { base; dim = _; indices = Zero | Constant; updates } ->
+      additive [ base; updates ]
+    | Update_slice { base; dim = _; start = Zero | Constant; update } ->
+      additive [ base; update ]
+    | Binary (Mul, lhs, rhs)
+    | Matmul { lhs; rhs; precision = _; out_type = _ }
+    | Ragged_dot { lhs; rhs; ids = Zero | Constant; groups = _; mode = _ } ->
+      (match lhs, rhs with
+       | Zero, Zero -> Zero
+       | Linear, Linear -> reject ()
+       | Linear, _ | _, Linear -> Linear
+       | _ -> Constant)
+    | Binary (Div, Linear, (Zero | Constant)) -> Linear
+    | _ -> if List.exists (Op.to_list op) ~f:is_linear then reject () else Constant
   ;;
 end
 
