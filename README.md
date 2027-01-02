@@ -14,6 +14,12 @@ bfloat16 matrices or vectors and keeps the result in float32.
 It supports predicates, signed and unsigned 8- and 16-bit integers, signed
 32- and 64-bit integers, float16, bfloat16, float32, and float64.
 
+`Op.nvfp4_dot` builds a CUDA product between rows of two matrices, with
+one E4M3 scale per 16 E2M1 values. Pass ordinary float32 arrays for the
+values and scales. XLA selects the native cuDNN path on supported Blackwell
+GPUs. Use `Op.round_f4e2m1fn` and `Op.round_f8e4m3fn` to inspect the
+rounding on CPU or GPU.
+
 `Client.cuda_capability` returns the common CUDA compute capability when
 PJRT reports one for every device. It returns `None` on CPU, when the
 capability is unavailable, or when devices have different capabilities.

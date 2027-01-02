@@ -691,6 +691,56 @@ int ReduceScatterSum(void* operand, int axis, int replicas, void** out) {
     return SaveOp(a.builder, xla::ReduceScatter(a.value, add, axis, replicas), out);
   });
 }
+// Narrow values stay inside the graph. Host buffers use the regular F32 API.
+xla::XlaOp Narrow(xla::XlaOp x, xla::PrimitiveType type) {
+  float limit = type == xla::F4E2M1FN ? 6.0f : 448.0f;
+  auto bound = xla::ConstantR0<float>(x.builder(), limit);
+  return xla::ConvertElementType(xla::Clamp(xla::Neg(bound), x, bound), type);
+}
+
+int Nvfp4Dot(void* lhs, void* rhs, void* lhs_scales, void* rhs_scales,
+             void* scale, void** out) {
+  return Guard([&]() -> absl::Status {
+    auto& a = *static_cast<Op*>(lhs);
+    auto& b = *static_cast<Op*>(rhs);
+    auto& sa = *static_cast<Op*>(lhs_scales);
+    auto& sb = *static_cast<Op*>(rhs_scales);
+    auto& alpha = *static_cast<Op*>(scale);
+    for (auto* op : {&b, &sa, &sb, &alpha}) {
+      if (op->builder != a.builder)
+        return Invalid("NVFP4 operands belong to different builders");
+    }
+    CHECK_STATUS(Active(a.builder));
+    auto& builder = a.builder->value;
+    TRY(left, builder.GetShape(a.value));
+    TRY(right, builder.GetShape(b.value));
+    TRY(sl, builder.GetShape(sa.value));
+    TRY(sr, builder.GetShape(sb.value));
+    TRY(global, builder.GetShape(alpha.value));
+    for (const auto* shape : {&left, &right, &sl, &sr}) {
+      if (shape->element_type() != xla::F32 || shape->dimensions().size() != 2)
+        return Invalid("NVFP4 inputs and block scales must be F32 matrices");
+    }
+    if (global.element_type() != xla::F32 || !global.dimensions().empty())
+      return Invalid("NVFP4 global scale must be an F32 scalar");
+    int64_t m = left.dimensions(0), n = right.dimensions(0), k = left.dimensions(1);
+    if (m == 0 || n == 0 || k == 0 || k % 32 || right.dimensions(1) != k)
+      return Invalid("NVFP4 needs nonempty matrices with the same width divisible by 32");
+    if (sl.dimensions(0) != m || sr.dimensions(0) != n ||
+        sl.dimensions(1) != k / 16 || sr.dimensions(1) != k / 16)
+      return Invalid("NVFP4 needs one scale per 16 values of each row");
+    auto shape = xla::ShapeUtil::MakeShape(xla::F32, {m, n});
+    // XLA handles the cuDNN scale layout and the fallback on pre-Blackwell GPUs.
+    auto dot = xla::CustomCall(&builder, "__op$block_scaled_dot",
+                               {Narrow(a.value, xla::F4E2M1FN),
+                                Narrow(b.value, xla::F4E2M1FN),
+                                Narrow(sa.value, xla::F8E4M3FN),
+                                Narrow(sb.value, xla::F8E4M3FN), alpha.value},
+                               shape);
+    return SaveOp(a.builder, dot, out);
+  });
+}
+
 int Unary(int operation, void* operand, void** out) {
   return Guard([&]() -> absl::Status {
     auto& a = *static_cast<Op*>(operand);
@@ -713,6 +763,14 @@ int Unary(int operation, void* operand, void** out) {
       case OX_ZEROS_LIKE: value = xla::ZerosLike(a.value); break;
       case OX_OPTIMIZATION_BARRIER: value = xla::OptimizationBarrier(a.value); break;
       case OX_ONES_LIKE: value = xla::FullLike(a.value, 1); break;
+      case OX_ROUND_F4E2M1FN:
+      case OX_ROUND_F8E4M3FN: {
+        TRY(shape, a.builder->value.GetShape(a.value));
+        if (shape.element_type() != xla::F32) return Invalid("Rounding expects F32");
+        auto type = operation == OX_ROUND_F4E2M1FN ? xla::F4E2M1FN : xla::F8E4M3FN;
+        value = xla::ConvertElementType(Narrow(a.value, type), xla::F32);
+        break;
+      }
       case OX_ALL_REDUCE_SUM: {
         TRY(shape, a.builder->value.GetShape(a.value));
         if (shape.element_type() == xla::PRED)
@@ -1464,7 +1522,8 @@ const ox_api api = {
     IndexAdd, Concatenate, Reshape, Transpose,
     Broadcast, Reduce, Convert, Bitcast, OpShape,
     ComputationBuild, HloText, Compile, ExecutableCounts, ExecutableOutputShape, Execute,
-    WhileLoop, TupleSize, Conditional, DynamicUpdateSlice, CudnnAttention, TritonCall};
+    WhileLoop, TupleSize, Conditional, DynamicUpdateSlice, CudnnAttention, TritonCall,
+    Nvfp4Dot};
 }  // namespace
 
 extern "C" const ox_api* ocaml_openxla_get_api(int version) {

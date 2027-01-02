@@ -605,6 +605,67 @@ let lifetimes_and_threads () =
   check32 output [| 2.; 4.; 6. |]
 ;;
 
+let nvfp4 client =
+  let m = 128
+  and n = 256
+  and k = 128 in
+  let b = Builder.create "nvfp4" in
+  let matrix index ~rows ~cols =
+    Op.parameter b ~index (Shape.create_iarray F32 [: rows; cols :])
+  in
+  let dot =
+    Op.nvfp4_dot
+      ~lhs:(matrix 0 ~rows:m ~cols:k)
+      ~rhs:(matrix 1 ~rows:n ~cols:k)
+      ~lhs_scales:(matrix 2 ~rows:m ~cols:(k / 16))
+      ~rhs_scales:(matrix 3 ~rows:n ~cols:(k / 16))
+      ~scale:(Op.parameter b ~index:4 (Shape.create_iarray F32 [::]))
+  in
+  let upload ~rows ~cols f =
+    let a = Array2.create float32 c_layout rows cols in
+    for i = 0 to rows - 1 do
+      for j = 0 to cols - 1 do
+        a.{i, j} <- f ~row:i ~col:j
+      done
+    done;
+    Buffer.of_bigarray client (genarray_of_array2 a)
+  in
+  (* Nonuniform block scales expose swaps of neighboring blocks or rows. *)
+  let x ~row ~col = Float.of_int (((row + col) % 5) - 2) in
+  let w ~row ~col = Float.of_int (((row + (2 * col)) % 7) - 3) in
+  let sx ~row ~col = Float.of_int (1 + ((row + (2 * col)) % 6)) in
+  let sw ~row ~col = Float.of_int (1 + ((row + (3 * col)) % 4)) in
+  let scale = 0.125 in
+  let outputs =
+    Executable.run_iarray
+      (Executable.compile client (Computation.build dot))
+      [: upload ~rows:m ~cols:k x
+       ; upload ~rows:n ~cols:k w
+       ; upload ~rows:m ~cols:(k / 16) sx
+       ; upload ~rows:n ~cols:(k / 16) sw
+       ; Buffer.of_bigarray
+           client
+           (genarray_of_array0 (Array0.of_value float32 c_layout scale))
+      :]
+  in
+  let y = array2_of_genarray (Buffer.to_bigarray outputs.(0) ~kind:float32) in
+  for i = 0 to m - 1 do
+    for j = 0 to n - 1 do
+      let sum = ref 0. in
+      for col = 0 to k - 1 do
+        let block = col / 16 in
+        sum
+        := !sum
+           +. (x ~row:i ~col
+               *. w ~row:j ~col
+               *. sx ~row:i ~col:block
+               *. sw ~row:j ~col:block)
+      done;
+      close y.{i, j} (!sum *. scale)
+    done
+  done
+;;
+
 let cross_backend gpu =
   let b = Builder.create "shared_computation" in
   let x = Op.parameter b ~index:0 (Shape.create F32 [| 3 |]) in
@@ -709,6 +770,7 @@ let () =
         ("Triton graph validation", fun () -> ignore (triton_program ())) :: tests
       | true ->
         ("device memory release", fun () -> Ownership.device_memory client)
+        :: ("NVFP4 block-scaled product", fun () -> nvfp4 client)
         :: ("cuDNN causal attention", fun () -> Attention.run client ~dropout:true)
         :: ("Triton kernel execution", fun () -> triton_run client)
         :: ( "cross-backend compilation and GPU concurrency"
