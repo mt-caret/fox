@@ -27,11 +27,19 @@ module Private : sig
     -> Value0.t
 
   module Unary_rule : sig
+    (** [Stop] removes the active direction. A [Pushforward] returning a numerical zero
+        still carries a direction through subsequent operations. *)
+    type tangent =
+      | Stop
+      | Pushforward of (input:Value0.t -> primal:Value0.t -> Value0.t -> Value0.t)
+
     type t =
       { primal : Value0.t -> Value0.t
-      ; tangent : input:Value0.t -> primal:Value0.t -> Value0.t -> Value0.t
+      ; tangent : tangent
       }
   end
+
+  val apply_unary : Unary_rule.t -> Value0.t -> Value0.t
 
   (** Ask an enclosing transformation to apply a rule. On [None] the original caller
       evaluates the primal under its own handlers. *)

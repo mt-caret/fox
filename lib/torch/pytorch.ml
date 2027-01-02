@@ -67,7 +67,9 @@ let to_tensor (t : Torch.Tensor.t) : Tensor.t =
 ;;
 
 module Primitive = struct
-  let backend : (Torch.Tensor.t iarray -> Torch.Tensor.t) Type_equal.Id.t =
+  let backend
+    : (device:Torch.Device.t -> Torch.Tensor.t iarray -> Torch.Tensor.t) Type_equal.Id.t
+    =
     Type_equal.Id.create ~name:"torch" sexp_of_opaque
   ;;
 end
@@ -180,7 +182,7 @@ module Eval = struct
          implementation even when the call bypasses [Op.Make_operators]. *)
       let expected = Op.map op ~f:shape |> Op.infer_shape_exn in
       let result =
-        Fox_core.Primitive.find_exn primitive ~backend:Primitive.backend operands
+        Fox_core.Primitive.find_exn primitive ~backend:Primitive.backend ~device operands
       in
       let actual = shape result in
       if not (Shape.equal expected actual)

@@ -72,6 +72,7 @@ let compare (T (a, x)) (T (b, y)) =
   | None -> Id.Uid.compare (Id.uid a.id) (Id.uid b.id)
 ;;
 
+let equal a b = compare a b = 0
 let hash_fold_t state (T (op, x)) = op.fold (Id.hash_fold_t state op.id) x
 let hash t = Hash.run hash_fold_t t
 

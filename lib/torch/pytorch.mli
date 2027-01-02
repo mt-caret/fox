@@ -10,10 +10,11 @@
 open! Core
 open! Fox_core
 
-(** Optional implementation for [Fox.Primitive.declare]. Return a tensor on the same
-    device as the operands. Do not mutate or retain the operand tensors. *)
+(** Optional implementation for [Fox.Primitive.declare]. Return a tensor on [device],
+    including for an operation with no operands. Do not mutate or retain inputs. *)
 module Primitive : sig
-  val backend : (Torch.Tensor.t iarray -> Torch.Tensor.t) Type_equal.Id.t
+  val backend
+    : (device:Torch.Device.t -> Torch.Tensor.t iarray -> Torch.Tensor.t) Type_equal.Id.t
 end
 
 (** The tensor primitives implemented over [Torch.Tensor.t]. Mirrors the eager [Tensor]

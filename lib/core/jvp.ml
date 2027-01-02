@@ -48,14 +48,10 @@ let dual_number t ~primal ~tangent : Dual_number.t =
 
 let lift_value t ~operand value : Dual_number.t =
   let zeros () =
-    (* Build zeros for captured arrays from a scalar. An operand already requires an
-       operation handler, but a function returning a bare device constant can run without
-       one. *)
-    let can_broadcast =
-      Option.is_some (Value.coerce value ~type_id:Expr.Var.type_id)
-      || (operand && Value.Private.is_device value)
-    in
-    if can_broadcast
+    (* A frozen array can be wrapped by an outer trace. Build its tangent from a scalar
+       whenever we have an operation handler. A function returning a bare constant may run
+       without one. *)
+    if operand || Staging.is_active ()
     then broadcast_zero (Value.shape value)
     else zero_tangent (Value.shape value)
   in
@@ -257,35 +253,85 @@ let reverse_only_tangent t ~primal ~directions ~f =
     else f ()
 ;;
 
+(* A custom derivative sees an absent direction for a captured operand. In particular, do
+   not allocate a full-sized zero for an inactive weight or a discrete key. *)
+let lift_op t (op : Value.t Op.t) : Dual_number.t Op.t =
+  let lift () = Op.map op ~f:(lift_value t ~operand:true) in
+  match op with
+  | Custom { primitive; operands } ->
+    let operands =
+      Iarray.map operands ~f:(fun value ->
+        match current_dual t value with
+        | Some dual -> dual
+        | None -> dual_number t ~primal:value ~tangent:None)
+    in
+    Custom { primitive; operands }
+  | Fused_qkv { qkv = _; cos; sin; eps = _; query_scale = _; pass = _ } ->
+    let active value = Option.is_some (current_dual t value) in
+    if active cos || active sin
+    then invalid_arg "Fox.fused_qkv: cannot differentiate rotary tables";
+    lift ()
+  | Unary _
+  | Binary _
+  | Cast _
+  | Axis_index
+  | Group_index _
+  | Grouped _
+  | Psum _
+  | Pmean _
+  | All_gather _
+  | Psum_scatter _
+  | Fp8_pullback _
+  | Soft_cap _
+  | Online_log_softmax _
+  | Ragged_dot _
+  | Quartet_linear _
+  | Fused_attention _
+  | Fused_grouped_attention _
+  | Fused_layer_norm _
+  | Random_bits _
+  | Argsort _
+  | Argmax _
+  | Take_along_axis _
+  | Scatter_add_along_axis _
+  | Select _
+  | Matmul _
+  | Transpose _
+  | Permute _
+  | Sum _
+  | Max _
+  | Min _
+  | Broadcast _
+  | Reshape _
+  | Slice _
+  | Update_slice _
+  | Concat _
+  | Gather _
+  | Index_add _
+  | Scatter_add _ -> lift ()
+;;
+
 let handle_ops t ~regions ~f =
   let custom ({ primal; tangent } : Fox_effect.Private.Unary_rule.t) x =
-    let x = lift_value t ~operand:true x in
-    let primal = primal x.primal in
-    let tangent = Option.map x.tangent ~f:(tangent ~input:x.primal ~primal) in
-    Some (dual_number t ~primal ~tangent |> Dual_number.to_value)
+    match current_dual t x with
+    | None -> Some (primal x)
+    | Some x ->
+      let primal = primal x.primal in
+      (match tangent with
+       | Stop -> Some primal
+       | Pushforward push ->
+         let tangent = Option.map x.tangent ~f:(push ~input:x.primal ~primal) in
+         Some (dual_number t ~primal ~tangent |> Dual_number.to_value))
   in
-  Fox_effect.Private.handle_jvp_with regions ~f ~rule:(rule t) ~custom ~handle:(fun op ->
-    (* Rotary tables are fixed model constants. A zero tangent constructed by [lift_value]
-       for captured tables is safe to ignore. An active tangent is not. *)
-    (match op with
-     | Op.Custom { primitive; operands } ->
-       if Iarray.exists operands ~f:(fun value -> Option.is_some (current_dual t value))
-       then raise_s [%message "Missing primitive derivative" (primitive : Primitive.t)]
-     | Op.Fused_qkv { qkv = _; cos; sin; eps = _; query_scale = _; pass = _ } ->
-       let active value = Option.is_some (current_dual t value) in
-       if active cos || active sin
-       then invalid_arg "Fox.fused_qkv: cannot differentiate rotary tables"
-     | _ -> ());
-    let op = Op.map op ~f:(lift_value t ~operand:true) in
-    (* Evaluate the primal first. If the caller catches an error, [linearize] must not
-       record a tangent equation that replays the failed operation. *)
-    let primal = Op.map op ~f:Dual_number.primal |> Op.eval (module Value) in
+  let differentiate op ~primal =
+    let op = lift_op t op in
     let tangent =
       match op with
-      | Custom _ ->
+      | Custom { primitive; operands = _ } ->
         (match Value.type_ primal with
          | T (Bool | Int64) -> None
-         | T (Float | Float32 | Bfloat16) -> Some (broadcast_zero (Value.shape primal)))
+         | T (Float | Float32 | Bfloat16) ->
+           raise_s [%message "Missing primitive derivative" (primitive : Primitive.t)])
       | Unary (kind, a) ->
         Option.map a.tangent ~f:(unary_tangent kind ~input:a.primal ~primal)
       | Cast (value, T type_) ->
@@ -478,7 +524,26 @@ let handle_ops t ~regions ~f =
       | Scatter_add { value; dim; indices; size } ->
         Option.map value.tangent ~f:(Value.scatter_add ~dim ~indices:indices.primal ~size)
     in
-    dual_number t ~primal ~tangent |> Dual_number.to_value)
+    dual_number t ~primal ~tangent |> Dual_number.to_value
+  in
+  let handle op =
+    (* Keep a frozen subgraph outside this trace. Manufacturing a zero tangent here would
+       make a later primitive request a derivative for a constant. A zero supplied by the
+       caller is still an active direction. Leave outer duals intact. *)
+    let active = ref false in
+    let strip value =
+      match current_dual t value with
+      | None -> value
+      | Some dual ->
+        if Option.is_some dual.tangent then active := true;
+        dual.primal
+    in
+    (* Evaluate the primal first. If the caller catches an error, [linearize] must not
+       record a tangent equation that replays the failed operation. *)
+    let primal = Op.map op ~f:strip |> Op.eval (module Value) in
+    if !active then differentiate op ~primal else primal
+  in
+  Fox_effect.Private.handle_jvp_with regions ~f ~rule:(rule t) ~custom ~handle
 ;;
 
 (* Every floating carry gets a tangent, even a constant initial carry. A later iteration

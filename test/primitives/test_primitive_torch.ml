@@ -10,7 +10,9 @@ let negate =
     ~infer:(fun () -> function
       | [: { Shape.type_ = T Float; _ } as shape :] -> Ok shape
       | _ -> Or_error.error_string "Expected one Float operand")
-    [: Implements (T.Primitive.backend, fun () args -> Torch.Tensor.neg args.:(0)) :]
+    [: Implements
+         (T.Primitive.backend, fun () ~device:_ args -> Torch.Tensor.neg args.:(0))
+    :]
 ;;
 
 let%fox apply (x : (Value.t[@shape dims])) : (Value.t[@shape dims]) =
@@ -36,7 +38,7 @@ let%expect_test "on-device evaluation checks the Torch result against the declar
       ~name:"wrong"
       (module Unit)
       ~infer:(fun () _ -> Ok { Shape.dims = [::]; type_ = T Float })
-      [: Implements (T.Primitive.backend, fun () args -> args.:(0)) :]
+      [: Implements (T.Primitive.backend, fun () ~device:_ args -> args.:(0)) :]
   in
   let input = Value.of_tensor (Tensor.of_list Float [ 1. ]) in
   require_does_raise (fun () ->

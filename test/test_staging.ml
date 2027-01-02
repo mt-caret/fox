@@ -157,6 +157,22 @@ let%expect_test "shared constants are hoisted and deduplicated" =
     |}]
 ;;
 
+let%expect_test "a frozen broadcast adds only scalar constants to a gradient" =
+  let%fox loss (x : (Value.t[@shape [ n ]])) : (Value.t[@shape []]) =
+    let bias = Value.broadcast (Value.of_float 0.5) ~dims:(Value.dims x) in
+    Value.sum (Value.mul (Value.add x bias) bias)
+  in
+  let in_tree_def = Value.tree_def ~dims:[: 8192 :] in
+  let expr = Fox.Fn.trace (Fox.grad loss) ~in_tree_def in
+  let shapes =
+    Map.data expr.consts
+    |> List.map ~f:Value.shape
+    |> List.dedup_and_sort ~compare:Shape.compare
+  in
+  print_s [%sexp (shapes : Shape.t list)];
+  [%expect {| (((dims ()) (type_ Float))) |}]
+;;
+
 let%expect_test "nth_order_derivative build_expr" =
   let print ~n =
     let expr =
@@ -202,26 +218,24 @@ let%expect_test "nth_order_derivative build_expr" =
       c_4[]: float = (Tensor 1 Float)
       c_5[]: float = (Tensor 0 Float)
       c_6[]: float = (Tensor 0 Float)
-      c_7[]: float = (Tensor 0 Float)
     v_1[]: float = add v_0 c_0;
     v_2[]: float = add c_2 c_1;
     v_3[]: float = add c_4 c_3;
-    v_4[]: float = add c_6 c_5;
-    v_5[]: float = mul v_0 v_1;
-    v_6[]: float = mul v_0 v_2;
-    v_7[]: float = mul c_2 v_1;
-    v_8[]: float = add v_7 v_6;
-    v_9[]: float = mul v_0 v_3;
-    v_10[]: float = mul v_0 v_4;
-    v_11[]: float = mul c_2 v_3;
-    v_12[]: float = add v_11 v_10;
-    v_13[]: float = mul c_4 v_1;
-    v_14[]: float = mul c_4 v_2;
-    v_15[]: float = mul c_7 v_1;
-    v_16[]: float = add v_15 v_14;
-    v_17[]: float = add v_13 v_9;
-    v_18[]: float = add v_16 v_12;
-    ( v_18 )
+    v_4[]: float = mul v_0 v_1;
+    v_5[]: float = mul v_0 v_2;
+    v_6[]: float = mul c_2 v_1;
+    v_7[]: float = add v_6 v_5;
+    v_8[]: float = mul v_0 v_3;
+    v_9[]: float = mul v_0 c_5;
+    v_10[]: float = mul c_2 v_3;
+    v_11[]: float = add v_10 v_9;
+    v_12[]: float = mul c_4 v_1;
+    v_13[]: float = mul c_4 v_2;
+    v_14[]: float = mul c_6 v_1;
+    v_15[]: float = add v_14 v_13;
+    v_16[]: float = add v_12 v_8;
+    v_17[]: float = add v_15 v_11;
+    ( v_17 )
     |}]
 ;;
 

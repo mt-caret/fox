@@ -20,7 +20,7 @@ type 'p declaration
 
 (** A declaration applied to its static parameters. Dynamic operands live separately in
     [Op.Custom] so that every Fox transformation can visit them. *)
-type t [@@deriving compare, hash, sexp_of]
+type t [@@deriving compare, equal, hash, sexp_of]
 
 (** Declare once outside tracing. Distinct declarations have distinct in-process
     identities even if they share a name. Names are for diagnostics. Duplicate backend

@@ -16,6 +16,21 @@ let%fox local_row (x : (Value.t[@shape [ n; width ]]))
   ~index, ~row:(Value.gather x ~dim:0 ~indices:index)
 ;;
 
+(* There is no operand from which the implementation could infer the target device. *)
+let constant =
+  Primitive.declare
+    ~name:"constant"
+    (module Unit)
+    ~infer:(fun () -> function
+      | [::] -> Ok { Shape.dims = [::]; type_ = T Float }
+      | _ -> Or_error.error_string "Expected no operands")
+    [: Implements
+         ( Pytorch.Primitive.backend
+         , fun () ~device _ ->
+             Torch.Tensor.of_double0 3. |> Torch.Tensor.to_device ~device )
+    :]
+;;
+
 let () =
   let device = Torch.Device.Cuda 0 in
   let x =
@@ -28,7 +43,11 @@ let () =
   let ~index, ~row =
     Pytorch.handle_on_device ~device ~f:(fun () -> (local_row [@fox]) x)
   in
-  List.iter [ x; value; gradient; index; row ] ~f:(fun v ->
+  let literal =
+    Pytorch.handle_on_device ~device ~f:(fun () ->
+      Primitive.call constant ~static:() ~operands:[::])
+  in
+  List.iter [ x; value; gradient; index; row; literal ] ~f:(fun v ->
     match Pytorch.device v with
     | Some actual when Torch.Device.equal device actual -> ()
     | actual -> raise_s [%message "Unexpected placement" (actual : Torch.Device.t option)]);
@@ -41,5 +60,5 @@ let () =
   check ~expected:reference value;
   check ~expected gradient;
   print_s [%message (device : Torch.Device.t) (value : Value.t) (gradient : Value.t)];
-  print_s [%message (index : Value.t) (row : Value.t)]
+  print_s [%message (index : Value.t) (row : Value.t) (literal : Value.t)]
 ;;

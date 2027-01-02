@@ -243,11 +243,8 @@ let rec run : type a b. b target -> b scope -> f:(unit -> a) -> a =
       let values = Value_tree.of_value in
       let value = Value_tree.to_value_exn in
       let apply ~primal input =
-        Fox_effect.Private.custom_jvp
-          ~primal:(fun x -> primal (values x) |> value)
-          ~tangent:rule.tangent
-          (value input)
-        |> values
+        let primal x = primal (values x) |> value in
+        Fox_effect.Private.apply_unary { rule with primal } (value input) |> values
       in
       let primal tree = rule.primal (value tree) |> values in
       Some (defer ~primal ~apply (values x) |> value)

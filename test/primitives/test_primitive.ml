@@ -104,7 +104,18 @@ let%expect_test "cache identity includes the declaration and static parameters" 
   recognize (Primitive.apply combine Add);
   [%expect {| (Add) |}];
   recognize (Primitive.apply other Add);
-  [%expect {| () |}]
+  [%expect {| () |}];
+  let same = Primitive.equal (Primitive.apply combine Add) in
+  print_s
+    [%sexp
+      (List.map
+         [ Primitive.apply combine Add
+         ; Primitive.apply combine Subtract
+         ; Primitive.apply other Add
+         ]
+         ~f:same
+       : bool list)];
+  [%expect {| (true false false) |}]
 ;;
 
 let%expect_test "missing implementations and duplicate backend slots" =
@@ -237,4 +248,62 @@ let%expect_test "a captured product may be saved when replaying the rest of a bl
     coefficient
     12
     |}]
+;;
+
+let%expect_test "discrete operands computed from active inputs carry no directions" =
+  let coefficient =
+    Primitive.declare
+      ~name:"coefficient"
+      (module Unit)
+      ~infer:(fun () -> function
+        | [: { Shape.dims = [::]; type_ = T Bool }
+           ; { Shape.dims = [::]; type_ = T Int64 }
+          :] -> Ok { Shape.dims = [::]; type_ = T Float }
+        | _ -> Or_error.error_string "Expected a scalar Bool and a scalar Int64")
+      [: Implements
+           ( Primitive.eager
+           , fun () operands ->
+               Tensor.add
+                 (Tensor.cast operands.:(0) Float)
+                 (Tensor.cast operands.:(1) Float) )
+       ; Implements
+           ( Jit.backend
+           , fun () { operands; _ } ->
+               Openxla.Op.add
+                 (Openxla.Op.convert operands.:(0) F64)
+                 (Openxla.Op.convert operands.:(1) F64) )
+      :]
+  in
+  let%fox scale (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let positive = Value.gt x (Value.of_float 0.) in
+    let index = Value.argmax (Value.reshape x ~dims:[: 1 :]) ~dim:0 in
+    let c = Primitive.call coefficient ~static:() ~operands:[: positive; index :] in
+    Value.mul x c
+  in
+  let x = Value.of_float 2. in
+  let ~value, ~tangent = eval ~f:(fun () -> (jvp scale [@fox]) x ~tangents:x) in
+  show value;
+  show tangent;
+  [%expect {|
+    2
+    2
+    |}];
+  show (jit ~result:`Host (grad scale) x);
+  [%expect {| 1 |}]
+;;
+
+let%expect_test "frozen inputs do not require a derivative, even when computed in the \
+                 trace"
+  =
+  let%fox loss (x : (Value.t[@shape []])) : (Value.t[@shape []]) =
+    let a = Value.add (Value.of_float 1.) (Value.of_float 2.) in
+    let b = Value.stop_gradient x in
+    Value.mul x ((difference [@fox]) ~left:a ~right:b)
+  in
+  let x = Value.of_float 5. in
+  let ~value:_, ~tangent = jit ~result:`Host (jvp loss) x ~tangents:x in
+  show tangent;
+  [%expect {| -10 |}];
+  show (eval ~f:(fun () -> (grad loss [@fox]) x));
+  [%expect {| -2 |}]
 ;;
