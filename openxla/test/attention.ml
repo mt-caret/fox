@@ -336,7 +336,12 @@ let check_separate ?(packed = false) ?(backward = true) client type_ ~kv_heads ~
     | false -> [: A.output t :]
     | true ->
       let ~query:dq, ~key:dk, ~value:dv = A.backward t ~cotangent in
-      [: A.output t; dq; dk; dv :]
+      (* Different cotangents keep two backward calls with the same graph fingerprint
+         live. Under deterministic execution the second call must reuse the first graph. *)
+      let ~query:_, ~key:_, ~value:negative_dv =
+        A.backward t ~cotangent:(Op.neg cotangent)
+      in
+      [: A.output t; dq; dk; dv; negative_dv :]
   in
   let executable =
     Iarray.map roots ~f:(fun op -> Op.convert op F32)
@@ -426,7 +431,9 @@ let check_separate ?(packed = false) ?(backward = true) client type_ ~kv_heads ~
       if backward
       then (
         Array.iteri dk ~f:(check 2 ~coordinate:0 ~head:shared);
-        Array.iteri dv ~f:(check 3 ~coordinate:(depth - 1) ~head:shared))
+        Array.iteri dv ~f:(fun i expected ->
+          check 3 ~coordinate:(depth - 1) ~head:shared i expected;
+          check 4 ~coordinate:(depth - 1) ~head:shared i (-.expected)))
     done
   done;
   if packed
